@@ -43,12 +43,12 @@ def sample_memory(pid):
     return {name: int(re.search(rf"^{name}:\s+(\d+)", rollup, re.M)[1]) for name in ("Pss", "Rss")}
 
 
-def wait_until(predicate, label, timeout=45):
+def wait_until(predicate, label, timeout=45, interval=0.004):
     limit = time.monotonic() + timeout
     while time.monotonic() < limit:
         if result := predicate():
             return result
-        time.sleep(0.004)
+        time.sleep(interval)
     raise TimeoutError(label)
 
 

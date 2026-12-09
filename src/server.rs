@@ -34,8 +34,14 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+use tokio::{
+    runtime::Handle,
+    sync::{Notify, Semaphore, watch},
+};
 
 const CONSOLE_CAPACITY: usize = 256 << 10;
+const BOOT_SLOT_TIMEOUT: Duration = Duration::from_secs(4);
+const BOOT_CONSOLE_QUIET: Duration = Duration::from_millis(750);
 
 #[derive(Clone)]
 struct App(Arc<Inner>);
@@ -44,11 +50,14 @@ struct Inner {
     store: Store,
     guests: Mutex<HashMap<String, Arc<Entry>>>,
     shutdown: AtomicBool,
+    boot_slots: Arc<Semaphore>,
+    boot_vcpu_limit: usize,
 }
 struct Entry {
     state: Mutex<EntryState>,
     changed: Condvar,
     worker: OnceLock<thread::Thread>,
+    boot_cancel: Notify,
 }
 struct EntryState {
     info: Guest,
@@ -60,6 +69,15 @@ struct EntryState {
     input_size: usize,
 }
 impl Entry {
+    async fn wait_for_boot_cancel(&self) {
+        loop {
+            if self.state.lock().unwrap().info.state == State::Stopping {
+                return;
+            }
+            self.boot_cancel.notified().await;
+        }
+    }
+
     fn notify(&self) {
         self.changed.notify_one();
         if let Some(worker) = self.worker.get() {
@@ -117,11 +135,16 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
     let path = token.unwrap_or_else(|| root.join("api.token"));
     let token = token_at(&path)?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
+    // Reserve host capacity for already-running vCPUs and device workers
+    // while a burst of new Linux guests enters early boot.
+    let boot_vcpu_limit = thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
     let app = App(Arc::new(Inner {
         token,
         store: Store::new(root),
         guests: Mutex::new(HashMap::new()),
         shutdown: AtomicBool::new(false),
+        boot_slots: Arc::new(Semaphore::new(boot_vcpu_limit)),
+        boot_vcpu_limit,
     }));
     let router = Router::new()
         .route("/v1/vms", get(list).post(create))
@@ -148,6 +171,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
                 if !state.info.state.finished() {
                     state.info.state = State::Stopping;
                     state.info.can_snapshot = false;
+                    guest.boot_cancel.notify_one();
                     guest.notify();
                 }
             }
@@ -344,6 +368,7 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         }),
         changed: Condvar::new(),
         worker: OnceLock::new(),
+        boot_cancel: Notify::new(),
     });
     let mut guests = app.0.guests.lock().unwrap();
     if app.0.shutdown.load(Ordering::Acquire) {
@@ -360,12 +385,13 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
     guests.insert(id.clone(), entry.clone());
     let inner = app.0.clone();
     let worker = entry.clone();
+    let runtime = Handle::current();
     if let Err(error) = std::thread::Builder::new()
         .name("remu-vm".into())
         .spawn(move || {
             let _ = worker.worker.set(thread::current());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                work(&inner, &worker, request, restored)
+                work(&inner, &worker, request, restored, &runtime)
             }));
             let error = match result {
                 Ok(Ok(())) => None,
@@ -439,6 +465,7 @@ async fn stop(
     }
     state.info.state = State::Stopping;
     state.info.can_snapshot = false;
+    entry.boot_cancel.notify_one();
     entry.notify();
     Ok((StatusCode::ACCEPTED, Json(state.info.clone())).into_response())
 }
@@ -567,7 +594,45 @@ async fn snapshot_status(
     ))
 }
 
-fn work(inner: &Inner, entry: &Entry, request: Request, restored: Option<Manifest>) -> Result<()> {
+fn reserve_boot(
+    inner: &Inner,
+    entry: &Entry,
+    cpus: u8,
+    runtime: &Handle,
+) -> Option<watch::Sender<()>> {
+    let weight = usize::from(cpus).min(inner.boot_vcpu_limit) as u32;
+    let permit = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = entry.wait_for_boot_cancel() => None,
+            permit = inner.boot_slots.clone().acquire_many_owned(weight) => permit.ok(),
+        }
+    })?;
+    let (output, mut activity) = watch::channel(());
+    runtime.spawn(async move {
+        // Serial activity keeps the slot through the early userspace burst.
+        // Bound the lease for silent or continuously writing guests.
+        let _ = tokio::time::timeout(BOOT_SLOT_TIMEOUT, async {
+            if activity.changed().await.is_ok() {
+                while let Ok(Ok(())) =
+                    tokio::time::timeout(BOOT_CONSOLE_QUIET, activity.changed()).await
+                {
+                }
+            }
+        })
+        .await;
+        drop(permit);
+    });
+    Some(output)
+}
+
+fn work(
+    inner: &Inner,
+    entry: &Entry,
+    request: Request,
+    restored: Option<Manifest>,
+    runtime: &Handle,
+) -> Result<()> {
     let network = if net::bridge_mode(&request) {
         "bridge"
     } else {
@@ -604,6 +669,14 @@ fn work(inner: &Inner, entry: &Entry, request: Request, restored: Option<Manifes
         original.clone()
     };
     loop {
+        let mut boot_slot = if restore_cpu.is_none() && !active.kernel.is_empty() {
+            let Some(slot) = reserve_boot(inner, entry, active.cpus, runtime) else {
+                return Ok(());
+            };
+            Some(slot)
+        } else {
+            None
+        };
         if entry.state.lock().unwrap().info.state == State::Stopping {
             return Ok(());
         }
@@ -687,6 +760,13 @@ fn work(inner: &Inner, entry: &Entry, request: Request, restored: Option<Manifes
             drop(state);
             let outcome = vm.run(|board| {
                 let data = board.ready_output();
+                if !data.is_empty()
+                    && boot_slot
+                        .as_ref()
+                        .is_some_and(|slot| slot.send(()).is_err())
+                {
+                    boot_slot = None;
+                }
                 if active.fast_boot && images.is_none() {
                     for &byte in &data {
                         if byte == b'\n' {
@@ -717,6 +797,7 @@ fn work(inner: &Inner, entry: &Entry, request: Request, restored: Option<Manifes
                 }
                 Ok(false)
             });
+            drop(boot_slot.take());
             let board = vm.board.get_mut().unwrap();
             entry.output(&board.take_output());
             let mut state = entry.state.lock().unwrap();

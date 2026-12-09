@@ -119,23 +119,28 @@ impl Vm {
         })?;
         let map_size = backend.get_vcpu_mmap_size()?;
         let model = backend.get_supported_cpuid(CPUID_LIMIT)?;
-        let mut timing = CpuTiming::detect(
+        let timing = CpuTiming::detect(
             model.as_slice(),
             vm.check_extension_raw(KVM_CAP_TSC_DEADLINE_TIMER.into()) > 0,
         );
-        let mut cpuid = topology(model.as_slice(), config.cpus, 0, timing);
-        if let Some(saved) = &saved
-            && cpuid != saved.cpuid
-        {
-            // Snapshots already contain the original guest-visible CPUID table.
-            // Preserve it for guests booted before these clock features were exposed.
-            timing = CpuTiming::default();
-            cpuid = topology(model.as_slice(), config.cpus, 0, timing);
-            ensure!(
-                cpuid == saved.cpuid,
-                "snapshot CPU model differs from this host"
-            );
-        }
+        let (timing, cpuid) = [
+            timing,
+            CpuTiming {
+                pv_eoi: false,
+                ..timing
+            },
+            CpuTiming::default(),
+        ]
+        .into_iter()
+        .find_map(|timing| {
+            let cpuid = topology(model.as_slice(), config.cpus, 0, timing);
+            // Resume with the CPUID model the guest already negotiated.
+            saved
+                .as_ref()
+                .is_none_or(|saved| saved.cpuid == cpuid)
+                .then_some((timing, cpuid))
+        })
+        .context("snapshot CPU model differs from this host")?;
         let mut cpus = Vec::new();
         for i in 0..config.cpus {
             let cpu = vm
@@ -460,6 +465,7 @@ fn direct(cpu: &VcpuFd, memory: &mut Memory, entry: u64, params: u64) -> Result<
 const KVM_SIGNATURE: u32 = 0x4000_0000;
 const KVM_FEATURES: u32 = 0x4000_0001;
 const CPUID_HYPERVISOR: u32 = 1 << 31;
+const KVM_PV_EOI: u32 = 1 << 6;
 const CPUID_TSC_DEADLINE: u32 = 1 << 24;
 // KVM clock (both MSR ranges), stable clock indication, and no-op I/O delay.
 const KVM_TIMING_FEATURES: u32 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 24);
@@ -468,6 +474,7 @@ const KVM_TIMING_FEATURES: u32 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 24);
 struct CpuTiming {
     pv: bool,
     deadline: bool,
+    pv_eoi: bool,
 }
 
 impl CpuTiming {
@@ -479,7 +486,15 @@ impl CpuTiming {
         }) && model
             .iter()
             .any(|entry| entry.function == KVM_FEATURES && entry.eax & ((1 << 0) | (1 << 3)) != 0);
-        Self { pv, deadline }
+        let pv_eoi = pv
+            && model
+                .iter()
+                .any(|entry| entry.function == KVM_FEATURES && entry.eax & KVM_PV_EOI != 0);
+        Self {
+            pv,
+            deadline,
+            pv_eoi,
+        }
     }
 }
 
@@ -536,7 +551,8 @@ fn topology(
             }
             KVM_FEATURES if timing.pv => {
                 // Only expose the PV features whose state the VMM supports.
-                entry.eax &= KVM_TIMING_FEATURES;
+                let features = KVM_TIMING_FEATURES | if timing.pv_eoi { KVM_PV_EOI } else { 0 };
+                entry.eax &= features;
                 entry.edx = 0;
             }
             4 | 0x8000001d if entry.eax & 31 != 0 => {
@@ -853,7 +869,22 @@ mod tests {
         let timing = CpuTiming::detect(&input, true);
         let modern = topology(&input, 1, 0, timing);
         assert_eq!(modern[0].ecx, CPUID_HYPERVISOR | CPUID_TSC_DEADLINE);
-        assert_eq!(modern[2].eax, KVM_TIMING_FEATURES);
+        assert_eq!(modern[2].eax, KVM_TIMING_FEATURES | KVM_PV_EOI);
+        let before_pv_eoi = topology(
+            &input,
+            1,
+            0,
+            CpuTiming {
+                pv_eoi: false,
+                ..timing
+            },
+        );
+        assert_eq!(before_pv_eoi[2].eax, KVM_TIMING_FEATURES);
+
+        let mut without_eoi = input;
+        without_eoi[2].eax &= !KVM_PV_EOI;
+        let timing_without_eoi = CpuTiming::detect(&without_eoi, true);
+        assert!(!timing_without_eoi.pv_eoi);
 
         let timing = CpuTiming::detect(&input[..1], false);
         assert!(!timing.pv && !timing.deadline);

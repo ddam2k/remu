@@ -50,6 +50,8 @@ CLI의 디스크 부팅 기본값은 UEFI, 빠른 부팅, VirtIO 블록, VirtIO 
 
 빠른 부팅은 `disk.img.boot.json`에서 `kernel`, `initrd`, `args`를 읽습니다. 부팅 파일 경로는 프로필 기준입니다. 프로필을 읽거나 직접 부팅하는 데 실패하면 지정한 펌웨어로 한 번 재시도합니다. 커널 패닉 또는 알려진 Alpine·Ubuntu initramfs 오류를 감지합니다.
 
+Linux 직접 부팅에서 새 VM은 초기 vCPU 슬롯을 기다릴 수 있습니다. 대기 중인 VM은 `starting`으로 표시되며 중지 요청을 받을 수 있습니다.
+
 ```sh
 sudo bash tools/prepare-fast-boot.sh alpine-install.img 2
 remu vm start --name alpine --mem 512 --free-page-reporting alpine-install.img
@@ -122,3 +124,7 @@ curl -fsS http://127.0.0.1:8080/v1/vms \
 [Alpine 부팅 p95와 디스크 쓰기 재측정](benchmarks/tail-and-storage-wsl2.md)
 
 [OpenRC 이전 부팅 추적 및 Firecracker p95 재비교](benchmarks/openrc-boot-wsl2.md)
+
+[Alpine VM 20대의 CPU 및 메모리 비교](benchmarks/fleet20-wsl2.md)
+
+[VM 20대 동시 부팅 추적, 개선 및 Firecracker 재비교](benchmarks/fleet20-boot-wsl2.md)
