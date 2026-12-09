@@ -91,6 +91,37 @@ remu vm restore --name alpine-b <snapshot-id>
 
 스냅샷 복원 시 기본값인 `--clock rtc`는 가상 RTC를 호스트 UTC로 맞추고 KVM 시계는 저장된 값으로 복원합니다. `--clock snapshot`은 저장된 RTC도 그대로 사용합니다. `--clock realtime`은 가상 RTC를 맞추고 호스트에서 흐른 시간도 KVM 시계에 더합니다. 이 모드는 호스트 KVM의 `KVM_CLOCK_REALTIME` 지원과 호스트 타임스탬프가 포함된 스냅샷이 필요합니다. 게스트가 `kvm-clock`을 사용하는 경우 경과 시간과 타이머에도 영향을 줄 수 있습니다. 저장 전부터 있던 시스템 시각 오차는 이 모드에서도 남습니다. `tsc` 같은 다른 시간원을 사용하는 게스트에서 시스템 시각까지 동기화하려면 게스트의 시간 동기화 기능이 필요합니다.
 
+### Alpine에서 KVM PTP로 복원 후 시스템 시각 동기화
+
+호스트 KVM이 `KVM_HC_CLOCK_PAIRING`을 지원하고, Alpine 커널에 `ptp_kvm` 드라이버가 있으면 chronyd가 이 드라이버의 PHC를 통해 호스트 UTC를 읽습니다. 게스트 이미지에서 최초 한 번 설정하고, chronyd가 동작 중인 상태로 스냅샷을 만듭니다. 이후 기본 `--clock rtc`로 복원하면 기존 chronyd 프로세스가 다시 샘플을 읽어 `CLOCK_REALTIME`을 보정합니다. 이 과정은 IP 네트워크와 시리얼 콘솔 연결 없이 동작합니다. 테스트와 같이 게스트 시간원으로 `kvm-clock`을 선택하려면 직접 부팅 시 `--append clocksource=kvm-clock`을 지정합니다. [KVM clock pairing](https://docs.kernel.org/virt/kvm/x86/hypercalls.html#kvm-hc-clock-pairing) · [chrony PHC 설정](https://chrony-project.org/doc/4.9/chrony.conf.html#refclock)
+
+1. Alpine 이미지에 `apk add chrony chrony-openrc`로 패키지를 설치합니다. 모듈 방식이면 `/etc/modules`에 `ptp_kvm`을 추가합니다. `/dev/ptp0`은 이 드라이버가 제공하는 장치를 가리켜야 합니다.
+2. `/etc/chrony/chrony.conf`를 다음과 같이 구성합니다. `makestep 0.02 -1`은 chronyd가 시작한 지 오래된 뒤에도 보정량이 0.02초를 넘으면 시스템 시계를 직접 이동시킵니다. `maxsamples 1`은 주파수 추정을 끄고 새 PHC 측정값 하나로 시각을 보정할 수 있게 합니다. 아래 설정에서는 250ms마다 호스트 시각을 읽습니다.
+
+   ```conf
+   refclock PHC /dev/ptp0 poll -2 dpoll -2 refid KVM filter 1 maxsamples 1
+   makestep 0.02 -1
+   port 0
+   cmdport 0
+   ```
+
+3. `/etc/conf.d/chronyd`에 다음을 추가하고 `rc-update add chronyd default`로 활성화합니다. Alpine 3.25의 chrony 4.9-r0에서 기본 seccomp 허용 목록은 PHC 조회 중 chronyd를 종료시켰으며, `-F 2`의 차단 목록 모드에서 PHC가 동작했습니다. [OpenRC 의존성 설정](https://github.com/OpenRC/openrc/blob/master/etc/rc.conf) · [chronyd seccomp 옵션](https://chrony-project.org/doc/4.9/chronyd.html)
+
+   ```sh
+   rc_need="!net"
+   rc_use="!dns"
+   command_args="-F 2"
+   ```
+
+호스트 통합 테스트는 Alpine 이미지의 `/etc/chrony/chrony.conf`에 `logdir /var/log/chrony`, `log refclocks`, `logchange 0.1`을 설정한 테스트 사본을 사용합니다. 로그 디렉터리를 `chrony` 소유로 만들고, `command_args`에 `-l /var/log/chrony/daemon.log`를 추가합니다. 스냅샷의 디스크 사본에서 읽을 수 있도록 ext4의 로그 디렉터리와 두 로그 파일(`refclocks.log`, `daemon.log`)에 `chattr +S`를 적용합니다.
+
+```sh
+sudo python3 tests/alpine_ptp.py --bin target/release --disk alpine-ptp.img \
+  --profile alpine.img.boot.json --restore-after 12 35 58
+```
+
+테스트는 `sfdisk`, `losetup`, `e2fsck`, `debugfs`를 사용합니다. `kvm-clock` 시간원으로 VM을 직접 부팅해 저장하고, 지정된 보관 시간 뒤 네트워크가 없는 복제본을 복원합니다. 복원 명령은 REST API로 보내고, 게스트 시각 보정은 스냅샷 디스크의 chrony 로그로 확인합니다.
+
 ## REST API
 
 `Authorization: Bearer <token>` 헤더를 사용합니다. 생성과 스냅샷 요청은 작업 ID 및 상태 경로를 반환합니다.
