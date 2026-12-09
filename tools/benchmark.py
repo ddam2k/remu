@@ -142,9 +142,9 @@ class Guest:
 
 
 class Remu(Guest):
-    def __init__(self, args, directory, disk, profile, cleanup):
+    def __init__(self, args, directory, disk, profile, cleanup, *, snapshots=None):
         super().__init__()
-        root = directory / "snapshots"
+        root = snapshots if snapshots is not None else directory / "snapshots"
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -196,29 +196,36 @@ class Remu(Guest):
 
 
 class Firecracker(Guest):
-    def __init__(self, args, directory, disk, profile, cleanup):
+    def __init__(self, args, directory, disk, profile, cleanup, *, configure=True):
         super().__init__()
-        self.path = directory / "fc.sock"
+        self.path = (directory / "fc.sock").resolve()
         master, slave = pty.openpty()
         self.serial = master
         os.set_blocking(master, False)
         cleanup.callback(os.close, master)
         self.vmm = cleanup.enter_context(subprocess.Popen(
             [args.firecracker, "--api-sock", self.path], stdin=slave,
-            stdout=slave, stderr=subprocess.DEVNULL,
+            stdout=slave, stderr=subprocess.DEVNULL, cwd=directory,
         ))
         os.close(slave)
         cleanup.callback(stop_process, self.vmm)
         wait_until(lambda: self.path.exists(), "Firecracker API socket", 10)
+        if not configure:
+            return
         self.put("/machine-config", {"vcpu_count": args.cpus, "mem_size_mib": args.memory})
         self.put("/boot-source", {"kernel_image_path": profile["kernel"], "initrd_path": profile["initrd"],
                                  "boot_args": "console=ttyS0,115200n8 " + profile["args"]})
-        self.put("/drives/rootfs", {"drive_id": "rootfs", "path_on_host": str(disk), "is_root_device": False,
-                                  "is_read_only": False, "cache_type": "Writeback"})
+        self.put("/drives/rootfs", {
+            "drive_id": "rootfs", "path_on_host": os.path.relpath(disk, directory),
+            "is_root_device": False, "is_read_only": False, "cache_type": "Writeback",
+        })
 
     def put(self, path, data):
+        self.request("PUT", path, data)
+
+    def request(self, method, path, data):
         with contextlib.closing(UnixHTTP(self.path)) as conn:
-            conn.request("PUT", path, body=json.dumps(data), headers={"Content-Type": "application/json"})
+            conn.request(method, path, body=json.dumps(data), headers={"Content-Type": "application/json"})
             response = conn.getresponse()
             if response.status != 204:
                 raise RuntimeError(f"Firecracker {path}: {response.status} {response.read()!r}")

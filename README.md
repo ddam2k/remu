@@ -128,3 +128,5 @@ curl -fsS http://127.0.0.1:8080/v1/vms \
 [Alpine VM 20대의 CPU 및 메모리 비교](benchmarks/fleet20-wsl2.md)
 
 [VM 20대 동시 부팅 추적, 개선 및 Firecracker 재비교](benchmarks/fleet20-boot-wsl2.md)
+
+[Alpine VM 20대의 스냅샷 복원 비교](benchmarks/snapshot-fleet20-wsl2.md)
