@@ -1,13 +1,17 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use remu::{
-    api::{self, Boot, Guest, Request, RestoreClock, Snapshot, SnapshotKind, SnapshotState, State},
+    api::{
+        self, AutoscaleConfig, AutoscaleStatus, Boot, Guest, Request, RestoreClock, Snapshot,
+        SnapshotKind, SnapshotState, State,
+    },
     boot, disk,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs,
     io::{self, IsTerminal, Read, Write},
+    net::SocketAddr,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -33,9 +37,60 @@ enum Command {
     #[command(subcommand)]
     Vm(VmCommand),
     #[command(subcommand)]
+    Autoscale(AutoscaleCommand),
+    #[command(subcommand)]
     Disk(DiskCommand),
     OvmfLicense,
 }
+#[derive(Subcommand)]
+enum AutoscaleCommand {
+    /// Enable autoscaling on a TCP listener.
+    Create(AutoscaleCreate),
+    List,
+    Status {
+        name: String,
+    },
+    /// Close the listener and stop the group's VMs.
+    Delete {
+        name: String,
+    },
+}
+
+#[derive(Args)]
+struct AutoscaleCreate {
+    #[arg(long)]
+    name: String,
+    #[arg(long, default_value_t = AutoscaleConfig::default().listen)]
+    listen: SocketAddr,
+    #[arg(long)]
+    guest_port: u16,
+    #[arg(long, default_value_t = AutoscaleConfig::default().min)]
+    min: u16,
+    #[arg(long, default_value_t = AutoscaleConfig::default().max)]
+    max: u16,
+    #[arg(long, default_value_t = AutoscaleConfig::default().connections_per_second)]
+    connections_per_second: u32,
+    #[arg(long, default_value_t = AutoscaleConfig::default().idle_timeout_secs)]
+    idle_timeout_secs: u64,
+    #[arg(long, default_value_t = AutoscaleConfig::default().request_timeout_secs)]
+    request_timeout_secs: u64,
+    #[arg(long, default_value_t = AutoscaleConfig::default().max_pending)]
+    max_pending: usize,
+    /// Existing RAW disk with a remu direct-boot profile.
+    #[arg(
+        long,
+        required_unless_present = "snapshot",
+        conflicts_with = "snapshot"
+    )]
+    disk: Option<String>,
+    #[arg(long)]
+    snapshot: Option<String>,
+    #[arg(long, default_value_t = 512, requires = "disk")]
+    mem: u32,
+    #[arg(long, default_value_t = 1, requires = "disk")]
+    cpus: u8,
+}
+
 #[derive(Subcommand)]
 enum DiskCommand {
     /// Create a sparse RAW disk.
@@ -184,6 +239,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Vm(command) => Client::new(options.api_url, &options.token_file)?.execute(command),
+        Command::Autoscale(command) => {
+            Client::new(options.api_url, &options.token_file)?.execute_autoscale(command)
+        }
     }
 }
 
@@ -341,6 +399,54 @@ impl Client {
                 Ok(())
             }
         }
+    }
+
+    fn execute_autoscale(&self, command: AutoscaleCommand) -> Result<()> {
+        let path = api::AUTOSCALE_PATH;
+        match command {
+            AutoscaleCommand::Create(options) => {
+                let config = AutoscaleConfig {
+                    name: options.name,
+                    listen: options.listen,
+                    guest_port: options.guest_port,
+                    min: options.min,
+                    max: options.max,
+                    connections_per_second: options.connections_per_second,
+                    idle_timeout_secs: options.idle_timeout_secs,
+                    request_timeout_secs: options.request_timeout_secs,
+                    max_pending: options.max_pending,
+                    snapshot_id: options.snapshot.unwrap_or_default(),
+                    boot: options.disk.map(|disk| Boot {
+                        disk,
+                        fast_boot: true,
+                        disk_controller: "virtio-blk".into(),
+                        nic: "virtio-net".into(),
+                        memory_mib: options.mem,
+                        cpus: options.cpus,
+                        ..Boot::default()
+                    }),
+                };
+                let status: AutoscaleStatus = self.post(path, &config)?;
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            }
+            AutoscaleCommand::List => {
+                let groups: Vec<AutoscaleStatus> = self.get(path)?;
+                println!("{}", serde_json::to_string_pretty(&groups)?);
+            }
+            AutoscaleCommand::Status { name } => {
+                let status: AutoscaleStatus = self.get(&format!("{path}/{name}"))?;
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            }
+            AutoscaleCommand::Delete { name } => {
+                checked(
+                    self.agent
+                        .delete(format!("{}{path}/{name}", self.url))
+                        .header("Authorization", format!("Bearer {}", self.token))
+                        .call()?,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {

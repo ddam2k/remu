@@ -54,6 +54,15 @@ impl Disk {
         Self::new(base, None)
     }
 
+    pub(crate) fn open_private(path: &Path) -> Result<Self> {
+        let base =
+            File::open(path).with_context(|| format!("open disk template {}", path.display()))?;
+        if unsafe { libc::flock(base.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error()).context("lock disk template");
+        }
+        Self::private(base)
+    }
+
     pub fn private(base: File) -> Result<Self> {
         let file = tempfile::tempfile()?;
         file.set_len(base.metadata()?.len())?;

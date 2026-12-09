@@ -1,4 +1,7 @@
-use super::{DNS, GATEWAY, GUEST, MAX, QUEUE, push};
+use super::{
+    DNS, GATEWAY, GUEST, MAX, QUEUE, push,
+    routed::{Claim, RoutedTcp},
+};
 use anyhow::{Context, Result};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
@@ -18,6 +21,8 @@ use std::{
 const ROUTER_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0, 2, 2];
 const SESSION_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_SESSIONS: usize = 256;
+const FORWARD_HANDSHAKE: Duration = Duration::from_secs(1);
+const FIRST_ROUTED_PORT: u16 = 49152;
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
 struct Flow {
@@ -32,6 +37,7 @@ struct TcpFlow {
     host_eof: bool,
     guest_eof: bool,
     since: Instant,
+    claim: Option<Claim>,
 }
 struct UdpFlow {
     socket: UdpSocket,
@@ -65,6 +71,7 @@ pub struct Nat {
     tcp_fwd: Vec<(TcpListener, SocketAddrV4)>,
     udp_fwd: Vec<UdpForward>,
     resolver: Ipv4Addr,
+    routed_port: u16,
 }
 impl Nat {
     pub fn new(mac: [u8; 6], rules: &[String]) -> Result<Self> {
@@ -124,6 +131,8 @@ impl Nat {
             tcp_fwd,
             udp_fwd,
             resolver,
+            routed_port: FIRST_ROUTED_PORT
+                + u16::from_le_bytes([random[0], random[1]]) % (u16::MAX - FIRST_ROUTED_PORT + 1),
         })
     }
     fn host_ip(&self, ipv4: Ipv4Addr) -> Ipv4Addr {
@@ -256,6 +265,7 @@ impl Nat {
                 host_eof: failed,
                 guest_eof: false,
                 since: Instant::now(),
+                claim: None,
             },
         );
     }
@@ -298,10 +308,46 @@ impl Nat {
                         host_eof: false,
                         guest_eof: false,
                         since: Instant::now(),
+                        claim: None,
                     },
                 );
             }
         }
+    }
+
+    pub(crate) fn route_tcp(&mut self, request: RoutedTcp) {
+        if self.tcp.len() >= MAX_SESSIONS || request.claim.cancelled() {
+            return;
+        }
+        let guest = SocketAddrV4::new(GUEST, request.port);
+        let flow = loop {
+            let remote = SocketAddrV4::new(GATEWAY, self.routed_port);
+            self.routed_port = self.routed_port.checked_add(1).unwrap_or(FIRST_ROUTED_PORT);
+            let flow = Flow { guest, remote };
+            if !self.tcp.contains_key(&flow) {
+                break flow;
+            }
+        };
+        let mut socket = tcp_socket();
+        if socket
+            .connect(self.iface.context(), endpoint(guest), endpoint(flow.remote))
+            .is_err()
+        {
+            return;
+        }
+        let _ = request.stream.set_nodelay(true);
+        self.tcp.insert(
+            flow,
+            TcpFlow {
+                handle: self.sockets.add(socket),
+                stream: request.stream,
+                connecting: false,
+                host_eof: false,
+                guest_eof: false,
+                since: Instant::now(),
+                claim: Some(request.claim),
+            },
+        );
     }
 
     fn udp_send(&mut self, flow: Flow, data: &[u8]) {
@@ -391,7 +437,30 @@ impl Nat {
                 self.sockets.remove(flow.handle);
                 return false;
             }
+            if let Some(claim) = &mut flow.claim
+                && !claim.established()
+            {
+                if flow.since.elapsed() >= FORWARD_HANDSHAKE || claim.cancelled() {
+                    self.sockets.remove(flow.handle);
+                    return false;
+                }
+                if !matches!(
+                    socket.state(),
+                    tcp::State::Established | tcp::State::CloseWait
+                ) {
+                    return true;
+                }
+                if !claim.confirm() {
+                    self.sockets.remove(flow.handle);
+                    return false;
+                }
+            }
             pump_tcp(socket, flow);
+            if flow.host_eof && flow.guest_eof {
+                // The wire socket can remain in TIME_WAIT after the client
+                // and guest have both finished the application connection.
+                flow.claim = None;
+            }
             true
         });
         self.iface.poll(time, &mut self.nic, &mut self.sockets);

@@ -122,6 +122,26 @@ sudo python3 tests/alpine_ptp.py --bin target/release --disk alpine-ptp.img \
 
 테스트는 `sfdisk`, `losetup`, `e2fsck`, `debugfs`를 사용합니다. `kvm-clock` 시간원으로 VM을 직접 부팅해 저장하고, 지정된 보관 시간 뒤 네트워크가 없는 복제본을 복원합니다. 복원 명령은 REST API로 보내고, 게스트 시각 보정은 스냅샷 디스크의 chrony 로그로 확인합니다.
 
+## TCP 오토스케일
+
+서비스가 부팅 시 실행되는 Alpine RAW 이미지와 직접 부팅 프로필을 준비합니다. 아래 예시는 호스트 TCP 8081로 들어온 연결을 복제 VM의 80번 포트로 보냅니다.
+
+```sh
+remu autoscale create --name web --listen 127.0.0.1:8081 --guest-port 80 \
+  --disk alpine.img --min 0 --max 4 --connections-per-second 10
+remu autoscale status web
+remu autoscale list
+remu autoscale delete web
+```
+
+- 최근 약 1초간 수락한 새 TCP 연결 수를 `--connections-per-second`로 나누어 올림한 값으로 증설하고, `min`과 `max` 범위를 적용합니다. HTTP keep-alive처럼 이미 열린 연결의 메시지는 같은 TCP 연결에 속합니다.
+- 새 연결이 `--idle-timeout-secs`(기본 60초) 동안 없고 대기·전송 중인 연결도 없으면 `min`까지 줄입니다. `min=0`이고 그룹에 스냅샷이 없으면 VM 한 대의 전체 스냅샷이 저장된 후 종료합니다. 이미 스냅샷이 있으면 그 이미지를 재사용합니다. 기록 실패 시 VM을 유지하고 저장을 재시도합니다. 준비에 실패한 VM은 스냅샷 없이 종료하고, 다음 요청에서 다시 부팅합니다.
+- 0대일 때 새 TCP 연결을 호스트에서 수락한 후 게스트 포트의 TCP 핸드셰이크가 완료되면 바이트를 전달합니다. 대기 한도는 기본 512개이며 `--max-pending`과 `--request-timeout-secs`(기본 120초)로 조정합니다. 대기열이 꽉 차거나 시간이 만료된 연결은 닫습니다. 이미 전달을 시작한 연결은 해당 VM에 유지됩니다.
+- `--disk`는 초기 부팅용 읽기 전용 템플릿입니다. 기존 NAT 스냅샷을 사용하려면 `--snapshot <snapshot-id>`를 지정합니다. VM마다 쓰기 오버레이가 있으며, 기존 스냅샷으로 돌아갈 때 이후의 로컬 디스크 변경은 다음 복제본에 반영되지 않습니다.
+- 그룹이 VM 수명 주기를 관리하며, 상태의 `ready`는 해당 VM에서 게스트 TCP 연결이 한 번 이상 성립했음을 나타냅니다. 그룹은 remud가 실행되는 동안 활성화됩니다. 저장된 스냅샷 ID는 `status`에서 확인할 수 있으며, 서버 재시작 후 해당 ID로 그룹을 다시 만들 수 있습니다.
+
+REST API에서는 `POST /v1/autoscale`로 그룹을 만들고, `GET /v1/autoscale`과 `GET /v1/autoscale/{group}`으로 상태를 조회합니다. `DELETE /v1/autoscale/{group}`은 TCP 리스너를 닫고 그룹 VM을 종료합니다. 생성 요청은 `name`, `listen`, `guest_port`, `min`, `max`, `connections_per_second`, `idle_timeout_secs`, `request_timeout_secs`, `max_pending`과 부팅 원본인 `boot` 또는 `snapshot_id`를 받습니다. 호스트 리스너에 0번 포트를 지정하면 실제 배정된 주소를 응답으로 반환합니다.
+
 ## REST API
 
 `Authorization: Bearer <token>` 헤더를 사용합니다. 생성과 스냅샷 요청은 작업 ID 및 상태 경로를 반환합니다.

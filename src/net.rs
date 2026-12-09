@@ -1,4 +1,7 @@
 mod nat;
+mod routed;
+
+pub(crate) use routed::{Delivery, Receipt, RoutedTcp};
 
 use crate::api::Request;
 use anyhow::{Context, Result, ensure};
@@ -177,6 +180,12 @@ impl Network {
             Backend::Link(link) => link.send(frame),
         }
     }
+    pub(crate) fn route_tcp(&mut self, request: RoutedTcp) {
+        if let Backend::Nat(nat) = &mut self.backend {
+            nat.route_tcp(request);
+        }
+    }
+
     pub fn poll(&mut self) {
         match &mut self.backend {
             Backend::Nat(nat) => nat.poll(&mut self.rx),

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 
 pub const LISTEN: &str = "127.0.0.1:8080";
 pub const ROOT: &str = "remu-snapshots";
@@ -68,6 +69,66 @@ pub struct Request {
     pub bridge_helper: String,
     pub hostfwd: Vec<String>,
     pub exit_on_reboot: bool,
+}
+
+pub const AUTOSCALE_PATH: &str = "/v1/autoscale";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoscaleConfig {
+    pub name: String,
+    pub listen: SocketAddr,
+    pub guest_port: u16,
+    pub min: u16,
+    pub max: u16,
+    pub connections_per_second: u32,
+    pub idle_timeout_secs: u64,
+    pub request_timeout_secs: u64,
+    pub max_pending: usize,
+    pub boot: Option<Boot>,
+    pub snapshot_id: String,
+}
+
+impl Default for AutoscaleConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            listen: ([127, 0, 0, 1], 0).into(),
+            guest_port: 0,
+            min: 0,
+            max: 4,
+            connections_per_second: 10,
+            idle_timeout_secs: 60,
+            request_timeout_secs: 120,
+            max_pending: 512,
+            boot: None,
+            snapshot_id: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AutoscaleStatus {
+    pub name: String,
+    pub listen: SocketAddr,
+    pub guest_port: u16,
+    pub min: u16,
+    pub max: u16,
+    pub idle_timeout_secs: u64,
+    pub connections_per_second: u32,
+    pub connections_last_second: u64,
+    pub queued: usize,
+    pub active: usize,
+    pub snapshot_id: String,
+    pub instances: Vec<AutoscaleInstance>,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AutoscaleInstance {
+    pub id: String,
+    pub state: State,
+    pub ready: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]

@@ -1,3 +1,4 @@
+mod autoscale;
 mod snapshots;
 
 use crate::{
@@ -49,6 +50,7 @@ struct Inner {
     token: String,
     store: Store,
     guests: Mutex<HashMap<String, Arc<Entry>>>,
+    autoscale: Mutex<HashMap<String, Arc<autoscale::Group>>>,
     shutdown: AtomicBool,
     boot_slots: Arc<Semaphore>,
     boot_vcpu_limit: usize,
@@ -58,6 +60,7 @@ struct Entry {
     changed: Condvar,
     worker: OnceLock<thread::Thread>,
     boot_cancel: Notify,
+    managed: bool,
 }
 struct EntryState {
     info: Guest,
@@ -67,6 +70,7 @@ struct EntryState {
     offset: u64,
     input: VecDeque<Vec<u8>>,
     input_size: usize,
+    routed: VecDeque<net::RoutedTcp>,
 }
 impl Entry {
     async fn wait_for_boot_cancel(&self) {
@@ -105,6 +109,7 @@ impl Entry {
         state.info.error = error.unwrap_or_default();
         state.info.can_snapshot = false;
         state.fail_pending("VM stopped before capture");
+        state.routed.clear();
         self.changed.notify_all();
     }
 }
@@ -142,11 +147,13 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         token,
         store: Store::new(root),
         guests: Mutex::new(HashMap::new()),
+        autoscale: Mutex::new(HashMap::new()),
         shutdown: AtomicBool::new(false),
         boot_slots: Arc::new(Semaphore::new(boot_vcpu_limit)),
         boot_vcpu_limit,
     }));
     let router = Router::new()
+        .merge(autoscale::routes())
         .route("/v1/vms", get(list).post(create))
         .route("/v1/vms/{vm}", get(status))
         .route("/v1/vms/{vm}/pause", post(pause))
@@ -349,6 +356,21 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         boot::validate(boot).map_err(bad)?;
         net::validate(&request, boot.no_network).map_err(bad)?;
     }
+    let (guest, _) = start_guest(&app, request, restored, false)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        [(header::LOCATION, format!("/v1/vms/{}", guest.id))],
+        Json(guest),
+    )
+        .into_response())
+}
+
+fn start_guest(
+    app: &App,
+    request: Request,
+    restored: Option<Manifest>,
+    managed: bool,
+) -> Http<(Guest, Arc<Entry>)> {
     let id = format!("vm-{}", api::random_id().map_err(internal)?);
     let guest = Guest {
         id: id.clone(),
@@ -368,10 +390,12 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
             offset: 0,
             input: VecDeque::new(),
             input_size: 0,
+            routed: VecDeque::new(),
         }),
         changed: Condvar::new(),
         worker: OnceLock::new(),
         boot_cancel: Notify::new(),
+        managed,
     });
     let mut guests = app.0.guests.lock().unwrap();
     if app.0.shutdown.load(Ordering::Acquire) {
@@ -407,12 +431,7 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         guests.remove(&id);
         return Err(internal(error));
     }
-    Ok((
-        StatusCode::ACCEPTED,
-        [(header::LOCATION, format!("/v1/vms/{id}"))],
-        Json(guest),
-    )
-        .into_response())
+    Ok((guest, entry))
 }
 
 async fn pause(
@@ -440,6 +459,9 @@ async fn resume(
     )
 }
 fn action(entry: Arc<Entry>, from: State, transition: State, done: State) -> Http<Response> {
+    if entry.managed {
+        return Err(conflict("VM lifecycle is owned by its autoscale group"));
+    }
     let mut state = entry.state.lock().unwrap();
     if state.pending.is_some() {
         return Err(conflict("snapshot in progress"));
@@ -462,15 +484,27 @@ async fn stop(
     UrlPath(vm): UrlPath<String>,
 ) -> Http<Response> {
     let entry = app.guest(&headers, &vm)?;
-    let mut state = entry.state.lock().unwrap();
-    if state.info.state.finished() {
-        return Ok(Json(state.info.clone()).into_response());
+    if entry.managed {
+        return Err(conflict("VM lifecycle is owned by its autoscale group"));
     }
-    state.info.state = State::Stopping;
-    state.info.can_snapshot = false;
-    entry.boot_cancel.notify_one();
-    entry.notify();
-    Ok((StatusCode::ACCEPTED, Json(state.info.clone())).into_response())
+    let guest = stop_guest(&entry);
+    let status = if guest.state.finished() {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(guest)).into_response())
+}
+
+fn stop_guest(entry: &Entry) -> Guest {
+    let mut state = entry.state.lock().unwrap();
+    if !state.info.state.finished() {
+        state.info.state = State::Stopping;
+        state.info.can_snapshot = false;
+        entry.boot_cancel.notify_one();
+        entry.notify();
+    }
+    state.info.clone()
 }
 
 #[derive(Deserialize)]
@@ -544,6 +578,20 @@ async fn snapshot(
     } else {
         serde_json::from_slice(&body).map_err(bad)?
     };
+    let job = queue_snapshot(&entry, request.kind)?;
+    let id = &entry.state.lock().unwrap().info.id;
+    Ok((
+        StatusCode::ACCEPTED,
+        [(
+            header::LOCATION,
+            format!("/v1/vms/{id}/snapshots/{}", job.id),
+        )],
+        Json(job),
+    )
+        .into_response())
+}
+
+fn queue_snapshot(entry: &Entry, kind: SnapshotKind) -> Http<Snapshot> {
     let mut state = entry.state.lock().unwrap();
     if !state.info.can_snapshot
         || state.pending.is_some()
@@ -551,7 +599,7 @@ async fn snapshot(
     {
         return Err(conflict("VM is busy or does not support snapshots"));
     }
-    let parent = if request.kind == SnapshotKind::Incremental {
+    let parent = if kind == SnapshotKind::Incremental {
         if state.info.snapshot_base.is_empty() {
             return Err(conflict("take a full snapshot first"));
         }
@@ -563,7 +611,7 @@ async fn snapshot(
         id: format!("snap-{}", api::random_id().map_err(internal)?),
         state: SnapshotState::Saving,
         parent,
-        kind: request.kind,
+        kind,
         error: String::new(),
         pause_ms: 0,
         delta: None,
@@ -571,15 +619,7 @@ async fn snapshot(
     state.snapshots.insert(job.id.clone(), job.clone());
     state.pending = Some(job.id.clone());
     entry.notify();
-    Ok((
-        StatusCode::ACCEPTED,
-        [(
-            header::LOCATION,
-            format!("/v1/vms/{}/snapshots/{}", state.info.id, job.id),
-        )],
-        Json(job),
-    )
-        .into_response())
+    Ok(job)
 }
 async fn snapshot_status(
     AxState(app): AxState<App>,
@@ -644,6 +684,12 @@ fn work(
     let mut disk = None;
     let mut mac = DEFAULT_MAC;
     let mut images: Option<Arc<Images>> = None;
+    let restored = match restored {
+        None if !request.snapshot_id.is_empty() => {
+            Some(inner.store.manifest(&request.snapshot_id)?)
+        }
+        manifest => manifest,
+    };
     let mut restore_devices = None;
     let mut restore_cpu = None;
     let mut reboot_clear_base = false;
@@ -694,6 +740,7 @@ fn work(
             let disk = match disk.take() {
                 Some(disk) => Some(disk),
                 None if active.disk.is_empty() => None,
+                None if entry.managed => Some(Disk::open_private(Path::new(&active.disk))?),
                 None => Some(Disk::open(Path::new(&active.disk), active.create_disk_gib)?),
             };
             let board = Machine::new(
@@ -797,6 +844,11 @@ fn work(
                     return Ok(true);
                 }
                 state.info.reported_pages = board.devices.reported_pages();
+                for route in state.routed.drain(..) {
+                    if let Some(network) = &mut board.network {
+                        network.route_tcp(route);
+                    }
+                }
                 while let Some(data) = state.input.front() {
                     if !board.input(data) {
                         break;

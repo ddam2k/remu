@@ -75,14 +75,15 @@ class Rig:
             self.process.wait(30)
             expect(self.process.returncode == 0, "remud shutdown failed")
 
-    def call(self, suffix="", data=None, auth=True, raw=False, status=None):
+    def call(self, suffix="", data=None, auth=True, raw=False, status=None, *, resource="/v1/vms", method=None):
         headers = {}
         if auth:
             headers["Authorization"] = "Bearer " + self.token.read_text().strip()
         if isinstance(data, dict):
             headers["Content-Type"] = "application/json"
             data = json.dumps(data).encode()
-        request = urllib.request.Request(self.address + "/v1/vms" + suffix, data=data, headers=headers)
+        request = urllib.request.Request(self.address + resource + suffix, data=data,
+                                         headers=headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=8) as response:
                 body = response.read()
@@ -313,6 +314,153 @@ class Rig:
         self.snapshot_result(vm, snap)
         self.stop(vm)
         print("PASS EVENT_IDX block read/write/flush and console and lifecycle wakeups with networking disabled", flush=True)
+
+    def autoscale_check(self):
+        def api(suffix="", **kwargs):
+            return self.call(suffix, resource="/v1/autoscale", **kwargs)
+
+        def status():
+            return api("/echo")
+
+        def exchange(sock, data):
+            sock.sendall(data)
+            sock.shutdown(socket.SHUT_WR)
+            reply = b""
+            while chunk := sock.recv(4096):
+                reply += chunk
+            expect(reply == data, f"incorrect reply: {reply!r} for {data!r}")
+
+        image = self.profile_disk("autoscale")
+        template = self.config(disk=str(image), fast_boot=True)
+        vm = self.make_vm("autoscale-template", template)
+        self.login(vm)
+        self.guest_echo(vm)
+        self.cmd(vm, "mkdir -p /usr/local/bin /etc/local.d && "
+                 "install -m 755 /tmp/remu-echo /usr/local/bin/remu-echo && "
+                 "printf '%s\\n' '#!/bin/sh' '(sleep 1; exec /usr/local/bin/remu-echo) >/dev/null 2>&1 &' "
+                 ">/etc/local.d/remu-echo.start && chmod +x /etc/local.d/remu-echo.start && sync && echo READY",
+                 "READY")
+        self.stop(vm)
+
+        before = {path.name for path in self.state.glob("snap-*")}
+        options = dict(name="echo", listen="127.0.0.1:0", guest_port=29173,
+                       min=0, max=3, connections_per_second=3, idle_timeout_secs=4,
+                       request_timeout_secs=25, boot=template)
+        api(auth=False, status=401)
+        api(data={**options, "min": 4}, status=400)
+        group = api(data=options, status=201)
+        api(data=options, status=409)
+        expect(not group["instances"] and not group["snapshot_id"], "min=0 launched a VM")
+        endpoint = ("127.0.0.1", int(group["listen"].rsplit(":", 1)[1]))
+
+        with socket.create_connection(endpoint, timeout=25) as cold:
+            payload = b"held before first cold boot"
+            cold.sendall(payload)
+            cold.shutdown(socket.SHUT_WR)
+            cold.settimeout(0.2)
+            try:
+                early = cold.recv(4096)
+            except TimeoutError:
+                early = None
+            expect(early is None, f"cold connection forwarded before the service started: {early!r}")
+            cold.settimeout(25)
+            reply = b""
+            while chunk := cold.recv(4096):
+                reply += chunk
+            expect(reply == payload, f"initial connection was not held: {reply!r}")
+        first = wait(lambda: status()["instances"] or None, "initial VM missing")
+        expect(len(first) == 1, f"single request created extra VMs: {first}")
+        self.call(f"/{first[0]['id']}/stop", {}, status=409)
+
+        def burst():
+            with contextlib.ExitStack() as cleanup:
+                clients = [cleanup.enter_context(socket.create_connection(endpoint, timeout=25))
+                           for _ in range(12)]
+                messages = [f"burst-{index}".encode() for index in range(len(clients))]
+                for client, payload in zip(clients, messages):
+                    client.sendall(payload)
+                    client.shutdown(socket.SHUT_WR)
+                for client, payload in zip(clients, messages):
+                    reply = b""
+                    while chunk := client.recv(4096):
+                        reply += chunk
+                    expect(reply == payload, f"burst data was lost: {reply!r} for {payload!r}")
+
+        def ready():
+            members = status()["instances"]
+            expect(len(members) <= 3, "group exceeded its maximum")
+            if len(members) == 3 and all(member["ready"] for member in members):
+                return True
+            burst()
+            return False
+
+        try:
+            wait(ready, "sustained demand did not reach three ready replicas", 25)
+        except AssertionError as error:
+            raise AssertionError(f"{error}, last group status: {status()}") from error
+
+        with socket.create_connection(endpoint, timeout=25) as active:
+            wait(lambda: status()["active"] == 1, "open connection was not assigned", 5)
+            time.sleep(4.3)
+            expect(status()["instances"], "idle timeout stopped the VM with an active client")
+            exchange(active, b"active session survives the idle timeout")
+
+        def zero():
+            current = status()
+            return current if not current["instances"] and current["snapshot_id"] else None
+
+        sleeping = wait(zero, "first idle period did not save a snapshot and stop all VMs", 20)
+        snapshot = sleeping["snapshot_id"]
+        expect({path.name for path in self.state.glob("snap-*")} - before == {snapshot},
+               "scale-to-zero did not save exactly one snapshot")
+        with socket.create_connection(endpoint, timeout=25) as client:
+            exchange(client, b"held across snapshot restore")
+        awake = wait(lambda: status()["instances"] or None, "demand did not restore a VM", 10)
+        expect(len(awake) == 1 and awake[0]["id"] != first[0]["id"], "wake did not create one new VM")
+        sleeping = wait(zero, "second idle period did not stop the restored VM", 15)
+        expect(sleeping["snapshot_id"] == snapshot and
+               {path.name for path in self.state.glob("snap-*")} - before == {snapshot},
+               "scale-to-zero wrote another snapshot")
+        self.cli("autoscale", "delete", "echo")
+        api("/echo", status=404)
+        try:
+            with socket.create_connection(endpoint, timeout=2):
+                raise AssertionError("deleted listener still accepts connections")
+        except ConnectionRefusedError:
+            pass
+
+        warm = json.loads(self.cli("autoscale", "create", "--name", "warm", "--guest-port", "29173",
+                                   "--snapshot", snapshot, "--min", "1", "--max", "2",
+                                   "--idle-timeout-secs", "1", capture_output=True, text=True).stdout)
+        expect(warm["snapshot_id"] == snapshot, "CLI failed to pass a snapshot source")
+        wait(lambda: len(api("/warm")["instances"]) == 1, "min=1 did not maintain a VM")
+        time.sleep(1.3)
+        listed = json.loads(self.cli("autoscale", "list", capture_output=True, text=True).stdout)
+        expect(len(listed) == 1 and len(listed[0]["instances"]) == 1, "idle group ignored its minimum")
+        self.cli("autoscale", "status", "warm", stdout=subprocess.DEVNULL)
+        self.cli("autoscale", "delete", "warm")
+
+        blocked = api(data={**options, "name": "blocked", "guest_port": 1, "max": 1,
+                            "max_pending": 1, "request_timeout_secs": 2, "idle_timeout_secs": 1}, status=201)
+        endpoint = ("127.0.0.1", int(blocked["listen"].rsplit(":", 1)[1]))
+
+        def closed(client, seconds):
+            client.settimeout(seconds)
+            try:
+                return client.recv(1) == b""
+            except ConnectionResetError:
+                return True
+
+        with socket.create_connection(endpoint, timeout=5) as queued:
+            wait(lambda: api("/blocked")["queued"] == 1, "unready port did not hold the first connection")
+            with socket.create_connection(endpoint, timeout=5) as overflow:
+                expect(closed(overflow, 1), "a full hold queue did not close the excess connection")
+            expect(closed(queued, 5), "the hold deadline did not close the original connection")
+        wait(lambda: not api("/blocked")["instances"], "expired, unready worker remained active")
+        expect(not api("/blocked")["snapshot_id"], "unready application became the group snapshot")
+        self.cli("autoscale", "delete", "blocked")
+        print("PASS TCP autoscale: rate and max, active drain, one idle snapshot, held wake, min floor and bounded hold",
+              flush=True)
 
     def restore_clock_check(self):
         def clocks(vm):
@@ -595,7 +743,7 @@ def main():
         parser.add_argument("--" + name, type=lambda value: Path(value).resolve(), required=True)
     parser.add_argument("--bridge", action="store_true", help="also test a temporary TAP bridge and DHCP")
     parser.add_argument("--work-dir", type=Path, help="save the test directory instead of removing it")
-    parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock"))
+    parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock", "autoscale"))
     args = parser.parse_args()
 
     with contextlib.ExitStack() as cleanup:
@@ -609,6 +757,8 @@ def main():
         rig.start_server()
         if args.only in (None, "function"):
             rig.function_checks()
+        if args.only in (None, "autoscale"):
+            rig.autoscale_check()
         if args.only in (None, "clock"):
             rig.restore_clock_check()
         if args.only in (None, "boot"):
