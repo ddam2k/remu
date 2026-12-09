@@ -59,6 +59,8 @@ pub struct Request {
     pub name: String,
     pub boot: Option<Boot>,
     pub snapshot_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_clock: Option<RestoreClock>,
     pub network: String,
     pub bridge_interface: String,
     pub bridge_link: String,
@@ -66,6 +68,18 @@ pub struct Request {
     pub bridge_helper: String,
     pub hostfwd: Vec<String>,
     pub exit_on_reboot: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreClock {
+    /// Preserve the saved RTC and kvmclock.
+    Snapshot,
+    /// Set the RTC to host UTC and preserve the saved kvmclock.
+    #[default]
+    Rtc,
+    /// Set the RTC to host UTC and add elapsed host time to kvmclock.
+    Realtime,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

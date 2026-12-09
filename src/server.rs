@@ -343,6 +343,9 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         net::validate(&request, manifest.boot.no_network).map_err(bad)?;
         restored = Some(manifest);
     } else if let Some(boot) = &request.boot {
+        if request.restore_clock.is_some() {
+            return Err(bad("restore_clock requires snapshot_id"));
+        }
         boot::validate(boot).map_err(bad)?;
         net::validate(&request, boot.no_network).map_err(bad)?;
     }
@@ -701,7 +704,13 @@ fn work(
                 mac,
                 restore_devices.take(),
             )?;
-            Vm::new(board, &active, rom.len(), restore_cpu.take())
+            Vm::new(
+                board,
+                &active,
+                rom.len(),
+                restore_cpu.take(),
+                request.restore_clock.unwrap_or_default(),
+            )
         };
         let mut vm = match start() {
             Ok(vm) => vm,

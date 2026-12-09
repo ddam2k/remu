@@ -314,6 +314,81 @@ class Rig:
         self.stop(vm)
         print("PASS EVENT_IDX block read/write/flush and console and lifecycle wakeups with networking disabled", flush=True)
 
+    def restore_clock_check(self):
+        def clocks(vm):
+            match = self.cmd(
+                vm,
+                'printf "%s %s %s %s\\n" "$(date -u +%s)" '
+                '"$(cat /sys/class/rtc/rtc0/since_epoch)" '
+                '"$(cut -d " " -f 1 /proc/uptime)" '
+                '"$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"',
+                r"(\d+) (\d+) (\d+\.\d+) ([\w-]+)\r?\n",
+            )
+            return int(match[1]), int(match[2]), float(match[3]), match[4]
+
+        image = self.profile_disk("clock")
+        boot = self.config(disk=str(image), fast_boot=True, no_network=True)
+        self.call(data={"boot": boot, "restore_clock": "rtc"}, status=400)
+        vm = self.make_vm("clock-source", boot)
+        self.login(vm)
+        # Select the time source explicitly so this test also covers the
+        # kvmclock path on machines where Alpine defaults to TSC.
+        self.cmd(vm, "echo kvm-clock >/sys/devices/system/clocksource/clocksource0/current_clocksource && echo OK", "OK")
+        before = clocks(vm)
+        saved_skew = before[0] - time.time()
+        expect(before[3] == "kvm-clock", f"expected kvm-clock, got {before[3]}")
+        self.cli("vm", "pause", vm, stdout=subprocess.DEVNULL)
+        snap = self.snapshot(vm)
+        self.snapshot_result(vm, snap)
+        self.stop(vm)
+        manifest = self.state / snap / "manifest.json"
+        metadata = json.loads(manifest.read_text())
+        # Older KVM hosts can still check both RTC modes.
+        has_realtime = "host_realtime_ns" in metadata["kvm"]
+        time.sleep(8)
+
+        rtc = self.make_vm("clock-rtc", snapshot=snap)
+        default = clocks(rtc)
+        now = time.time()
+        expect(abs(default[1] - now) <= 2, f"default RTC missed host UTC: {default[1]} vs {now}")
+        expect(default[0] <= now - 6 and default[2] < before[2] + 3,
+               f"default restore jumped guest clocks: before={before} after={default}")
+        self.stop(rtc)
+
+        snapshot = self.make_vm("clock-snapshot", snapshot=snap, restore_clock="snapshot")
+        kept = clocks(snapshot)
+        expect(abs(kept[1] - before[1]) <= 2, f"snapshot restore changed RTC: {before[1]} -> {kept[1]}")
+        self.stop(snapshot)
+
+        if has_realtime:
+            realtime = self.cli("vm", "restore", "--name", "clock-realtime", "--clock", "realtime",
+                                snap, capture_output=True, text=True).stdout.strip()
+            current = clocks(realtime)
+            now = time.time()
+            restored_skew = current[0] - now
+            expect(abs(restored_skew - saved_skew) <= 2 and abs(current[1] - now) <= 2,
+                   f"realtime restore skew changed: {saved_skew:.2f} -> {restored_skew:.2f} s, RTC {current[1]} vs {now}")
+            expect(current[2] >= before[2] + 6, f"kvmclock did not include downtime: {before} -> {current}")
+            self.stop(realtime)
+            print(f"PASS agentless realtime restore with kvm-clock, wall skew "
+                  f"{saved_skew:.2f} -> {restored_skew:.2f} s and uptime {before[2]:.2f} -> {current[2]:.2f} s",
+                  flush=True)
+
+            # A legacy manifest still supports RTC synchronization. A caller
+            # explicitly asking to advance kvmclock gets a meaningful failure.
+            del metadata["kvm"]["host_realtime_ns"]
+            manifest.write_text(json.dumps(metadata))
+            legacy = self.make_vm("clock-legacy", snapshot=snap)
+            expect(abs(clocks(legacy)[1] - time.time()) <= 2, "legacy snapshot RTC missed host UTC")
+            self.stop(legacy)
+        unavailable = self.call(data={"name": "clock-unavailable", "snapshot_id": snap,
+                                      "restore_clock": "realtime"}, status=202)["id"]
+        self.state_is(unavailable, "failed")
+        expect("host clock timestamp" in self.call("/" + unavailable)["error"],
+               "missing KVM host timestamp was not reported")
+        print(f"PASS default/snapshot RTC modes and legacy snapshot handling, "
+              f"saved RTC {before[1]}, default {default[1]}, preserved {kept[1]}", flush=True)
+
     def guest_echo(self, vm):
         executable = self.directory / "echo-fixture"
         source = Path(__file__).resolve().with_name("echo.c")
@@ -520,7 +595,7 @@ def main():
         parser.add_argument("--" + name, type=lambda value: Path(value).resolve(), required=True)
     parser.add_argument("--bridge", action="store_true", help="also test a temporary TAP bridge and DHCP")
     parser.add_argument("--work-dir", type=Path, help="save the test directory instead of removing it")
-    parser.add_argument("--only", choices=("function", "boot", "bridge", "link"))
+    parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock"))
     args = parser.parse_args()
 
     with contextlib.ExitStack() as cleanup:
@@ -534,6 +609,8 @@ def main():
         rig.start_server()
         if args.only in (None, "function"):
             rig.function_checks()
+        if args.only in (None, "clock"):
+            rig.restore_clock_check()
         if args.only in (None, "boot"):
             rig.boot_checks()
         if args.only in (None, "link"):

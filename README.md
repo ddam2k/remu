@@ -89,13 +89,15 @@ remu vm restore --name alpine-b <snapshot-id>
 
 서버 재시작 후에도 스냅샷으로 복원할 수 있습니다. 같은 스냅샷으로 복원한 VM은 읽기 전용 기반 이미지를 공유하고, RAM과 디스크 변경은 VM별 사본에 기록합니다. 변경을 보관하려면 복원한 VM에서 스냅샷을 만듭니다. NAT 포트 포워딩은 각 복원 요청에서 지정하며 VM마다 호스트 포트를 다르게 사용합니다. 브리지 복원은 저장된 MAC을 사용합니다. 기존 외부 연결에는 다시 접속해야 합니다. 스냅샷은 같은 KVM CPU 모델에서 재개하며 Go `lemu` 스냅샷과는 파일 형식이 다릅니다.
 
+스냅샷 복원 시 기본값인 `--clock rtc`는 가상 RTC를 호스트 UTC로 맞추고 KVM 시계는 저장된 값으로 복원합니다. `--clock snapshot`은 저장된 RTC도 그대로 사용합니다. `--clock realtime`은 가상 RTC를 맞추고 호스트에서 흐른 시간도 KVM 시계에 더합니다. 이 모드는 호스트 KVM의 `KVM_CLOCK_REALTIME` 지원과 호스트 타임스탬프가 포함된 스냅샷이 필요합니다. 게스트가 `kvm-clock`을 사용하는 경우 경과 시간과 타이머에도 영향을 줄 수 있습니다. 저장 전부터 있던 시스템 시각 오차는 이 모드에서도 남습니다. `tsc` 같은 다른 시간원을 사용하는 게스트에서 시스템 시각까지 동기화하려면 게스트의 시간 동기화 기능이 필요합니다.
+
 ## REST API
 
 `Authorization: Bearer <token>` 헤더를 사용합니다. 생성과 스냅샷 요청은 작업 ID 및 상태 경로를 반환합니다.
 
 | 메서드와 경로 | 동작 |
 | --- | --- |
-| `POST /v1/vms` | `boot` 또는 `snapshot_id`로 VM 시작 |
+| `POST /v1/vms` | `boot` 또는 `snapshot_id`로 VM 시작. 복원 시 `restore_clock`에 `rtc`, `snapshot`, `realtime` 지정 가능 |
 | `GET /v1/vms`, `GET /v1/vms/{vm}` | 목록 및 상태 |
 | `POST /v1/vms/{vm}/pause`, `/resume`, `/stop` | 수명 주기 제어 |
 | `GET /v1/vms/{vm}/console?offset=0` | 시리얼 출력 및 `X-Remu-Console-Offset` 헤더 |

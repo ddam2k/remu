@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use remu::{
-    api::{self, Boot, Guest, Request, Snapshot, SnapshotKind, SnapshotState, State},
+    api::{self, Boot, Guest, Request, RestoreClock, Snapshot, SnapshotKind, SnapshotState, State},
     boot, disk,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -165,6 +165,9 @@ struct Start {
 struct Restore {
     #[command(flatten)]
     network: Network,
+    /// Select restore clock behavior. Defaults to rtc.
+    #[arg(long, value_enum)]
+    clock: Option<RestoreClock>,
     snapshot_id: String,
 }
 
@@ -270,6 +273,7 @@ impl Client {
                 let no_wait = restore.network.no_wait;
                 let mut request = restore.network.request();
                 request.snapshot_id = restore.snapshot_id;
+                request.restore_clock = restore.clock;
                 self.start(request, no_wait)
             }
             VmCommand::List => {

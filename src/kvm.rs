@@ -1,5 +1,5 @@
 use crate::{
-    api::Boot,
+    api::{Boot, RestoreClock},
     boot,
     machine::{Event, Machine},
     memory::{Memory, PAGE},
@@ -40,6 +40,7 @@ pub struct Vm {
     snapshot_supported: bool,
     dirty_logging: bool,
     clock: Option<kvm_clock_data>,
+    advance_clock_on_restore: bool,
     xsave_size: usize,
     xcrs: bool,
 }
@@ -48,6 +49,8 @@ pub struct Vm {
 pub struct Saved {
     cpuid: Vec<kvm_cpuid_entry2>,
     clock: kvm_clock_data,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_realtime_ns: Option<u64>,
     pit: kvm_pit_state2,
     chips: [kvm_irqchip; 3],
     cpus: Vec<CpuState>,
@@ -84,6 +87,7 @@ impl Vm {
         config: &Boot,
         rom_len: usize,
         saved: Option<Saved>,
+        restore_clock: RestoreClock,
     ) -> Result<Self> {
         setup_signal()?;
         let backend = open()?;
@@ -160,7 +164,19 @@ impl Vm {
             backend.check_extension(Cap::Xsave) || !snapshot_supported,
             "KVM XSAVE is required for snapshots"
         );
+        let advance_clock_on_restore = saved.is_some() && restore_clock == RestoreClock::Realtime;
         let clock = if let Some(saved) = saved {
+            if advance_clock_on_restore {
+                ensure!(
+                    saved.host_realtime_ns.is_some(),
+                    "realtime restore requires a snapshot with a host clock timestamp"
+                );
+                let clock_flags = vm.check_extension_raw(KVM_CAP_ADJUST_CLOCK.into());
+                ensure!(
+                    clock_flags > 0 && clock_flags as u32 & KVM_CLOCK_REALTIME != 0,
+                    "realtime restore requires host KVM_CLOCK_REALTIME support"
+                );
+            }
             ensure!(
                 saved.cpus.len() == cpus.len(),
                 "snapshot vCPU count differs from configuration"
@@ -176,7 +192,14 @@ impl Vm {
                     .restore(cpu, xsave_size, xcrs)
                     .with_context(|| format!("restore vCPU {i}"))?;
             }
-            Some(saved.clock)
+            if restore_clock != RestoreClock::Snapshot {
+                board.sync_rtc_from_host();
+            }
+            Some(kvm_clock_data {
+                flags: saved.host_realtime_ns.map_or(0, |_| KVM_CLOCK_REALTIME),
+                realtime: saved.host_realtime_ns.unwrap_or_default(),
+                ..saved.clock
+            })
         } else {
             if !config.kernel.is_empty() {
                 let (entry, params) = boot::linux(&mut board.memory, config)?;
@@ -193,6 +216,7 @@ impl Vm {
             snapshot_supported,
             dirty_logging,
             clock,
+            advance_clock_on_restore,
             xsave_size,
             xcrs,
         })
@@ -202,8 +226,15 @@ impl Vm {
         &mut self,
         mut tick: impl FnMut(&mut Machine) -> Result<bool>,
     ) -> Result<Option<Event>> {
-        if let Some(clock) = self.clock.take() {
-            self.vm.set_clock(&clock)?;
+        if let Some(mut clock) = self.clock.take() {
+            clock.flags = if std::mem::take(&mut self.advance_clock_on_restore) {
+                KVM_CLOCK_REALTIME
+            } else {
+                0
+            };
+            self.vm
+                .set_clock(&clock)
+                .context("set kvmclock before running vCPUs")?;
         }
         self.board.get_mut().unwrap().resume_clock();
         let active = AtomicBool::new(true);
@@ -282,10 +313,7 @@ impl Vm {
         board.process_block();
         board.update_irq(&self.vm)?;
         board.freeze_clock();
-        self.clock = Some(kvm_clock_data {
-            clock: self.vm.get_clock()?.clock,
-            ..Default::default()
-        });
+        self.clock = Some(self.vm.get_clock()?);
         outcome
     }
 
@@ -308,13 +336,19 @@ impl Vm {
                     .with_context(|| format!("save vCPU {i}"))
             })
             .collect::<Result<_>>()?;
-        let clock = self.clock.unwrap_or(kvm_clock_data {
-            clock: self.vm.get_clock()?.clock,
-            ..Default::default()
-        });
+        let clock = match self.clock {
+            Some(clock) => clock,
+            None => self.vm.get_clock()?,
+        };
         Ok(Saved {
             cpuid: self.cpuid.clone(),
-            clock,
+            // Keep the snapshot clock compatible with older readers, which
+            // pass its flags directly to KVM_SET_CLOCK.
+            clock: kvm_clock_data {
+                clock: clock.clock,
+                ..Default::default()
+            },
+            host_realtime_ns: (clock.flags & KVM_CLOCK_REALTIME != 0).then_some(clock.realtime),
             pit: self.vm.get_pit2()?,
             chips,
             cpus,

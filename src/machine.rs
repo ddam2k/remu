@@ -246,6 +246,13 @@ impl Machine {
     pub fn resume_clock(&mut self) {
         self.clock = Instant::now();
     }
+
+    pub(crate) fn sync_rtc_from_host(&mut self) {
+        let seconds = unsafe { libc::time(std::ptr::null_mut()) };
+        self.devices
+            .cmos
+            .sync_calendar(self.devices.elapsed, seconds);
+    }
     pub fn take_output(&mut self) -> Vec<u8> {
         self.console_at = None;
         std::mem::take(&mut self.devices.uart.output)
@@ -810,6 +817,13 @@ impl Cmos {
             last_second: seconds,
         }
     }
+    fn sync_calendar(&mut self, now: u64, seconds: i64) {
+        // Preserve the dividers, the latched calendar during a guest write,
+        // and pending interrupts. A host adjustment isn't an RTC tick.
+        self.seconds = seconds - (now / 1_000_000_000) as i64;
+        self.last_second = seconds;
+    }
+
     fn encode(&self, n: i32) -> u8 {
         if self.bytes[0xb] & 4 != 0 {
             n as u8
