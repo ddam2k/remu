@@ -11,13 +11,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     os::fd::AsRawFd,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
-    time::Duration,
 };
 
 const KVM_RUN: libc::c_ulong = 0xae80;
@@ -37,7 +37,8 @@ pub struct Vm {
     pub board: Mutex<Machine>,
     map_size: usize,
     cpuid: Vec<kvm_cpuid_entry2>,
-    tracking: bool,
+    snapshot_supported: bool,
+    dirty_logging: bool,
     clock: Option<kvm_clock_data>,
     xsave_size: usize,
     xcrs: bool,
@@ -98,8 +99,18 @@ impl Vm {
         if backend.check_extension(Cap::SetIdentityMapAddr) {
             vm.set_identity_map_address(identity)?;
         }
-        let tracking = boot::can_snapshot(config);
-        register_memory(&vm, &board.memory, false)?;
+        let snapshot_supported = boot::can_snapshot(config);
+        let dirty_logging = saved.is_some();
+        if !dirty_logging && !config.kernel.is_empty() {
+            board.memory.prefer_huge_pages();
+        }
+        register_memory(&vm, &board.memory, dirty_logging)?;
+        if dirty_logging {
+            board.memory.start_tracking();
+        }
+        if let Some(disk) = &mut board.disk {
+            disk.set_tracking(dirty_logging);
+        }
         vm.create_irq_chip()?;
         route_irqs(&vm)?;
         vm.create_pit2(kvm_pit_config {
@@ -108,8 +119,18 @@ impl Vm {
         })?;
         let map_size = backend.get_vcpu_mmap_size()?;
         let model = backend.get_supported_cpuid(CPUID_LIMIT)?;
-        let cpuid = topology(model.as_slice(), config.cpus, 0);
-        if let Some(saved) = &saved {
+        let mut timing = CpuTiming::detect(
+            model.as_slice(),
+            vm.check_extension_raw(KVM_CAP_TSC_DEADLINE_TIMER.into()) > 0,
+        );
+        let mut cpuid = topology(model.as_slice(), config.cpus, 0, timing);
+        if let Some(saved) = &saved
+            && cpuid != saved.cpuid
+        {
+            // Snapshots already contain the original guest-visible CPUID table.
+            // Preserve it for guests booted before these clock features were exposed.
+            timing = CpuTiming::default();
+            cpuid = topology(model.as_slice(), config.cpus, 0, timing);
             ensure!(
                 cpuid == saved.cpuid,
                 "snapshot CPU model differs from this host"
@@ -124,13 +145,14 @@ impl Vm {
                 model.as_slice(),
                 config.cpus,
                 i,
+                timing,
             ))?)?;
             cpus.push(cpu);
         }
         let xsave_size = vm.check_extension_int(Cap::Xsave2).max(4096) as usize;
         let xcrs = backend.check_extension(Cap::Xcrs);
         ensure!(
-            backend.check_extension(Cap::Xsave) || !tracking,
+            backend.check_extension(Cap::Xsave) || !snapshot_supported,
             "KVM XSAVE is required for snapshots"
         );
         let clock = if let Some(saved) = saved {
@@ -157,16 +179,14 @@ impl Vm {
             }
             None
         };
-        if tracking {
-            register_memory(&vm, &board.memory, true)?;
-        }
         Ok(Self {
             cpus,
             vm,
             board: Mutex::new(board),
             map_size,
             cpuid,
-            tracking,
+            snapshot_supported,
+            dirty_logging,
             clock,
             xsave_size,
             xcrs,
@@ -187,16 +207,22 @@ impl Vm {
         let board = &self.board;
         let vm = &self.vm;
         let map_size = self.map_size;
+        let worker = thread::current();
         let outcome = thread::scope(|scope| {
             for (index, (cpu, kick)) in self.cpus.iter_mut().zip(&kicks).enumerate() {
                 let tx = result_tx.clone();
                 let active = &active;
+                let worker = &worker;
                 let thread = thread::Builder::new()
                     .name(format!("remu-vcpu-{index}"))
                     .spawn_scoped(scope, move || {
-                        let result = run_cpu(cpu, vm, board, active, kick, map_size)
-                            .with_context(|| format!("vCPU {index}"));
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            run_cpu(cpu, vm, board, active, kick, map_size, worker)
+                        }))
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("worker panicked")))
+                        .with_context(|| format!("vCPU {index}"));
                         let _ = tx.send(result);
+                        worker.unpark();
                     });
                 if let Err(error) = thread {
                     active.store(false, Ordering::Release);
@@ -208,30 +234,35 @@ impl Vm {
             }
             drop(result_tx);
             let result = loop {
-                if let Ok(result) = result_rx.try_recv() {
-                    break result;
+                match result_rx.try_recv() {
+                    Ok(result) => break result,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        break Err(anyhow::anyhow!("vCPU workers exited"));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
                 }
-                {
-                    let mut machine = board.lock().unwrap();
+                let timeout = {
+                    let Ok(mut machine) = board.lock() else {
+                        break Err(anyhow::anyhow!("VM device lock poisoned"));
+                    };
                     if machine.event.is_some() {
                         break Ok(machine.event);
                     }
                     machine.poll();
-                    if let Err(error) = machine.update_irq(vm) {
-                        break Err(error);
-                    }
                     match tick(&mut machine) {
                         Ok(true) => break Ok(None),
                         Ok(false) => {}
                         Err(error) => break Err(error),
                     }
-                }
-                match result_rx.recv_timeout(Duration::from_millis(1)) {
-                    Ok(result) => break result,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        break Err(anyhow::anyhow!("vCPU workers exited"));
+                    if let Err(error) = machine.update_irq(vm) {
+                        break Err(error);
                     }
+                    machine.poll_timeout()
+                };
+                // An unpark token survives an event arriving just before we wait.
+                match timeout {
+                    Some(timeout) => thread::park_timeout(timeout),
+                    None => thread::park(),
                 }
             };
             active.store(false, Ordering::Release);
@@ -241,6 +272,10 @@ impl Vm {
             result
         });
         let board = self.board.get_mut().unwrap();
+        // A vCPU can submit a descriptor just before the stop kick. Complete
+        // the bounded queue while the vCPUs are quiescent before taking a snapshot.
+        board.process_block();
+        board.update_irq(&self.vm)?;
         board.freeze_clock();
         self.clock = Some(kvm_clock_data {
             clock: self.vm.get_clock()?.clock,
@@ -250,7 +285,10 @@ impl Vm {
     }
 
     pub fn capture(&mut self) -> Result<Saved> {
-        ensure!(self.tracking, "VM snapshot tracking is unavailable");
+        ensure!(
+            self.snapshot_supported,
+            "VM snapshot tracking is unavailable"
+        );
         let mut chips = [kvm_irqchip::default(); 3];
         for (id, chip) in chips.iter_mut().enumerate() {
             chip.chip_id = id as u32;
@@ -278,7 +316,28 @@ impl Vm {
         })
     }
 
-    pub fn collect_dirty(&mut self) -> Result<()> {
+    pub fn prepare_snapshot(&mut self, incremental: bool) -> Result<()> {
+        ensure!(self.snapshot_supported, "VM snapshots are unavailable");
+        if self.dirty_logging {
+            // Keep accumulated changes even when a full snapshot replaces a prior
+            // parent, because the save may fail before publishing it.
+            return self.collect_dirty();
+        }
+        ensure!(
+            !incremental,
+            "incremental snapshot requires a full snapshot"
+        );
+        let board = self.board.get_mut().unwrap();
+        register_memory(&self.vm, &board.memory, true)?;
+        board.memory.start_tracking();
+        if let Some(disk) = &mut board.disk {
+            disk.set_tracking(true);
+        }
+        self.dirty_logging = true;
+        Ok(())
+    }
+
+    fn collect_dirty(&mut self) -> Result<()> {
         let mem = &mut self.board.get_mut().unwrap().memory;
         for (slot, (_, offset, len, read_only)) in mem.slots().into_iter().enumerate() {
             if read_only {
@@ -398,7 +457,38 @@ fn direct(cpu: &VcpuFd, memory: &mut Memory, entry: u64, params: u64) -> Result<
     Ok(())
 }
 
-fn topology(input: &[kvm_cpuid_entry2], cores: u8, id: u8) -> Vec<kvm_cpuid_entry2> {
+const KVM_SIGNATURE: u32 = 0x4000_0000;
+const KVM_FEATURES: u32 = 0x4000_0001;
+const CPUID_HYPERVISOR: u32 = 1 << 31;
+const CPUID_TSC_DEADLINE: u32 = 1 << 24;
+// KVM clock (both MSR ranges), stable clock indication, and no-op I/O delay.
+const KVM_TIMING_FEATURES: u32 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 24);
+
+#[derive(Clone, Copy, Default)]
+struct CpuTiming {
+    pv: bool,
+    deadline: bool,
+}
+
+impl CpuTiming {
+    fn detect(model: &[kvm_cpuid_entry2], deadline: bool) -> Self {
+        let pv = model.iter().any(|entry| {
+            entry.function == KVM_SIGNATURE
+                && entry.eax >= KVM_FEATURES
+                && (entry.ebx, entry.ecx, entry.edx) == (0x4b4d564b, 0x564b4d56, 0x4d)
+        }) && model
+            .iter()
+            .any(|entry| entry.function == KVM_FEATURES && entry.eax & ((1 << 0) | (1 << 3)) != 0);
+        Self { pv, deadline }
+    }
+}
+
+fn topology(
+    input: &[kvm_cpuid_entry2],
+    cores: u8,
+    id: u8,
+    timing: CpuTiming,
+) -> Vec<kvm_cpuid_entry2> {
     let cores = u32::from(cores);
     let id = u32::from(id);
     let shift = 32 - (cores - 1).leading_zeros();
@@ -437,6 +527,17 @@ fn topology(input: &[kvm_cpuid_entry2], cores: u8, id: u8) -> Vec<kvm_cpuid_entr
                 entry.edx = entry.edx & !(1 << 28) | if cores > 1 { 1 << 28 } else { 0 };
                 // Nested virtualization is outside the virtual CPU model.
                 entry.ecx &= !(1 << 5);
+                if timing.pv {
+                    entry.ecx |= CPUID_HYPERVISOR;
+                }
+                if timing.deadline {
+                    entry.ecx |= CPUID_TSC_DEADLINE;
+                }
+            }
+            KVM_FEATURES if timing.pv => {
+                // Only expose the PV features whose state the VMM supports.
+                entry.eax &= KVM_TIMING_FEATURES;
+                entry.edx = 0;
             }
             4 | 0x8000001d if entry.eax & 31 != 0 => {
                 let sharing = if (entry.eax >> 5) & 7 >= 3 {
@@ -525,6 +626,7 @@ fn run_cpu(
     active: &AtomicBool,
     kick: &Kick,
     map_size: usize,
+    worker: &thread::Thread,
 ) -> Result<Option<Event>> {
     let raw = cpu.get_kvm_run() as *mut kvm_run as *mut u8;
     let exit = unsafe { AtomicU8::from_ptr(raw.add(1)) };
@@ -615,6 +717,9 @@ fn run_cpu(
                 _ => bail!("KVM exit {reason}: {:02x?}", &info[..16]),
             }
             machine.update_irq(vm)?;
+            if machine.take_wakeup() {
+                worker.unpark();
+            }
             if let Some(event) = machine.event {
                 return Ok(Some(event));
             }
@@ -714,5 +819,43 @@ impl CpuState {
             self.msrs.get(count).map_or(0, |entry| entry.index)
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exposes_supported_clocks_without_changing_legacy_cpu_model() {
+        let input = [
+            kvm_cpuid_entry2 {
+                function: 1,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: KVM_SIGNATURE,
+                eax: KVM_FEATURES,
+                ebx: 0x4b4d564b,
+                ecx: 0x564b4d56,
+                edx: 0x4d,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: KVM_FEATURES,
+                eax: u32::MAX,
+                ..Default::default()
+            },
+        ];
+        let legacy = topology(&input, 1, 0, CpuTiming::default());
+        assert_eq!(legacy[0].ecx, 0);
+        assert_eq!(legacy[2].eax, u32::MAX);
+        let timing = CpuTiming::detect(&input, true);
+        let modern = topology(&input, 1, 0, timing);
+        assert_eq!(modern[0].ecx, CPUID_HYPERVISOR | CPUID_TSC_DEADLINE);
+        assert_eq!(modern[2].eax, KVM_TIMING_FEATURES);
+
+        let timing = CpuTiming::detect(&input[..1], false);
+        assert!(!timing.pv && !timing.deadline);
     }
 }

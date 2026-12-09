@@ -28,6 +28,16 @@ def sample_cpu(pid):
     return (int(fields[11]) + int(fields[12])) / HZ
 
 
+def sample_io_pressure():
+    try:
+        for line in Path("/proc/pressure/io").read_text().splitlines():
+            if line.startswith("some "):
+                return int(line.rsplit(" total=", 1)[1])
+    except OSError:
+        pass
+    return None
+
+
 def sample_memory(pid):
     rollup = Path(f"/proc/{pid}/smaps_rollup").read_text()
     return {name: int(re.search(rf"^{name}:\s+(\d+)", rollup, re.M)[1]) for name in ("Pss", "Rss")}
@@ -63,6 +73,32 @@ class Guest:
             f"guest did not print {pattern!r}", timeout,
         )
 
+    def boot_timings(self, started, acknowledged):
+        deadline = acknowledged + 45
+        last_poll = acknowledged
+        max_poll_gap = 0
+        first_serial = None
+        openrc = None
+        while time.perf_counter() < deadline:
+            self.history.extend(self.read())
+            now = time.perf_counter()
+            max_poll_gap = max(max_poll_gap, now - last_poll)
+            last_poll = now
+            if self.history and first_serial is None:
+                first_serial = now
+            if openrc is None and b"OpenRC" in self.history:
+                openrc = now
+            if b"login: " in self.history:
+                return dict(
+                    boot_ms=round((now - started) * 1000, 2),
+                    start_ack_ms=round((acknowledged - started) * 1000, 2),
+                    first_serial_ms=round((first_serial - started) * 1000, 2),
+                    openrc_ms=round((openrc - started) * 1000, 2) if openrc else None,
+                    console_poll_max_gap_ms=round(max_poll_gap * 1000, 2),
+                )
+            time.sleep(0.004)
+        raise TimeoutError("guest did not print a login prompt")
+
     def _match(self, pattern, position):
         self.history.extend(self.read())
         return re.search(pattern, self.history[position:])
@@ -90,14 +126,19 @@ class Guest:
         result = self.run(
             b"read start idle </proc/uptime; "
             b"dd if=/dev/zero of=/root/remu-benchmark.dat bs=1M count=128 >/dev/null 2>&1 "
-            b"&& sync && read end idle </proc/uptime && printf '%s %s\\n' \"$start\" \"$end\"",
-            rb"([0-9]+\.[0-9]{2}) ([0-9]+\.[0-9]{2})\r*\n",
+            b"&& read written idle </proc/uptime && sync && read end idle </proc/uptime "
+            b"&& printf '%s %s %s\\n' \"$start\" \"$written\" \"$end\"",
+            rb"([0-9]+\.[0-9]{2}) ([0-9]+\.[0-9]{2}) ([0-9]+\.[0-9]{2})\r*\n",
         )
-        write_seconds = float(result[2]) - float(result[1])
-        if write_seconds <= 0:
+        start, written, end = (float(value) for value in result.groups())
+        if end <= start:
             raise ValueError("disk workload was below the guest clock resolution")
-        return hash_seconds, 128 / write_seconds
-
+        return dict(
+            sha256_256mib_seconds=round(hash_seconds, 3),
+            write_128mib_seconds=round(written - start, 3),
+            sync_seconds=round(end - written, 3),
+            sync_write_mib_s=round(128 / (end - start), 2),
+        )
 
 
 class Remu(Guest):
@@ -218,15 +259,32 @@ def sample(name, number, impl, args, profile, password):
             directory = Path(tmp)
             disk = directory / "root.img"
             subprocess.run(["cp", "--sparse=always", "--reflink=auto", args.disk, disk], check=True)
+            if args.sync_copy:
+                with disk.open("rb+") as image:
+                    os.fsync(image.fileno())
+
             guest = impl(args, directory, disk, profile, cleanup)
             pid = guest.vmm.pid
-            baseline = sample_memory(pid)
+            baseline = None if args.boot_only else sample_memory(pid)
             cpu = sample_cpu(pid)
+            pressure_before = sample_io_pressure()
             begin = time.perf_counter()
-            guest.start()
-            guest.expect(rb"login: ")
-            boot_ms = (time.perf_counter() - begin) * 1000
-            cpu_ms = (sample_cpu(pid) - cpu) * 1000
+            try:
+                guest.start()
+                timings = guest.boot_timings(begin, time.perf_counter())
+            except Exception as error:
+                serial = guest.history[-3000:]
+                raise RuntimeError(f"{name} boot failed: {error}; serial tail: {serial!r}") from error
+            timings["boot_cpu_ms"] = round((sample_cpu(pid) - cpu) * 1000, 2)
+            pressure_after = sample_io_pressure()
+            timings["host_io_some_ms"] = (
+                round((pressure_after - pressure_before) / 1000, 2)
+                if pressure_before is not None and pressure_after is not None else None
+            )
+            row = dict(vmm=name, run=number, **timings)
+            if args.boot_only:
+                guest.stop()
+                return row
             time.sleep(0.25)
             memory = sample_memory(pid)
             idle_begin = time.perf_counter()
@@ -235,38 +293,55 @@ def sample(name, number, impl, args, profile, password):
             idle_pct = (sample_cpu(pid) - idle_cpu) / (time.perf_counter() - idle_begin) * 100
             try:
                 guest.login(password)
-                hash_secs, write_mib_sec = guest.workloads()
+                workloads = guest.workloads()
             except Exception as error:
                 serial = bytes(guest.history[-3000:]).replace(password, b"<redacted>")
                 raise RuntimeError(f"{name} workload failed: {error}; serial tail: {serial!r}") from error
             guest.stop()
-            return dict(vmm=name,run=number,boot_ms=round(boot_ms, 2),boot_cpu_ms=round(cpu_ms, 2),
-                        rss_kib=memory["Rss"],pss_kib=memory["Pss"],delta_pss_kib=memory["Pss"]-baseline["Pss"],
-                        idle_cpu_pct=round(idle_pct, 2),sha256_256mib_seconds=round(hash_secs, 3),
-                        sync_write_mib_s=round(write_mib_sec, 2))
+            return dict(
+                row, rss_kib=memory["Rss"], pss_kib=memory["Pss"],
+                delta_pss_kib=memory["Pss"] - baseline["Pss"],
+                idle_cpu_pct=round(idle_pct, 2), **workloads,
+            )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("remud", "firecracker", "disk", "profile", "password-file", "csv"):
+    for flag in ("remud", "firecracker", "disk", "profile", "csv"):
         parser.add_argument("--" + flag, type=lambda path: Path(path).resolve(), required=True)
+    parser.add_argument("--password-file", type=Path, help="guest root password for workload runs")
+    parser.add_argument("--baseline-remud", type=lambda path: Path(path).resolve(),
+                        help="interleave an earlier remud binary in the same benchmark")
     parser.add_argument("--tmp-dir", type=Path, default=Path("/var/tmp"))
     parser.add_argument("--runs", type=int, default=10)
+    parser.add_argument("--boot-only", action="store_true", help="stop each VM at the serial login prompt")
+    parser.add_argument("--sync-copy", action="store_true", help="fsync each disk copy before starting the VM")
     parser.add_argument("--cpus", type=int, default=1)
     parser.add_argument("--memory", type=int, default=512)
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
+    if not args.boot_only and args.password_file is None:
+        parser.error("--password-file is required for workload runs")
     profile = json.loads(args.profile.read_text())
     for key in ("kernel", "initrd"):
         profile[key] = str((args.profile.parent / profile[key]).resolve())
-    password = args.password_file.read_bytes().strip()
-    print(f"{platform.release()}, {args.cpus} vCPU, {args.memory} MiB, {args.runs} samples per VMM")
-    methods = [("remu", Remu), ("firecracker", Firecracker)]
+    password = b"" if args.boot_only else args.password_file.read_bytes().strip()
+    if not args.boot_only and not password:
+        parser.error("--password-file is empty")
+    mode = "boot only" if args.boot_only else "boot and guest workloads"
+    print(f"{platform.release()}, {args.cpus} vCPU, {args.memory} MiB, "
+          f"{args.runs} samples per VMM, {mode}, disk copy fsync={args.sync_copy}")
+    methods = [("remu", Remu, args), ("firecracker", Firecracker, args)]
+    if args.baseline_remud:
+        baseline = argparse.Namespace(**vars(args))
+        baseline.remud = args.baseline_remud
+        methods.insert(0, ("remu-baseline", Remu, baseline))
     rows = []
     for number in range(0, args.runs + 1):
-        for name, impl in (methods if number % 2 else methods[::-1]):
-            row = sample(name, number, impl, args, profile, password)
+        shift = (number - 1) % len(methods)
+        for name, impl, config in methods[shift:] + methods[:shift]:
+            row = sample(name, number, impl, config, profile, password)
             if number:
                 rows.append(row)
             print("warmup" if not number else f"run {number}", json.dumps(row), flush=True)
@@ -274,11 +349,16 @@ def main():
         writer = csv.DictWriter(dest, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    for name, _ in methods:
+    for name, _, _ in methods:
         runs = [row for row in rows if row["vmm"] == name]
-        medians = {key: statistics.median(row[key] for row in runs) for key in runs[0] if key not in ("vmm", "run")}
+        medians = {}
+        for key in runs[0]:
+            if key not in ("vmm", "run"):
+                values = [row[key] for row in runs if row[key] is not None]
+                if values:
+                    medians[key] = statistics.median(values)
         times = sorted(row["boot_ms"] for row in runs)
-        medians["boot_p95_ms"] = times[math.ceil(len(times)*0.95)-1]
+        medians["boot_p95_ms"] = times[math.ceil(len(times) * 0.95) - 1]
         print(name, json.dumps(medians))
 
 

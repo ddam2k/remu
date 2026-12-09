@@ -5,16 +5,20 @@ use crate::{
     net::Network,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{Ordering, fence};
 
 const SIZE: u16 = 256;
 const AVAIL: u64 = 4096;
 const USED: u64 = 8192;
-const RING_LEN: usize = USED as usize + 4 + 8 * SIZE as usize;
+const USED_EVENT: u64 = AVAIL + 4 + 2 * SIZE as u64;
+const AVAIL_EVENT: u64 = USED + 4 + 8 * SIZE as u64;
+const RING_LEN: usize = AVAIL_EVENT as usize + 2;
 const MAX_FRAME: usize = 1518;
 const NET_HEADER: usize = 10;
 const REPORTING: u32 = 1 << 5;
 const POISON: u32 = 1 << 4;
 const FLUSH: u32 = 1 << 9;
+const EVENT_IDX: u32 = 1 << 29;
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct Queue {
@@ -52,23 +56,35 @@ impl Queue {
         u16::from_le_bytes(head)
     }
 
-    fn descriptors(self, memory: &Memory, mut head: u16, max: usize) -> Option<Vec<Descriptor>> {
+    fn descriptors(self, memory: &Memory, head: u16, max: usize) -> Option<Vec<Descriptor>> {
         let mut chain = Vec::new();
+        self.read_descriptors(memory, head, max, &mut chain)
+            .then_some(chain)
+    }
+
+    fn read_descriptors(
+        self,
+        memory: &Memory,
+        mut head: u16,
+        max: usize,
+        chain: &mut Vec<Descriptor>,
+    ) -> bool {
+        chain.clear();
         let mut seen = [false; SIZE as usize];
         for _ in 0..max {
             if head >= SIZE || seen[head as usize] {
-                return None;
+                return false;
             }
             seen[head as usize] = true;
             let mut raw = [0; 16];
             if !memory.read(self.base() + 16 * u64::from(head), &mut raw) {
-                return None;
+                return false;
             }
             let flags = le16(&raw, 12);
             let len = le32(&raw, 8) as usize;
             let addr = le64(&raw, 0);
             if flags & !3 != 0 || (len != 0 && memory.offset(addr, len).is_none()) {
-                return None;
+                return false;
             }
             chain.push(Descriptor {
                 addr,
@@ -76,14 +92,20 @@ impl Queue {
                 write: flags & 2 != 0,
             });
             if flags & 1 == 0 {
-                return Some(chain);
+                return true;
             }
             head = le16(&raw, 14);
         }
-        None
+        false
     }
 
     fn complete(&mut self, memory: &mut Memory, head: u16, len: u32) -> bool {
+        self.write_used(memory, head, len);
+        self.publish_used(memory);
+        self.interrupt_allowed(memory)
+    }
+
+    fn write_used(&mut self, memory: &mut Memory, head: u16, len: u32) {
         let mut entry = [0; 8];
         p32(&mut entry, 0, u32::from(head));
         p32(&mut entry, 4, len);
@@ -92,7 +114,13 @@ impl Queue {
             &entry,
         );
         self.last = self.last.wrapping_add(1);
+    }
+
+    fn publish_used(self, memory: &mut Memory) {
         memory.store_ring(self.base() + USED, u32::from(self.last) << 16);
+    }
+
+    fn interrupt_allowed(self, memory: &Memory) -> bool {
         memory
             .load_ring(self.base() + AVAIL)
             .is_some_and(|word| word & 1 == 0)
@@ -115,6 +143,10 @@ pub struct Virtio {
     pub interrupt: u8,
     balloon: [u8; 16],
     pub reported_pages: u64,
+    #[serde(skip)]
+    block_chain: Vec<Descriptor>,
+    #[serde(skip)]
+    block_scratch: Vec<u8>,
 }
 
 impl Virtio {
@@ -164,7 +196,7 @@ impl Virtio {
             return u32::from_le_bytes(output);
         }
         let features = match kind {
-            Kind::Block => (1 << 1) | (1 << 2) | FLUSH,
+            Kind::Block => (1 << 1) | (1 << 2) | FLUSH | EVENT_IDX,
             Kind::Network => 1 << 5,
             Kind::Balloon => POISON | REPORTING,
         };
@@ -209,7 +241,7 @@ impl Virtio {
                     match kind {
                         Kind::Block => {
                             if let Some(disk) = disk {
-                                self.block(memory, disk);
+                                self.block(memory, disk, command, false);
                             }
                         }
                         Kind::Network => {
@@ -246,15 +278,85 @@ impl Virtio {
         self.status & 0xc4 == 4 && command & 4 != 0
     }
 
-    fn block(&mut self, memory: &mut Memory, disk: &mut Disk) {
-        let queue = &mut self.queues[0];
-        for _ in 0..queue.available(memory) {
-            let head = queue.head(memory);
-            let length = queue.descriptors(memory, head, 128).map_or(0, |entries| {
-                block_request(memory, disk, self.features, &entries)
-            });
-            self.interrupt |= u8::from(queue.complete(memory, head, length));
+    pub(crate) fn can_defer_block(&self, command: u8) -> bool {
+        self.features & EVENT_IDX != 0 && self.ready(command)
+    }
+
+    pub(crate) fn block(
+        &mut self,
+        memory: &mut Memory,
+        disk: &mut Disk,
+        command: u8,
+        try_single_read: bool,
+    ) -> bool {
+        if !self.ready(command) {
+            return false;
         }
+        let event_idx = self.features & EVENT_IDX != 0;
+        let queue = &mut self.queues[0];
+        if queue.page == 0 || memory.offset(queue.base(), RING_LEN).is_none() {
+            return false;
+        }
+
+        let old = queue.last;
+        let mut remaining = SIZE;
+        if try_single_read {
+            match queue.available(memory) {
+                0 => return false,
+                1 => remaining = 1,
+                _ => return true,
+            }
+        }
+        loop {
+            let n = queue.available(memory).min(remaining);
+            for _ in 0..n {
+                let head = queue.head(memory);
+                let length = if queue.read_descriptors(memory, head, 128, &mut self.block_chain) {
+                    let Some(length) = block_request(
+                        memory,
+                        disk,
+                        self.features,
+                        &self.block_chain,
+                        &mut self.block_scratch,
+                        try_single_read,
+                    ) else {
+                        return true;
+                    };
+                    length
+                } else {
+                    0
+                };
+                queue.write_used(memory, head, length);
+            }
+            if n != 0 {
+                queue.publish_used(memory);
+            }
+            if !event_idx {
+                break;
+            }
+            // Arm the next kick before looking for submissions that raced with
+            // the update. The guest pairs this with a barrier in its kick path.
+            memory.store_event_index(queue.base() + AVAIL_EVENT, queue.last);
+            fence(Ordering::SeqCst);
+            remaining -= n;
+            if remaining == 0 || queue.available(memory) == 0 {
+                break;
+            }
+        }
+
+        if queue.last != old {
+            fence(Ordering::SeqCst);
+            let notify = if event_idx {
+                let event = memory
+                    .load_event_index(queue.base() + USED_EVENT)
+                    .unwrap_or(old);
+                needs_event(event, queue.last, old)
+            } else {
+                queue.interrupt_allowed(memory)
+            };
+            self.interrupt |= u8::from(notify);
+        }
+        event_idx && remaining == 0 && queue.available(memory) != 0
     }
 
     fn tx(&mut self, memory: &mut Memory, network: &mut Network) {
@@ -349,24 +451,35 @@ impl Virtio {
     }
 }
 
+fn needs_event(event: u16, new: u16, old: u16) -> bool {
+    new.wrapping_sub(event).wrapping_sub(1) < new.wrapping_sub(old)
+}
+
 fn block_request(
     memory: &mut Memory,
     disk: &mut Disk,
     features: u32,
     entries: &[Descriptor],
-) -> u32 {
+    scratch: &mut Vec<u8>,
+    try_single_read: bool,
+) -> Option<u32> {
     let [header, body @ .., status] = entries else {
-        return 0;
+        return Some(0);
     };
     if !status.write || status.len == 0 {
-        return 0;
+        return Some(0);
     }
     let mut request = [0; 16];
     if header.write || header.len != 16 || !memory.read(header.addr, &mut request) {
         memory.write(status.addr, &[1]);
-        return 1;
+        return Some(1);
     }
     let operation = le32(&request, 0);
+    // Boot frequently waits for one read at a time. Avoid a handoff in
+    // that case while keeping writes and flushes off the vCPU.
+    if try_single_read && operation != 0 {
+        return None;
+    }
     let mut used = 1;
     let result = match operation {
         0 | 1 => {
@@ -381,27 +494,18 @@ fn block_request(
             {
                 1
             } else {
-                let mut offset = offset.unwrap();
-                let mut buffer = vec![0; body.iter().map(|d| d.len).max().unwrap_or(0)];
-                let mut failed = false;
-                for descriptor in body {
-                    let data = &mut buffer[..descriptor.len];
-                    if read {
-                        if disk.read(offset, data).is_err() || !memory.write(descriptor.addr, data)
-                        {
-                            failed = true;
-                            break;
-                        }
-                        used += descriptor.len as u32;
-                    } else if !memory.read(descriptor.addr, data)
-                        || disk.write(offset, data).is_err()
-                    {
-                        failed = true;
-                        break;
-                    }
-                    offset += descriptor.len as u64;
+                let ranges = body
+                    .iter()
+                    .map(|descriptor| (descriptor.addr, descriptor.len));
+                let transferred = disk
+                    .guest_io(memory, offset.unwrap(), ranges, read, scratch)
+                    .unwrap_or(0);
+                if read {
+                    used += transferred as u32;
                 }
-                u8::from(failed || !read && features & FLUSH == 0 && disk.flush().is_err())
+                u8::from(
+                    transferred != total || !read && features & FLUSH == 0 && disk.flush().is_err(),
+                )
             }
         }
         4 => u8::from(!body.is_empty() || disk.flush().is_err()),
@@ -414,5 +518,18 @@ fn block_request(
         _ => 2,
     };
     memory.write(status.addr, &[result]);
-    used
+    Some(used)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_event;
+
+    #[test]
+    fn event_index_checks_the_completed_batch_and_wraps() {
+        assert!(needs_event(3, 5, 2));
+        assert!(!needs_event(5, 5, 2));
+        assert!(needs_event(u16::MAX, 1, u16::MAX));
+        assert!(!needs_event(1, 1, u16::MAX));
+    }
 }

@@ -116,3 +116,9 @@ curl -fsS http://127.0.0.1:8080/v1/vms \
 
 
 [Alpine 기능 검증 및 Firecracker 측정 결과](benchmarks/alpine-wsl2.md)
+
+[성능 병목 분석 및 개선 전후 비교](benchmarks/performance-wsl2.md)
+
+[Alpine 부팅 p95와 디스크 쓰기 재측정](benchmarks/tail-and-storage-wsl2.md)
+
+[OpenRC 이전 부팅 추적 및 Firecracker p95 재비교](benchmarks/openrc-boot-wsl2.md)

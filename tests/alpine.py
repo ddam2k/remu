@@ -297,6 +297,23 @@ class Rig:
             self.stop(clone)
         print("PASS pause/resume, full/incremental checkpoints, restart, branching, concurrent COW restore and disk locking", flush=True)
 
+        idle = self.profile_disk("idle")
+        vm = self.make_vm("idle", self.config(disk=str(idle), fast_boot=True, no_network=True))
+        self.login(vm)
+        time.sleep(0.1)
+        self.cli("vm", "pause", vm, stdout=subprocess.DEVNULL)
+        self.cli("vm", "resume", vm, stdout=subprocess.DEVNULL)
+        self.cmd(vm, "printf '%s\\n' idle-wakeup", "idle-wakeup")
+        self.cmd(vm, "test $(cut -c30 /sys/block/vda/device/features) = 1 && echo EVENT_IDX",
+                 "EVENT_IDX")
+        self.cmd(vm, "dd if=/dev/zero of=/root/event-idx bs=1M count=8 2>/dev/null && sync "
+                     "&& test $(wc -c </root/event-idx) = 8388608 "
+                     "&& sha256sum /root/event-idx", "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74")
+        snap = self.snapshot(vm)
+        self.snapshot_result(vm, snap)
+        self.stop(vm)
+        print("PASS EVENT_IDX block read/write/flush and console and lifecycle wakeups with networking disabled", flush=True)
+
     def guest_echo(self, vm):
         executable = self.directory / "echo-fixture"
         source = Path(__file__).resolve().with_name("echo.c")

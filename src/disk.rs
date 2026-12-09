@@ -1,3 +1,4 @@
+use crate::memory::Memory;
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
@@ -32,6 +33,7 @@ pub struct Disk {
     base: File,
     overlay: Option<File>,
     allocated: BTreeSet<u64>,
+    tracking: bool,
     pub dirty: BTreeSet<u64>,
     pub len: u64,
 }
@@ -70,6 +72,7 @@ impl Disk {
             overlay,
             len,
             allocated: BTreeSet::new(),
+            tracking: false,
             dirty: BTreeSet::new(),
         })
     }
@@ -107,6 +110,9 @@ impl Disk {
             let mut buffer = [0; BLOCK];
             while !rest.is_empty() {
                 let page = position / BLOCK as u64;
+                if self.tracking {
+                    self.dirty.insert(page);
+                }
                 let page_start = page * BLOCK as u64;
                 let start = (position - page_start) as usize;
                 let size = (BLOCK - start).min(rest.len());
@@ -119,15 +125,60 @@ impl Disk {
                 } else {
                     overlay.write_all_at(&rest[..size], position)?;
                 }
-                self.dirty.insert(page);
                 rest = &rest[size..];
                 position += size as u64;
             }
             return Ok(());
         }
-        self.dirty
-            .extend(offset / BLOCK as u64..=(offset + data.len() as u64 - 1) / BLOCK as u64);
+        self.mark_dirty(offset, data.len());
         self.base.write_all_at(data, offset)
+    }
+
+    pub(crate) fn set_tracking(&mut self, tracking: bool) {
+        self.tracking = tracking;
+        self.dirty.clear();
+    }
+
+    fn mark_dirty(&mut self, offset: u64, len: usize) {
+        if self.tracking && len != 0 {
+            self.dirty
+                .extend(offset / BLOCK as u64..=(offset + len as u64 - 1) / BLOCK as u64);
+        }
+    }
+
+    pub(crate) fn guest_io(
+        &mut self,
+        memory: &mut Memory,
+        offset: u64,
+        ranges: impl ExactSizeIterator<Item = (u64, usize)> + Clone,
+        read: bool,
+        scratch: &mut Vec<u8>,
+    ) -> io::Result<usize> {
+        let len: usize = ranges.clone().map(|(_, len)| len).sum();
+        self.check(offset, len)?;
+        if self.overlay.is_none() {
+            if !read {
+                // A short write can leave changes before returning an error.
+                self.mark_dirty(offset, len);
+            }
+            return memory.file_io(&self.base, offset, ranges, read);
+        }
+
+        let mut transferred = 0;
+        for (address, count) in ranges {
+            scratch.resize(count, 0);
+            let position = offset + transferred as u64;
+            let done = if read {
+                self.read(position, scratch).is_ok() && memory.write(address, scratch)
+            } else {
+                memory.read(address, scratch) && self.write(position, scratch).is_ok()
+            };
+            if !done {
+                break;
+            }
+            transferred += count;
+        }
+        Ok(transferred)
     }
 
     pub fn flush(&self) -> io::Result<()> {

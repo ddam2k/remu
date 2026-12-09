@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
 use std::fs::File;
+use std::io;
 use std::os::fd::AsRawFd;
 use std::ptr::NonNull;
 
@@ -14,6 +15,7 @@ pub struct Memory {
     pub low: usize,
     rom_len: usize,
     backed: bool,
+    tracking: bool,
     pub dirty: BTreeSet<u64>,
 }
 
@@ -59,6 +61,7 @@ impl Memory {
             low: len.min(LOW_LIMIT),
             rom_len: rom.len(),
             backed: backing.is_some(),
+            tracking: false,
             dirty: BTreeSet::new(),
         };
         if !rom.is_empty() {
@@ -77,6 +80,23 @@ impl Memory {
             memory.write(0x100000 - alias as u64, &rom[rom.len() - alias..]);
         }
         Ok(memory)
+    }
+
+    pub(crate) fn prefer_huge_pages(&self) {
+        const HUGE_PAGE: usize = 2 << 20;
+        let len = self.len / HUGE_PAGE * HUGE_PAGE;
+        if self.backed
+            || self.rom_len != 0
+            || len == 0
+            || !self.base.addr().get().is_multiple_of(HUGE_PAGE)
+        {
+            return;
+        }
+        // Preserve the guest/host alignment needed for large KVM mappings.
+        // This is advisory, so the VM can still use ordinary pages.
+        unsafe {
+            libc::madvise(self.base.as_ptr().cast(), len, libc::MADV_HUGEPAGE);
+        }
     }
 
     pub fn slots(&self) -> Vec<(u64, usize, usize, bool)> {
@@ -138,11 +158,104 @@ impl Memory {
         true
     }
 
+    pub(crate) fn start_tracking(&mut self) {
+        self.tracking = true;
+    }
+
     fn mark(&mut self, offset: usize, len: usize) {
-        if len != 0 {
+        if self.tracking && len != 0 {
             self.dirty
                 .extend((offset / PAGE..=(offset + len - 1) / PAGE).map(|page| page as u64));
         }
+    }
+
+    pub(crate) fn file_io(
+        &mut self,
+        file: &File,
+        mut offset: u64,
+        ranges: impl ExactSizeIterator<Item = (u64, usize)>,
+        read: bool,
+    ) -> io::Result<usize> {
+        // VirtIO block supports up to 126 data descriptors in a chain.
+        let mut vectors = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }; 126];
+        if ranges.len() > vectors.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many disk I/O segments",
+            ));
+        }
+        let mut count = 0;
+        for (address, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let guest_offset = self.offset(address, len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "disk buffer outside guest RAM")
+            })?;
+            if read {
+                self.mark(guest_offset, len);
+            }
+            vectors[count] = libc::iovec {
+                iov_base: self.host(guest_offset) as *mut _,
+                iov_len: len,
+            };
+            count += 1;
+        }
+
+        let mut pending = &mut vectors[..count];
+        let mut transferred = 0;
+        while !pending.is_empty() {
+            // The checked mappings stay alive and the device mutex excludes reclamation.
+            // KVM can access the same memory, so this passes raw pointers to the kernel.
+            let n = unsafe {
+                if read {
+                    libc::preadv(
+                        file.as_raw_fd(),
+                        pending.as_ptr(),
+                        pending.len() as i32,
+                        offset as i64,
+                    )
+                } else {
+                    libc::pwritev(
+                        file.as_raw_fd(),
+                        pending.as_ptr(),
+                        pending.len() as i32,
+                        offset as i64,
+                    )
+                }
+            };
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if transferred == 0 {
+                    return Err(error);
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            let mut consumed = n as usize;
+            transferred += consumed;
+            offset += n as u64;
+            while pending
+                .first()
+                .is_some_and(|entry| consumed >= entry.iov_len)
+            {
+                consumed -= pending[0].iov_len;
+                pending = &mut pending[1..];
+            }
+            if let Some(entry) = pending.first_mut() {
+                entry.iov_base = entry.iov_base.cast::<u8>().wrapping_add(consumed).cast();
+                entry.iov_len -= consumed;
+            }
+        }
+        Ok(transferred)
     }
 
     pub fn load_ring(&self, addr: u64) -> Option<u32> {
@@ -152,6 +265,23 @@ impl Memory {
         }
         let raw = self.host(offset) as *const std::sync::atomic::AtomicU32;
         Some(unsafe { (*raw).load(std::sync::atomic::Ordering::Acquire) })
+    }
+
+    pub(crate) fn load_event_index(&self, addr: u64) -> Option<u16> {
+        let offset = self.offset(addr, 2)?;
+        if offset % 2 != 0 {
+            return None;
+        }
+        let raw = self.host(offset) as *const std::sync::atomic::AtomicU16;
+        Some(unsafe { (*raw).load(std::sync::atomic::Ordering::Acquire) })
+    }
+
+    pub(crate) fn store_event_index(&mut self, addr: u64, value: u16) {
+        if let Some(offset) = self.offset(addr, 2).filter(|offset| offset % 2 == 0) {
+            let raw = self.host(offset) as *const std::sync::atomic::AtomicU16;
+            unsafe { (*raw).store(value, std::sync::atomic::Ordering::Release) };
+            self.mark(offset, 2);
+        }
     }
 
     pub fn store_ring(&mut self, addr: u64, value: u32) {
@@ -199,5 +329,46 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         unsafe { libc::munmap(self.base.as_ptr().cast(), self.len + self.rom_len) };
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn disk_io_scatters_and_gathers_with_snapshot_tracking() -> io::Result<()> {
+        let file = tempfile::tempfile()?;
+        let mut mem = Memory::new(256 << 20, &[], None).unwrap();
+        let ranges = [(0x100000, 3), (0x200000, 4)];
+
+        file.write_all_at(b"ABCDEFG", 128)?;
+        assert_eq!(mem.file_io(&file, 128, ranges.into_iter(), true)?, 7);
+        assert!(mem.dirty.is_empty());
+        mem.start_tracking();
+        // EOF partway through the second descriptor reports the transferred length.
+        assert_eq!(mem.file_io(&file, 130, ranges.into_iter(), true)?, 5);
+        assert_eq!(mem.dirty, BTreeSet::from([0x100, 0x200]));
+
+        let mut first = [0; 3];
+        let mut second = [0; 4];
+        assert!(mem.read(ranges[0].0, &mut first));
+        assert!(mem.read(ranges[1].0, &mut second));
+        assert_eq!(&first, b"CDE");
+        assert_eq!(&second, b"FGFG");
+
+        assert_eq!(mem.file_io(&file, 256, ranges.into_iter(), false)?, 7);
+        let mut combined = [0; 7];
+        file.read_exact_at(&mut combined, 256)?;
+        assert_eq!(&combined, b"CDEFGFG");
+
+        let invalid = [(0x100000, 3), (0xa0000, 4)];
+        assert_eq!(
+            mem.file_io(&file, 256, invalid.into_iter(), true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        Ok(())
     }
 }

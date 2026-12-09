@@ -27,9 +27,10 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -47,6 +48,7 @@ struct Inner {
 struct Entry {
     state: Mutex<EntryState>,
     changed: Condvar,
+    worker: OnceLock<thread::Thread>,
 }
 struct EntryState {
     info: Guest,
@@ -58,6 +60,13 @@ struct EntryState {
     input_size: usize,
 }
 impl Entry {
+    fn notify(&self) {
+        self.changed.notify_one();
+        if let Some(worker) = self.worker.get() {
+            worker.unpark();
+        }
+    }
+
     fn output(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -139,7 +148,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
                 if !state.info.state.finished() {
                     state.info.state = State::Stopping;
                     state.info.can_snapshot = false;
-                    guest.changed.notify_one();
+                    guest.notify();
                 }
             }
         })
@@ -334,6 +343,7 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
             input_size: 0,
         }),
         changed: Condvar::new(),
+        worker: OnceLock::new(),
     });
     let mut guests = app.0.guests.lock().unwrap();
     if app.0.shutdown.load(Ordering::Acquire) {
@@ -353,6 +363,7 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
     if let Err(error) = std::thread::Builder::new()
         .name("remu-vm".into())
         .spawn(move || {
+            let _ = worker.worker.set(thread::current());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 work(&inner, &worker, request, restored)
             }));
@@ -409,7 +420,7 @@ fn action(entry: Arc<Entry>, from: State, transition: State, done: State) -> Htt
     }
     if state.info.state == from {
         state.info.state = transition;
-        entry.changed.notify_one();
+        entry.notify();
     }
     if state.info.state != transition {
         return Err(conflict("VM state does not allow this action"));
@@ -428,7 +439,7 @@ async fn stop(
     }
     state.info.state = State::Stopping;
     state.info.can_snapshot = false;
-    entry.changed.notify_one();
+    entry.notify();
     Ok((StatusCode::ACCEPTED, Json(state.info.clone())).into_response())
 }
 
@@ -481,6 +492,7 @@ async fn send(
     }
     state.input_size += data.len();
     state.input.push_back(data.to_vec());
+    entry.notify();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -528,7 +540,7 @@ async fn snapshot(
     };
     state.snapshots.insert(job.id.clone(), job.clone());
     state.pending = Some(job.id.clone());
-    entry.changed.notify_one();
+    entry.notify();
     Ok((
         StatusCode::ACCEPTED,
         [(
@@ -674,7 +686,7 @@ fn work(inner: &Inner, entry: &Entry, request: Request, restored: Option<Manifes
             }
             drop(state);
             let outcome = vm.run(|board| {
-                let data = board.take_output();
+                let data = board.ready_output();
                 if active.fast_boot && images.is_none() {
                     for &byte in &data {
                         if byte == b'\n' {

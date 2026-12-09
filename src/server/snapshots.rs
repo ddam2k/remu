@@ -116,7 +116,7 @@ impl Store {
         network: &str,
         vm: &mut Vm,
     ) -> Result<Option<Delta>> {
-        vm.collect_dirty()?;
+        vm.prepare_snapshot(job.kind == SnapshotKind::Incremental)?;
         let saved = vm.capture()?;
         let machine = vm.board.get_mut().unwrap();
         let disk = machine.disk.as_mut().context("snapshot requires a disk")?;

@@ -13,9 +13,17 @@ use crate::{
 use anyhow::Result;
 use ide::{Cd, Channel};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::Write, path::Path, time::Instant};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 pub const DEFAULT_MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
+const CONSOLE_BATCH_NS: u64 = 1_000_000;
+const SERIAL_CAPACITY: usize = 4096;
+
 const DEVS: [u8; 7] = [0, 8, 9, 24, 32, 11, 40];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,7 +59,7 @@ impl Devices {
                 && self.pci.iter().all(|row| row.len() == 256)
                 && self.cmos.bytes.len() == 128
                 && self.cmos.index < 128
-                && self.uart.input.len() <= 4096,
+                && self.uart.input.len() <= SERIAL_CAPACITY,
             "invalid snapshot device state"
         );
         Ok(())
@@ -74,6 +82,10 @@ pub struct Machine {
     fw_pos: usize,
     clock: Instant,
     irq_applied: u16,
+    wake_worker: bool,
+    block_pending: bool,
+    console_at: Option<u64>,
+    input_needed: usize,
 }
 
 impl Machine {
@@ -215,6 +227,10 @@ impl Machine {
             fw_pos: 0,
             clock: Instant::now(),
             irq_applied,
+            wake_worker: false,
+            block_pending: false,
+            console_at: None,
+            input_needed: 0,
         })
     }
 
@@ -231,13 +247,48 @@ impl Machine {
         self.clock = Instant::now();
     }
     pub fn take_output(&mut self) -> Vec<u8> {
+        self.console_at = None;
         std::mem::take(&mut self.devices.uart.output)
+    }
+
+    pub(crate) fn ready_output(&mut self) -> Vec<u8> {
+        if self.console_at.is_some_and(|at| self.now() < at) {
+            Vec::new()
+        } else {
+            self.take_output()
+        }
+    }
+
+    pub(crate) fn take_wakeup(&mut self) -> bool {
+        std::mem::take(&mut self.wake_worker)
+    }
+
+    pub(crate) fn poll_timeout(&self) -> Option<Duration> {
+        if self.block_pending {
+            return Some(Duration::ZERO);
+        }
+        let now = self.now();
+        self.devices
+            .uart
+            .deadline()
+            .into_iter()
+            .chain(self.devices.cmos.deadline(now))
+            .chain(self.console_at)
+            .chain(
+                self.network
+                    .is_some()
+                    .then(|| now.saturating_add(1_000_000)),
+            )
+            .min()
+            .map(|at| Duration::from_nanos(at.saturating_sub(now)))
     }
     pub fn input(&mut self, data: &[u8]) -> bool {
         let queue = &mut self.devices.uart.input;
-        if queue.len() + data.len() > 4096 {
+        if queue.len() + data.len() > SERIAL_CAPACITY {
+            self.input_needed = data.len();
             return false;
         }
+        self.input_needed = 0;
         queue.extend(data);
         self.refresh_irq();
         true
@@ -273,7 +324,23 @@ impl Machine {
             | (u16::from(self.ide[1].irq()) << 15);
     }
 
+    pub(crate) fn process_block(&mut self) {
+        if std::mem::take(&mut self.block_pending)
+            && let Some(disk) = self.disk.as_mut()
+        {
+            let command = self.devices.pci[4][4];
+            if command & 1 != 0 {
+                self.block_pending =
+                    self.devices
+                        .block
+                        .block(&mut self.memory, disk, command, false);
+            }
+            self.refresh_irq();
+        }
+    }
+
     pub fn poll(&mut self) {
+        self.process_block();
         let now = self.now();
         self.devices.cmos.poll(now);
         self.devices.uart.advance(now);
@@ -351,7 +418,23 @@ impl Machine {
                 Kind::Network => &mut d.nic,
                 Kind::Balloon => &mut d.balloon,
             };
-            return v.io(
+            if slot == 4
+                && offset == 16
+                && width == 2
+                && write
+                && value == 0
+                && v.can_defer_block(cmd)
+            {
+                if !self.block_pending
+                    && let Some(disk) = self.disk.as_mut()
+                {
+                    self.block_pending = v.block(&mut self.memory, disk, cmd, true);
+                    self.wake_worker |= self.block_pending;
+                }
+                return 0;
+            }
+            let reported = v.reported_pages;
+            let result = v.io(
                 kind,
                 offset,
                 width,
@@ -363,6 +446,8 @@ impl Machine {
                 &mut d.mac,
                 cmd,
             );
+            self.wake_worker |= v.reported_pages != reported;
+            return result;
         }
         let ide_cmd = d.pci[2][4];
         if ide_cmd & 1 != 0 {
@@ -421,17 +506,38 @@ impl Machine {
     }
 
     fn byte(&mut self, port: u16, value: u8, write: bool) -> u8 {
-        let now = self.now();
+        let now = if matches!(port, 0x3f8..=0x3ff | 0x71) {
+            self.now()
+        } else {
+            0
+        };
         let d = &mut self.devices;
         match port {
             0x3f8..=0x3ff => {
+                let old_deadline = d.uart.deadline();
                 d.uart.advance(now);
-                if write {
+                let result = if write {
                     d.uart.write(port - 0x3f8, value, now);
+                    if self.console_at.is_none() && !d.uart.output.is_empty() {
+                        self.console_at = Some(now.saturating_add(CONSOLE_BATCH_NS));
+                        self.wake_worker = true;
+                    }
                     0
                 } else {
-                    d.uart.read(port - 0x3f8)
-                }
+                    let value = d.uart.read(port - 0x3f8);
+                    if self.input_needed != 0
+                        && d.uart.input.len() + self.input_needed <= SERIAL_CAPACITY
+                    {
+                        self.input_needed = 0;
+                        self.wake_worker = true;
+                    }
+                    value
+                };
+                self.wake_worker |= d
+                    .uart
+                    .deadline()
+                    .is_some_and(|at| old_deadline.is_none_or(|old| at < old));
+                result
             }
             0x70 => {
                 if write {
@@ -440,12 +546,19 @@ impl Machine {
                 d.cmos.index
             }
             0x71 => {
-                if write {
+                let old_deadline = d.cmos.deadline(now);
+                d.cmos.poll(now);
+                let result = if write {
                     d.cmos.write(value, now);
                     0
                 } else {
                     d.cmos.read(now)
-                }
+                };
+                self.wake_worker |= d
+                    .cmos
+                    .deadline(now)
+                    .is_some_and(|at| old_deadline.is_none_or(|old| at < old));
+                result
             }
             0x511 if !write => {
                 let data = self
@@ -793,14 +906,36 @@ impl Cmos {
             self.bytes[i] = value;
         }
     }
+    fn frequency(&self) -> Option<u128> {
+        let rate = self.bytes[0xa] & 15;
+        let rate = if rate < 3 { rate + 7 } else { rate };
+        (self.bytes[0xa] & 15 != 0).then(|| 32768u128 >> (rate - 1))
+    }
+
+    fn deadline(&self, now: u64) -> Option<u64> {
+        if self.bytes[0xa] & 0x70 != 0x20 {
+            return None;
+        }
+        let missing = self.bytes[0xb] & !self.bytes[0xc];
+        let period = if missing & 0x40 != 0 {
+            self.frequency().map(|hz| {
+                let next = (u128::from(now) * hz / 1_000_000_000) + 1;
+                (next * 1_000_000_000).div_ceil(hz) as u64
+            })
+        } else {
+            None
+        };
+        let calendar = (self.bytes[0xb] & 0x80 == 0 && missing & 0x30 != 0)
+            .then(|| (now / 1_000_000_000 + 1) * 1_000_000_000);
+        period.into_iter().chain(calendar).min()
+    }
+
     fn poll(&mut self, now: u64) {
         if self.bytes[0xa] & 0x70 != 0x20 {
             return;
         }
-        let rate = self.bytes[0xa] & 15;
-        if rate != 0 {
-            let rate = if rate < 3 { rate + 7 } else { rate };
-            let period = (u128::from(now) * (32768u128 >> (rate - 1)) / 1_000_000_000) as u64;
+        if let Some(hz) = self.frequency() {
+            let period = (u128::from(now) * hz / 1_000_000_000) as u64;
             if period != self.period {
                 self.period = period;
                 self.bytes[0xc] |= 0x40;

@@ -27,6 +27,10 @@ impl Uart {
             1
         }
     }
+    pub fn deadline(&self) -> Option<u64> {
+        (self.ready_at != 0).then_some(self.ready_at)
+    }
+
     pub fn advance(&mut self, now: u64) {
         if self.ready_at != 0 && now >= self.ready_at {
             self.ready_at = 0;
