@@ -1,0 +1,649 @@
+use crate::{
+    api::Boot,
+    memory::{HIGH_RAM, LOW_LIMIT, Memory},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub const OVMF: &[u8] = include_bytes!("../firmware/edk2-x86_64-code.fd");
+pub const VARS: &[u8] = include_bytes!("../firmware/edk2-i386-vars.fd");
+pub const OVMF_LICENSES: &str = include_str!("../firmware/edk2-licenses.txt");
+pub const UEFI_VAR_BASE: u64 = HIGH_RAM - (OVMF.len() + VARS.len()) as u64;
+const RSDP: u32 = 0xe0000;
+const PARAMS: usize = 0x90000;
+const CMDLINE: usize = 0x20000;
+
+pub fn validate(b: &Boot) -> Result<()> {
+    ensure!((1..=16).contains(&b.cpus), "cpus must be 1–16");
+    ensure!(
+        (256..=65536).contains(&b.memory_mib),
+        "memory_mib must be 256–65536"
+    );
+    ensure!(
+        b.create_disk_gib <= 128 && (b.create_disk_gib == 0 || !b.disk.is_empty()),
+        "creating a disk requires a path and size of 1–128 GiB"
+    );
+    ensure!(
+        matches!(b.firmware.as_str(), "bios" | "uefi"),
+        "firmware must be bios or uefi"
+    );
+    ensure!(
+        matches!(b.order.as_str(), "disk" | "cdrom"),
+        "boot order must be disk or cdrom"
+    );
+    ensure!(
+        matches!(b.disk_controller.as_str(), "ide" | "virtio-blk"),
+        "invalid disk controller"
+    );
+    ensure!(
+        matches!(b.nic.as_str(), "rtl8139" | "virtio-net"),
+        "invalid NIC"
+    );
+    ensure!(
+        b.bios.is_empty() || b.firmware == "bios",
+        "custom BIOS requires bios firmware"
+    );
+    ensure!(
+        b.seed.is_empty() || !b.cdrom.is_empty(),
+        "seed requires cdrom"
+    );
+    if b.fast_boot {
+        ensure!(
+            !b.disk.is_empty()
+                && b.create_disk_gib == 0
+                && b.order == "disk"
+                && b.kernel.is_empty()
+                && b.initrd.is_empty(),
+            "fast boot requires an existing disk and a boot profile"
+        );
+    } else if b.kernel.is_empty() {
+        ensure!(
+            b.initrd.is_empty() && b.append.is_empty(),
+            "initrd and append require a kernel"
+        );
+    }
+    if b.kernel.is_empty() {
+        ensure!(
+            !b.disk.is_empty() || !b.cdrom.is_empty(),
+            "provide a disk, ISO or kernel"
+        );
+        ensure!(
+            b.order != "cdrom" || !b.cdrom.is_empty(),
+            "cdrom boot requires an ISO"
+        );
+    } else {
+        ensure!(
+            b.bios.is_empty() && b.order == "disk",
+            "explicit kernel cannot use custom BIOS or cdrom boot order"
+        );
+    }
+    Ok(())
+}
+
+pub fn can_snapshot(b: &Boot) -> bool {
+    !b.kernel.is_empty()
+        && !b.disk.is_empty()
+        && b.cdrom.is_empty()
+        && b.disk_controller == "virtio-blk"
+        && (b.no_network || b.nic == "virtio-net")
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    kernel: String,
+    initrd: String,
+    args: String,
+}
+
+pub fn profile(b: &Boot) -> Result<Boot> {
+    let path = PathBuf::from(format!("{}.boot.json", b.disk));
+    let profile: Profile = serde_json::from_slice(&image(&path, 64 << 10)?)?;
+    ensure!(
+        !profile.kernel.is_empty() && !profile.initrd.is_empty() && !profile.args.trim().is_empty(),
+        "boot profile requires kernel, initrd and args"
+    );
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let mut active = b.clone();
+    active.kernel = parent.join(profile.kernel).to_string_lossy().into_owned();
+    active.initrd = parent.join(profile.initrd).to_string_lossy().into_owned();
+    active.append = format!("{} {}", profile.args, b.append).trim().into();
+    Ok(active)
+}
+
+fn image(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let info = fs::metadata(path).with_context(|| format!("open {}", path.display()))?;
+    ensure!(
+        info.is_file() && info.len() > 0 && info.len() <= limit as u64,
+        "invalid image size for {}",
+        path.display()
+    );
+    use std::io::Read;
+    let mut data = Vec::new();
+    fs::File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut data)?;
+    ensure!(
+        data.len() <= limit,
+        "image grew while reading {}",
+        path.display()
+    );
+    Ok(data)
+}
+
+pub fn rom(b: &Boot) -> Result<Vec<u8>> {
+    if !b.kernel.is_empty() {
+        return Ok(Vec::new());
+    }
+    if b.firmware == "uefi" {
+        return Ok(OVMF.to_vec());
+    }
+    let path = if b.bios.is_empty() {
+        let exe = std::env::current_exe()?;
+        let name = if b.disk_controller == "virtio-blk" {
+            "bios-256k.bin"
+        } else {
+            "bios.bin"
+        };
+        [
+            exe.parent().unwrap_or(Path::new(".")),
+            Path::new("/usr/share/seabios"),
+        ]
+        .into_iter()
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+        .context("SeaBIOS ROM missing; install SeaBIOS or set --bios")?
+    } else {
+        PathBuf::from(&b.bios)
+    };
+    let code = image(&path, 256 << 10)?;
+    ensure!(
+        matches!(code.len(), 131072 | 262144),
+        "SeaBIOS ROM must be 128 or 256 KiB"
+    );
+    Ok(code)
+}
+
+pub fn le16(data: &[u8], i: usize) -> u16 {
+    u16::from_le_bytes(data[i..i + 2].try_into().unwrap())
+}
+pub fn le32(data: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(data[i..i + 4].try_into().unwrap())
+}
+pub fn le64(data: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(data[i..i + 8].try_into().unwrap())
+}
+pub fn p16(data: &mut [u8], i: usize, n: u16) {
+    data[i..i + 2].copy_from_slice(&n.to_le_bytes());
+}
+pub fn p32(data: &mut [u8], i: usize, n: u32) {
+    data[i..i + 4].copy_from_slice(&n.to_le_bytes());
+}
+pub fn p64(data: &mut [u8], i: usize, n: u64) {
+    data[i..i + 8].copy_from_slice(&n.to_le_bytes());
+}
+
+pub fn linux(memory: &mut Memory, config: &Boot) -> Result<(u64, u64)> {
+    let max = memory.len.min(LOW_LIMIT);
+    let kernel = image(Path::new(&config.kernel), max)?;
+    let initrd = if config.initrd.is_empty() {
+        Vec::new()
+    } else {
+        image(Path::new(&config.initrd), max)?
+    };
+    ensure!(
+        kernel.len() >= 0x268
+            && le16(&kernel, 0x1fe) == 0xaa55
+            && &kernel[0x202..0x206] == b"HdrS"
+            && le16(&kernel, 0x206) >= 0x20c
+            && kernel[0x211] & 1 != 0
+            && le16(&kernel, 0x236) & 1 != 0,
+        "expected a 64-bit Linux bzImage"
+    );
+    let args = format!("console=ttyS0,115200n8 {}\0", config.append.trim());
+    ensure!(
+        !config.append.contains('\0')
+            && args.len() <= (le32(&kernel, 0x238) as usize).min(PARAMS - CMDLINE),
+        "invalid kernel command line"
+    );
+    let setup = if kernel[0x1f1] == 0 {
+        4
+    } else {
+        usize::from(kernel[0x1f1])
+    };
+    let payload = (setup + 1) * 512;
+    let end = usize::from(kernel[0x201]) + 0x202;
+    ensure!(
+        end >= 0x268 && end <= payload && payload < kernel.len(),
+        "invalid bzImage setup header"
+    );
+    let load = if kernel[0x234] != 0 {
+        let addr = le64(&kernel, 0x258);
+        let align = u64::from(le32(&kernel, 0x230));
+        ensure!(
+            align.is_power_of_two() && addr >= 0x100000 && addr.is_multiple_of(align),
+            "invalid Linux kernel alignment"
+        );
+        addr
+    } else {
+        0x100000
+    };
+    let work = (le32(&kernel, 0x260) as usize).max(kernel.len() - payload);
+    ensure!(
+        load <= max as u64 && work <= max - load as usize,
+        "insufficient guest memory for kernel"
+    );
+    let mut initrd_addr = 0;
+    if !initrd.is_empty() {
+        let limit = max.min(le32(&kernel, 0x22c) as usize + 1);
+        initrd_addr = limit
+            .checked_sub(initrd.len())
+            .context("initrd is too large")?
+            & !4095;
+        ensure!(
+            initrd_addr >= load as usize + work,
+            "initrd overlaps kernel"
+        );
+        ensure!(
+            memory.write(initrd_addr as u64, &initrd),
+            "invalid initrd mapping"
+        );
+    }
+    let mut params = [0; 4096];
+    params[0x1f1..end].copy_from_slice(&kernel[0x1f1..end]);
+    params[0x210] = 0xff;
+    params[0x211] &= !0x80;
+    p32(&mut params, 0x214, load as u32);
+    p32(&mut params, 0x218, initrd_addr as u32);
+    p32(&mut params, 0x21c, initrd.len() as u32);
+    p32(&mut params, 0x228, CMDLINE as u32);
+    p64(&mut params, 0x70, RSDP as u64);
+    let ranges = e820(memory, false);
+    params[0x1e8] = (ranges.len() / 20) as u8;
+    params[0x2d0..0x2d0 + ranges.len()].copy_from_slice(&ranges);
+    let (mut root, mut tables, pointers, offsets) = tables(config);
+    let base = RSDP + 64;
+    relocate(&mut root, 16, 4, base + offsets[0]);
+    relocate(&mut root, 24, 8, base + offsets[1]);
+    checksum(&mut root[..20], 8);
+    checksum(&mut root, 32);
+    for &(offset, target, size) in &pointers {
+        relocate(&mut tables, offset, size, base + offsets[target]);
+    }
+    for &offset in &offsets {
+        let index = offset as usize;
+        if &tables[index..index + 4] != b"FACS" {
+            let len = le32(&tables, index + 4) as usize;
+            checksum(&mut tables[index..index + len], 9);
+        }
+    }
+    for (address, bytes) in [
+        (RSDP as u64, root.as_slice()),
+        (base as u64, &tables),
+        (PARAMS as u64, &params),
+        (CMDLINE as u64, args.as_bytes()),
+        (load, &kernel[payload..]),
+    ] {
+        ensure!(
+            memory.write(address, bytes),
+            "invalid boot image mapping at {address:#x}"
+        );
+    }
+    Ok((load, PARAMS as u64))
+}
+
+fn e820(memory: &Memory, firmware: bool) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut add = |addr: u64, len: u64, kind: u32| {
+        data.extend_from_slice(&addr.to_le_bytes());
+        data.extend_from_slice(&len.to_le_bytes());
+        data.extend_from_slice(&kind.to_le_bytes());
+    };
+    if firmware {
+        add(0, memory.low as u64, 1);
+    } else {
+        add(0, 0x9fc00, 1);
+        add(0x9fc00, 0x60400, 2);
+        add(0x100000, (memory.low - 0x100000) as u64, 1);
+    }
+    if memory.len > memory.low {
+        add(HIGH_RAM, (memory.len - memory.low) as u64, 1);
+    }
+    data
+}
+
+fn checksum(data: &mut [u8], index: usize) {
+    data[index] = 0;
+    data[index] = 0u8.wrapping_sub(data.iter().copied().fold(0, u8::wrapping_add));
+}
+
+fn header(signature: &[u8; 4], len: usize, revision: u8) -> Vec<u8> {
+    let mut acpi = vec![0; len];
+    acpi[..4].copy_from_slice(signature);
+    p32(&mut acpi, 4, len as u32);
+    acpi[8] = revision;
+    acpi[10..16].copy_from_slice(b"REMU  ");
+    acpi[16..24].copy_from_slice(b"REMU PC ");
+    p32(&mut acpi, 24, 1);
+    acpi[28..32].copy_from_slice(b"REMU");
+    acpi
+}
+
+type Pointer = (usize, usize, u8);
+fn tables(b: &Boot) -> (Vec<u8>, Vec<u8>, Vec<Pointer>, [u32; 6]) {
+    let mut root = vec![0; 36];
+    root[..8].copy_from_slice(b"RSD PTR ");
+    root[9..15].copy_from_slice(b"REMU  ");
+    root[15] = 2;
+    p32(&mut root, 20, 36);
+    let mut fadt = header(b"FACP", 244, 3);
+    p16(&mut fadt, 46, 9);
+    for (offset, port) in [(56, 0x600), (64, 0x604), (76, 0x608)] {
+        p32(&mut fadt, offset, port);
+    }
+    fadt[88] = 4;
+    fadt[89] = 2;
+    fadt[91] = 4;
+    p16(&mut fadt, 96, 0xffff);
+    p16(&mut fadt, 98, 0xffff);
+    fadt[108] = 0x32;
+    p16(&mut fadt, 109, 5);
+    p32(&mut fadt, 112, 0x401);
+    for (offset, width, port) in [
+        (116, 8, 0xcf9),
+        (148, 32, 0x600),
+        (172, 16, 0x604),
+        (208, 32, 0x608),
+    ] {
+        fadt[offset] = 1;
+        fadt[offset + 1] = width;
+        p64(&mut fadt, offset + 4, port);
+    }
+    fadt[128] = 6;
+    let mut facs = vec![0; 64];
+    facs[..4].copy_from_slice(b"FACS");
+    p32(&mut facs, 4, 64);
+    facs[32] = 1;
+    let mut aml = vec![
+        8, b'_', b'S', b'5', b'_', 0x12, 8, 4, 0x0a, 5, 0x0a, 5, 0, 0,
+    ];
+    aml.extend(devices(b));
+    let mut dsdt = header(b"DSDT", 36 + aml.len(), 2);
+    dsdt[36..].copy_from_slice(&aml);
+    let count = usize::from(b.cpus);
+    let mut madt = header(b"APIC", 44 + 8 * count + 28, 1);
+    p32(&mut madt, 36, 0xfee00000);
+    p32(&mut madt, 40, 1);
+    for i in 0..b.cpus {
+        let offset = 44 + usize::from(i) * 8;
+        madt[offset..offset + 8].copy_from_slice(&[0, 8, i, i, 1, 0, 0, 0]);
+    }
+    madt[44 + 8 * count..].copy_from_slice(&[
+        1, 12, b.cpus, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0, 2, 10, 0, 0, 2, 0, 0, 0, 0, 0, 4, 6, 0xff,
+        0, 0, 1,
+    ]);
+    let mut packed = Vec::new();
+    let mut offsets = [0; 6];
+    for (i, table) in [
+        header(b"RSDT", 44, 1),
+        header(b"XSDT", 52, 1),
+        fadt,
+        facs,
+        dsdt,
+        madt,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        packed.resize(packed.len().next_multiple_of(64), 0);
+        offsets[i] = packed.len() as u32;
+        packed.extend(table);
+    }
+    let pointers = [
+        (0, 36, 2, 4),
+        (0, 40, 5, 4),
+        (1, 36, 2, 8),
+        (1, 44, 5, 8),
+        (2, 36, 3, 4),
+        (2, 40, 4, 4),
+        (2, 132, 3, 8),
+        (2, 140, 4, 8),
+    ]
+    .into_iter()
+    .map(|(from, offset, to, width)| (offset + offsets[from] as usize, to, width))
+    .collect();
+    (root, packed, pointers, offsets)
+}
+
+fn relocate(data: &mut [u8], offset: usize, size: u8, addr: u32) {
+    if size == 4 {
+        p32(data, offset, addr);
+    } else {
+        p64(data, offset, u64::from(addr));
+    }
+}
+
+fn package(op: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut data = op.to_vec();
+    if body.len() < 63 {
+        data.push((body.len() + 1) as u8);
+    } else {
+        let len = body.len() + 2;
+        data.extend([0x40 | (len & 15) as u8, (len >> 4) as u8]);
+    }
+    data.extend(body);
+    data
+}
+
+fn integer(value: u32) -> Vec<u8> {
+    match value {
+        0..=1 => vec![value as u8],
+        2..=255 => vec![10, value as u8],
+        _ => [&[12][..], &value.to_le_bytes()].concat(),
+    }
+}
+
+fn name(key: &[u8; 4], value: &[u8]) -> Vec<u8> {
+    [&[8][..], key, value].concat()
+}
+fn device(key: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    package(&[0x5b, 0x82], &[&key[..], body].concat())
+}
+fn resources(mut raw: Vec<u8>) -> Vec<u8> {
+    raw.extend([0x79, 0]);
+    name(
+        b"_CRS",
+        &package(&[0x11], &[integer(raw.len() as u32), raw].concat()),
+    )
+}
+fn devices(b: &Boot) -> Vec<u8> {
+    let mut body = name(b"_HID", &integer(0x030ad041));
+    for key in [b"_UID", b"_BBN", b"_SEG"] {
+        body.extend(name(key, &[0]));
+    }
+    let mut raw = vec![0x88, 13, 0, 2, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+    for (kind, flags, lo, hi) in [(1, 3, 0u32, 0xffffu32), (0, 1, 0x80000000, 0xfebfffff)] {
+        raw.extend([0x87, 23, 0, kind, 0x0c, flags]);
+        for v in [0, lo, hi, 0, hi - lo + 1] {
+            raw.extend(v.to_le_bytes());
+        }
+    }
+    body.extend(resources(raw));
+    let mut routes = vec![0];
+    for (enabled, slot, irq) in [
+        (!b.no_network, 3, 11),
+        (
+            !b.disk.is_empty() && b.disk_controller == "virtio-blk",
+            4,
+            10,
+        ),
+        (b.free_page_reporting, 5, 5),
+    ] {
+        if enabled {
+            routes[0] += 1;
+            routes.extend(package(
+                &[0x12],
+                &[
+                    vec![4],
+                    integer(slot << 16 | 0xffff),
+                    vec![0, 0],
+                    integer(irq),
+                ]
+                .concat(),
+            ));
+        }
+    }
+    if routes[0] != 0 {
+        body.extend(name(b"_PRT", &package(&[0x12], &routes)));
+    }
+    let mut isa = name(b"_ADR", &integer(0x10000));
+    for (key, id, res) in [
+        (b"COM1", 0x0105d041, &[0x4b, 0xf8, 3, 8, 0x22, 0x10, 0][..]),
+        (b"RTC0", 0x000bd041, &[0x4b, 0x70, 0, 2, 0x22, 0, 1]),
+        (
+            b"PIC0",
+            0x0000d041,
+            &[0x4b, 0x20, 0, 2, 0x4b, 0xa0, 0, 2, 0x22, 4, 0],
+        ),
+        (b"PIT0", 0x0001d041, &[0x4b, 0x40, 0, 4, 0x22, 1, 0]),
+    ] {
+        isa.extend(device(
+            key,
+            &[name(b"_HID", &integer(id)), resources(res.to_vec())].concat(),
+        ));
+    }
+    body.extend(device(b"ISA0", &isa));
+    package(
+        &[0x10],
+        &[b"\\_SB_".to_vec(), device(b"PCI0", &body)].concat(),
+    )
+}
+
+pub fn firmware_data(b: &Boot, mem: &Memory) -> BTreeMap<u16, Vec<u8>> {
+    const R: &str = "etc/acpi/rsdp";
+    const T: &str = "etc/acpi/tables";
+    let (mut root, mut tables, pointers, offsets) = tables(b);
+    let mut loader = Vec::new();
+    let mut command = |op: u32, filename: &str, second: Option<&str>, fields: &[u8]| {
+        let mut record = [0; 128];
+        p32(&mut record, 0, op);
+        record[4..4 + filename.len()].copy_from_slice(filename.as_bytes());
+        let start = if let Some(second) = second {
+            record[60..60 + second.len()].copy_from_slice(second.as_bytes());
+            116
+        } else {
+            60
+        };
+        record[start..start + fields.len()].copy_from_slice(fields);
+        loader.extend(record);
+    };
+    command(1, T, None, &[64, 0, 0, 0, 1]);
+    command(1, R, None, &[16, 0, 0, 0, 2]);
+    for (filename, data, links) in [
+        (R, &mut root, vec![(16, 0, 4), (24, 1, 8)]),
+        (T, &mut tables, pointers),
+    ] {
+        for (offset, target, size) in links {
+            relocate(data, offset, size, offsets[target]);
+            command(
+                2,
+                filename,
+                Some(T),
+                &[&(offset as u32).to_le_bytes()[..], &[size]].concat(),
+            );
+        }
+    }
+    for (file, index, start, len) in [(R, 8, 0, 20), (R, 32, 0, 36)].into_iter().chain(
+        offsets
+            .into_iter()
+            .filter(|&offset| &tables[offset as usize..offset as usize + 4] != b"FACS")
+            .map(|offset| (T, offset + 9, offset, le32(&tables, offset as usize + 4))),
+    ) {
+        command(
+            3,
+            file,
+            None,
+            &[index.to_le_bytes(), start.to_le_bytes(), len.to_le_bytes()].concat(),
+        );
+    }
+    let mut files = vec![
+        ("etc/e820", e820(mem, true)),
+        (R, root),
+        (T, tables),
+        ("etc/table-loader", loader),
+        ("etc/boot-menu-wait", vec![0, 0]),
+        ("etc/boot-fail-wait", vec![255; 4]),
+        ("etc/sercon-port", vec![0xf8, 3]),
+    ];
+    if b.firmware == "uefi" {
+        let mut order = Vec::new();
+        let cd = "/pci@i0cf8/ide@1,1/drive@1/disk@0";
+        if b.order == "cdrom" && !b.cdrom.is_empty() {
+            order.push(cd);
+        }
+        if !b.disk.is_empty() {
+            order.push(if b.disk_controller == "virtio-blk" {
+                "/pci@i0cf8/scsi@4/disk@0,0"
+            } else {
+                "/pci@i0cf8/ide@1,1/drive@0/disk@0"
+            });
+        }
+        if b.order != "cdrom" && !b.cdrom.is_empty() {
+            order.push(cd);
+        }
+        if !order.is_empty() {
+            files.push((
+                "bootorder",
+                format!("{}\n\0", order.join("\n")).into_bytes(),
+            ));
+        }
+    }
+    let mut result = BTreeMap::from([
+        (0, b"QEMU".to_vec()),
+        (1, vec![1, 0, 0, 0]),
+        (4, vec![1, 0]),
+        (5, vec![b.cpus, 0]),
+        (15, vec![b.cpus, 0]),
+        (0x8002, vec![1]),
+    ]);
+    let mut dir = (files.len() as u32).to_be_bytes().to_vec();
+    for (i, (filename, data)) in files.into_iter().enumerate() {
+        let key = 0x20 + i as u16;
+        let mut row = [0; 64];
+        row[..4].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        row[4..6].copy_from_slice(&key.to_be_bytes());
+        row[8..8 + filename.len()].copy_from_slice(filename.as_bytes());
+        dir.extend(row);
+        result.insert(key, data);
+    }
+    result.insert(0x19, dir);
+    result
+}
+
+pub fn fast_boot_failure(data: &str) -> bool {
+    data.contains("Kernel panic - not syncing:")
+        || data.trim() == "Launching initramfs emergency recovery shell."
+        || (data.trim_start().starts_with("ALERT!")
+            && data.contains("does not exist.")
+            && data.contains("Dropping to a shell!"))
+}
+
+pub fn vars_path(b: &Boot) -> Option<PathBuf> {
+    (!b.disk.is_empty()).then(|| PathBuf::from(format!("{}.uefi-vars.fd", b.disk)))
+}
+
+pub fn read_vars(b: &Boot) -> Result<Vec<u8>> {
+    if let Some(path) = vars_path(b) {
+        match fs::read(path) {
+            Ok(bytes) if bytes.len() == VARS.len() => return Ok(bytes),
+            Ok(_) => bail!("invalid UEFI variable file size"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(VARS.to_vec())
+}

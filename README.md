@@ -1,0 +1,118 @@
+# remu
+
+`remu`는 x86-64 Linux 호스트에서 Alpine 같은 x86-64 게스트를 실행하는 Rust VMM입니다. `remud`가 `/dev/kvm`을 직접 열어 vCPU와 메모리를 관리하고, Rust로 구현된 PC 장치와 REST API를 제공합니다. `remu` CLI는 REST로 서버에 연결하거나 로컬에 빈 RAW 디스크를 만듭니다.
+
+## 빌드 및 실행
+
+Linux x86-64, KVM 접근 권한, Rust 1.88 이상이 필요합니다. SeaBIOS 부팅에는 배포판의 독립 SeaBIOS ROM을 설치하거나 `--bios`를 지정합니다. 직접 부팅에는 펌웨어 파일이 필요 없으며, UEFI 부팅에는 바이너리에 포함된 OVMF를 사용합니다.
+
+```sh
+cargo build --release --locked
+target/release/remud --listen 127.0.0.1:8080 --snapshots remu-snapshots
+```
+
+서버는 루프백에서 수신하고 첫 실행 시 스냅샷 디렉터리에 `api.token`을 만듭니다. CLI는 `REMU_API_URL`, `REMU_TOKEN_FILE` 또는 각 전역 플래그를 읽습니다. VM 미디어 경로는 서버가 실행된 디렉터리를 기준으로 해석합니다. `disk create`의 경로는 CLI 기준입니다.
+
+Windows 경로에서 WSL로 실행할 때는 토큰 권한과 희소 스냅샷을 지원하는 Linux 파일시스템에 상태 디렉터리를 두세요. 예를 들어 서버에 `--snapshots "$HOME/.local/state/remu"`를 지정하고 CLI에는 `REMU_TOKEN_FILE="$HOME/.local/state/remu/api.token"`을 설정합니다.
+
+```sh
+remu disk create --size 8 alpine-install.img
+remu vm start --name installer --cdrom alpine.iso alpine-install.img
+remu vm console installer
+remu vm stop installer
+
+remu vm start --name alpine --cpus 2 --mem 512 alpine-install.img
+remu vm list
+remu vm status alpine
+remu vm console --log alpine
+remu vm send alpine 'uname -a'
+remu vm pause alpine
+remu vm resume alpine
+remu vm send alpine 'poweroff'
+```
+
+시리얼 콘솔은 COM1 `ttyS0`, 115200 8N1입니다. ISO 부트 메뉴의 커널 인수에 `console=ttyS0,115200n8`을 추가하면 설치 화면을 시리얼에서 볼 수 있습니다. 대화형 콘솔에서 Ctrl+]는 접속을 종료하고 Ctrl+C는 게스트에 전달됩니다. 정상적인 게스트 종료에는 `poweroff`를 사용합니다. `--exit-on-reboot`를 지정하면 게스트 리셋 시 VM을 종료합니다.
+
+## 부팅 및 장치
+
+| 기능 | 옵션 |
+| --- | --- |
+| vCPU 및 RAM | `--cpus 1..16`, `--mem 256..65536` MiB |
+| 디스크 | 1~128 GiB 희소 RAW 생성, `--create-disk`, `--disk-controller ide\|virtio-blk` |
+| 설치 미디어 | `--cdrom`, `--seed`, `--boot disk\|cdrom`. IDE 및 ATAPI 버스 마스터 DMA |
+| 펌웨어 | `--firmware bios\|uefi`, `--bios /usr/share/seabios/bios.bin`, `--debug-firmware` |
+| 커널 직접 부팅 | `--kernel`, `--initrd`, `--append` |
+| 빠른 부팅 | `--fast-boot`, `--no-fast-boot` |
+| 네트워크 | `--nic virtio-net\|rtl8139`, `--no-network`, `--network nat\|bridge` |
+| 페이지 회수 | `--free-page-reporting`과 게스트의 `virtio_balloon` 드라이버 |
+
+CLI의 디스크 부팅 기본값은 UEFI, 빠른 부팅, VirtIO 블록, VirtIO 네트워크입니다. REST의 생략 기본값은 SeaBIOS, IDE, RTL8139, RAM 2048 MiB, vCPU 1개입니다. OVMF의 변수 파일은 디스크 옆의 `.uefi-vars.fd`에 유지됩니다. 라이선스는 `remu ovmf-license`에서 확인할 수 있습니다.
+
+빠른 부팅은 `disk.img.boot.json`에서 `kernel`, `initrd`, `args`를 읽습니다. 부팅 파일 경로는 프로필 기준입니다. 프로필을 읽거나 직접 부팅하는 데 실패하면 지정한 펌웨어로 한 번 재시도합니다. 커널 패닉 또는 알려진 Alpine·Ubuntu initramfs 오류를 감지합니다.
+
+```sh
+sudo bash tools/prepare-fast-boot.sh alpine-install.img 2
+remu vm start --name alpine --mem 512 --free-page-reporting alpine-install.img
+```
+
+이 스크립트는 정지 상태인 디스크의 ext4 루트 파티션을 읽기 전용으로 열어 `/boot`를 읽습니다. 별도 `/boot` 파티션을 쓰는 경우 프로필을 직접 작성할 수 있습니다. 커널 또는 initrd 갱신 후 프로필을 다시 만듭니다.
+
+## 네트워크
+
+NAT의 기본 주소는 `10.0.2.15/24`, 게이트웨이는 `10.0.2.2`, 게스트 DNS는 `10.0.2.3`입니다. 포트 포워딩은 TCP와 UDP를 지원하며 반복 지정할 수 있습니다. 생략 시 호스트 IP는 `127.0.0.1`, 게스트 IP는 `10.0.2.15`입니다.
+
+```sh
+remu vm start --hostfwd tcp:8081-:80 --hostfwd udp:5353-:53 alpine-install.img
+remu vm start --network bridge --bridge-interface tap0 alpine-install.img
+```
+
+브리지 모드는 Linux에서 이미 만든 TAP을 사용하거나, `--bridge-link 127.0.0.1:8765 --bridge-key ./bridge.key`로 lemu LAN 브리지 프로토콜을 사용합니다. WSL에서 Windows의 브리지 서버에 연결할 때는 Windows용 `remu-bridge-relay.exe`를 `--bridge-helper`로 지정합니다. 릴레이 소스는 표준 라이브러리만 사용하므로 Windows에서 다음과 같이 별도로 컴파일할 수 있습니다.
+
+```powershell
+rustc --edition 2024 -O src/bin/remu-bridge-relay.rs -o remu-bridge-relay.exe
+```
+
+## 스냅샷
+
+직접 부팅, VirtIO 블록, 선택적 VirtIO 네트워크 구성에서 RAM·CPU·장치·디스크를 저장합니다. 증분 스냅샷은 마지막으로 성공한 부모 이후 KVM 및 장치가 수정한 RAM 페이지와 디스크 블록을 저장합니다. 일시정지 상태에서 저장하면 그 상태를 유지합니다.
+
+```sh
+remu vm snapshot alpine
+remu vm snapshot --incremental --no-wait alpine
+remu vm snapshot-status alpine <snapshot-id>
+remu vm stop alpine
+remu vm restore --name alpine-a <snapshot-id>
+remu vm restore --name alpine-b <snapshot-id>
+```
+
+서버 재시작 후에도 스냅샷으로 복원할 수 있습니다. 같은 스냅샷으로 복원한 VM은 읽기 전용 기반 이미지를 공유하고, RAM과 디스크 변경은 VM별 사본에 기록합니다. 변경을 보관하려면 복원한 VM에서 스냅샷을 만듭니다. NAT 포트 포워딩은 각 복원 요청에서 지정하며 VM마다 호스트 포트를 다르게 사용합니다. 브리지 복원은 저장된 MAC을 사용합니다. 기존 외부 연결에는 다시 접속해야 합니다. 스냅샷은 같은 KVM CPU 모델에서 재개하며 Go `lemu` 스냅샷과는 파일 형식이 다릅니다.
+
+## REST API
+
+`Authorization: Bearer <token>` 헤더를 사용합니다. 생성과 스냅샷 요청은 작업 ID 및 상태 경로를 반환합니다.
+
+| 메서드와 경로 | 동작 |
+| --- | --- |
+| `POST /v1/vms` | `boot` 또는 `snapshot_id`로 VM 시작 |
+| `GET /v1/vms`, `GET /v1/vms/{vm}` | 목록 및 상태 |
+| `POST /v1/vms/{vm}/pause`, `/resume`, `/stop` | 수명 주기 제어 |
+| `GET /v1/vms/{vm}/console?offset=0` | 시리얼 출력 및 `X-Remu-Console-Offset` 헤더 |
+| `POST /v1/vms/{vm}/console` | 시리얼에 1~4096 바이트 입력 |
+| `POST /v1/vms/{vm}/snapshots` | `{"type":"full"}` 또는 `{"type":"incremental"}` |
+| `GET /v1/vms/{vm}/snapshots/{id}` | 진행 상태, 일시정지 시간, 부모, 증분 크기 |
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/vms \
+  -H "Authorization: Bearer $(cat remu-snapshots/api.token)" \
+  -H 'Content-Type: application/json' \
+  --data '{"name":"alpine","boot":{"disk":"alpine-install.img","fast_boot":true,"firmware":"uefi","disk_controller":"virtio-blk","nic":"virtio-net","cpus":2,"memory_mib":512}}'
+```
+
+## 테스트
+
+`python3 tests/alpine.py --help`로 필요한 Alpine RAW 및 ISO 인수를 확인할 수 있습니다. ISO는 시리얼 콘솔을 활성화하고, 설치 디스크는 테스트 로그인 정보를 제공해야 합니다. 스크립트는 설치 디스크를 복사해 테스트합니다. `--bridge` 테스트에는 기존 호스트 네트워크를 건드리지 않고 임시 Linux TAP 및 브리지를 만들 수 있는 권한과 `dnsmasq`가 필요합니다. TCP·UDP 검증용 소형 게스트 프로그램은 호스트의 `cc`로 빌드합니다.
+
+`python3 tools/benchmark.py --help`는 같은 Alpine 이미지, 커널, initrd, vCPU와 RAM을 사용하는 Firecracker 비교 실행 방법을 보여 줍니다.
+
+
+[Alpine 기능 검증 및 Firecracker 측정 결과](benchmarks/alpine-wsl2.md)

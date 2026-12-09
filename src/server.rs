@@ -1,0 +1,775 @@
+mod snapshots;
+
+use crate::{
+    api::{self, Boot, Guest, Request, Snapshot, SnapshotKind, SnapshotState, State},
+    boot,
+    disk::Disk,
+    kvm::{self, Vm},
+    machine::{DEFAULT_MAC, Event, Machine},
+    net,
+};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path as UrlPath, Query, State as AxState},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use snapshots::{Images, Manifest, Store};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    net::SocketAddr,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+
+const CONSOLE_CAPACITY: usize = 256 << 10;
+
+#[derive(Clone)]
+struct App(Arc<Inner>);
+struct Inner {
+    token: String,
+    store: Store,
+    guests: Mutex<HashMap<String, Arc<Entry>>>,
+    shutdown: AtomicBool,
+}
+struct Entry {
+    state: Mutex<EntryState>,
+    changed: Condvar,
+}
+struct EntryState {
+    info: Guest,
+    snapshots: HashMap<String, Snapshot>,
+    pending: Option<String>,
+    serial: VecDeque<u8>,
+    offset: u64,
+    input: VecDeque<Vec<u8>>,
+    input_size: usize,
+}
+impl Entry {
+    fn output(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.offset += bytes.len() as u64;
+        state.serial.extend(bytes);
+        let extra = state.serial.len().saturating_sub(CONSOLE_CAPACITY);
+        state.serial.drain(..extra);
+    }
+    fn stopped(&self, error: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        state.info.state = if error.is_some() {
+            State::Failed
+        } else {
+            State::Stopped
+        };
+        state.info.error = error.unwrap_or_default();
+        state.info.can_snapshot = false;
+        state.fail_pending("VM stopped before capture");
+        self.changed.notify_all();
+    }
+}
+
+impl EntryState {
+    fn fail_pending(&mut self, message: &str) {
+        if let Some(id) = self.pending.take()
+            && let Some(job) = self.snapshots.get_mut(&id)
+        {
+            job.state = SnapshotState::Failed;
+            job.error = message.into();
+        }
+    }
+}
+
+pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) -> Result<()> {
+    ensure!(
+        listen.ip().is_loopback(),
+        "REST listener must use a loopback IP"
+    );
+    kvm::open()?;
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)?;
+    let root = fs::canonicalize(root)?;
+    let path = token.unwrap_or_else(|| root.join("api.token"));
+    let token = token_at(&path)?;
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    let app = App(Arc::new(Inner {
+        token,
+        store: Store::new(root),
+        guests: Mutex::new(HashMap::new()),
+        shutdown: AtomicBool::new(false),
+    }));
+    let router = Router::new()
+        .route("/v1/vms", get(list).post(create))
+        .route("/v1/vms/{vm}", get(status))
+        .route("/v1/vms/{vm}/pause", post(pause))
+        .route("/v1/vms/{vm}/resume", post(resume))
+        .route("/v1/vms/{vm}/stop", post(stop))
+        .route("/v1/vms/{vm}/console", get(console).post(send))
+        .route("/v1/vms/{vm}/snapshots", post(snapshot))
+        .route("/v1/vms/{vm}/snapshots/{id}", get(snapshot_status))
+        .layer(DefaultBodyLimit::max(64 << 10))
+        .with_state(app.clone());
+    eprintln!("remud listening at http://{}", listener.local_addr()?);
+    let on_shutdown = app.clone();
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("register SIGTERM");
+            tokio::select! {_ = tokio::signal::ctrl_c()=>{},_ = term.recv()=>{}}
+            on_shutdown.0.shutdown.store(true, Ordering::Release);
+            for guest in on_shutdown.0.guests.lock().unwrap().values() {
+                let mut state = guest.state.lock().unwrap();
+                if !state.info.state.finished() {
+                    state.info.state = State::Stopping;
+                    state.info.can_snapshot = false;
+                    guest.changed.notify_one();
+                }
+            }
+        })
+        .await?;
+    loop {
+        let live = app
+            .0
+            .guests
+            .lock()
+            .unwrap()
+            .values()
+            .any(|entry| !entry.state.lock().unwrap().info.state.finished());
+        if !live {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+fn token_at(path: &Path) -> Result<String> {
+    let candidate = format!("{}{}", api::random_id()?, api::random_id()?);
+    if !path.exists() {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        writeln!(temp, "{candidate}")?;
+        temp.as_file().sync_all()?;
+        if let Err(error) = temp.persist_noclobber(path)
+            && error.error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(error.error.into());
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.len() <= 4096
+            && (metadata.permissions().mode() & 0o077) == 0,
+        "token file must be a private regular file (0600)"
+    );
+    let token = io::read_to_string(file)?.trim().to_owned();
+    ensure!(
+        !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid bearer token"
+    );
+    Ok(token)
+}
+
+struct ApiError(StatusCode, String);
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({"error":self.1}))).into_response()
+    }
+}
+type Http<T> = std::result::Result<T, ApiError>;
+fn bad(error: impl std::fmt::Display) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, error.to_string())
+}
+fn conflict(message: &str) -> ApiError {
+    ApiError(StatusCode::CONFLICT, message.into())
+}
+fn missing(message: &str) -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, message.into())
+}
+fn internal(error: impl std::fmt::Display) -> ApiError {
+    ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+}
+
+impl App {
+    fn auth(&self, headers: &HeaderMap) -> Http<()> {
+        if headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|token| bool::from(token.as_bytes().ct_eq(self.0.token.as_bytes())))
+        {
+            return Ok(());
+        }
+        Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "invalid bearer token".into(),
+        ))
+    }
+    fn guest(&self, headers: &HeaderMap, reference: &str) -> Http<Arc<Entry>> {
+        self.auth(headers)?;
+        let guests = self.0.guests.lock().unwrap();
+        if let Some(entry) = guests.get(reference) {
+            return Ok(entry.clone());
+        }
+        let mut candidates: Vec<_> = guests
+            .values()
+            .filter_map(|entry| {
+                let state = entry.state.lock().unwrap();
+                (state.info.name == reference).then(|| (state.info.state.finished(), entry.clone()))
+            })
+            .collect();
+        candidates.sort_by_key(|entry| entry.0);
+        match candidates.as_slice() {
+            [(_, entry)] => Ok(entry.clone()),
+            [(false, entry), (true, _), ..] => Ok(entry.clone()),
+            [] => Err(missing("VM not found")),
+            _ => Err(conflict("ambiguous VM name; use the VM ID")),
+        }
+    }
+}
+
+async fn list(AxState(app): AxState<App>, headers: HeaderMap) -> Http<Json<Vec<Guest>>> {
+    app.auth(&headers)?;
+    let mut guests: Vec<_> = app
+        .0
+        .guests
+        .lock()
+        .unwrap()
+        .values()
+        .map(|entry| entry.state.lock().unwrap().info.clone())
+        .collect();
+    guests.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+    Ok(Json(guests))
+}
+async fn status(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+) -> Http<Json<Guest>> {
+    Ok(Json(
+        app.guest(&headers, &vm)?.state.lock().unwrap().info.clone(),
+    ))
+}
+
+async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> Http<Response> {
+    app.auth(&headers)?;
+    let mut request: Request = serde_json::from_slice(&body).map_err(bad)?;
+    if request.boot.is_some() == !request.snapshot_id.is_empty() {
+        return Err(bad("provide exactly one of boot or snapshot_id"));
+    }
+    if request.name.len() > 128 || request.name.chars().any(char::is_control) {
+        return Err(bad("invalid VM name"));
+    }
+    let mut restored = None;
+    if !request.snapshot_id.is_empty() {
+        if !api::valid_snapshot_id(&request.snapshot_id) {
+            return Err(bad("invalid snapshot ID"));
+        }
+        let id = request.snapshot_id.clone();
+        let inner = app.0.clone();
+        let manifest = tokio::task::spawn_blocking(move || inner.store.manifest(&id))
+            .await
+            .map_err(internal)?
+            .map_err(bad)?;
+        if request.network.is_empty() {
+            request.network = manifest.network.clone();
+        }
+        if (if request.network.is_empty() {
+            "nat"
+        } else {
+            &request.network
+        }) != manifest.network
+        {
+            return Err(bad("restore requires the saved network mode"));
+        }
+        net::validate(&request, manifest.boot.no_network).map_err(bad)?;
+        restored = Some(manifest);
+    } else if let Some(boot) = &request.boot {
+        boot::validate(boot).map_err(bad)?;
+        net::validate(&request, boot.no_network).map_err(bad)?;
+    }
+    let id = format!("vm-{}", api::random_id().map_err(internal)?);
+    let guest = Guest {
+        id: id.clone(),
+        name: request.name.clone(),
+        state: State::Starting,
+        can_snapshot: false,
+        reported_pages: 0,
+        snapshot_base: request.snapshot_id.clone(),
+        error: String::new(),
+    };
+    let entry = Arc::new(Entry {
+        state: Mutex::new(EntryState {
+            info: guest.clone(),
+            snapshots: HashMap::new(),
+            pending: None,
+            serial: VecDeque::new(),
+            offset: 0,
+            input: VecDeque::new(),
+            input_size: 0,
+        }),
+        changed: Condvar::new(),
+    });
+    let mut guests = app.0.guests.lock().unwrap();
+    if app.0.shutdown.load(Ordering::Acquire) {
+        return Err(conflict("server is shutting down"));
+    }
+    if !guest.name.is_empty()
+        && guests.values().any(|entry| {
+            let other = entry.state.lock().unwrap();
+            other.info.name == guest.name && !other.info.state.finished()
+        })
+    {
+        return Err(conflict("VM name already active"));
+    }
+    guests.insert(id.clone(), entry.clone());
+    let inner = app.0.clone();
+    let worker = entry.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("remu-vm".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                work(&inner, &worker, request, restored)
+            }));
+            let error = match result {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(format!("{error:#}")),
+                Err(_) => Some("VM worker panicked".into()),
+            };
+            worker.stopped(error);
+        })
+    {
+        guests.remove(&id);
+        return Err(internal(error));
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        [(header::LOCATION, format!("/v1/vms/{id}"))],
+        Json(guest),
+    )
+        .into_response())
+}
+
+async fn pause(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+) -> Http<Response> {
+    action(
+        app.guest(&headers, &vm)?,
+        State::Running,
+        State::Pausing,
+        State::Paused,
+    )
+}
+async fn resume(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+) -> Http<Response> {
+    action(
+        app.guest(&headers, &vm)?,
+        State::Paused,
+        State::Resuming,
+        State::Running,
+    )
+}
+fn action(entry: Arc<Entry>, from: State, transition: State, done: State) -> Http<Response> {
+    let mut state = entry.state.lock().unwrap();
+    if state.pending.is_some() {
+        return Err(conflict("snapshot in progress"));
+    }
+    if state.info.state == done {
+        return Ok(Json(state.info.clone()).into_response());
+    }
+    if state.info.state == from {
+        state.info.state = transition;
+        entry.changed.notify_one();
+    }
+    if state.info.state != transition {
+        return Err(conflict("VM state does not allow this action"));
+    }
+    Ok((StatusCode::ACCEPTED, Json(state.info.clone())).into_response())
+}
+async fn stop(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+) -> Http<Response> {
+    let entry = app.guest(&headers, &vm)?;
+    let mut state = entry.state.lock().unwrap();
+    if state.info.state.finished() {
+        return Ok(Json(state.info.clone()).into_response());
+    }
+    state.info.state = State::Stopping;
+    state.info.can_snapshot = false;
+    entry.changed.notify_one();
+    Ok((StatusCode::ACCEPTED, Json(state.info.clone())).into_response())
+}
+
+#[derive(Deserialize)]
+struct Offset {
+    #[serde(default)]
+    offset: u64,
+}
+async fn console(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+    Query(query): Query<Offset>,
+) -> Http<Response> {
+    let entry = app.guest(&headers, &vm)?;
+    let state = entry.state.lock().unwrap();
+    let start = state.offset - state.serial.len() as u64;
+    let skip = query.offset.clamp(start, state.offset) - start;
+    let data: Vec<u8> = state.serial.iter().skip(skip as usize).copied().collect();
+    let offset = state.offset.to_string();
+    Ok((
+        [
+            (api::CONSOLE_OFFSET, offset.clone()),
+            ("X-Lemu-Console-Offset", offset),
+            ("content-type", "text/plain; charset=utf-8".into()),
+        ],
+        data,
+    )
+        .into_response())
+}
+async fn send(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+    data: Bytes,
+) -> Http<StatusCode> {
+    let entry = app.guest(&headers, &vm)?;
+    if data.is_empty() || data.len() > 4096 {
+        return Err(bad("serial input requires 1 to 4096 bytes"));
+    }
+    let mut state = entry.state.lock().unwrap();
+    if state.info.state != State::Running {
+        return Err(conflict("VM is not running"));
+    }
+    if state.input_size + data.len() > 32 << 10 {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "console input queue is full".into(),
+        ));
+    }
+    state.input_size += data.len();
+    state.input.push_back(data.to_vec());
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SnapshotRequest {
+    #[serde(rename = "type")]
+    kind: SnapshotKind,
+}
+async fn snapshot(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+    body: Bytes,
+) -> Http<Response> {
+    let entry = app.guest(&headers, &vm)?;
+    let request: SnapshotRequest = if body.is_empty() {
+        SnapshotRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(bad)?
+    };
+    let mut state = entry.state.lock().unwrap();
+    if !state.info.can_snapshot
+        || state.pending.is_some()
+        || !matches!(state.info.state, State::Running | State::Paused)
+    {
+        return Err(conflict("VM is busy or does not support snapshots"));
+    }
+    let parent = if request.kind == SnapshotKind::Incremental {
+        if state.info.snapshot_base.is_empty() {
+            return Err(conflict("take a full snapshot first"));
+        }
+        state.info.snapshot_base.clone()
+    } else {
+        String::new()
+    };
+    let job = Snapshot {
+        id: format!("snap-{}", api::random_id().map_err(internal)?),
+        state: SnapshotState::Saving,
+        parent,
+        kind: request.kind,
+        error: String::new(),
+        pause_ms: 0,
+        delta: None,
+    };
+    state.snapshots.insert(job.id.clone(), job.clone());
+    state.pending = Some(job.id.clone());
+    entry.changed.notify_one();
+    Ok((
+        StatusCode::ACCEPTED,
+        [(
+            header::LOCATION,
+            format!("/v1/vms/{}/snapshots/{}", state.info.id, job.id),
+        )],
+        Json(job),
+    )
+        .into_response())
+}
+async fn snapshot_status(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath((vm, id)): UrlPath<(String, String)>,
+) -> Http<Json<Snapshot>> {
+    let entry = app.guest(&headers, &vm)?;
+    let state = entry.state.lock().unwrap();
+    Ok(Json(
+        state
+            .snapshots
+            .get(&id)
+            .ok_or_else(|| missing("snapshot request not found"))?
+            .clone(),
+    ))
+}
+
+fn work(inner: &Inner, entry: &Entry, request: Request, restored: Option<Manifest>) -> Result<()> {
+    let network = if net::bridge_mode(&request) {
+        "bridge"
+    } else {
+        "nat"
+    };
+    let mut disk = None;
+    let mut mac = DEFAULT_MAC;
+    let mut images: Option<Arc<Images>> = None;
+    let mut restore_devices = None;
+    let mut restore_cpu = None;
+    let mut reboot_clear_base = false;
+    let original = if let Some(manifest) = restored {
+        mac = manifest.devices.mac;
+        let loaded = inner.store.images(&request.snapshot_id, &manifest)?;
+        disk = Some(snapshots::restored_disk(&loaded)?);
+        images = Some(loaded);
+        restore_devices = Some(manifest.devices);
+        restore_cpu = Some(manifest.kvm);
+        manifest.boot
+    } else {
+        let config = request.boot.clone().context("missing boot config")?;
+        if network == "bridge" {
+            getrandom::fill(&mut mac[1..]).map_err(|e| anyhow::anyhow!("{e}"))?;
+            mac[0] = 2;
+        }
+        config
+    };
+    let mut active = if original.fast_boot && restore_cpu.is_none() {
+        match boot::profile(&original) {
+            Ok(config) => config,
+            Err(error) => fallback(entry, &original, &error),
+        }
+    } else {
+        original.clone()
+    };
+    loop {
+        if entry.state.lock().unwrap().info.state == State::Stopping {
+            return Ok(());
+        }
+        let mut start = || -> Result<Vm> {
+            let backing = if restore_cpu.is_some() {
+                images.as_ref().map(|images| &images.ram)
+            } else {
+                None
+            };
+            let rom = boot::rom(&active)?;
+            let memory = kvm::ram(&active, &rom, backing)?;
+            let disk = match disk.take() {
+                Some(disk) => Some(disk),
+                None if active.disk.is_empty() => None,
+                None => Some(Disk::open(Path::new(&active.disk), active.create_disk_gib)?),
+            };
+            let board = Machine::new(
+                active.clone(),
+                memory,
+                disk,
+                &request,
+                mac,
+                restore_devices.take(),
+            )?;
+            Vm::new(board, &active, rom.len(), restore_cpu.take())
+        };
+        let mut vm = match start() {
+            Ok(vm) => vm,
+            Err(error) if active.fast_boot && images.is_none() => {
+                active = fallback(entry, &original, &error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        {
+            let mut state = entry.state.lock().unwrap();
+            if state.info.state == State::Stopping {
+                return vm.board.get_mut().unwrap().flush();
+            }
+            state.info.state = State::Running;
+            state.info.can_snapshot = boot::can_snapshot(&active);
+            if reboot_clear_base {
+                state.info.snapshot_base.clear();
+                state.fail_pending("guest restarted before capture");
+            }
+        }
+        let mut failure = false;
+        let mut line = Vec::new();
+        let mut pause_start = None;
+        let transition = loop {
+            let state = entry.state.lock().unwrap();
+            if state.info.state == State::Stopping {
+                break Ok(None);
+            }
+            if let Some(id) = &state.pending {
+                let job = state.snapshots[id].clone();
+                drop(state);
+                let start = pause_start.take().unwrap_or_else(Instant::now);
+                let result = inner.store.save(&job, &active, network, &mut vm);
+                let mut state = entry.state.lock().unwrap();
+                state.pending = None;
+                let job = state.snapshots.get_mut(&job.id).unwrap();
+                job.pause_ms = start.elapsed().as_millis() as u64;
+                match result {
+                    Ok(delta) => {
+                        job.state = SnapshotState::Complete;
+                        job.delta = delta;
+                        state.info.snapshot_base = job.id.clone();
+                    }
+                    Err(error) => {
+                        job.state = SnapshotState::Failed;
+                        job.error = format!("{error:#}");
+                    }
+                }
+                continue;
+            }
+            if state.info.state == State::Paused {
+                drop(entry.changed.wait(state).unwrap());
+                continue;
+            }
+            drop(state);
+            let outcome = vm.run(|board| {
+                let data = board.take_output();
+                if active.fast_boot && images.is_none() {
+                    for &byte in &data {
+                        if byte == b'\n' {
+                            if boot::fast_boot_failure(&String::from_utf8_lossy(&line)) {
+                                failure = true;
+                            }
+                            line.clear();
+                        } else if line.len() < 1024 {
+                            line.push(byte);
+                        }
+                    }
+                }
+                entry.output(&data);
+                let mut state = entry.state.lock().unwrap();
+                if state.info.state != State::Running || state.pending.is_some() || failure {
+                    if state.pending.is_some() {
+                        pause_start = Some(Instant::now());
+                    }
+                    return Ok(true);
+                }
+                state.info.reported_pages = board.devices.reported_pages();
+                while let Some(data) = state.input.front() {
+                    if !board.input(data) {
+                        break;
+                    }
+                    state.input_size -= data.len();
+                    state.input.pop_front();
+                }
+                Ok(false)
+            });
+            let board = vm.board.get_mut().unwrap();
+            entry.output(&board.take_output());
+            let mut state = entry.state.lock().unwrap();
+            if state.info.state == State::Stopping {
+                break Ok(None);
+            }
+            if outcome.as_ref().is_ok_and(|event| event.is_none())
+                && !failure
+                && state.info.state == State::Pausing
+            {
+                state.info.state = State::Paused;
+            }
+            if failure || outcome.as_ref().is_err() || outcome.as_ref().is_ok_and(Option::is_some) {
+                break outcome;
+            }
+            if state.info.state == State::Resuming {
+                state.info.state = State::Running;
+            }
+            if state.info.state == State::Paused {
+                while state.info.state == State::Paused && state.pending.is_none() {
+                    state = entry.changed.wait(state).unwrap();
+                }
+                if state.info.state == State::Resuming {
+                    state.info.state = State::Running;
+                }
+            }
+        };
+        let board = vm.board.get_mut().unwrap();
+        board.flush()?;
+        let stopped = entry.state.lock().unwrap().info.state == State::Stopping;
+        if stopped {
+            return Ok(());
+        }
+        match transition {
+            Ok(Some(Event::Reset)) if !request.exit_on_reboot => {
+                disk = board.disk.take();
+                reboot_clear_base = true;
+            }
+            Ok(_) if !failure => return Ok(()),
+            result if active.fast_boot && images.is_none() => {
+                disk = board.disk.take();
+                reboot_clear_base = true;
+                let error = result.err().unwrap_or_else(|| {
+                    anyhow::anyhow!("guest reported a kernel or initramfs failure")
+                });
+                active = fallback(entry, &original, &error);
+            }
+            Err(error) => return Err(error),
+            Ok(_) => anyhow::bail!("guest boot failed"),
+        }
+    }
+}
+
+fn fallback(entry: &Entry, config: &Boot, error: &anyhow::Error) -> Boot {
+    entry.output(
+        format!(
+            "remu: fast boot failed ({error:#}); retrying with {}\r\n",
+            config.firmware
+        )
+        .as_bytes(),
+    );
+    let mut config = config.clone();
+    config.fast_boot = false;
+    config.kernel.clear();
+    config.initrd.clear();
+    config.append.clear();
+    config
+}

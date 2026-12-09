@@ -1,0 +1,870 @@
+mod ide;
+mod rtl;
+mod uart;
+
+use crate::{
+    api::{Boot, Request},
+    boot::{self, le16, le32, p16, p32},
+    disk::Disk,
+    memory::Memory,
+    net::Network,
+    virtio::{Kind, Virtio},
+};
+use anyhow::Result;
+use ide::{Cd, Channel};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, io::Write, path::Path, time::Instant};
+
+pub const DEFAULT_MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
+const DEVS: [u8; 7] = [0, 8, 9, 24, 32, 11, 40];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    PowerOff,
+    Reset,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Devices {
+    pci: Vec<Vec<u8>>,
+    pci_addr: u32,
+    cmos: Cmos,
+    uart: uart::Uart,
+    pm: [u8; 12],
+    reset: u8,
+    irq: u16,
+    elapsed: u64,
+    block: Virtio,
+    nic: Virtio,
+    balloon: Virtio,
+    pub mac: [u8; 6],
+}
+
+impl Devices {
+    pub fn reported_pages(&self) -> u64 {
+        self.balloon.reported_pages
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.pci.len() == DEVS.len()
+                && self.pci.iter().all(|row| row.len() == 256)
+                && self.cmos.bytes.len() == 128
+                && self.cmos.index < 128
+                && self.uart.input.len() <= 4096,
+            "invalid snapshot device state"
+        );
+        Ok(())
+    }
+}
+
+pub struct Machine {
+    pub memory: Memory,
+    pub disk: Option<Disk>,
+    pub devices: Devices,
+    pub network: Option<Network>,
+    pub event: Option<Event>,
+    cfg: Boot,
+    ide: [Channel; 2],
+    cd: [Option<Cd>; 2],
+    rtl: Option<rtl::Rtl>,
+    flash: Option<Flash>,
+    firmware: BTreeMap<u16, Vec<u8>>,
+    fw_item: u16,
+    fw_pos: usize,
+    clock: Instant,
+    irq_applied: u16,
+}
+
+impl Machine {
+    pub fn new(
+        cfg: Boot,
+        memory: Memory,
+        disk: Option<Disk>,
+        request: &Request,
+        mac: [u8; 6],
+        devices: Option<Devices>,
+    ) -> Result<Self> {
+        let cd = [Cd::open(&cfg.cdrom)?, Cd::open(&cfg.seed)?];
+        let ide_disk = disk.is_some() && cfg.disk_controller == "ide";
+        let virt_disk = disk.is_some() && !ide_disk;
+        let uefi = cfg.kernel.is_empty() && cfg.firmware == "uefi";
+        let flash = if uefi {
+            Some(Flash {
+                data: boot::read_vars(&cfg)?,
+                mode: 0,
+                status: 0,
+                erase: 0,
+                dirty: false,
+            })
+        } else {
+            None
+        };
+        let mut pci = vec![vec![0; 256]; 7];
+        for (slot, id) in [(0, 0x12378086), (1, 0x70008086), (2, 0x70108086)] {
+            p32(&mut pci[slot], 0, id);
+            pci[slot][4] = 3;
+            pci[slot][0xb] = 6;
+        }
+        pci[1][0xa] = 1;
+        pci[1][0xe] = 0x80;
+        pci[2][0xa] = 1;
+        pci[2][0xb] = 1;
+        pci[2][9] = 0x80;
+        pci[2][0x3c] = 14;
+        pci[2][0x41] = 0x80;
+        pci[2][0x43] = 0x80;
+        p32(&mut pci[2], 0x20, 0xc001);
+        if virt_disk {
+            p32(&mut pci[4], 0, 0x10011af4);
+            p32(&mut pci[4], 0x10, 0xc201);
+            p32(&mut pci[4], 0x2c, 0x00021af4);
+            pci[4][4] = 1;
+            pci[4][0xa] = 0x80;
+            pci[4][0xb] = 1;
+            pci[4][0x3c] = 10;
+            pci[4][0x3d] = 1;
+        }
+        let network = Network::open(request, cfg.no_network, mac)?;
+        let mut rtl = None;
+        if network.is_some() {
+            pci[3][0xb] = 2;
+            pci[3][0x3c] = 11;
+            pci[3][0x3d] = 1;
+            p32(&mut pci[3], 0x10, 0xc101);
+            if cfg.nic == "rtl8139" {
+                p32(&mut pci[3], 0, 0x813910ec);
+                p32(&mut pci[3], 0x2c, 0x813910ec);
+                p32(&mut pci[3], 0x14, 0xf0000000);
+                pci[3][4] = 3;
+                pci[3][8] = 0x10;
+                rtl = Some(rtl::Rtl::new(mac));
+            } else {
+                p32(&mut pci[3], 0, 0x10001af4);
+                p32(&mut pci[3], 0x2c, 0x00011af4);
+                pci[3][4] = 1;
+            }
+        }
+        if cfg.free_page_reporting {
+            p32(&mut pci[6], 0, 0x10021af4);
+            p32(&mut pci[6], 0x10, 0xc241);
+            p32(&mut pci[6], 0x2c, 0x00051af4);
+            pci[6][4] = 1;
+            pci[6][0xb] = 5;
+            pci[6][0x3c] = 5;
+            pci[6][0x3d] = 1;
+        }
+        if uefi {
+            p32(&mut pci[5], 0, 0x71138086);
+            p32(&mut pci[5], 0x40, 0x601);
+            pci[5][4] = 1;
+            pci[5][0xa] = 0x80;
+            pci[5][0xb] = 6;
+            pci[5][0x80] = 1;
+        }
+        let mut cmos = Cmos::new(memory.low, cfg.order == "cdrom");
+        if ide_disk && let Some(disk) = &disk {
+            let (c, h, s) = ide::geometry(disk);
+            cmos.bytes[0x12] = 0xf0;
+            cmos.bytes[0x19] = 47;
+            cmos.bytes[0x1b..0x24].copy_from_slice(&[
+                c as u8,
+                (c >> 8) as u8,
+                h as u8,
+                255,
+                255,
+                0xc0,
+                c as u8,
+                (c >> 8) as u8,
+                s as u8,
+            ]);
+        }
+        let devices = devices.unwrap_or(Devices {
+            pci,
+            pci_addr: 0,
+            cmos,
+            uart: uart::Uart::default(),
+            pm: [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+            reset: 0,
+            irq: 0,
+            elapsed: 0,
+            block: Virtio::default(),
+            nic: Virtio::default(),
+            balloon: Virtio::default(),
+            mac,
+        });
+        let irq_applied = devices.irq;
+        let firmware = boot::firmware_data(&cfg, &memory);
+        let ide = [
+            Channel::new(true, ide_disk, &cd),
+            Channel::new(false, ide_disk, &cd),
+        ];
+        Ok(Self {
+            memory,
+            disk,
+            devices,
+            network,
+            event: None,
+            cfg,
+            ide,
+            cd,
+            rtl,
+            flash,
+            firmware,
+            fw_item: 0,
+            fw_pos: 0,
+            clock: Instant::now(),
+            irq_applied,
+        })
+    }
+
+    pub fn now(&self) -> u64 {
+        self.devices
+            .elapsed
+            .saturating_add(self.clock.elapsed().as_nanos() as u64)
+    }
+    pub fn freeze_clock(&mut self) {
+        self.devices.elapsed = self.now();
+        self.clock = Instant::now();
+    }
+    pub fn resume_clock(&mut self) {
+        self.clock = Instant::now();
+    }
+    pub fn take_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.devices.uart.output)
+    }
+    pub fn input(&mut self, data: &[u8]) -> bool {
+        let queue = &mut self.devices.uart.input;
+        if queue.len() + data.len() > 4096 {
+            return false;
+        }
+        queue.extend(data);
+        self.refresh_irq();
+        true
+    }
+
+    pub fn update_irq(&mut self, vm: &kvm_ioctls::VmFd) -> Result<()> {
+        let mut changed = self.irq_applied ^ self.devices.irq;
+        while changed != 0 {
+            let line = changed.trailing_zeros();
+            let bit = 1 << line;
+            vm.set_irq_line(line, self.devices.irq & bit != 0)?;
+            self.irq_applied ^= bit;
+            changed &= !bit;
+        }
+        Ok(())
+    }
+
+    fn refresh_irq(&mut self) {
+        let d = &mut self.devices;
+        let nic = self
+            .rtl
+            .as_ref()
+            .map_or(d.nic.interrupt != 0, rtl::Rtl::irq)
+            && d.pci[3][5] & 4 == 0;
+        let rtc = d.cmos.bytes[0xc] & d.cmos.bytes[0xb] & 0x70 != 0;
+        d.cmos.bytes[0xc] = d.cmos.bytes[0xc] & 0x7f | (u8::from(rtc) << 7);
+        d.irq = (u16::from(d.uart.irq()) << 4)
+            | (u16::from(rtc) << 8)
+            | (u16::from(nic) << 11)
+            | (u16::from(d.block.interrupt != 0 && d.pci[4][5] & 4 == 0) << 10)
+            | (u16::from(d.balloon.interrupt != 0 && d.pci[6][5] & 4 == 0) << 5)
+            | (u16::from(self.ide[0].irq()) << 14)
+            | (u16::from(self.ide[1].irq()) << 15);
+    }
+
+    pub fn poll(&mut self) {
+        let now = self.now();
+        self.devices.cmos.poll(now);
+        self.devices.uart.advance(now);
+        if let Some(network) = &mut self.network {
+            network.poll();
+            let cmd = self.devices.pci[3][4];
+            if let Some(rtl) = &mut self.rtl {
+                rtl.poll(cmd & 4 != 0, &mut self.memory, network);
+            } else {
+                self.devices.nic.rx(&mut self.memory, network, cmd);
+            }
+        }
+        self.refresh_irq();
+    }
+
+    pub fn io(&mut self, port: u16, width: usize, value: u32, write: bool) -> u32 {
+        let result = self.port(port, width, value, write);
+        self.refresh_irq();
+        result
+    }
+
+    fn port(&mut self, port: u16, width: usize, value: u32, write: bool) -> u32 {
+        let d = &mut self.devices;
+        if (0xcf8..=0xcff).contains(&port) && !(port == 0xcf9 && width == 1) {
+            let mut out = [0; 4];
+            for (i, byte) in out[..width].iter_mut().enumerate() {
+                *byte = pci_access(
+                    d,
+                    port + i as u16,
+                    value.to_le_bytes()[i],
+                    write,
+                    self.rtl.is_some(),
+                );
+            }
+            return u32::from_le_bytes(out);
+        }
+        if port == 0xcf9 {
+            if write {
+                d.reset = value as u8 & 6;
+                if d.reset == 6 {
+                    self.event = Some(Event::Reset);
+                }
+            }
+            return u32::from(d.reset);
+        }
+        let pm = le16(&d.pci[5], 0x40) & 0xffc0;
+        if (0x600..0x60c).contains(&port)
+            || pm != 0 && d.pci[5][0x80] & d.pci[5][4] & 1 != 0 && port >= pm && port - pm < 12
+        {
+            let offset = if (0x600..0x60c).contains(&port) {
+                port - 0x600
+            } else {
+                port - pm
+            } as usize;
+            return self.pm(offset, width, value, write);
+        }
+        for (slot, kind, size) in [
+            (3, Kind::Network, if self.rtl.is_some() { 256 } else { 32 }),
+            (4, Kind::Block, 64),
+            (6, Kind::Balloon, 64),
+        ] {
+            let config = &d.pci[slot];
+            let base = le32(config, 0x10) & !(size - 1);
+            let port = u32::from(port);
+            if config[4] & 1 == 0 || base == 0 || port < base || port - base + width as u32 > size {
+                continue;
+            }
+            let offset = (port - base) as usize;
+            let cmd = config[4];
+            if slot == 3 && self.rtl.is_some() {
+                return self.rtl_io(offset, width, value, write);
+            }
+            let v = match kind {
+                Kind::Block => &mut d.block,
+                Kind::Network => &mut d.nic,
+                Kind::Balloon => &mut d.balloon,
+            };
+            return v.io(
+                kind,
+                offset,
+                width,
+                value,
+                write,
+                &mut self.memory,
+                self.disk.as_mut(),
+                self.network.as_mut(),
+                &mut d.mac,
+                cmd,
+            );
+        }
+        let ide_cmd = d.pci[2][4];
+        if ide_cmd & 1 != 0 {
+            let drive = match port {
+                0x1f0..=0x1f7 => Some((0, port - 0x1f0)),
+                0x170..=0x177 => Some((1, port - 0x170)),
+                0x3f6 => Some((0, 8)),
+                0x376 => Some((1, 8)),
+                _ => None,
+            };
+            let disk = if self.cfg.disk_controller == "ide" {
+                self.disk.as_mut()
+            } else {
+                None
+            };
+            if let Some((channel, reg)) = drive {
+                return self.ide[channel].io(
+                    reg as usize,
+                    width,
+                    value,
+                    write,
+                    disk,
+                    (channel == 1).then_some(&self.cd),
+                    &mut self.memory,
+                    ide_cmd & 4 != 0,
+                );
+            }
+            let base = le32(&d.pci[2], 0x20) & !15;
+            let offset = u32::from(port).wrapping_sub(base);
+            if base != 0 && offset < 16 {
+                let channel = (offset / 8) as usize;
+                return self.ide[channel].bm(
+                    (offset % 8) as usize,
+                    width,
+                    value,
+                    write,
+                    disk,
+                    (channel == 1).then_some(&self.cd),
+                    &mut self.memory,
+                    ide_cmd & 4 != 0,
+                );
+            }
+        }
+        if port == 0x510 && width == 2 {
+            if write {
+                self.fw_item = value as u16;
+                self.fw_pos = 0;
+            }
+            return 0;
+        }
+        let mut out = [0; 4];
+        for (i, byte) in out[..width].iter_mut().enumerate() {
+            *byte = self.byte(port.wrapping_add(i as u16), value.to_le_bytes()[i], write);
+        }
+        u32::from_le_bytes(out)
+    }
+
+    fn byte(&mut self, port: u16, value: u8, write: bool) -> u8 {
+        let now = self.now();
+        let d = &mut self.devices;
+        match port {
+            0x3f8..=0x3ff => {
+                d.uart.advance(now);
+                if write {
+                    d.uart.write(port - 0x3f8, value, now);
+                    0
+                } else {
+                    d.uart.read(port - 0x3f8)
+                }
+            }
+            0x70 => {
+                if write {
+                    d.cmos.index = value & 127;
+                }
+                d.cmos.index
+            }
+            0x71 => {
+                if write {
+                    d.cmos.write(value, now);
+                    0
+                } else {
+                    d.cmos.read(now)
+                }
+            }
+            0x511 if !write => {
+                let data = self
+                    .firmware
+                    .get(&self.fw_item)
+                    .and_then(|data| data.get(self.fw_pos))
+                    .copied()
+                    .unwrap_or(0);
+                self.fw_pos = self.fw_pos.saturating_add(1);
+                data
+            }
+            0x64 if write && value == 0xfe => {
+                self.event = Some(Event::Reset);
+                0
+            }
+            0x64 if self.flash.is_none() => 0,
+            0x92 => {
+                if write && value & 1 != 0 {
+                    self.event = Some(Event::Reset);
+                }
+                2
+            }
+            0x402 if self.cfg.debug_firmware => {
+                if write {
+                    let _ = std::io::stderr().write_all(&[value]);
+                }
+                0xe9
+            }
+            _ => 255,
+        }
+    }
+
+    fn pm(&mut self, offset: usize, width: usize, value: u32, write: bool) -> u32 {
+        let now = self.now();
+        let pm = &mut self.devices.pm;
+        if !write {
+            p32(
+                pm,
+                8,
+                (u128::from(now) * 3579545 / 1_000_000_000) as u32 & 0xffffff,
+            );
+        }
+        let mut result = [0; 4];
+        for (i, byte) in result[..width].iter_mut().enumerate() {
+            let at = offset + i;
+            if at >= pm.len() {
+                break;
+            }
+            if write {
+                let v = value.to_le_bytes()[i];
+                if at < 2 {
+                    pm[at] &= !v;
+                } else if at < 6 {
+                    pm[at] = v;
+                }
+            } else {
+                *byte = pm[at];
+            }
+        }
+        if write && le16(pm, 4) & 0x3c00 == 0x3400 {
+            self.event = Some(Event::PowerOff);
+        }
+        u32::from_le_bytes(result)
+    }
+
+    fn rtl_io(&mut self, offset: usize, width: usize, value: u32, write: bool) -> u32 {
+        let mut result = [0; 4];
+        if let (Some(rtl), Some(network)) = (&mut self.rtl, &mut self.network) {
+            let master = self.devices.pci[3][4] & 4 != 0;
+            for (i, byte) in result[..width].iter_mut().enumerate() {
+                if write {
+                    rtl.write(
+                        offset + i,
+                        value.to_le_bytes()[i],
+                        master,
+                        &mut self.memory,
+                        network,
+                    );
+                } else {
+                    *byte = rtl.read(offset + i);
+                }
+            }
+        }
+        u32::from_le_bytes(result)
+    }
+
+    pub fn mmio(&mut self, address: u64, data: &mut [u8], write: bool) {
+        if let Some(flash) = &mut self.flash
+            && address >= boot::UEFI_VAR_BASE
+            && address - boot::UEFI_VAR_BASE < flash.data.len() as u64
+        {
+            for (i, byte) in data.iter_mut().enumerate() {
+                let at = (address - boot::UEFI_VAR_BASE) as usize + i;
+                if at >= flash.data.len() {
+                    if !write {
+                        *byte = 255;
+                    }
+                    continue;
+                }
+                if write {
+                    flash.write(at, *byte);
+                } else {
+                    *byte = if flash.mode == 1 {
+                        flash.status
+                    } else {
+                        flash.data[at]
+                    };
+                }
+            }
+            return;
+        }
+        let p = &self.devices.pci[3];
+        let base = u64::from(le32(p, 0x14) & !255);
+        if self.rtl.is_some()
+            && base != 0
+            && p[4] & 2 != 0
+            && address >= base
+            && address - base + data.len() as u64 <= 256
+        {
+            for (i, byte) in data.iter_mut().enumerate() {
+                let v = self.rtl_io((address - base) as usize + i, 1, u32::from(*byte), write);
+                if !write {
+                    *byte = v as u8;
+                }
+            }
+            self.refresh_irq();
+        } else if !write {
+            data.fill(255);
+        }
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        if let Some(disk) = &self.disk {
+            disk.flush()?;
+        }
+        if let Some(flash) = &mut self.flash
+            && flash.dirty
+            && let Some(path) = boot::vars_path(&self.cfg)
+        {
+            let parent = path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+            pending.write_all(&flash.data)?;
+            pending.as_file().sync_all()?;
+            pending.persist(&path)?;
+            flash.dirty = false;
+        }
+        Ok(())
+    }
+}
+
+fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> u8 {
+    if port < 0xcfc {
+        let off = ((port - 0xcf8) * 8) as u32;
+        if write {
+            d.pci_addr = (d.pci_addr & !(255 << off) | u32::from(value) << off) & 0x80fffffc;
+        }
+        return (d.pci_addr >> off) as u8;
+    }
+    if port > 0xcff || d.pci_addr & 0x80ff0000 != 0x80000000 {
+        return 255;
+    }
+    let Some(slot) = DEVS.iter().position(|&id| id == (d.pci_addr >> 8) as u8) else {
+        return 255;
+    };
+    let config = &mut d.pci[slot];
+    if config[0] == 0 {
+        return 255;
+    }
+    let offset = (d.pci_addr & 0xfc) as usize + usize::from(port - 0xcfc);
+    if write {
+        let size = match slot {
+            3 if rtl => 256,
+            3 => 32,
+            4 | 6 => 64,
+            _ => 0,
+        };
+        config[offset] = match offset {
+            4 => match slot {
+                2 => value & 5 | 2,
+                3 if rtl => value & 7,
+                3 | 4 | 6 => value & 5,
+                5 => value & 1,
+                _ => value & 3,
+            },
+            5 if matches!(slot, 3 | 4 | 6) => value & 4,
+            0xc | 0xd => value,
+            0x10..=0x13 if size != 0 => {
+                if offset == 0x10 {
+                    value & !((size - 1) as u8) | 1
+                } else {
+                    value
+                }
+            }
+            0x14..=0x17 if slot == 3 && rtl => {
+                if offset == 0x14 {
+                    0
+                } else {
+                    value
+                }
+            }
+            0x20..=0x23 if slot == 2 => {
+                if offset == 0x20 {
+                    value & 0xf0 | 1
+                } else {
+                    value
+                }
+            }
+            0x40..=0x43 if slot == 2 => value,
+            0x40 if slot == 5 => value & 0xc0 | 1,
+            0x41 | 0x80 if slot == 5 => value,
+            0x3c if slot < 3 => value,
+            _ => config[offset],
+        };
+    }
+    config[offset]
+}
+
+#[derive(Serialize, Deserialize)]
+struct Cmos {
+    bytes: Vec<u8>,
+    index: u8,
+    seconds: i64,
+    period: u64,
+    last_second: i64,
+}
+impl Cmos {
+    fn new(low: usize, cd: bool) -> Self {
+        let mut bytes = vec![0; 128];
+        bytes[0xa] = 0x26;
+        bytes[0xb] = 2;
+        bytes[0xd] = 0x80;
+        bytes[0x14] = 2;
+        let kib = low >> 10;
+        p16(&mut bytes, 0x15, 640);
+        p16(&mut bytes, 0x17, (kib - 1024).min(65535) as u16);
+        p16(&mut bytes, 0x30, (kib - 1024).min(65535) as u16);
+        p16(&mut bytes, 0x34, ((kib - 16384) / 64) as u16);
+        bytes[0x38] = 1;
+        bytes[0x3d] = if cd { 0x23 } else { 0x32 };
+        let seconds = unsafe { libc::time(std::ptr::null_mut()) };
+        Self {
+            bytes,
+            index: 0,
+            seconds,
+            period: 0,
+            last_second: seconds,
+        }
+    }
+    fn encode(&self, n: i32) -> u8 {
+        if self.bytes[0xb] & 4 != 0 {
+            n as u8
+        } else {
+            (((n / 10) << 4) | (n % 10)) as u8
+        }
+    }
+    fn decode(&self, x: u8) -> i32 {
+        if self.bytes[0xb] & 4 != 0 {
+            i32::from(x)
+        } else {
+            i32::from(x >> 4) * 10 + i32::from(x & 15)
+        }
+    }
+    fn calendar(&self, now: u64) -> [u8; 10] {
+        let time = self.seconds + (now / 1_000_000_000) as i64;
+        let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+        unsafe {
+            libc::gmtime_r(&time, &mut tm);
+        };
+        let h = if self.bytes[0xb] & 2 != 0 {
+            self.encode(tm.tm_hour)
+        } else {
+            self.encode((tm.tm_hour + 11) % 12 + 1) | if tm.tm_hour >= 12 { 128 } else { 0 }
+        };
+        [
+            self.encode(tm.tm_sec),
+            self.bytes[1],
+            self.encode(tm.tm_min),
+            self.bytes[3],
+            h,
+            self.bytes[5],
+            self.encode(tm.tm_wday + 1),
+            self.encode(tm.tm_mday),
+            self.encode(tm.tm_mon + 1),
+            self.encode((tm.tm_year + 1900) % 100),
+        ]
+    }
+    fn read(&mut self, now: u64) -> u8 {
+        let i = usize::from(self.index);
+        match i {
+            0xc => std::mem::take(&mut self.bytes[0xc]),
+            0..=9 if self.bytes[0xb] & 0x80 == 0 => self.calendar(now)[i],
+            0x32 if self.bytes[0xb] & 0x80 == 0 => {
+                let time = self.seconds + (now / 1_000_000_000) as i64;
+                let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+                unsafe {
+                    libc::gmtime_r(&time, &mut tm);
+                };
+                self.encode((tm.tm_year + 1900) / 100)
+            }
+            _ => self.bytes[i],
+        }
+    }
+    fn write(&mut self, value: u8, now: u64) {
+        let i = usize::from(self.index);
+        if i == 0xc || i == 0xd {
+            return;
+        }
+        if i == 0xb {
+            let old = self.bytes[i];
+            if old & 0x80 == 0 && value & 0x80 != 0 {
+                let cal = self.calendar(now);
+                let index = self.index;
+                self.index = 0x32;
+                self.bytes[0x32] = self.read(now);
+                self.index = index;
+                self.bytes[..10].copy_from_slice(&cal);
+            }
+            if old & 0x80 != 0 && value & 0x80 == 0 {
+                let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+                let h = self.decode(self.bytes[4] & 0x7f);
+                tm.tm_hour = if old & 2 != 0 {
+                    h
+                } else {
+                    h % 12 + if self.bytes[4] & 128 != 0 { 12 } else { 0 }
+                };
+                tm.tm_sec = self.decode(self.bytes[0]);
+                tm.tm_min = self.decode(self.bytes[2]);
+                tm.tm_mday = self.decode(self.bytes[7]);
+                tm.tm_mon = self.decode(self.bytes[8]) - 1;
+                tm.tm_year =
+                    self.decode(self.bytes[0x32]) * 100 + self.decode(self.bytes[9]) - 1900;
+                let time = unsafe { libc::timegm(&mut tm) };
+                if time >= 0 {
+                    self.seconds = time - (now / 1_000_000_000) as i64;
+                }
+            }
+        }
+        if i == 0xa {
+            self.period = 0;
+            self.bytes[i] = value & 0x7f;
+        } else {
+            self.bytes[i] = value;
+        }
+    }
+    fn poll(&mut self, now: u64) {
+        if self.bytes[0xa] & 0x70 != 0x20 {
+            return;
+        }
+        let rate = self.bytes[0xa] & 15;
+        if rate != 0 {
+            let rate = if rate < 3 { rate + 7 } else { rate };
+            let period = (u128::from(now) * (32768u128 >> (rate - 1)) / 1_000_000_000) as u64;
+            if period != self.period {
+                self.period = period;
+                self.bytes[0xc] |= 0x40;
+            }
+        }
+        let second = self.seconds + (now / 1_000_000_000) as i64;
+        if second != self.last_second && self.bytes[0xb] & 0x80 == 0 {
+            self.last_second = second;
+            self.bytes[0xc] |= 0x10;
+            let cal = self.calendar(now);
+            if [1, 3, 5]
+                .into_iter()
+                .all(|i| self.bytes[i] & 0xc0 == 0xc0 || self.bytes[i] == cal[i - 1])
+            {
+                self.bytes[0xc] |= 0x20;
+            }
+        }
+    }
+}
+
+struct Flash {
+    data: Vec<u8>,
+    mode: u8,
+    status: u8,
+    erase: usize,
+    dirty: bool,
+}
+impl Flash {
+    fn write(&mut self, off: usize, v: u8) {
+        match self.mode {
+            2 => {
+                let old = self.data[off];
+                self.data[off] &= v;
+                if self.data[off] != v {
+                    self.status |= 0x10;
+                }
+                self.dirty |= old != self.data[off];
+                self.status |= 0x80;
+                self.mode = 1;
+            }
+            3 => {
+                if v == 0xd0 && off & !4095 == self.erase {
+                    self.data[self.erase..self.erase + 4096].fill(255);
+                    self.dirty = true;
+                } else {
+                    self.status |= 0x20;
+                }
+                self.status |= 0x80;
+                self.mode = 1;
+            }
+            _ => match v {
+                0xff => self.mode = 0,
+                0x70 => self.mode = 1,
+                0x50 => {
+                    self.status = 0;
+                    self.mode = 1;
+                }
+                0x10 | 0x40 => self.mode = 2,
+                0x20 => {
+                    self.erase = off & !4095;
+                    self.mode = 3;
+                }
+                _ => {}
+            },
+        }
+    }
+}

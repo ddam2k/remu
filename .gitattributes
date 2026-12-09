@@ -1,0 +1,3 @@
+* text=auto eol=lf
+*.fd binary
+firmware/edk2-licenses.txt -text whitespace=-blank-at-eof

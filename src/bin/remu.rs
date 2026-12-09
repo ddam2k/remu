@@ -1,0 +1,559 @@
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Parser, Subcommand};
+use remu::{
+    api::{self, Boot, Guest, Request, Snapshot, SnapshotKind, SnapshotState, State},
+    boot, disk,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use std::{
+    fs,
+    io::{self, IsTerminal, Read, Write},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Parser)]
+#[command(version, about = "Manage remud virtual machines")]
+struct Options {
+    #[arg(
+        long,
+        global = true,
+        env = "REMU_API_URL",
+        default_value = "http://127.0.0.1:8080"
+    )]
+    api_url: String,
+    #[arg(long,global=true,env="REMU_TOKEN_FILE",default_value=api::TOKEN)]
+    token_file: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    #[command(subcommand)]
+    Vm(VmCommand),
+    #[command(subcommand)]
+    Disk(DiskCommand),
+    OvmfLicense,
+}
+#[derive(Subcommand)]
+enum DiskCommand {
+    /// Create a sparse RAW disk.
+    Create {
+        #[arg(long)]
+        size: u16,
+        path: PathBuf,
+    },
+}
+#[derive(Subcommand)]
+enum VmCommand {
+    Start(Box<Start>),
+    Restore(Restore),
+    List,
+    Status {
+        vm: String,
+    },
+    Pause {
+        vm: String,
+    },
+    Resume {
+        vm: String,
+    },
+    Stop {
+        vm: String,
+    },
+    Console {
+        #[arg(long)]
+        log: bool,
+        vm: String,
+    },
+    Send {
+        vm: String,
+        line: String,
+    },
+    Snapshot {
+        #[arg(long)]
+        incremental: bool,
+        #[arg(long)]
+        no_wait: bool,
+        vm: String,
+    },
+    SnapshotStatus {
+        vm: String,
+        id: String,
+    },
+}
+#[derive(Args)]
+struct Network {
+    #[arg(long, default_value = "")]
+    name: String,
+    #[arg(long, default_value = "")]
+    network: String,
+    #[arg(long, default_value = "")]
+    bridge_interface: String,
+    #[arg(long, default_value = "")]
+    bridge_link: String,
+    #[arg(long, default_value = "")]
+    bridge_key: String,
+    #[arg(long, default_value = "")]
+    bridge_helper: String,
+    #[arg(long)]
+    hostfwd: Vec<String>,
+    #[arg(long)]
+    exit_on_reboot: bool,
+    #[arg(long)]
+    no_wait: bool,
+}
+impl Network {
+    fn request(self) -> Request {
+        Request {
+            name: self.name,
+            network: self.network,
+            bridge_interface: self.bridge_interface,
+            bridge_link: self.bridge_link,
+            bridge_key: self.bridge_key,
+            bridge_helper: self.bridge_helper,
+            hostfwd: self.hostfwd,
+            exit_on_reboot: self.exit_on_reboot,
+            ..Request::default()
+        }
+    }
+}
+#[derive(Args)]
+struct Start {
+    #[command(flatten)]
+    network: Network,
+    disk: Option<String>,
+    #[arg(long, default_value = "")]
+    cdrom: String,
+    #[arg(long, default_value = "")]
+    seed: String,
+    #[arg(long = "boot")]
+    order: Option<String>,
+    #[arg(long, default_value = "uefi")]
+    firmware: String,
+    #[arg(long, default_value = "")]
+    bios: String,
+    #[arg(long, default_value = "")]
+    kernel: String,
+    #[arg(long, default_value = "")]
+    initrd: String,
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
+    append: String,
+    #[arg(long, default_value_t = 1)]
+    cpus: u8,
+    #[arg(long = "mem", default_value_t = 2048)]
+    memory_mib: u32,
+    #[arg(long, default_value_t = 0)]
+    create_disk: u16,
+    #[arg(long, default_value = "virtio-blk")]
+    disk_controller: String,
+    #[arg(long, default_value = "virtio-net")]
+    nic: String,
+    #[arg(long, conflicts_with = "no_fast_boot")]
+    fast_boot: bool,
+    #[arg(long)]
+    no_fast_boot: bool,
+    #[arg(long)]
+    no_network: bool,
+    #[arg(long)]
+    free_page_reporting: bool,
+    #[arg(long)]
+    debug_firmware: bool,
+}
+#[derive(Args)]
+struct Restore {
+    #[command(flatten)]
+    network: Network,
+    snapshot_id: String,
+}
+
+fn main() -> Result<()> {
+    let options = Options::parse();
+    match options.command {
+        Command::Disk(DiskCommand::Create { size, path }) => {
+            disk::create(&path, size)?;
+            println!("{}", path.display());
+            Ok(())
+        }
+        Command::OvmfLicense => {
+            print!("{}", boot::OVMF_LICENSES);
+            Ok(())
+        }
+        Command::Vm(command) => Client::new(options.api_url, &options.token_file)?.execute(command),
+    }
+}
+
+struct Client {
+    agent: ureq::Agent,
+    url: String,
+    token: String,
+}
+
+impl Client {
+    fn new(url: String, token: &Path) -> Result<Self> {
+        let url = url.trim_end_matches('/').to_owned();
+        ensure!(
+            url.starts_with("http://"),
+            "expected an http:// remud endpoint"
+        );
+        let token = fs::read_to_string(token)
+            .with_context(|| format!("read token {}", token.display()))?
+            .trim()
+            .to_owned();
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(15)))
+            .proxy(None)
+            .build()
+            .new_agent();
+        Ok(Self { agent, url, token })
+    }
+    fn execute(&self, command: VmCommand) -> Result<()> {
+        match command {
+            VmCommand::Start(start) => {
+                let no_wait = start.network.no_wait;
+                let order = start.order.unwrap_or_else(|| {
+                    if start.cdrom.is_empty() || !start.kernel.is_empty() {
+                        "disk".into()
+                    } else {
+                        "cdrom".into()
+                    }
+                });
+                let disk = start.disk.unwrap_or_default();
+                let fast = start.fast_boot
+                    || !start.no_fast_boot
+                        && order == "disk"
+                        && !disk.is_empty()
+                        && start.create_disk == 0
+                        && start.kernel.is_empty();
+                let mut request = start.network.request();
+                if request.name.is_empty() {
+                    request.name = Path::new(if disk.is_empty() {
+                        if start.cdrom.is_empty() {
+                            &start.kernel
+                        } else {
+                            &start.cdrom
+                        }
+                    } else {
+                        &disk
+                    })
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("")
+                    .into();
+                }
+                request.boot = Some(Boot {
+                    disk,
+                    order,
+                    fast_boot: fast,
+                    disk_controller: start.disk_controller,
+                    create_disk_gib: start.create_disk,
+                    cdrom: start.cdrom,
+                    seed: start.seed,
+                    firmware: start.firmware,
+                    bios: start.bios,
+                    kernel: start.kernel,
+                    initrd: start.initrd,
+                    append: start.append,
+                    memory_mib: start.memory_mib,
+                    cpus: start.cpus,
+                    nic: start.nic,
+                    no_network: start.no_network,
+                    free_page_reporting: start.free_page_reporting,
+                    debug_firmware: start.debug_firmware,
+                });
+                self.start(request, no_wait)
+            }
+            VmCommand::Restore(restore) => {
+                let no_wait = restore.network.no_wait;
+                let mut request = restore.network.request();
+                request.snapshot_id = restore.snapshot_id;
+                self.start(request, no_wait)
+            }
+            VmCommand::List => {
+                let guests: Vec<Guest> = self.get("/v1/vms")?;
+                println!("{:<36} {:<18} STATE", "ID", "NAME");
+                for guest in guests {
+                    println!(
+                        "{:<36} {:<18} {}",
+                        guest.id,
+                        guest.name,
+                        state_name(guest.state)
+                    );
+                }
+                Ok(())
+            }
+            VmCommand::Status { vm } => {
+                let guest = self.find(&vm)?;
+                println!("{}", serde_json::to_string_pretty(&guest)?);
+                Ok(())
+            }
+            VmCommand::Pause { vm } => self.change(&vm, "pause", State::Paused),
+            VmCommand::Resume { vm } => self.change(&vm, "resume", State::Running),
+            VmCommand::Stop { vm } => self.change(&vm, "stop", State::Stopped),
+            VmCommand::Send { vm, line } => {
+                self.send(&self.find(&vm)?.id, format!("{line}\r").as_bytes())
+            }
+            VmCommand::Console { log, vm } => self.console(&self.find(&vm)?.id, log),
+            VmCommand::Snapshot {
+                incremental,
+                no_wait,
+                vm,
+            } => {
+                let vm = self.find(&vm)?.id;
+                let kind = if incremental {
+                    SnapshotKind::Incremental
+                } else {
+                    SnapshotKind::Full
+                };
+                let snap: Snapshot = self.post(
+                    &format!("/v1/vms/{vm}/snapshots"),
+                    &serde_json::json!({"type":kind}),
+                )?;
+                if !no_wait {
+                    let start = Instant::now();
+                    loop {
+                        let current = self.snapshot_status(&vm, &snap.id)?;
+                        match current.state {
+                            SnapshotState::Complete => break,
+                            SnapshotState::Failed => bail!("{}", current.error),
+                            SnapshotState::Saving => wait(start, Duration::from_secs(900))?,
+                        }
+                    }
+                }
+                println!("{}", snap.id);
+                Ok(())
+            }
+            VmCommand::SnapshotStatus { vm, id } => {
+                let snapshot = self.snapshot_status(&self.find(&vm)?.id, &id)?;
+                println!("{}", serde_json::to_string_pretty(&snapshot)?);
+                ensure!(
+                    snapshot.state != SnapshotState::Failed,
+                    "{}",
+                    snapshot.error
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let response = self
+            .agent
+            .get(format!("{}{path}", self.url))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .call()?;
+        Ok(checked(response)?.body_mut().read_json()?)
+    }
+    fn post<T: DeserializeOwned>(&self, path: &str, value: &impl Serialize) -> Result<T> {
+        let response = self
+            .agent
+            .post(format!("{}{path}", self.url))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .send_json(value)?;
+        Ok(checked(response)?.body_mut().read_json()?)
+    }
+    fn find(&self, name: &str) -> Result<Guest> {
+        let guests: Vec<Guest> = self.get("/v1/vms")?;
+        if let Some(guest) = guests.iter().find(|guest| guest.id == name) {
+            return Ok(guest.clone());
+        }
+        let mut matching: Vec<_> = guests
+            .into_iter()
+            .filter(|guest| guest.name == name)
+            .collect();
+        ensure!(!matching.is_empty(), "unknown VM {name}");
+        matching.sort_by_key(|guest| guest.state.finished());
+        ensure!(
+            matching.len() == 1 || !matching[0].state.finished() && matching[1].state.finished(),
+            "ambiguous VM name; use its ID"
+        );
+        Ok(matching.remove(0))
+    }
+    fn snapshot_status(&self, vm: &str, id: &str) -> Result<Snapshot> {
+        ensure!(api::valid_snapshot_id(id), "invalid snapshot ID");
+        self.get(&format!("/v1/vms/{vm}/snapshots/{id}"))
+    }
+    fn send(&self, vm: &str, data: &[u8]) -> Result<()> {
+        checked(
+            self.agent
+                .post(format!("{}/v1/vms/{vm}/console", self.url))
+                .header("Authorization", format!("Bearer {}", self.token))
+                .send(data)?,
+        )?;
+        Ok(())
+    }
+    fn start(&self, request: Request, no_wait: bool) -> Result<()> {
+        let guest: Guest = self.post("/v1/vms", &request)?;
+        if !no_wait {
+            self.wait_vm(&guest.id, State::Running)?;
+        }
+        println!("{}", guest.id);
+        Ok(())
+    }
+    fn change(&self, vm: &str, action: &str, target: State) -> Result<()> {
+        let id = self.find(vm)?.id;
+        let guest: Guest = self.post(&format!("/v1/vms/{id}/{action}"), &serde_json::json!({}))?;
+        if !(target == State::Stopped && guest.state.finished()) {
+            self.wait_vm(&id, target)?;
+        }
+        println!("{id} {}", state_name(target));
+        Ok(())
+    }
+    fn wait_vm(&self, id: &str, target: State) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let guest: Guest = self.get(&format!("/v1/vms/{id}"))?;
+            if guest.state == target {
+                return Ok(());
+            }
+            ensure!(
+                !guest.state.finished(),
+                "VM {} {}: {}",
+                guest.id,
+                state_name(guest.state),
+                guest.error
+            );
+            wait(start, Duration::from_secs(120))?;
+        }
+    }
+
+    fn console(&self, id: &str, log: bool) -> Result<()> {
+        let tty = io::stdin().is_terminal();
+        let _raw = if tty && !log {
+            Some(RawTerminal::enter()?)
+        } else {
+            None
+        };
+        let mut offset = 0;
+        let mut input_open = !log;
+        let mut last_check = Instant::now();
+        loop {
+            let response = self
+                .agent
+                .get(format!("{}/v1/vms/{id}/console?offset={offset}", self.url))
+                .header("Authorization", format!("Bearer {}", self.token))
+                .call()?;
+            let mut response = checked(response)?;
+            offset = response
+                .headers()
+                .get(api::CONSOLE_OFFSET)
+                .context("console offset header missing")?
+                .to_str()?
+                .parse()?;
+            let bytes = response.body_mut().read_to_vec()?;
+            io::stdout().write_all(&bytes)?;
+            io::stdout().flush()?;
+            if log {
+                return Ok(());
+            }
+            if last_check.elapsed() >= Duration::from_millis(350) {
+                let guest: Guest = self.get(&format!("/v1/vms/{id}"))?;
+                if guest.state.finished() && bytes.is_empty() {
+                    return Ok(());
+                }
+                last_check = Instant::now();
+            }
+            if input_open {
+                let mut poll = libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let count = unsafe { libc::poll(&mut poll, 1, 20) };
+                if count < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        return Err(err.into());
+                    }
+                }
+                if count > 0 {
+                    let mut buffer = [0; 1024];
+                    let n = io::stdin().read(&mut buffer)?;
+                    if n == 0 {
+                        input_open = false;
+                        continue;
+                    }
+                    let input = &buffer[..n];
+                    let detach = tty
+                        .then(|| input.iter().position(|&byte| byte == 29))
+                        .flatten();
+                    let payload = &input[..detach.unwrap_or(n)];
+                    if !payload.is_empty() {
+                        self.send(id, payload)?;
+                    }
+                    if detach.is_some() {
+                        return Ok(());
+                    }
+                }
+            } else {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+fn checked(
+    mut response: ureq::http::Response<ureq::Body>,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status();
+    let message = response.body_mut().read_to_string().unwrap_or_default();
+    let json = serde_json::from_str::<serde_json::Value>(&message).ok();
+    bail!(
+        "{status}: {}",
+        json.as_ref()
+            .and_then(|value| value.get("error"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&message)
+    );
+}
+fn wait(start: Instant, timeout: Duration) -> Result<()> {
+    ensure!(
+        start.elapsed() < timeout,
+        "timed out waiting for server operation"
+    );
+    thread::sleep(Duration::from_millis(50));
+    Ok(())
+}
+fn state_name(state: State) -> &'static str {
+    match state {
+        State::Starting => "starting",
+        State::Running => "running",
+        State::Pausing => "pausing",
+        State::Paused => "paused",
+        State::Resuming => "resuming",
+        State::Stopping => "stopping",
+        State::Stopped => "stopped",
+        State::Failed => "failed",
+    }
+}
+
+struct RawTerminal(libc::termios);
+impl RawTerminal {
+    fn enter() -> Result<Self> {
+        let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut original) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut raw = original;
+        unsafe {
+            libc::cfmakeraw(&mut raw);
+        }
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Self(original))
+    }
+}
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0);
+        }
+    }
+}

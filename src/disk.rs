@@ -1,0 +1,257 @@
+use anyhow::{Context, Result, ensure};
+use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::Path;
+
+pub const BLOCK: usize = 4096;
+pub const MAX_DISK: u64 = 128 << 30;
+
+pub fn create(path: &Path, gib: u16) -> Result<()> {
+    ensure!((1..=128).contains(&gib), "disk capacity must be 1–128 GiB");
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    if let Err(error) = file
+        .set_len(u64::from(gib) << 30)
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error).context("initialize sparse disk");
+    }
+    Ok(())
+}
+
+pub struct Disk {
+    base: File,
+    overlay: Option<File>,
+    allocated: BTreeSet<u64>,
+    pub dirty: BTreeSet<u64>,
+    pub len: u64,
+}
+
+impl Disk {
+    pub fn open(path: &Path, create_gib: u16) -> Result<Self> {
+        if create_gib != 0 {
+            create(path, create_gib)?;
+        }
+        let base = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("open disk {}", path.display()))?;
+        if unsafe { libc::flock(base.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error()).context("lock writable disk");
+        }
+        Self::new(base, None)
+    }
+
+    pub fn private(base: File) -> Result<Self> {
+        let file = tempfile::tempfile()?;
+        file.set_len(base.metadata()?.len())?;
+        Self::new(base, Some(file))
+    }
+
+    fn new(base: File, overlay: Option<File>) -> Result<Self> {
+        let metadata = base.metadata()?;
+        let len = metadata.len();
+        ensure!(
+            metadata.is_file() && (512..=MAX_DISK).contains(&len) && len % 512 == 0,
+            "invalid RAW disk size"
+        );
+        Ok(Self {
+            base,
+            overlay,
+            len,
+            allocated: BTreeSet::new(),
+            dirty: BTreeSet::new(),
+        })
+    }
+
+    pub fn read(&self, offset: u64, data: &mut [u8]) -> io::Result<()> {
+        self.check(offset, data.len())?;
+        if self.overlay.is_none() {
+            return self.base.read_exact_at(data, offset);
+        }
+        let mut position = offset;
+        let mut rest = data;
+        while !rest.is_empty() {
+            let page = position / BLOCK as u64;
+            let size = (BLOCK - position as usize % BLOCK).min(rest.len());
+            let file = self
+                .overlay
+                .as_ref()
+                .filter(|_| self.allocated.contains(&page))
+                .unwrap_or(&self.base);
+            file.read_exact_at(&mut rest[..size], position)?;
+            position += size as u64;
+            rest = &mut rest[size..];
+        }
+        Ok(())
+    }
+
+    pub fn write(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.check(offset, data.len())?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        if let Some(overlay) = &self.overlay {
+            let mut position = offset;
+            let mut rest = data;
+            let mut buffer = [0; BLOCK];
+            while !rest.is_empty() {
+                let page = position / BLOCK as u64;
+                let page_start = page * BLOCK as u64;
+                let start = (position - page_start) as usize;
+                let size = (BLOCK - start).min(rest.len());
+                if !self.allocated.contains(&page) {
+                    let count = ((self.len - page_start) as usize).min(BLOCK);
+                    self.base.read_exact_at(&mut buffer[..count], page_start)?;
+                    buffer[start..start + size].copy_from_slice(&rest[..size]);
+                    overlay.write_all_at(&buffer[..count], page_start)?;
+                    self.allocated.insert(page);
+                } else {
+                    overlay.write_all_at(&rest[..size], position)?;
+                }
+                self.dirty.insert(page);
+                rest = &rest[size..];
+                position += size as u64;
+            }
+            return Ok(());
+        }
+        self.dirty
+            .extend(offset / BLOCK as u64..=(offset + data.len() as u64 - 1) / BLOCK as u64);
+        self.base.write_all_at(data, offset)
+    }
+
+    pub fn flush(&self) -> io::Result<()> {
+        self.overlay.as_ref().unwrap_or(&self.base).sync_data()
+    }
+
+    fn check(&self, offset: u64, len: usize) -> io::Result<()> {
+        if offset > self.len || len as u64 > self.len - offset {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "disk access outside image",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn full_image(&self, out: &File) -> Result<()> {
+        sparse_copy(&self.base, out)?;
+        let mut data = [0; BLOCK];
+        for &page in &self.allocated {
+            let offset = page * BLOCK as u64;
+            let len = BLOCK.min((self.len - offset) as usize);
+            self.read(offset, &mut data[..len])?;
+            out.write_all_at(&data[..len], offset)?;
+        }
+        out.sync_all()?;
+        Ok(())
+    }
+
+    pub fn delta(&self, out: File) -> Result<u64> {
+        write_delta(out, self.len, &self.dirty, |offset, data| {
+            Ok(self.read(offset, data)?)
+        })
+    }
+}
+
+pub fn sparse_copy(src: &File, dest: &File) -> Result<()> {
+    let len = src.metadata()?.len();
+    dest.set_len(len)?;
+    // FICLONE copies data with filesystem-level copy-on-write when available.
+    if unsafe { libc::ioctl(dest.as_raw_fd(), 0x4004_9409, src.as_raw_fd()) } == 0 {
+        return Ok(());
+    }
+    let mut buffer = vec![0; 1024 * 1024];
+    let mut offset = 0;
+    while offset < len {
+        let data = unsafe { libc::lseek(src.as_raw_fd(), offset as i64, libc::SEEK_DATA) };
+        let (start, end) = if data < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            }
+            if err.raw_os_error() != Some(libc::EINVAL) {
+                return Err(err.into());
+            }
+            (offset, len)
+        } else {
+            let hole = unsafe { libc::lseek(src.as_raw_fd(), data, libc::SEEK_HOLE) };
+            if hole < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            (data as u64, (hole as u64).min(len))
+        };
+        offset = start;
+        while offset < end {
+            let count = buffer.len().min((end - offset) as usize);
+            src.read_exact_at(&mut buffer[..count], offset)?;
+            for (index, chunk) in buffer[..count].chunks(BLOCK).enumerate() {
+                if chunk.iter().any(|byte| *byte != 0) {
+                    dest.write_all_at(chunk, offset + (index * BLOCK) as u64)?;
+                }
+            }
+            offset += count as u64;
+        }
+    }
+    Ok(())
+}
+
+pub fn write_delta(
+    file: File,
+    len: u64,
+    pages: &BTreeSet<u64>,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<u64> {
+    let mut writer = BufWriter::new(file);
+    let mut data = [0; BLOCK];
+    for &page in pages {
+        let offset = page
+            .checked_mul(BLOCK as u64)
+            .context("invalid delta page")?;
+        ensure!(offset < len, "delta page outside image");
+        let size = BLOCK.min((len - offset) as usize);
+        read(offset, &mut data[..size])?;
+        writer.write_all(&offset.to_le_bytes())?;
+        writer.write_all(&data[..size])?;
+    }
+    writer.flush()?;
+    writer.get_ref().sync_all()?;
+    Ok(writer.get_ref().metadata()?.len())
+}
+
+pub fn apply_delta(delta: File, dest: &File) -> Result<()> {
+    let len = dest.metadata()?.len();
+    let mut remaining = delta.metadata()?.len();
+    let mut reader = BufReader::new(delta);
+    let mut previous = None;
+    let mut data = [0; BLOCK];
+    while remaining != 0 {
+        let mut header = [0; 8];
+        reader.read_exact(&mut header)?;
+        let offset = u64::from_le_bytes(header);
+        ensure!(
+            offset < len
+                && offset % BLOCK as u64 == 0
+                && previous.is_none_or(|value| offset > value),
+            "invalid snapshot delta offset"
+        );
+        let size = BLOCK.min((len - offset) as usize);
+        reader.read_exact(&mut data[..size])?;
+        dest.write_all_at(&data[..size], offset)?;
+        remaining = remaining
+            .checked_sub(size as u64 + 8)
+            .context("truncated snapshot delta")?;
+        previous = Some(offset);
+    }
+    Ok(())
+}

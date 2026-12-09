@@ -1,0 +1,31 @@
+[package]
+name = "remu"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+
+[[bin]]
+name = "remud"
+path = "src/bin/remud.rs"
+
+[[bin]]
+name = "remu"
+path = "src/bin/remu.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.3"
+kvm-bindings = { version = "0.14", features = ["fam-wrappers", "serde"] }
+kvm-ioctls = "0.24"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+ureq = { version = "3", default-features = false, features = ["json"] }
+
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
+socket2 = "0.6"

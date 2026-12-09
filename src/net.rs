@@ -1,0 +1,352 @@
+mod nat;
+
+use crate::api::Request;
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::VecDeque,
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream},
+    os::fd::{AsRawFd, RawFd},
+    os::unix::fs::OpenOptionsExt,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+pub const DNS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+pub const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+const MAX: usize = 1518;
+const QUEUE: usize = 256;
+
+#[derive(Clone, Copy)]
+pub struct Forward {
+    pub tcp: bool,
+    pub host: SocketAddrV4,
+    pub guest: SocketAddrV4,
+}
+
+pub fn forward(text: &str) -> Result<Forward> {
+    let (protocol, rule) = text
+        .split_once(':')
+        .context("expected protocol:host-port-guest-port")?;
+    ensure!(
+        matches!(protocol, "tcp" | "udp"),
+        "forward protocol must be tcp or udp"
+    );
+    let (host, guest) = rule
+        .split_once('-')
+        .context("missing port forwarding destination")?;
+    fn address(text: &str, default: Ipv4Addr) -> Result<SocketAddrV4> {
+        let (ip, port) = text.split_once(':').unwrap_or(("", text));
+        let port: u16 = port.parse().context("invalid forwarding port")?;
+        ensure!(port != 0, "forwarding port cannot be zero");
+        Ok(SocketAddrV4::new(
+            if ip.is_empty() {
+                default
+            } else {
+                ip.parse().context("invalid forwarding IPv4 address")?
+            },
+            port,
+        ))
+    }
+    Ok(Forward {
+        tcp: protocol == "tcp",
+        host: address(host, Ipv4Addr::LOCALHOST)?,
+        guest: address(guest, GUEST)?,
+    })
+}
+pub fn bridge_mode(request: &Request) -> bool {
+    request.network == "bridge"
+}
+pub fn validate(request: &Request, no_network: bool) -> Result<()> {
+    for rule in &request.hostfwd {
+        forward(rule)?;
+    }
+    if no_network {
+        ensure!(
+            request.hostfwd.is_empty(),
+            "port forwarding requires networking"
+        );
+    }
+    match request.network.as_str() {
+        "" | "nat" => ensure!(
+            request.bridge_link.is_empty()
+                && request.bridge_interface.is_empty()
+                && request.bridge_key.is_empty()
+                && request.bridge_helper.is_empty(),
+            "bridge options require network=bridge"
+        ),
+        "bridge" => {
+            ensure!(
+                !no_network && request.hostfwd.is_empty(),
+                "bridge networking cannot be disabled or use port forwarding"
+            );
+            ensure!(
+                request.bridge_interface.is_empty() != request.bridge_link.is_empty(),
+                "provide exactly one TAP interface or bridge link"
+            );
+            if !request.bridge_link.is_empty() {
+                loopback(&request.bridge_link)?;
+                ensure!(!request.bridge_key.is_empty(), "bridge link requires a key");
+            } else {
+                ensure!(
+                    request.bridge_helper.is_empty() && request.bridge_key.is_empty(),
+                    "bridge key and helper require a bridge link"
+                );
+                ensure!(
+                    request.bridge_interface.len() < libc::IFNAMSIZ
+                        && request
+                            .bridge_interface
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')),
+                    "invalid TAP interface name"
+                );
+            }
+        }
+        _ => anyhow::bail!("network must be nat or bridge"),
+    }
+    Ok(())
+}
+
+fn loopback(address: &str) -> Result<SocketAddr> {
+    let addr: SocketAddr = address.parse().context("expected 127.0.0.1:port")?;
+    ensure!(
+        addr.ip() == Ipv4Addr::LOCALHOST && addr.port() != 0,
+        "bridge link must be on 127.0.0.1"
+    );
+    Ok(addr)
+}
+
+pub struct Network {
+    backend: Backend,
+    rx: VecDeque<Vec<u8>>,
+}
+enum Backend {
+    Nat(Box<nat::Nat>),
+    Tap(File),
+    Link(Link),
+}
+impl Network {
+    pub fn open(request: &Request, disabled: bool, mac: [u8; 6]) -> Result<Option<Self>> {
+        validate(request, disabled)?;
+        if disabled {
+            return Ok(None);
+        }
+        let backend = if !bridge_mode(request) {
+            Backend::Nat(Box::new(nat::Nat::new(mac, &request.hostfwd)?))
+        } else if !request.bridge_interface.is_empty() {
+            let name = &request.bridge_interface;
+            ensure!(
+                std::path::Path::new(&format!("/sys/class/net/{name}/tun_flags")).is_file(),
+                "TAP {name} must already exist"
+            );
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open("/dev/net/tun")?;
+            let mut request = unsafe { std::mem::zeroed::<libc::ifreq>() };
+            for (dest, src) in request.ifr_name.iter_mut().zip(name.bytes()) {
+                *dest = src as libc::c_char;
+            }
+            request.ifr_ifru.ifru_flags = (libc::IFF_TAP | libc::IFF_NO_PI) as libc::c_short;
+            if unsafe { libc::ioctl(file.as_raw_fd(), 0x400454ca, &request) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("attach TAP {name}"));
+            }
+            Backend::Tap(file)
+        } else {
+            Backend::Link(Link::open(request, mac)?)
+        };
+        Ok(Some(Self {
+            backend,
+            rx: VecDeque::new(),
+        }))
+    }
+    pub fn send(&mut self, frame: &[u8]) -> bool {
+        if !(14..=MAX).contains(&frame.len()) {
+            return false;
+        }
+        match &mut self.backend {
+            Backend::Nat(nat) => {
+                nat.ingress(frame, &mut self.rx);
+                true
+            }
+            Backend::Tap(tap) => tap.write(frame).is_ok_and(|n| n == frame.len()),
+            Backend::Link(link) => link.send(frame),
+        }
+    }
+    pub fn poll(&mut self) {
+        match &mut self.backend {
+            Backend::Nat(nat) => nat.poll(&mut self.rx),
+            Backend::Tap(tap) => {
+                let mut data = [0; MAX + 1];
+                for _ in 0..64 {
+                    match tap.read(&mut data) {
+                        Ok(n) if (14..=MAX).contains(&n) => push(&mut self.rx, data[..n].to_vec()),
+                        _ => break,
+                    }
+                }
+            }
+            Backend::Link(link) => link.poll(&mut self.rx),
+        }
+    }
+    pub fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
+        let frame = self.rx.pop_front()?;
+        if frame.len() > out.len() {
+            return None;
+        }
+        out[..frame.len()].copy_from_slice(&frame);
+        Some(frame.len())
+    }
+}
+
+fn push(queue: &mut VecDeque<Vec<u8>>, packet: Vec<u8>) {
+    if queue.len() < QUEUE {
+        queue.push_back(packet);
+    }
+}
+
+struct Link {
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Option<Child>,
+    read_buffer: Vec<u8>,
+    pending: VecDeque<Vec<u8>>,
+    offset: usize,
+    closed: bool,
+}
+
+impl Link {
+    fn open(request: &Request, mac: [u8; 6]) -> Result<Self> {
+        let addr = loopback(&request.bridge_link)?;
+        let key = std::fs::read(&request.bridge_key)?;
+        ensure!(key.len() == 32, "bridge key must contain 32 bytes");
+        let (reader, writer, child): (Box<dyn Input>, Box<dyn Output>, _) =
+            if request.bridge_helper.is_empty() {
+                let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+                stream.set_nodelay(true)?;
+                (Box::new(stream.try_clone()?), Box::new(stream), None)
+            } else {
+                let mut child = Command::new(&request.bridge_helper)
+                    .arg("-bridge-stdio")
+                    .arg(addr.to_string())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .context("start bridge relay")?;
+                (
+                    Box::new(child.stdout.take().unwrap()),
+                    Box::new(child.stdin.take().unwrap()),
+                    Some(child),
+                )
+            };
+        let reader_fd = reader.as_raw_fd();
+        let writer_fd = writer.as_raw_fd();
+        let mut link = Self {
+            reader,
+            writer,
+            child,
+            read_buffer: Vec::new(),
+            pending: VecDeque::new(),
+            offset: 0,
+            closed: false,
+        };
+        link.writer.write_all(&[key, mac.to_vec()].concat())?;
+        let mut pollfd = libc::pollfd {
+            fd: reader_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        ensure!(
+            unsafe { libc::poll(&mut pollfd, 1, 5000) } > 0,
+            "bridge handshake timed out"
+        );
+        let mut ack = [0];
+        link.reader.read_exact(&mut ack)?;
+        ensure!(ack[0] == 1, "bridge rejected key or MAC");
+        set_nonblocking(reader_fd)?;
+        set_nonblocking(writer_fd)?;
+        Ok(link)
+    }
+    fn send(&mut self, frame: &[u8]) -> bool {
+        if self.closed || self.pending.len() >= QUEUE {
+            return false;
+        }
+        let mut data = (frame.len() as u16).to_le_bytes().to_vec();
+        data.extend_from_slice(frame);
+        self.pending.push_back(data);
+        self.flush();
+        !self.closed
+    }
+    fn flush(&mut self) {
+        while !self.closed
+            && let Some(packet) = self.pending.front()
+        {
+            match self.writer.write(&packet[self.offset..]) {
+                Ok(0) => {
+                    self.closed = true;
+                }
+                Ok(n) => {
+                    self.offset += n;
+                    if self.offset == packet.len() {
+                        self.pending.pop_front();
+                        self.offset = 0;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => self.closed = true,
+            }
+        }
+    }
+    fn poll(&mut self, queue: &mut VecDeque<Vec<u8>>) {
+        self.flush();
+        let mut data = [0; 4096];
+        for _ in 0..64 {
+            if self.closed {
+                break;
+            }
+            match self.reader.read(&mut data) {
+                Ok(0) => self.closed = true,
+                Ok(n) => {
+                    self.read_buffer.extend_from_slice(&data[..n]);
+                    while self.read_buffer.len() >= 2 {
+                        let len =
+                            u16::from_le_bytes(self.read_buffer[..2].try_into().unwrap()) as usize;
+                        if !(14..=MAX).contains(&len) {
+                            self.closed = true;
+                            break;
+                        }
+                        if self.read_buffer.len() < 2 + len {
+                            break;
+                        }
+                        push(queue, self.read_buffer[2..2 + len].to_vec());
+                        self.read_buffer.drain(..2 + len);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => self.closed = true,
+            }
+        }
+    }
+}
+impl Drop for Link {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+trait Input: Read + Send + AsRawFd {}
+impl<T: Read + Send + AsRawFd> Input for T {}
+trait Output: Write + Send + AsRawFd {}
+impl<T: Write + Send + AsRawFd> Output for T {}
+fn set_nonblocking(fd: RawFd) -> Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
