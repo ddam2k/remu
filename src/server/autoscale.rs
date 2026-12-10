@@ -159,6 +159,7 @@ fn new_group(
         scale_in_delay_secs: config.scale_in_delay_secs,
         connections_per_second: config.connections_per_second,
         connections_last_second: 0,
+        connections_total: 0,
         connection_demand: 0,
         cpu_target_percent: config.cpu_target_percent,
         memory_target_percent: config.memory_target_percent,
@@ -410,6 +411,7 @@ struct Controller {
     members: Vec<Member>,
     waiting: VecDeque<Waiting>,
     rate: Rate,
+    connections_total: u64,
     last_connection: Instant,
     low_demand_since: Option<Instant>,
     next_launch: Instant,
@@ -425,6 +427,7 @@ impl Controller {
         let now = Instant::now();
         self.last_connection = now;
         self.rate.record(now);
+        self.connections_total = self.connections_total.saturating_add(1);
         if self.waiting.len() < self.config.max_pending {
             self.waiting.push_back(Waiting {
                 client,
@@ -512,6 +515,7 @@ impl Controller {
         view.queued = self.waiting.len();
         view.active = self.members.iter().map(|member| member.active.len()).sum();
         view.connections_last_second = recent;
+        view.connections_total = self.connections_total;
         view.connection_demand = connections;
         view.cpu_percent = cpu.average();
         view.memory_percent = memory.average();
@@ -834,6 +838,7 @@ async fn run(
             epoch: now,
             buckets: [(0, 0); 10],
         },
+        connections_total: 0,
         last_connection: now,
         low_demand_since: None,
         next_launch: now,

@@ -74,6 +74,12 @@ remu vm start --network bridge --bridge-interface tap0 alpine-install.img
 rustc --edition 2024 -O src/bin/remu-bridge-relay.rs -o remu-bridge-relay.exe
 ```
 
+### VM 네트워크 사용량
+
+`remu vm status <vm>`이나 `GET /v1/vms/{vm}`으로 `network_stats`를 확인할 수 있습니다. `GET /v1/vms`도 VM별로 같은 필드를 반환합니다. `rx_bytes`, `rx_packets`는 게스트 NIC로 전달된 수신량이고, `tx_bytes`, `tx_packets`는 게스트 NIC에서 백엔드가 받아들인 송신량입니다. 바이트는 Ethernet 프레임 길이를 기준으로 셉니다.
+
+`network_stats`의 최상위 값은 VM 전체 합계이며, `interfaces`에는 가상 NIC 순서대로 NAT·LAN·브리지별 누적값이 표시됩니다. LAN 인터페이스는 `lan`에 연결된 LAN 이름도 표시합니다. 게스트 재부팅으로 카운터가 초기화되지 않으며, 새로 복원한 VM은 새 카운터로 시작합니다. 일반 VM은 종료 후 상태에서도 최종값을 확인할 수 있습니다. Alpine 검증은 `tests/alpine.py`의 기존 인수에 `--only network-metrics`를 추가해 실행합니다.
+
 ## 스냅샷
 
 직접 부팅, VirtIO 블록, 선택적 VirtIO 네트워크 구성에서 RAM·CPU·장치·디스크를 저장합니다. 증분 스냅샷은 마지막으로 성공한 부모 이후 KVM 및 장치가 수정한 RAM 페이지와 디스크 블록을 저장합니다. 일시정지 상태에서 저장하면 그 상태를 유지합니다.
@@ -234,6 +240,8 @@ remu router service delete office web
 백엔드가 0대인 상태에서 TCP 연결을 받으면 기존 연결을 대기시키고 VM 한 대를 복원합니다. 게스트 포트에서 연결을 받아들인 뒤 대기 중인 데이터를 전달합니다. 백엔드에는 중계 연결의 주소가 표시됩니다. 단일 LAN 백엔드에서는 해당 LAN의 DHCP 주소이며, NAT 백엔드에서는 `10.0.2.2`입니다. 시간 제한이나 대기 한도에 도달하면 연결을 닫습니다. 마지막 연결이 끝나고 유휴 조건을 충족하면 VM을 종료하며 다음 요청에 같은 스냅샷을 사용합니다. 서비스 설정은 `remud`의 실행 기간 동안 유지됩니다.
 
 REST에서는 `/v1/routers/{router}/services`에 `POST` 또는 `GET`으로 생성·목록 조회를 합니다. `/v1/routers/{router}/services/{service}`에 `GET` 또는 `DELETE`로 상태를 조회하거나 제거합니다. Alpine 검증은 `tests/alpine.py`의 기존 인수에 `--only router-service`를 추가해 실행합니다.
+
+서비스 상태와 목록은 최근 약 1초 동안 수락한 신규 TCP 연결 수(`connections_last_second`), 등록 이후 수락한 총 연결 수(`connections_total`), 전달 중인 연결 수(`active`), 백엔드 연결을 기다리는 연결 수(`queued`)를 제공합니다. 서비스가 VM을 종료하거나 새로 복원해도 `connections_total`은 유지됩니다. 호스트 TCP 오토스케일 그룹 상태에서도 같은 필드를 확인할 수 있습니다.
 
 ### Alpine 중계 VM에서 LAN 간 TCP 80 전달
 

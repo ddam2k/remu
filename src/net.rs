@@ -3,11 +3,13 @@ mod ipv4;
 mod lan;
 mod nat;
 mod routed;
+mod stats;
 mod virtual_tcp;
 
 pub(crate) use lan::{Lans, Port as LanPort, mac as lan_mac};
 
 pub(crate) use routed::{Delivery, ProxyStream, Receipt, RoutedTcp};
+pub(crate) use stats::NetworkMonitor;
 
 use crate::api::{LanAttachment, LanLease, Request};
 use anyhow::{Context, Result, ensure};
@@ -193,6 +195,7 @@ fn loopback(address: &str) -> Result<SocketAddr> {
 pub struct Network {
     backend: Backend,
     rx: VecDeque<Vec<u8>>,
+    counters: Arc<stats::Counters>,
 }
 enum Backend {
     Nat(Box<nat::Nat>),
@@ -254,13 +257,32 @@ impl Network {
         Ok(Some(Self {
             backend,
             rx: VecDeque::new(),
+            counters: Arc::default(),
         }))
     }
     pub(crate) fn lan(port: Arc<LanPort>) -> Self {
         Self {
             backend: Backend::Lan { port, tcp: None },
             rx: VecDeque::new(),
+            counters: Arc::default(),
         }
+    }
+
+    pub(crate) fn monitor(&self) -> NetworkMonitor {
+        let network = match &self.backend {
+            Backend::Nat(_) => "nat",
+            Backend::Lan { .. } => "lan",
+            Backend::Tap(_) | Backend::Link(_) => "bridge",
+        };
+        NetworkMonitor {
+            network,
+            lan: self.lease().map(|lease| lease.name.clone()),
+            counters: self.counters.clone(),
+        }
+    }
+
+    pub(crate) fn continue_monitor(&mut self, monitor: &NetworkMonitor) {
+        self.counters = monitor.counters.clone();
     }
 
     pub(crate) fn lease(&self) -> Option<&LanLease> {
@@ -274,21 +296,22 @@ impl Network {
         if !(14..=MAX).contains(&frame.len()) {
             return false;
         }
-        match &mut self.backend {
+        let sent = match &mut self.backend {
             Backend::Nat(nat) => {
                 nat.ingress(frame, &mut self.rx);
                 true
             }
             Backend::Lan { port, tcp } => {
-                if frame[6..12] == port.mac() && tcp.as_mut().is_some_and(|tcp| tcp.ingress(frame))
-                {
-                    return true;
-                }
-                port.send(frame)
+                (frame[6..12] == port.mac() && tcp.as_mut().is_some_and(|tcp| tcp.ingress(frame)))
+                    || port.send(frame)
             }
             Backend::Tap(tap) => tap.write(frame).is_ok_and(|n| n == frame.len()),
             Backend::Link(link) => link.send(frame),
+        };
+        if sent {
+            self.counters.transmitted(frame.len());
         }
+        sent
     }
     pub(crate) fn route_tcp(&mut self, request: RoutedTcp) {
         match &mut self.backend {
@@ -337,17 +360,17 @@ impl Network {
         }
     }
     pub fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
-        let Some(frame) = self.rx.pop_front() else {
-            return match &self.backend {
+        let len = if let Some(frame) = self.rx.pop_front() {
+            out.get_mut(..frame.len())?.copy_from_slice(&frame);
+            frame.len()
+        } else {
+            match &self.backend {
                 Backend::Lan { port, .. } => port.receive(out),
                 _ => None,
-            };
+            }?
         };
-        if frame.len() > out.len() {
-            return None;
-        }
-        out[..frame.len()].copy_from_slice(&frame);
-        Some(frame.len())
+        self.counters.received(len);
+        Some(len)
     }
 }
 

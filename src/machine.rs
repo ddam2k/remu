@@ -7,7 +7,7 @@ use crate::{
     boot::{self, le16, le32, p16, p32},
     disk::Disk,
     memory::Memory,
-    net::Network,
+    net::{Network, NetworkMonitor},
     virtio::{Kind, Virtio},
 };
 use anyhow::Result;
@@ -292,6 +292,17 @@ impl Machine {
             .iter()
             .chain(&self.extra_networks)
             .filter_map(Network::lease)
+    }
+
+    pub(crate) fn monitor_network(&mut self, monitors: &mut Vec<NetworkMonitor>) {
+        let interfaces = self.network.iter_mut().chain(&mut self.extra_networks);
+        if monitors.is_empty() {
+            monitors.extend(interfaces.map(|network| network.monitor()));
+        } else {
+            for (network, monitor) in interfaces.zip(monitors) {
+                network.continue_monitor(monitor);
+            }
+        }
     }
 
     pub fn now(&self) -> u64 {

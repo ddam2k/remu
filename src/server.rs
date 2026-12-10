@@ -4,8 +4,8 @@ mod snapshots;
 
 use crate::{
     api::{
-        self, Boot, Guest, LanAttachment, LanLease, Request, Snapshot, SnapshotKind, SnapshotState,
-        State,
+        self, Boot, Guest, LanAttachment, LanLease, NetworkStats, Request, Snapshot, SnapshotKind,
+        SnapshotState, State,
     },
     boot,
     disk::Disk,
@@ -70,6 +70,7 @@ struct Entry {
 }
 struct EntryState {
     info: Guest,
+    network_monitors: Vec<net::NetworkMonitor>,
     snapshots: HashMap<String, Snapshot>,
     pending: Option<String>,
     serial: VecDeque<u8>,
@@ -129,6 +130,18 @@ impl Entry {
 }
 
 impl EntryState {
+    fn guest(&self) -> Guest {
+        let mut info = self.info.clone();
+        info.network_stats = NetworkStats::from_interfaces(
+            self.network_monitors
+                .iter()
+                .enumerate()
+                .map(|(index, monitor)| monitor.read(index))
+                .collect(),
+        );
+        info
+    }
+
     fn fail_pending(&mut self, message: &str) {
         if let Some(id) = self.pending.take()
             && let Some(job) = self.snapshots.get_mut(&id)
@@ -318,7 +331,7 @@ async fn list(AxState(app): AxState<App>, headers: HeaderMap) -> Http<Json<Vec<G
         .lock()
         .unwrap()
         .values()
-        .map(|entry| entry.state.lock().unwrap().info.clone())
+        .map(|entry| entry.state.lock().unwrap().guest())
         .collect();
     guests.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
     Ok(Json(guests))
@@ -329,7 +342,7 @@ async fn status(
     UrlPath(vm): UrlPath<String>,
 ) -> Http<Json<Guest>> {
     Ok(Json(
-        app.guest(&headers, &vm)?.state.lock().unwrap().info.clone(),
+        app.guest(&headers, &vm)?.state.lock().unwrap().guest(),
     ))
 }
 
@@ -438,6 +451,7 @@ fn start_guest(
         can_snapshot: false,
         lan: lans.first().map(|port| port.lease.clone()),
         lans: lans.iter().map(|port| port.lease.clone()).collect(),
+        network_stats: NetworkStats::default(),
         reported_pages: 0,
         snapshot_base: request.snapshot_id.clone(),
         error: String::new(),
@@ -445,6 +459,7 @@ fn start_guest(
     let entry = Arc::new(Entry {
         state: Mutex::new(EntryState {
             info: guest.clone(),
+            network_monitors: Vec::new(),
             snapshots: HashMap::new(),
             pending: None,
             serial: VecDeque::new(),
@@ -530,7 +545,7 @@ fn action(entry: Arc<Entry>, from: State, transition: State, done: State) -> Htt
         return Err(conflict("snapshot in progress"));
     }
     if state.info.state == done {
-        return Ok(Json(state.info.clone()).into_response());
+        return Ok(Json(state.guest()).into_response());
     }
     if state.info.state == from {
         state.info.state = transition;
@@ -539,7 +554,7 @@ fn action(entry: Arc<Entry>, from: State, transition: State, done: State) -> Htt
     if state.info.state != transition {
         return Err(conflict("VM state does not allow this action"));
     }
-    Ok((StatusCode::ACCEPTED, Json(state.info.clone())).into_response())
+    Ok((StatusCode::ACCEPTED, Json(state.guest())).into_response())
 }
 async fn stop(
     AxState(app): AxState<App>,
@@ -567,7 +582,7 @@ fn stop_guest(entry: &Entry) -> Guest {
         entry.boot_cancel.notify_one();
         entry.notify();
     }
-    state.info.clone()
+    state.guest()
 }
 
 #[derive(Deserialize)]
@@ -819,7 +834,7 @@ fn work(
             let extra_networks = ports
                 .map(|port| (net::Network::lan(port.clone()), port.mac()))
                 .collect();
-            let board = Machine::with_networks(
+            let mut board = Machine::with_networks(
                 active.clone(),
                 memory,
                 disk,
@@ -828,6 +843,7 @@ fn work(
                 extra_networks,
                 restore_devices.take(),
             )?;
+            board.monitor_network(&mut entry.state.lock().unwrap().network_monitors);
             Vm::new(
                 board,
                 &active,

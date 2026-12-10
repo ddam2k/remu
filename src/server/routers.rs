@@ -107,6 +107,8 @@ impl ManagedService {
         let status = self.group.view();
         RouterServiceStatus {
             config: self.config.clone(),
+            connections_last_second: status.connections_last_second,
+            connections_total: status.connections_total,
             queued: status.queued,
             active: status.active,
             instances: status.instances,

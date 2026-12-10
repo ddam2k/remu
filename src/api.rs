@@ -170,6 +170,10 @@ fn service_max_pending() -> usize {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RouterServiceStatus {
     pub config: RouterServiceConfig,
+    #[serde(default)]
+    pub connections_last_second: u64,
+    #[serde(default)]
+    pub connections_total: u64,
     pub queued: usize,
     pub active: usize,
     pub instances: Vec<AutoscaleInstance>,
@@ -229,6 +233,8 @@ pub struct AutoscaleStatus {
     pub scale_in_delay_secs: u64,
     pub connections_per_second: u32,
     pub connections_last_second: u64,
+    #[serde(default)]
+    pub connections_total: u64,
     #[serde(default)]
     pub connection_demand: u64,
     pub cpu_target_percent: Option<u8>,
@@ -304,6 +310,45 @@ pub struct LanLease {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NetworkInterfaceStats {
+    pub index: usize,
+    pub network: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan: Option<String>,
+    #[serde(flatten)]
+    pub traffic: NetworkTraffic,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NetworkTraffic {
+    pub rx_bytes: u64,
+    pub rx_packets: u64,
+    pub tx_bytes: u64,
+    pub tx_packets: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct NetworkStats {
+    #[serde(flatten)]
+    pub total: NetworkTraffic,
+    pub interfaces: Vec<NetworkInterfaceStats>,
+}
+
+impl NetworkStats {
+    pub(crate) fn from_interfaces(interfaces: Vec<NetworkInterfaceStats>) -> Self {
+        let mut total = NetworkTraffic::default();
+        for interface in &interfaces {
+            let traffic = interface.traffic;
+            total.rx_bytes = total.rx_bytes.saturating_add(traffic.rx_bytes);
+            total.tx_bytes = total.tx_bytes.saturating_add(traffic.tx_bytes);
+            total.rx_packets = total.rx_packets.saturating_add(traffic.rx_packets);
+            total.tx_packets = total.tx_packets.saturating_add(traffic.tx_packets);
+        }
+        Self { total, interfaces }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Guest {
     pub id: String,
     pub name: String,
@@ -313,6 +358,8 @@ pub struct Guest {
     pub lan: Option<LanLease>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lans: Vec<LanLease>,
+    #[serde(default)]
+    pub network_stats: NetworkStats,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reported_pages: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]

@@ -973,6 +973,82 @@ class Rig:
         self.stop(peer)
         print("PASS NAT+LAN: public HTTPS, LAN ICMP/TCP, NAT port forwarding, and snapshot restore", flush=True)
 
+    def network_metrics_check(self):
+        def start(name, **network):
+            boot = self.config(disk=str(self.profile_disk(name)), fast_boot=True)
+            guest = self.make_vm(name, boot, **network)
+            self.login(guest)
+            return guest
+
+        lan = "metered"
+        a = start("network-metrics-a", network="nat", lan=lan, lan_cidr="10.50.10.0/24")
+        b = start("network-metrics-b", network="lan", lan=lan)
+        self.cmd(a, "ip link set eth1 up && udhcpc -n -q -i eth1 && echo DHCP-READY",
+                 r"[\s\S]*?\nDHCP-READY", seconds=15)
+        self.guest_echo(b)
+        peer = self.call("/" + b)["lan"]["address"]
+        fields = ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets")
+
+        def stats(guest):
+            result = self.call("/" + guest)["network_stats"]
+            for field in fields:
+                expect(result[field] == sum(nic[field] for nic in result["interfaces"]),
+                       f"inconsistent VM total for {field}: {result}")
+            return result
+
+        start_a = stats(a)["interfaces"]
+        start_b = stats(b)["interfaces"][0]
+        expect([(nic["index"], nic["network"], nic.get("lan")) for nic in start_a] ==
+               [(0, "nat", None), (1, "lan", lan)], f"unexpected NIC counters: {start_a}")
+        expect(start_b["network"] == "lan" and start_b["lan"] == lan, f"unexpected peer NIC: {start_b}")
+        self.cmd(a, f"for i in 1 2 3 4; do n=$(head -c 384 /dev/zero | nc -w 3 {peer} 29173 | wc -c); "
+                    'test "$n" -eq 384 || break; done; test "$n" -eq 384 && echo LAN-OK', "LAN-OK")
+        after_a = stats(a)["interfaces"][1]
+        after_b = stats(b)["interfaces"][0]
+        for before, after in ((start_a[1], after_a), (start_b, after_b)):
+            for field in ("tx_bytes", "rx_bytes"):
+                expect(after[field] - before[field] >= 4 * 384, f"LAN traffic was not counted on both NICs: {after}")
+            for field in ("tx_packets", "rx_packets"):
+                expect(after[field] > before[field], f"LAN packet count did not grow: {after}")
+
+        payload = b"x" * 32768
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_):
+                pass
+
+        start_nat = stats(a)["interfaces"][0]
+        with contextlib.ExitStack() as cleanup:
+            httpd = cleanup.enter_context(http.server.HTTPServer(("127.0.0.1", 0), Handler))
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            cleanup.callback(httpd.shutdown)
+            self.cmd(a, f"wget -qO /tmp/network-download http://10.0.2.2:{httpd.server_port}/ && "
+                        f'test "$(wc -c </tmp/network-download)" -eq {len(payload)} && echo NAT-OK', "NAT-OK")
+        after_nat = stats(a)["interfaces"][0]
+        expect(after_nat["rx_bytes"] - start_nat["rx_bytes"] >= len(payload), "NAT download bytes were not counted")
+        for field in ("tx_bytes", "rx_packets", "tx_packets"):
+            expect(after_nat[field] > start_nat[field], f"NAT {field} did not grow")
+
+        before_reboot = stats(a)
+        cli_stats = json.loads(self.cli("vm", "status", a, capture_output=True, text=True).stdout)["network_stats"]
+        expect(all(cli_stats[field] >= before_reboot[field] for field in fields), "CLI omitted VM network counters")
+        self.send(a, "reboot -f")
+        wait(lambda: self.console(a).count(" login: ") > 1, "VM did not reboot for the counter lifetime check")
+        after_reboot = stats(a)
+        for before, after in zip(before_reboot["interfaces"], after_reboot["interfaces"]):
+            expect(all(after[field] >= before[field] for field in fields), "NIC counters reset on reboot")
+        self.stop(a)
+        self.stop(b)
+        stopped = stats(a)
+        expect(stopped == stats(a) and stopped["rx_bytes"] >= after_reboot["rx_bytes"], "final counters were lost")
+        print("PASS VM network metrics: per-NIC LAN and NAT byte/packet counts, REST/CLI, reboot and stop", flush=True)
+
     def iptables_lan_check(self):
         lan1, lan2 = "lan1", "lan2"
         cidr1, cidr2 = "10.42.10.0/24", "10.42.20.0/24"
@@ -1173,6 +1249,8 @@ class Rig:
                                      capture_output=True, text=True).stdout)
         expect(self.call(resource=services) == [status], "REST service list differs from CLI registration")
         expect(not status["instances"], "registering the service started an idle VM")
+        counts = ("connections_last_second", "connections_total", "queued", "active")
+        expect(all(status[field] == 0 for field in counts), "new service counters are not zero")
         self.call(data=config, resource=services, status=409)
         self.call(data={**config, "name": "duplicate"}, resource=services, status=400)
         self.call(data={"snapshot_id": snapshot}, status=409)
@@ -1186,23 +1264,44 @@ class Rig:
 
         blocked(denied, "10.49.10.3", 18080)
         blocked(client, "10.49.10.3", 18081)
-        expect(not self.call("/echo", resource=services)["instances"], "blocked access woke the VM")
+        status = self.call("/echo", resource=services)
+        expect(not status["instances"] and all(status[field] == 0 for field in counts),
+               "blocked access woke the VM or counted as a service connection")
+
+        def connection_state(field, value):
+            status = self.call("/echo", resource=services)
+            return status if status[field] == value else None
 
         instance_ids = []
-        for suffix in ("first", "again"):
-            self.send(client, f"printf '%s%s' wake-lan- {suffix} | nc -w 15 10.49.10.3 18080")
-            wait(lambda: self.call("/echo", resource=services)["queued"] == 1,
-                 "first connection was not held while the VM was waking", 10)
-            self.text(client, r"\nwake-lan-" + suffix, seconds=20)
-            served = self.call("/echo", resource=services)
+        for sequence, suffix in enumerate(("first", "again"), 1):
+            fifo = f"/tmp/wake-input-{sequence}"
+            reply = f"/tmp/wake-reply-{sequence}"
+            self.cmd(client, f"mkfifo {fifo} && {{ nc -w 15 10.49.10.3 18080 <{fifo} >{reply} & "
+                             f"reader=$!; exec 3>{fifo}; echo CLIENT-OPEN; }}", "CLIENT-OPEN")
+            queued = wait(lambda: connection_state("queued", 1),
+                          "first connection was not held while the VM was waking", 10)
+            expect(queued["active"] == 0 and queued["connections_last_second"] == 1
+                   and queued["connections_total"] == sequence, f"wrong queued counters: {queued}")
+            served = wait(lambda: connection_state("active", 1), "connection never became active", 12)
+            cli = json.loads(self.cli("router", "service", "status", "wake-router", "echo",
+                                      capture_output=True, text=True).stdout)
+            expect(cli["active"] == 1 and cli["queued"] == 0 and cli["connections_total"] == sequence,
+                   f"wrong CLI active counters: {cli}")
             expect(len(served["instances"]) == 1 and served["config"]["snapshot_id"] == snapshot,
                    "service did not restore its backend snapshot")
             instance_ids.append(served["instances"][0]["id"])
             backend = self.call("/" + instance_ids[-1])
             expect(backend["snapshot_base"] == snapshot and backend["lan"]["name"] == "wake-backend",
                    "restored instance did not use the saved LAN and snapshot")
+            expect(backend["network_stats"]["tx_packets"] > 0 and backend["network_stats"]["rx_packets"] > 0,
+                   "the backend NIC did not count the proxied TCP handshake")
+            self.cmd(client, f"printf '%s%s' wake-lan- {suffix} >&3 && exec 3>&-; "
+                             f'wait "$reader"; cat {reply}', rf"[\s\S]*?wake-lan-{suffix}", seconds=15)
             wait(lambda: not self.call("/echo", resource=services)["instances"],
                  "service did not return to zero running VMs", 15)
+            idle = self.call("/echo", resource=services)
+            expect(idle["active"] == idle["queued"] == 0 and idle["connections_total"] == sequence,
+                   f"wrong idle counters: {idle}")
         expect(instance_ids[0] != instance_ids[1], "second request did not restore a fresh instance")
         self.call("/echo", resource=services, method="DELETE", status=204)
         blocked(client, "10.49.10.3", 18080)
@@ -1211,7 +1310,7 @@ class Rig:
         self.call(resource=router, method="DELETE", status=204)
         for guest in (client, denied):
             self.stop(guest)
-        print("PASS router service: original Alpine LAN requests held through snapshot restore, idle shutdown and repeat wake",
+        print("PASS router service: LAN snapshot wake, REST/CLI new/queued/active TCP counts, idle shutdown and repeat wake",
               flush=True)
 
     def bridge_check(self):
@@ -1350,7 +1449,8 @@ def main():
     parser.add_argument("--bridge", action="store_true", help="also test a temporary TAP bridge and DHCP")
     parser.add_argument("--work-dir", type=Path, help="save the test directory instead of removing it")
     parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock", "autoscale", "lan",
-                                           "multi-lan", "nat-lan", "iptables-lan", "router", "router-service"))
+                                           "multi-lan", "nat-lan", "iptables-lan", "router", "router-service",
+                                           "network-metrics"))
     args = parser.parse_args()
 
     with contextlib.ExitStack() as cleanup:
@@ -1382,6 +1482,8 @@ def main():
             rig.router_check()
         if args.only in (None, "router-service"):
             rig.router_service_check()
+        if args.only in (None, "network-metrics"):
+            rig.network_metrics_check()
         if args.only in (None, "link"):
             rig.bridge_link_check()
         if args.bridge or args.only == "bridge":
