@@ -136,6 +136,27 @@ LAN 이름은 서브넷과 별개로 네트워크를 구분합니다. 서로 다
 
 REST에서는 `POST /v1/vms`의 부팅 요청에 `"network":"lan","lan":"app","lan_cidr":"10.42.20.0/24"`를 지정합니다. LAN 스냅샷은 이름, 서브넷, 주소를 저장합니다. 복원 시 같은 주소가 이미 사용 중이면 충돌을 반환합니다. 원본과 동시에 실행할 복제본은 `remu vm restore --lan another-lan <snapshot-id>`로 같은 서브넷을 사용하는 별도 LAN에 복원할 수 있습니다.
 
+### VM 한 대를 여러 LAN에 연결
+
+`--lan NAME` 또는 `--lan NAME=CIDR`을 최대 8번 지정할 수 있습니다. VM에 LAN당 NIC 한 개를 연결하며 NIC별로 DHCP 주소를 할당합니다. 한 VM에 연결하는 LAN들의 IPv4 서브넷은 서로 겹치지 않아야 합니다. `--nic`은 첫 NIC의 종류를 정하며 추가 NIC는 VirtIO입니다.
+
+```sh
+remu vm start --name alpine-ab --network lan \
+  --lan app=10.42.20.0/24 --lan db=10.42.30.0/24 alpine-ab.img
+remu vm status alpine-ab
+```
+
+게스트에서 모든 NIC에 DHCP를 설정합니다. Alpine에서 두 NIC 이름이 `eth0`, `eth1`인 경우 `/etc/network/interfaces`에 아래 항목을 추가합니다. 기존 인터페이스 정의는 그대로 사용하면 됩니다.
+
+```text
+auto eth0
+iface eth0 inet dhcp
+auto eth1
+iface eth1 inet dhcp
+```
+
+REST 요청은 `"network":"lan","lans":[{"name":"app","cidr":"10.42.20.0/24"},{"name":"db","cidr":"10.42.30.0/24"}]`를 사용합니다. 이미 존재하는 LAN은 `cidr`을 생략할 수 있습니다. VM 상태의 `lans`에는 요청 순서대로 LAN별 주소가 표시됩니다. 스냅샷은 각 NIC의 LAN과 주소를 보존합니다. 복제본을 다른 LAN에 붙일 때는 저장된 NIC 순서대로 모든 LAN 이름을 지정하고 각 NIC의 기존 서브넷을 사용합니다.
+
 ## TCP 오토스케일
 
 서비스가 부팅 시 실행되는 Alpine RAW 이미지와 직접 부팅 프로필을 준비합니다. 아래 예시는 호스트 TCP 8081로 들어온 연결을 복제 VM의 80번 포트로 보냅니다.

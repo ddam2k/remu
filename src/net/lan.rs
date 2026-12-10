@@ -3,7 +3,7 @@ use super::{
     dhcp::Dhcp,
     ipv4::{arp_reply, arp_target, be16, udp_frame},
 };
-use crate::api::LanLease;
+use crate::api::{LanAttachment, LanLease};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{HashMap, VecDeque},
@@ -63,6 +63,10 @@ impl Subnet {
     fn cidr(self) -> String {
         format!("{}/{}", Ipv4Addr::from(self.network), self.prefix)
     }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.network <= other.end() && other.network <= self.end()
+    }
 }
 
 pub(super) fn validate(name: &str, cidr: &str) -> Result<()> {
@@ -85,40 +89,52 @@ pub(crate) struct Lans(Mutex<HashMap<String, Arc<Segment>>>);
 impl Lans {
     pub(crate) fn attach(
         &self,
-        name: &str,
-        cidr: &str,
-        saved: Option<Ipv4Addr>,
-    ) -> Result<Arc<Port>> {
-        let wanted = (!cidr.is_empty())
-            .then(|| Subnet::parse(cidr))
-            .transpose()?;
+        requested: &[LanAttachment],
+        saved: &[LanLease],
+    ) -> Result<Vec<Arc<Port>>> {
         let mut lans = self.0.lock().unwrap();
-        let segment = match lans.get(name) {
-            Some(segment) => {
+        let mut segments: Vec<Arc<Segment>> = Vec::with_capacity(requested.len());
+        for entry in requested {
+            let wanted = (!entry.cidr.is_empty())
+                .then(|| Subnet::parse(&entry.cidr))
+                .transpose()?;
+            let segment = if let Some(segment) = lans.get(&entry.name) {
                 ensure!(
                     wanted.is_none_or(|wanted| wanted == segment.subnet),
-                    "LAN {name} already uses {}",
+                    "LAN {} already uses {}",
+                    entry.name,
                     segment.subnet.cidr()
                 );
                 segment.clone()
-            }
-            None => {
+            } else {
                 let subnet = wanted.unwrap_or_else(|| Subnet::parse(DEFAULT_CIDR).unwrap());
-                let segment = Arc::new(Segment {
+                Arc::new(Segment {
                     subnet,
                     switch: Mutex::new(Switch {
                         next: subnet.first(),
                         ports: HashMap::new(),
                     }),
-                });
-                // A failed restore must not reserve the name or CIDR.
-                let port = segment.attach(name, saved)?;
-                lans.insert(name.into(), segment);
-                return Ok(port);
-            }
-        };
-        drop(lans);
-        segment.attach(name, saved)
+                })
+            };
+            ensure!(
+                !segments
+                    .iter()
+                    .any(|other| other.subnet.overlaps(segment.subnet)),
+                "LAN {} ({}) overlaps another LAN attached to this VM",
+                entry.name,
+                segment.subnet.cidr()
+            );
+            segments.push(segment);
+        }
+        let mut ports = Vec::with_capacity(requested.len());
+        for (i, (entry, segment)) in requested.iter().zip(&segments).enumerate() {
+            ports.push(segment.attach(&entry.name, saved.get(i).map(|lease| lease.address))?);
+        }
+        // Publish new LANs only after all addresses have been reserved.
+        for (entry, segment) in requested.iter().zip(segments) {
+            lans.entry(entry.name.clone()).or_insert(segment);
+        }
+        Ok(ports)
     }
 }
 
@@ -261,7 +277,7 @@ impl Drop for Port {
     }
 }
 
-fn mac(address: Ipv4Addr) -> [u8; 6] {
+pub(crate) fn mac(address: Ipv4Addr) -> [u8; 6] {
     let [a, b, c, d] = address.octets();
     [0x02, 0, a, b, c, d]
 }

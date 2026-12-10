@@ -834,6 +834,81 @@ class Rig:
         print("PASS shared virtual LAN: DHCP subnet and unique leases, ICMP/TCP, isolation, and snapshot identity",
               flush=True)
 
+    def multi_lan_check(self):
+        names = ("multi-app", "multi-db")
+        subnets = ("10.45.10.0/24", "10.45.20.0/24")
+        configs = [{"name": name, "cidr": cidr} for name, cidr in zip(names, subnets)]
+        images = [self.profile_disk(f"multi-lan-{i}") for i in range(3)]
+        boots = [self.config(disk=str(image), fast_boot=True) for image in images]
+        request = {"boot": boots[0], "network": "lan"}
+        self.call(data={**request, "lans": [configs[0], configs[0]]}, status=400)
+        self.call(data={**request, "lan": names[0], "lans": configs}, status=400)
+        self.call(data={**request, "lans": [configs[0], {"name": names[1], "cidr": "10.45.10.128/25"}]},
+                  status=409)
+
+        vm = self.cli("vm", "start", "--name", "multi-lan", "--fast-boot", "--mem", "512",
+                      "--network", "lan", "--lan", "=".join((names[0], subnets[0])),
+                      "--lan", "=".join((names[1], subnets[1])), str(images[0]),
+                      capture_output=True, text=True).stdout.strip()
+        self.logs["multi-lan"] = vm
+        peers = [self.make_vm(name, boot, network="lan", lans=[{"name": name}])
+                 for name, boot in zip(names, boots[1:])]
+        self.login(vm)
+        for peer in peers:
+            self.login(peer)
+            self.guest_echo(peer)
+
+        leases = self.call("/" + vm)["lans"]
+        expect([(lease["name"], lease["cidr"]) for lease in leases] == list(zip(names, subnets)),
+               f"incorrect multi-LAN leases: {leases}")
+        self.cmd(vm, "ip link set eth1 up && udhcpc -n -q -i eth1 && echo DHCP-READY",
+                 r"[\s\S]*?\nDHCP-READY", seconds=15)
+        peer_ips = [self.call("/" + peer)["lan"]["address"] for peer in peers]
+
+        def check(guest):
+            for i, (lease, peer, peer_ip) in enumerate(zip(leases, peers, peer_ips)):
+                address = lease["address"]
+                self.cmd(guest, f"ip -4 -o addr show dev eth{i}", rf".* {re.escape(address)}/24 ")
+                self.cmd(guest, f"ping -I eth{i} -c 1 -W 2 {peer_ip} | grep '1 packets received'",
+                         "1 packets transmitted, 1 packets received")
+                self.cmd(peer, f"ping -c 1 -W 2 {address} | grep '1 packets received'",
+                         "1 packets transmitted, 1 packets received")
+                self.cmd(guest, f"printf lan-{i} | nc -w 3 {peer_ip} 29173", f"lan-{i}")
+
+        check(vm)
+        self.cmd(peers[0], f"ping -c 1 -W 1 {peer_ips[1]} >/dev/null 2>&1 || echo ISOLATED", "ISOLATED")
+        snapshot = self.snapshot(vm)
+        self.snapshot_result(vm, snapshot)
+        self.call(data={"snapshot_id": snapshot}, status=409)
+        self.call(data={"snapshot_id": snapshot, "lan": names[0]}, status=400)
+        self.call(data={"snapshot_id": snapshot, "lans": list(reversed(configs))}, status=400)
+        self.call(data={"snapshot_id": snapshot, "lans": [{"name": "unused-app"}, configs[1]]}, status=409)
+        self.stop(vm)
+        restored = self.make_vm("multi-lan-restored", snapshot=snapshot)
+        expect(self.call("/" + restored)["lans"] == leases, "multi-LAN restore changed the saved leases")
+        check(restored)
+        for guest in (restored, *peers):
+            self.stop(guest)
+        print("PASS multi-LAN: two DHCP interfaces, bidirectional ICMP and TCP on each LAN, isolation and restore",
+              flush=True)
+
+        uefi = self.directory / "multi-lan-uefi.img"
+        copy(self.args.uefi_disk, uefi)
+        boot = self.config(disk=str(uefi), firmware="uefi")
+        attachments = [{"name": f"multi-uefi-{i}", "cidr": f"10.46.{i}.0/24"} for i in range(9)]
+        self.call(data={"boot": boot, "network": "lan", "lans": attachments}, status=400)
+        firmware_vm = self.make_vm("multi-lan-uefi", boot, network="lan", lans=attachments[:8])
+        self.login(firmware_vm)
+        self.cmd(firmware_vm, "test -d /sys/firmware/efi && echo UEFI", "UEFI")
+        expect(len(self.call("/" + firmware_vm)["lans"]) == 8, "wrong number of LAN leases")
+        for i in range(8):
+            if i:
+                self.cmd(firmware_vm, f"ip link set eth{i} up && udhcpc -n -q -i eth{i} && echo DHCP-READY",
+                         r"[\s\S]*?\nDHCP-READY", seconds=15)
+            self.cmd(firmware_vm, f"ip -4 -o addr show dev eth{i}", rf".* 10\.46\.{i}\.2/24 ")
+        self.stop(firmware_vm)
+        print("PASS UEFI Alpine: DHCP on eight LAN interfaces and attachment limit", flush=True)
+
     def bridge_check(self):
         suffix = os.urandom(2).hex()
         bridge, tap = "rmb" + suffix, "rmt" + suffix
@@ -969,7 +1044,7 @@ def main():
         parser.add_argument("--" + name, type=lambda value: Path(value).resolve(), required=True)
     parser.add_argument("--bridge", action="store_true", help="also test a temporary TAP bridge and DHCP")
     parser.add_argument("--work-dir", type=Path, help="save the test directory instead of removing it")
-    parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock", "autoscale", "lan"))
+    parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock", "autoscale", "lan", "multi-lan"))
     args = parser.parse_args()
 
     with contextlib.ExitStack() as cleanup:
@@ -991,6 +1066,8 @@ def main():
             rig.boot_checks()
         if args.only in (None, "lan"):
             rig.lan_check()
+        if args.only in (None, "multi-lan"):
+            rig.multi_lan_check()
         if args.only in (None, "link"):
             rig.bridge_link_check()
         if args.bridge or args.only == "bridge":

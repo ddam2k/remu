@@ -204,7 +204,8 @@ impl Vm {
             })
         } else {
             if !config.kernel.is_empty() {
-                let (entry, params) = boot::linux(&mut board.memory, config)?;
+                let extra_nics = board.extra_nic_count();
+                let (entry, params) = boot::linux_with_nics(&mut board.memory, config, extra_nics)?;
                 direct(&cpus[0], &mut board.memory, entry, params)?;
             }
             None

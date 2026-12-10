@@ -4,11 +4,11 @@ mod lan;
 mod nat;
 mod routed;
 
-pub(crate) use lan::{Lans, Port as LanPort};
+pub(crate) use lan::{Lans, Port as LanPort, mac as lan_mac};
 
 pub(crate) use routed::{Delivery, Receipt, RoutedTcp};
 
-use crate::api::{LanLease, Request};
+use crate::api::{LanAttachment, LanLease, Request};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
@@ -27,6 +27,7 @@ pub const DNS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
 pub const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 const MAX: usize = 1518;
 const QUEUE: usize = 256;
+pub(crate) const MAX_LANS: usize = 8;
 
 #[derive(Clone, Copy)]
 pub struct Forward {
@@ -75,6 +76,24 @@ pub(crate) fn mode(request: &Request) -> &str {
 pub fn bridge_mode(request: &Request) -> bool {
     mode(request) == "bridge"
 }
+
+pub(crate) fn lan_requests(request: &Request) -> Result<Vec<LanAttachment>> {
+    if request.lans.is_empty() {
+        if request.lan.is_empty() && request.lan_cidr.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![LanAttachment {
+            name: request.lan.clone(),
+            cidr: request.lan_cidr.clone(),
+        }]);
+    }
+    ensure!(
+        request.lan.is_empty() && request.lan_cidr.is_empty(),
+        "use either lans or lan/lan_cidr"
+    );
+    Ok(request.lans.clone())
+}
+
 pub fn validate(request: &Request, no_network: bool) -> Result<()> {
     for rule in &request.hostfwd {
         forward(rule)?;
@@ -96,7 +115,7 @@ pub fn validate(request: &Request, no_network: bool) -> Result<()> {
     }
     if mode(request) != "lan" {
         ensure!(
-            request.lan.is_empty() && request.lan_cidr.is_empty(),
+            request.lan.is_empty() && request.lan_cidr.is_empty() && request.lans.is_empty(),
             "LAN options require network=lan"
         );
     }
@@ -107,7 +126,19 @@ pub fn validate(request: &Request, no_network: bool) -> Result<()> {
                 !no_network && request.hostfwd.is_empty(),
                 "LAN networking cannot be disabled or use host port forwarding"
             );
-            lan::validate(&request.lan, &request.lan_cidr)?;
+            let lans = lan_requests(request)?;
+            ensure!(
+                (1..=MAX_LANS).contains(&lans.len()),
+                "provide between 1 and {MAX_LANS} LAN attachments"
+            );
+            for (i, entry) in lans.iter().enumerate() {
+                lan::validate(&entry.name, &entry.cidr)?;
+                ensure!(
+                    !lans[..i].iter().any(|prior| prior.name == entry.name),
+                    "duplicate LAN {}",
+                    entry.name
+                );
+            }
         }
         "bridge" => {
             ensure!(

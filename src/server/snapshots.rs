@@ -23,9 +23,20 @@ pub struct Manifest {
     pub network: String,
     #[serde(default)]
     pub lan: Option<LanLease>,
+    #[serde(default)]
+    lans: Vec<LanLease>,
     pub parent: String,
     pub kvm: Saved,
     pub devices: Devices,
+}
+impl Manifest {
+    pub fn lan_leases(&self) -> &[LanLease] {
+        if self.lans.is_empty() {
+            self.lan.as_slice()
+        } else {
+            &self.lans
+        }
+    }
 }
 #[derive(Serialize)]
 struct ManifestRef<'a> {
@@ -34,6 +45,8 @@ struct ManifestRef<'a> {
     network: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     lan: Option<&'a LanLease>,
+    #[serde(skip_serializing_if = "<[LanLease]>::is_empty")]
+    lans: &'a [LanLease],
     parent: &'a str,
     kvm: &'a Saved,
     devices: &'a Devices,
@@ -66,10 +79,25 @@ impl Store {
         let manifest: Manifest = serde_json::from_reader(BufReader::new(file))?;
         ensure!(manifest.version == 1, "unsupported remu snapshot format");
         manifest.devices.validate()?;
-        ensure!(
-            (manifest.network == "lan") == manifest.lan.is_some(),
-            "invalid snapshot LAN metadata"
-        );
+        let leases = manifest.lan_leases();
+        let nic_count = manifest.devices.network_macs().count();
+        if manifest.network == "lan" {
+            ensure!(
+                !(manifest.lan.is_some() && !manifest.lans.is_empty())
+                    && nic_count == leases.len()
+                    && manifest
+                        .devices
+                        .network_macs()
+                        .zip(leases)
+                        .all(|(mac, lease)| mac == crate::net::lan_mac(lease.address)),
+                "invalid snapshot LAN metadata"
+            );
+        } else {
+            ensure!(
+                leases.is_empty() && nic_count == 1,
+                "invalid snapshot LAN metadata"
+            );
+        }
         Ok(manifest)
     }
     pub fn images(&self, id: &str, last: &Manifest) -> Result<Arc<Images>> {
@@ -127,6 +155,7 @@ impl Store {
         vm.prepare_snapshot(job.kind == SnapshotKind::Incremental)?;
         let saved = vm.capture()?;
         let machine = vm.board.get_mut().unwrap();
+        let leases: Vec<_> = machine.lan_leases().cloned().collect();
         let disk = machine.disk.as_mut().context("snapshot requires a disk")?;
         disk.flush()?;
         let temp = tempfile::Builder::new()
@@ -161,14 +190,16 @@ impl Store {
                 })
             }
         };
+        let (lan, lans) = match leases.as_slice() {
+            [lease] => (Some(lease), &[][..]),
+            leases => (None, leases),
+        };
         let manifest = ManifestRef {
             version: 1,
             boot: config,
             network,
-            lan: machine
-                .network
-                .as_ref()
-                .and_then(crate::net::Network::lease),
+            lan,
+            lans,
             parent: &job.parent,
             kvm: &saved,
             devices: &machine.devices,

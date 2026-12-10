@@ -2,8 +2,8 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use remu::{
     api::{
-        self, AutoscaleConfig, AutoscaleStatus, Boot, Guest, Request, RestoreClock, Snapshot,
-        SnapshotKind, SnapshotState, State,
+        self, AutoscaleConfig, AutoscaleStatus, Boot, Guest, LanAttachment, Request, RestoreClock,
+        Snapshot, SnapshotKind, SnapshotState, State,
     },
     boot, disk,
 };
@@ -154,10 +154,10 @@ struct Network {
     name: String,
     #[arg(long, default_value = "")]
     network: String,
-    /// Name of the shared virtual LAN.
-    #[arg(long, default_value = "")]
-    lan: String,
-    /// IPv4 network for a new LAN (default 10.42.0.0/24).
+    /// Shared virtual LAN, as NAME or NAME=CIDR. Repeat to attach multiple LANs.
+    #[arg(long, value_name = "NAME[=CIDR]")]
+    lan: Vec<String>,
+    /// IPv4 network for a single LAN (default 10.42.0.0/24 for a new LAN).
     #[arg(long, default_value = "")]
     lan_cidr: String,
     #[arg(long, default_value = "")]
@@ -176,12 +176,43 @@ struct Network {
     no_wait: bool,
 }
 impl Network {
-    fn request(self) -> Request {
-        Request {
+    fn request(self) -> Result<Request> {
+        let mut lans: Vec<_> = self
+            .lan
+            .iter()
+            .map(|value| {
+                let (name, cidr) = value.split_once('=').unwrap_or((value, ""));
+                ensure!(
+                    !name.is_empty() && (!value.contains('=') || !cidr.is_empty()),
+                    "expected --lan NAME or --lan NAME=CIDR"
+                );
+                Ok(LanAttachment {
+                    name: name.into(),
+                    cidr: cidr.into(),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let mut lan = String::new();
+        let mut lan_cidr = self.lan_cidr;
+        if lans.len() == 1 {
+            let entry = lans.pop().unwrap();
+            ensure!(
+                lan_cidr.is_empty() || entry.cidr.is_empty(),
+                "choose either --lan NAME=CIDR or --lan-cidr"
+            );
+            lan = entry.name;
+            if lan_cidr.is_empty() {
+                lan_cidr = entry.cidr;
+            }
+        } else if !lans.is_empty() {
+            ensure!(lan_cidr.is_empty(), "use --lan NAME=CIDR for multiple LANs");
+        }
+        Ok(Request {
             name: self.name,
             network: self.network,
-            lan: self.lan,
-            lan_cidr: self.lan_cidr,
+            lan,
+            lan_cidr,
+            lans,
             bridge_interface: self.bridge_interface,
             bridge_link: self.bridge_link,
             bridge_key: self.bridge_key,
@@ -189,7 +220,7 @@ impl Network {
             hostfwd: self.hostfwd,
             exit_on_reboot: self.exit_on_reboot,
             ..Request::default()
-        }
+        })
     }
 }
 #[derive(Args)]
@@ -310,7 +341,7 @@ impl Client {
                         && !disk.is_empty()
                         && start.create_disk == 0
                         && start.kernel.is_empty();
-                let mut request = start.network.request();
+                let mut request = start.network.request()?;
                 if request.name.is_empty() {
                     request.name = Path::new(if disk.is_empty() {
                         if start.cdrom.is_empty() {
@@ -351,7 +382,7 @@ impl Client {
             }
             VmCommand::Restore(restore) => {
                 let no_wait = restore.network.no_wait;
-                let mut request = restore.network.request();
+                let mut request = restore.network.request()?;
                 request.snapshot_id = restore.snapshot_id;
                 request.restore_clock = restore.clock;
                 self.start(request, no_wait)

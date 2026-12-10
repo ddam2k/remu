@@ -2,7 +2,10 @@ mod autoscale;
 mod snapshots;
 
 use crate::{
-    api::{self, Boot, Guest, Request, Snapshot, SnapshotKind, SnapshotState, State},
+    api::{
+        self, Boot, Guest, LanAttachment, LanLease, Request, Snapshot, SnapshotKind, SnapshotState,
+        State,
+    },
     boot,
     disk::Disk,
     kvm::{self, Vm},
@@ -352,14 +355,8 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         if net::mode(&request) != manifest.network {
             return Err(bad("restore requires the saved network mode"));
         }
-        if let Some(lan) = &manifest.lan {
-            if request.lan.is_empty() {
-                request.lan.clone_from(&lan.name);
-            }
-            if !request.lan_cidr.is_empty() && request.lan_cidr != lan.cidr {
-                return Err(bad("LAN restore requires the saved IPv4 subnet"));
-            }
-            request.lan_cidr.clone_from(&lan.cidr);
+        if manifest.network == "lan" {
+            restore_lans(&mut request, manifest.lan_leases()).map_err(bad)?;
         }
         net::validate(&request, manifest.boot.no_network).map_err(bad)?;
         restored = Some(manifest);
@@ -379,6 +376,39 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         .into_response())
 }
 
+fn restore_lans(request: &mut Request, saved: &[LanLease]) -> Result<()> {
+    let mut lans = net::lan_requests(request)?;
+    if lans.is_empty() {
+        lans = saved
+            .iter()
+            .map(|lease| LanAttachment {
+                name: lease.name.clone(),
+                cidr: lease.cidr.clone(),
+            })
+            .collect();
+    } else {
+        ensure!(
+            lans.len() == saved.len(),
+            "LAN restore requires the saved NIC count and order"
+        );
+        let legacy = request.lans.is_empty();
+        for (entry, lease) in lans.iter_mut().zip(saved) {
+            if legacy && entry.name.is_empty() {
+                entry.name.clone_from(&lease.name);
+            }
+            ensure!(
+                entry.cidr.is_empty() || entry.cidr == lease.cidr,
+                "LAN restore requires the saved IPv4 subnet for each NIC"
+            );
+            entry.cidr.clone_from(&lease.cidr);
+        }
+    }
+    request.lan.clear();
+    request.lan_cidr.clear();
+    request.lans = lans;
+    Ok(())
+}
+
 fn start_guest(
     app: &App,
     request: Request,
@@ -386,33 +416,23 @@ fn start_guest(
     managed: bool,
 ) -> Http<(Guest, Arc<Entry>)> {
     let id = format!("vm-{}", api::random_id().map_err(internal)?);
-    let lan = if net::mode(&request) == "lan" {
-        let saved = restored.as_ref().and_then(|manifest| manifest.lan.as_ref());
-        let lan = app
-            .0
+    let lans = if net::mode(&request) == "lan" {
+        let saved = restored.as_ref().map_or(&[][..], Manifest::lan_leases);
+        let requested = net::lan_requests(&request).map_err(bad)?;
+        app.0
             .lans
-            .attach(
-                &request.lan,
-                &request.lan_cidr,
-                saved.map(|lease| lease.address),
-            )
-            .map_err(|error| conflict(&error.to_string()))?;
-        if restored
-            .as_ref()
-            .is_some_and(|manifest| manifest.devices.mac != lan.mac())
-        {
-            return Err(bad("saved LAN identity does not match the guest MAC"));
-        }
-        Some(lan)
+            .attach(&requested, saved)
+            .map_err(|error| conflict(&error.to_string()))?
     } else {
-        None
+        Vec::new()
     };
     let guest = Guest {
         id: id.clone(),
         name: request.name.clone(),
         state: State::Starting,
         can_snapshot: false,
-        lan: lan.as_ref().map(|port| port.lease.clone()),
+        lan: lans.first().map(|port| port.lease.clone()),
+        lans: lans.iter().map(|port| port.lease.clone()).collect(),
         reported_pages: 0,
         snapshot_base: request.snapshot_id.clone(),
         error: String::new(),
@@ -456,7 +476,7 @@ fn start_guest(
         .spawn(move || {
             let _ = worker.worker.set(thread::current());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                work(&inner, &worker, request, restored, lan, &runtime)
+                work(&inner, &worker, request, restored, lans, &runtime)
             }));
             let error = match result {
                 Ok(Ok(())) => None,
@@ -712,12 +732,12 @@ fn work(
     entry: &Entry,
     request: Request,
     restored: Option<Manifest>,
-    lan: Option<Arc<net::LanPort>>,
+    lans: Vec<Arc<net::LanPort>>,
     runtime: &Handle,
 ) -> Result<()> {
     let network = net::mode(&request);
     let mut disk = None;
-    let mut mac = lan.as_deref().map_or(DEFAULT_MAC, net::LanPort::mac);
+    let mut mac = lans.first().map_or(DEFAULT_MAC, |port| port.mac());
     let mut images: Option<Arc<Images>> = None;
     let restored = match restored {
         None if !request.snapshot_id.is_empty() => {
@@ -778,17 +798,22 @@ fn work(
                 None if entry.managed => Some(Disk::open_private(Path::new(&active.disk))?),
                 None => Some(Disk::open(Path::new(&active.disk), active.create_disk_gib)?),
             };
-            let network = if let Some(port) = &lan {
+            let mut ports = lans.iter();
+            let network = if let Some(port) = ports.next() {
                 Some(net::Network::lan(port.clone()))
             } else {
                 net::Network::open(&request, active.no_network, mac)?
             };
-            let board = Machine::with_network(
+            let extra_networks = ports
+                .map(|port| (net::Network::lan(port.clone()), port.mac()))
+                .collect();
+            let board = Machine::with_networks(
                 active.clone(),
                 memory,
                 disk,
                 network,
                 mac,
+                extra_networks,
                 restore_devices.take(),
             )?;
             Vm::new(

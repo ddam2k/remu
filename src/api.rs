@@ -70,6 +70,8 @@ pub struct Request {
     pub lan: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub lan_cidr: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lans: Vec<LanAttachment>,
     pub bridge_interface: String,
     pub bridge_link: String,
     pub bridge_key: String,
@@ -193,6 +195,14 @@ impl State {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanAttachment {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cidr: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LanLease {
     pub name: String,
     pub cidr: String,
@@ -207,6 +217,8 @@ pub struct Guest {
     pub can_snapshot: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan: Option<LanLease>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lans: Vec<LanLease>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reported_pages: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]

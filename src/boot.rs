@@ -1,5 +1,6 @@
 use crate::{
     api::Boot,
+    machine::{FIRST_EXTRA_NIC, NIC_IRQ},
     memory::{HIGH_RAM, LOW_LIMIT, Memory},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -188,6 +189,14 @@ pub fn p64(data: &mut [u8], i: usize, n: u64) {
 }
 
 pub fn linux(memory: &mut Memory, config: &Boot) -> Result<(u64, u64)> {
+    linux_with_nics(memory, config, 0)
+}
+
+pub(crate) fn linux_with_nics(
+    memory: &mut Memory,
+    config: &Boot,
+    extra_nics: usize,
+) -> Result<(u64, u64)> {
     let max = memory.len.min(LOW_LIMIT);
     let kernel = image(Path::new(&config.kernel), max)?;
     let initrd = if config.initrd.is_empty() {
@@ -265,7 +274,7 @@ pub fn linux(memory: &mut Memory, config: &Boot) -> Result<(u64, u64)> {
     let ranges = e820(memory, false);
     params[0x1e8] = (ranges.len() / 20) as u8;
     params[0x2d0..0x2d0 + ranges.len()].copy_from_slice(&ranges);
-    let (mut root, mut tables, pointers, offsets) = tables(config);
+    let (mut root, mut tables, pointers, offsets) = tables(config, extra_nics);
     let base = RSDP + 64;
     relocate(&mut root, 16, 4, base + offsets[0]);
     relocate(&mut root, 24, 8, base + offsets[1]);
@@ -334,7 +343,7 @@ fn header(signature: &[u8; 4], len: usize, revision: u8) -> Vec<u8> {
 }
 
 type Pointer = (usize, usize, u8);
-fn tables(b: &Boot) -> (Vec<u8>, Vec<u8>, Vec<Pointer>, [u32; 6]) {
+fn tables(b: &Boot, extra_nics: usize) -> (Vec<u8>, Vec<u8>, Vec<Pointer>, [u32; 6]) {
     let mut root = vec![0; 36];
     root[..8].copy_from_slice(b"RSD PTR ");
     root[9..15].copy_from_slice(b"REMU  ");
@@ -371,7 +380,7 @@ fn tables(b: &Boot) -> (Vec<u8>, Vec<u8>, Vec<Pointer>, [u32; 6]) {
     let mut aml = vec![
         8, b'_', b'S', b'5', b'_', 0x12, 8, 4, 0x0a, 5, 0x0a, 5, 0, 0,
     ];
-    aml.extend(devices(b));
+    aml.extend(devices(b, extra_nics));
     let mut dsdt = header(b"DSDT", 36 + aml.len(), 2);
     dsdt[36..].copy_from_slice(&aml);
     let count = usize::from(b.cpus);
@@ -460,7 +469,7 @@ fn resources(mut raw: Vec<u8>) -> Vec<u8> {
         &package(&[0x11], &[integer(raw.len() as u32), raw].concat()),
     )
 }
-fn devices(b: &Boot) -> Vec<u8> {
+fn devices(b: &Boot, extra_nics: usize) -> Vec<u8> {
     let mut body = name(b"_HID", &integer(0x030ad041));
     for key in [b"_UID", b"_BBN", b"_SEG"] {
         body.extend(name(key, &[0]));
@@ -475,14 +484,22 @@ fn devices(b: &Boot) -> Vec<u8> {
     body.extend(resources(raw));
     let mut routes = vec![0];
     for (enabled, slot, irq) in [
-        (!b.no_network, 3, 11),
+        (!b.no_network, 3, u32::from(NIC_IRQ)),
         (
             !b.disk.is_empty() && b.disk_controller == "virtio-blk",
             4,
             10,
         ),
         (b.free_page_reporting, 5, 5),
-    ] {
+    ]
+    .into_iter()
+    .chain((0..extra_nics).map(|i| {
+        (
+            true,
+            u32::from(FIRST_EXTRA_NIC) + i as u32,
+            u32::from(NIC_IRQ),
+        )
+    })) {
         if enabled {
             routes[0] += 1;
             routes.extend(package(
@@ -524,9 +541,17 @@ fn devices(b: &Boot) -> Vec<u8> {
 }
 
 pub fn firmware_data(b: &Boot, mem: &Memory) -> BTreeMap<u16, Vec<u8>> {
+    firmware_data_with_nics(b, mem, 0)
+}
+
+pub(crate) fn firmware_data_with_nics(
+    b: &Boot,
+    mem: &Memory,
+    extra_nics: usize,
+) -> BTreeMap<u16, Vec<u8>> {
     const R: &str = "etc/acpi/rsdp";
     const T: &str = "etc/acpi/tables";
-    let (mut root, mut tables, pointers, offsets) = tables(b);
+    let (mut root, mut tables, pointers, offsets) = tables(b, extra_nics);
     let mut loader = Vec::new();
     let mut command = |op: u32, filename: &str, second: Option<&str>, fields: &[u8]| {
         let mut record = [0; 128];
