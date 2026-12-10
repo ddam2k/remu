@@ -1,7 +1,61 @@
 use std::{
-    net::TcpStream,
+    io::{self, Read, Write},
+    net::{Shutdown, TcpStream},
+    os::unix::net::UnixStream,
     sync::{Arc, Mutex},
 };
+
+pub(crate) enum ProxyStream {
+    Tcp(TcpStream),
+    Local(UnixStream),
+}
+
+impl ProxyStream {
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Tcp(stream) => stream.try_clone().map(Self::Tcp),
+            Self::Local(stream) => stream.try_clone().map(Self::Local),
+        }
+    }
+
+    pub(super) fn shutdown_write(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.shutdown(Shutdown::Write),
+            Self::Local(stream) => stream.shutdown(Shutdown::Write),
+        }
+    }
+
+    pub(super) fn nodelay(&self) {
+        if let Self::Tcp(stream) = self {
+            let _ = stream.set_nodelay(true);
+        }
+    }
+}
+
+impl Read for ProxyStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.read(buffer),
+            Self::Local(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for ProxyStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.write(buffer),
+            Self::Local(stream) => stream.write(buffer),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.flush(),
+            Self::Local(stream) => stream.flush(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Delivery {
@@ -65,13 +119,13 @@ impl Drop for Claim {
 }
 
 pub(crate) struct RoutedTcp {
-    pub(crate) stream: TcpStream,
+    pub(crate) stream: ProxyStream,
     pub(crate) port: u16,
     pub(crate) claim: Claim,
 }
 
 impl RoutedTcp {
-    pub(crate) fn new(stream: TcpStream, port: u16) -> (Self, Receipt) {
+    pub(crate) fn new(stream: ProxyStream, port: u16) -> (Self, Receipt) {
         let receipt = Arc::new(Mutex::new(Delivery::Connecting));
         (
             Self {

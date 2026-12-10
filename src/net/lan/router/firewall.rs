@@ -110,13 +110,13 @@ impl<'a> Packet<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct Prefix {
+pub(super) struct Prefix {
     network: u32,
     mask: u32,
 }
 
 impl Prefix {
-    fn for_lan(text: Option<&str>, interface: &Interface) -> Result<Self> {
+    pub(super) fn for_lan(text: Option<&str>, interface: &Interface) -> Result<Self> {
         let subnet = interface.segment.subnet;
         let Some(text) = text else {
             return Ok(Self {
@@ -144,7 +144,7 @@ impl Prefix {
         Ok(Self { network, mask })
     }
 
-    fn contains(self, address: Ipv4Addr) -> bool {
+    pub(super) fn contains(self, address: Ipv4Addr) -> bool {
         address.to_bits() & self.mask == self.network
     }
 }

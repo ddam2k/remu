@@ -3,10 +3,11 @@ mod ipv4;
 mod lan;
 mod nat;
 mod routed;
+mod virtual_tcp;
 
 pub(crate) use lan::{Lans, Port as LanPort, mac as lan_mac};
 
-pub(crate) use routed::{Delivery, Receipt, RoutedTcp};
+pub(crate) use routed::{Delivery, ProxyStream, Receipt, RoutedTcp};
 
 use crate::api::{LanAttachment, LanLease, Request};
 use anyhow::{Context, Result, ensure};
@@ -195,7 +196,10 @@ pub struct Network {
 }
 enum Backend {
     Nat(Box<nat::Nat>),
-    Lan(Arc<LanPort>),
+    Lan {
+        port: Arc<LanPort>,
+        tcp: Option<Box<virtual_tcp::VirtualTcp<()>>>,
+    },
     Tap(File),
     Link(Link),
 }
@@ -254,14 +258,14 @@ impl Network {
     }
     pub(crate) fn lan(port: Arc<LanPort>) -> Self {
         Self {
-            backend: Backend::Lan(port),
+            backend: Backend::Lan { port, tcp: None },
             rx: VecDeque::new(),
         }
     }
 
     pub(crate) fn lease(&self) -> Option<&LanLease> {
         match &self.backend {
-            Backend::Lan(port) => Some(&port.lease),
+            Backend::Lan { port, .. } => Some(&port.lease),
             _ => None,
         }
     }
@@ -275,21 +279,51 @@ impl Network {
                 nat.ingress(frame, &mut self.rx);
                 true
             }
-            Backend::Lan(port) => port.send(frame),
+            Backend::Lan { port, tcp } => {
+                if frame[6..12] == port.mac() && tcp.as_mut().is_some_and(|tcp| tcp.ingress(frame))
+                {
+                    return true;
+                }
+                port.send(frame)
+            }
             Backend::Tap(tap) => tap.write(frame).is_ok_and(|n| n == frame.len()),
             Backend::Link(link) => link.send(frame),
         }
     }
     pub(crate) fn route_tcp(&mut self, request: RoutedTcp) {
-        if let Backend::Nat(nat) = &mut self.backend {
-            nat.route_tcp(request);
+        match &mut self.backend {
+            Backend::Nat(nat) => nat.route_tcp(request),
+            Backend::Lan { port, tcp } => {
+                if tcp.is_none() {
+                    let (address, prefix, _) = port.proxy_endpoint();
+                    *tcp = virtual_tcp::VirtualTcp::new(address, prefix)
+                        .ok()
+                        .map(Box::new);
+                }
+                if let Some(tcp) = tcp {
+                    tcp.connect(port.lease.address, request, ());
+                }
+            }
+            _ => {}
         }
     }
 
     pub fn poll(&mut self) {
         match &mut self.backend {
             Backend::Nat(nat) => nat.poll(&mut self.rx),
-            Backend::Lan(_) => {}
+            Backend::Lan { port, tcp } => {
+                if let Some(tcp) = tcp
+                    && tcp.active()
+                {
+                    let (_, _, source) = port.proxy_endpoint();
+                    let dest = port.mac();
+                    tcp.poll(None, |packet, ()| {
+                        let mut frame = ipv4::ether(dest, source, 0x0800);
+                        frame.extend(packet);
+                        push(&mut self.rx, frame);
+                    });
+                }
+            }
             Backend::Tap(tap) => {
                 let mut data = [0; MAX + 1];
                 for _ in 0..64 {
@@ -303,10 +337,12 @@ impl Network {
         }
     }
     pub fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
-        if let Backend::Lan(port) = &self.backend {
-            return port.receive(out);
-        }
-        let frame = self.rx.pop_front()?;
+        let Some(frame) = self.rx.pop_front() else {
+            return match &self.backend {
+                Backend::Lan { port, .. } => port.receive(out),
+                _ => None,
+            };
+        };
         if frame.len() > out.len() {
             return None;
         }

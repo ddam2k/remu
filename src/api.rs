@@ -139,6 +139,44 @@ pub struct RouterRule {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouterServiceConfig {
+    pub name: String,
+    pub lan: String,
+    pub address: Ipv4Addr,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub snapshot_id: String,
+    pub guest_port: u16,
+    #[serde(default = "service_idle_timeout")]
+    pub idle_timeout_secs: u64,
+    #[serde(default = "service_request_timeout")]
+    pub request_timeout_secs: u64,
+    #[serde(default = "service_max_pending")]
+    pub max_pending: usize,
+}
+
+fn service_idle_timeout() -> u64 {
+    60
+}
+fn service_request_timeout() -> u64 {
+    120
+}
+fn service_max_pending() -> usize {
+    64
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RouterServiceStatus {
+    pub config: RouterServiceConfig,
+    pub queued: usize,
+    pub active: usize,
+    pub instances: Vec<AutoscaleInstance>,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AutoscaleConfig {
     pub name: String,

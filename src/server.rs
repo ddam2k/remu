@@ -55,6 +55,7 @@ struct Inner {
     store: Store,
     guests: Mutex<HashMap<String, Arc<Entry>>>,
     autoscale: Mutex<HashMap<String, Arc<autoscale::Group>>>,
+    router_services: Mutex<HashMap<(String, String), Arc<routers::ManagedService>>>,
     lans: net::Lans,
     shutdown: AtomicBool,
     boot_slots: Arc<Semaphore>,
@@ -161,6 +162,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         store: Store::new(root),
         guests: Mutex::new(HashMap::new()),
         autoscale: Mutex::new(HashMap::new()),
+        router_services: Mutex::new(HashMap::new()),
         lans: net::Lans::default(),
         shutdown: AtomicBool::new(false),
         boot_slots: Arc::new(Semaphore::new(boot_vcpu_limit)),
@@ -369,7 +371,7 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         boot::validate(boot).map_err(bad)?;
         net::validate(&request, boot.no_network).map_err(bad)?;
     }
-    let (guest, _) = start_guest(&app, request, restored, false)?;
+    let (guest, _) = start_guest(&app, request, restored, false, None)?;
     Ok((
         StatusCode::ACCEPTED,
         [(header::LOCATION, format!("/v1/vms/{}", guest.id))],
@@ -416,6 +418,7 @@ fn start_guest(
     request: Request,
     restored: Option<Manifest>,
     managed: bool,
+    reservation: Option<&str>,
 ) -> Http<(Guest, Arc<Entry>)> {
     let id = format!("vm-{}", api::random_id().map_err(internal)?);
     let requested = net::lan_requests(&request).map_err(bad)?;
@@ -425,7 +428,7 @@ fn start_guest(
         let saved = restored.as_ref().map_or(&[][..], Manifest::lan_leases);
         app.0
             .lans
-            .attach(&requested, saved, net::mode(&request) == "nat")
+            .attach(&requested, saved, net::mode(&request) == "nat", reservation)
             .map_err(|error| conflict(&error.to_string()))?
     };
     let guest = Guest {

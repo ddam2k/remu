@@ -1,5 +1,6 @@
 use super::{
-    App, Entry, Http, bad, conflict, internal, missing, queue_snapshot, start_guest, stop_guest,
+    App, Entry, Http, bad, conflict, internal, missing, queue_snapshot, restore_lans, start_guest,
+    stop_guest,
 };
 use crate::{
     api::{
@@ -7,7 +8,7 @@ use crate::{
         SnapshotState, State,
     },
     boot,
-    net::{Delivery, Receipt, RoutedTcp},
+    net::{Delivery, ProxyStream, Receipt, RoutedTcp},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -19,13 +20,13 @@ use axum::{
 };
 use std::{
     collections::VecDeque,
-    net::TcpStream,
+    net::SocketAddr,
     sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 use tokio::{
     net::TcpListener,
-    sync::{Notify, watch},
+    sync::{Notify, mpsc, watch},
 };
 
 const TICK: Duration = Duration::from_millis(25);
@@ -40,6 +41,37 @@ pub(super) struct Group {
     status: Mutex<AutoscaleStatus>,
     stop: Notify,
     done: watch::Receiver<bool>,
+}
+
+impl Group {
+    pub(super) fn view(&self) -> AutoscaleStatus {
+        self.status.lock().unwrap().clone()
+    }
+
+    pub(super) async fn stop(&self) {
+        self.stop.notify_one();
+        let _ = self.done.clone().wait_for(|done| *done).await;
+    }
+}
+
+enum Ingress {
+    Host(TcpListener),
+    Lan {
+        clients: mpsc::Receiver<ProxyStream>,
+        snapshot_lan: bool,
+    },
+}
+
+impl Ingress {
+    async fn accept(&mut self) -> std::io::Result<Option<ProxyStream>> {
+        match self {
+            Self::Host(listener) => {
+                let (stream, _) = listener.accept().await?;
+                Ok(Some(ProxyStream::Tcp(stream.into_std()?)))
+            }
+            Self::Lan { clients, .. } => Ok(clients.recv().await),
+        }
+    }
 }
 
 pub(super) fn routes() -> Router<App> {
@@ -99,6 +131,24 @@ async fn create(
         .map_err(bad)?;
     let listen = listener.local_addr().map_err(internal)?;
     let id = api::random_id().map_err(internal)?;
+    let (group, info, done) = new_group(&config, listen);
+    let mut groups = app.0.autoscale.lock().unwrap();
+    if app.0.shutdown.load(Ordering::Acquire) {
+        return Err(conflict("server is shutting down"));
+    }
+    if groups.contains_key(&config.name) {
+        return Err(conflict("autoscale group already exists"));
+    }
+    groups.insert(config.name.clone(), group.clone());
+    drop(groups);
+    tokio::spawn(run(app, group, config, id, Ingress::Host(listener), done));
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+fn new_group(
+    config: &AutoscaleConfig,
+    listen: SocketAddr,
+) -> (Arc<Group>, AutoscaleStatus, watch::Sender<bool>) {
     let info = AutoscaleStatus {
         name: config.name.clone(),
         listen,
@@ -127,17 +177,29 @@ async fn create(
         stop: Notify::new(),
         done: completion,
     });
-    let mut groups = app.0.autoscale.lock().unwrap();
-    if app.0.shutdown.load(Ordering::Acquire) {
-        return Err(conflict("server is shutting down"));
-    }
-    if groups.contains_key(&config.name) {
-        return Err(conflict("autoscale group already exists"));
-    }
-    groups.insert(config.name.clone(), group.clone());
-    drop(groups);
-    tokio::spawn(run(app, group, config, id, listener, done));
-    Ok((StatusCode::CREATED, Json(info)))
+    (group, info, done)
+}
+
+pub(super) fn start_lan_service(
+    app: App,
+    config: AutoscaleConfig,
+    id: String,
+    snapshot_lan: bool,
+    clients: mpsc::Receiver<ProxyStream>,
+) -> Arc<Group> {
+    let (group, _, done) = new_group(&config, config.listen);
+    tokio::spawn(run(
+        app,
+        group.clone(),
+        config,
+        id,
+        Ingress::Lan {
+            clients,
+            snapshot_lan,
+        },
+        done,
+    ));
+    group
 }
 
 async fn delete(
@@ -147,8 +209,7 @@ async fn delete(
 ) -> Http<StatusCode> {
     app.auth(&headers)?;
     let group = find(&app, &name)?;
-    group.stop.notify_one();
-    let _ = group.done.clone().wait_for(|done| *done).await;
+    group.stop().await;
     let mut groups = app.0.autoscale.lock().unwrap();
     if groups
         .get(&name)
@@ -228,7 +289,7 @@ fn validate(inner: &super::Inner, mut config: AutoscaleConfig) -> Result<Autosca
 }
 
 struct Waiting {
-    client: TcpStream,
+    client: ProxyStream,
     since: Instant,
     assignment: Option<(String, Receipt)>,
 }
@@ -355,11 +416,12 @@ struct Controller {
     next_capture: Instant,
     capture: Option<(Arc<Entry>, String)>,
     snapshot_id: String,
+    snapshot_lan: bool,
     error: String,
 }
 
 impl Controller {
-    fn accept(&mut self, client: TcpStream) {
+    fn accept(&mut self, client: ProxyStream) {
         let now = Instant::now();
         self.last_connection = now;
         self.rate.record(now);
@@ -536,7 +598,7 @@ impl Controller {
             } else {
                 None
             };
-            let request = Request {
+            let mut request = Request {
                 name: format!(
                     "{}-{}-{}",
                     self.config.name,
@@ -549,7 +611,21 @@ impl Controller {
                 exit_on_reboot: true,
                 ..Request::default()
             };
-            match start_guest(&self.app, request, None, true) {
+            let result = if self.snapshot_lan {
+                self.app
+                    .0
+                    .store
+                    .manifest(&request.snapshot_id)
+                    .map_err(bad)
+                    .and_then(|manifest| {
+                        request.network.clone_from(&manifest.network);
+                        restore_lans(&mut request, manifest.lan_leases()).map_err(bad)?;
+                        start_guest(&self.app, request, Some(manifest), true, Some(&self.id))
+                    })
+            } else {
+                start_guest(&self.app, request, None, true, None)
+            };
+            match result {
                 Ok((guest, entry)) => self.members.push(Member {
                     entry,
                     id: guest.id,
@@ -735,13 +811,20 @@ async fn run(
     group: Arc<Group>,
     config: AutoscaleConfig,
     id: String,
-    listener: TcpListener,
+    mut ingress: Ingress,
     done: watch::Sender<bool>,
 ) {
     let now = Instant::now();
     let mut controller = Controller {
         app,
         snapshot_id: config.snapshot_id.clone(),
+        snapshot_lan: matches!(
+            &ingress,
+            Ingress::Lan {
+                snapshot_lan: true,
+                ..
+            }
+        ),
         config,
         id,
         next_member: 0,
@@ -764,12 +847,9 @@ async fn run(
         tokio::select! {
             _ = group.stop.notified() => break,
             _ = interval.tick() => controller.step(&group, Instant::now()),
-            result = listener.accept() => match result {
-                Ok((stream, _)) => {
-                    if let Ok(stream) = stream.into_std() {
-                        controller.accept(stream);
-                    }
-                }
+            result = ingress.accept() => match result {
+                Ok(Some(stream)) => controller.accept(stream),
+                Ok(None) => break,
                 Err(error) => {
                     controller.error = error.to_string();
                     tokio::time::sleep(ROUTE_RETRY).await;
@@ -777,7 +857,7 @@ async fn run(
             }
         }
     }
-    drop(listener);
+    drop(ingress);
     controller.waiting.clear();
     for member in &mut controller.members {
         member.stop();

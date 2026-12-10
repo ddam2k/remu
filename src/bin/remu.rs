@@ -3,7 +3,8 @@ use clap::{Args, Parser, Subcommand};
 use remu::{
     api::{
         self, AutoscaleConfig, AutoscaleStatus, Boot, Guest, LanAttachment, Request, RestoreClock,
-        RouterConfig, Snapshot, SnapshotKind, SnapshotState, State,
+        RouterConfig, RouterServiceConfig, RouterServiceStatus, Snapshot, SnapshotKind,
+        SnapshotState, State,
     },
     boot, disk,
 };
@@ -62,6 +63,30 @@ enum RouterCommand {
     },
     Delete {
         name: String,
+    },
+    #[command(subcommand)]
+    Service(RouterServiceCommand),
+}
+
+#[derive(Subcommand)]
+enum RouterServiceCommand {
+    /// Register a TCP service that restores a VM from a snapshot on request.
+    Create {
+        router: String,
+        #[arg(long)]
+        config: PathBuf,
+    },
+    List {
+        router: String,
+    },
+    Status {
+        router: String,
+        service: String,
+    },
+    /// Close the endpoint and stop its managed VM.
+    Delete {
+        router: String,
+        service: String,
     },
 }
 #[derive(Subcommand)]
@@ -532,16 +557,6 @@ impl Client {
 
     fn execute_router(&self, command: RouterCommand) -> Result<()> {
         let collection = api::ROUTERS_PATH;
-        let resource = |name: &str| {
-            ensure!(
-                (1..=48).contains(&name.len())
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-                "invalid router name"
-            );
-            Ok(format!("{collection}/{name}"))
-        };
         let update = matches!(&command, RouterCommand::Update { .. });
         match command {
             RouterCommand::Create { config } | RouterCommand::Update { config } => {
@@ -549,8 +564,11 @@ impl Client {
                     .with_context(|| format!("open {}", config.display()))?;
                 let config: RouterConfig = serde_json::from_reader(file)?;
                 let request = if update {
-                    self.agent
-                        .put(format!("{}{}", self.url, resource(&config.name)?))
+                    self.agent.put(format!(
+                        "{}{}",
+                        self.url,
+                        named_resource(collection, &config.name)?
+                    ))
                 } else {
                     self.agent.post(format!("{}{collection}", self.url))
                 };
@@ -565,13 +583,54 @@ impl Client {
                 println!("{}", serde_json::to_string_pretty(&routers)?);
             }
             RouterCommand::Status { name } => {
-                let config: RouterConfig = self.get(&resource(&name)?)?;
+                let config: RouterConfig = self.get(&named_resource(collection, &name)?)?;
                 println!("{}", serde_json::to_string_pretty(&config)?);
             }
             RouterCommand::Delete { name } => {
                 checked(
                     self.agent
-                        .delete(format!("{}{}", self.url, resource(&name)?))
+                        .delete(format!(
+                            "{}{}",
+                            self.url,
+                            named_resource(collection, &name)?
+                        ))
+                        .header("Authorization", format!("Bearer {}", self.token))
+                        .call()?,
+                )?;
+            }
+            RouterCommand::Service(command) => self.execute_router_service(command)?,
+        }
+        Ok(())
+    }
+
+    fn execute_router_service(&self, command: RouterServiceCommand) -> Result<()> {
+        let router = match &command {
+            RouterServiceCommand::Create { router, .. }
+            | RouterServiceCommand::List { router }
+            | RouterServiceCommand::Status { router, .. }
+            | RouterServiceCommand::Delete { router, .. } => router,
+        };
+        let path = format!("{}/services", named_resource(api::ROUTERS_PATH, router)?);
+        match command {
+            RouterServiceCommand::Create { config, .. } => {
+                let file = fs::File::open(&config)
+                    .with_context(|| format!("open {}", config.display()))?;
+                let config: RouterServiceConfig = serde_json::from_reader(file)?;
+                let status: RouterServiceStatus = self.post(&path, &config)?;
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            }
+            RouterServiceCommand::List { .. } => {
+                let services: Vec<RouterServiceStatus> = self.get(&path)?;
+                println!("{}", serde_json::to_string_pretty(&services)?);
+            }
+            RouterServiceCommand::Status { service, .. } => {
+                let status: RouterServiceStatus = self.get(&named_resource(&path, &service)?)?;
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            }
+            RouterServiceCommand::Delete { service, .. } => {
+                checked(
+                    self.agent
+                        .delete(format!("{}{}", self.url, named_resource(&path, &service)?))
                         .header("Authorization", format!("Bearer {}", self.token))
                         .call()?,
                 )?;
@@ -734,6 +793,17 @@ impl Client {
             }
         }
     }
+}
+
+fn named_resource(collection: &str, name: &str) -> Result<String> {
+    ensure!(
+        (1..=48).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "invalid resource name"
+    );
+    Ok(format!("{collection}/{name}"))
 }
 
 fn checked(

@@ -3,7 +3,7 @@ use super::{
     dhcp::Dhcp,
     ipv4::{arp_reply, arp_target, be16, checksum, ether, ip, ip_frame, udp_frame},
     push,
-    routed::{Claim, RoutedTcp},
+    routed::{Claim, ProxyStream, RoutedTcp},
 };
 use anyhow::{Context, Result};
 use smoltcp::{
@@ -17,7 +17,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::{HashMap, VecDeque},
     io::{self, Read, Write},
-    net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
     time::{Duration, Instant},
 };
 
@@ -40,14 +40,14 @@ struct Flow {
     remote: SocketAddrV4,
 }
 
-struct TcpFlow {
-    handle: SocketHandle,
-    stream: TcpStream,
-    connecting: bool,
-    host_eof: bool,
-    guest_eof: bool,
-    since: Instant,
-    claim: Option<Claim>,
+pub(super) struct TcpFlow {
+    pub(super) handle: SocketHandle,
+    pub(super) stream: ProxyStream,
+    pub(super) connecting: bool,
+    pub(super) host_eof: bool,
+    pub(super) guest_eof: bool,
+    pub(super) since: Instant,
+    pub(super) claim: Option<Claim>,
 }
 struct UdpFlow {
     socket: UdpSocket,
@@ -265,7 +265,7 @@ impl Nat {
             flow,
             TcpFlow {
                 handle,
-                stream,
+                stream: ProxyStream::Tcp(stream),
                 connecting,
                 host_eof: failed,
                 guest_eof: false,
@@ -308,7 +308,7 @@ impl Nat {
                     flow,
                     TcpFlow {
                         handle,
-                        stream,
+                        stream: ProxyStream::Tcp(stream),
                         connecting: false,
                         host_eof: false,
                         guest_eof: false,
@@ -340,7 +340,7 @@ impl Nat {
         {
             return;
         }
-        let _ = request.stream.set_nodelay(true);
+        request.stream.nodelay();
         self.tcp.insert(
             flow,
             TcpFlow {
@@ -553,7 +553,7 @@ impl Nat {
     }
 }
 
-fn tcp_socket() -> tcp::Socket<'static> {
+pub(super) fn tcp_socket() -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; 32768]),
         tcp::SocketBuffer::new(vec![0; 32768]),
@@ -562,14 +562,16 @@ fn tcp_socket() -> tcp::Socket<'static> {
     socket
 }
 
-fn pump_tcp(socket: &mut tcp::Socket<'_>, flow: &mut TcpFlow) {
-    if flow.connecting {
-        match flow.stream.take_error() {
+pub(super) fn pump_tcp(socket: &mut tcp::Socket<'_>, flow: &mut TcpFlow) {
+    if flow.connecting
+        && let ProxyStream::Tcp(stream) = &flow.stream
+    {
+        match stream.take_error() {
             Ok(Some(_)) | Err(_) => {
                 socket.abort();
                 return;
             }
-            Ok(None) if flow.stream.peer_addr().is_ok() => flow.connecting = false,
+            Ok(None) if stream.peer_addr().is_ok() => flow.connecting = false,
             Ok(None) if flow.since.elapsed() > Duration::from_secs(10) => {
                 socket.abort();
                 return;
@@ -605,7 +607,7 @@ fn pump_tcp(socket: &mut tcp::Socket<'_>, flow: &mut TcpFlow) {
             tcp::State::CloseWait | tcp::State::LastAck | tcp::State::TimeWait
         )
     {
-        let _ = flow.stream.shutdown(Shutdown::Write);
+        let _ = flow.stream.shutdown_write();
         flow.guest_eof = true;
     }
     if socket.can_send() && !flow.host_eof {
@@ -637,7 +639,7 @@ fn pump_tcp(socket: &mut tcp::Socket<'_>, flow: &mut TcpFlow) {
     }
 }
 
-fn endpoint(value: SocketAddrV4) -> IpEndpoint {
+pub(super) fn endpoint(value: SocketAddrV4) -> IpEndpoint {
     IpEndpoint::new(IpAddress::Ipv4(*value.ip()), value.port())
 }
 fn visible(mut address: SocketAddrV4) -> SocketAddrV4 {
@@ -647,17 +649,17 @@ fn visible(mut address: SocketAddrV4) -> SocketAddrV4 {
     address
 }
 #[derive(Default)]
-struct IpDevice {
-    rx: VecDeque<Vec<u8>>,
-    tx: VecDeque<Vec<u8>>,
+pub(super) struct IpDevice {
+    pub(super) rx: VecDeque<Vec<u8>>,
+    pub(super) tx: VecDeque<Vec<u8>>,
 }
-struct Rx(Vec<u8>);
+pub(super) struct Rx(Vec<u8>);
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         f(&self.0)
     }
 }
-struct Tx<'a>(&'a mut VecDeque<Vec<u8>>);
+pub(super) struct Tx<'a>(&'a mut VecDeque<Vec<u8>>);
 impl TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut data = vec![0; len];

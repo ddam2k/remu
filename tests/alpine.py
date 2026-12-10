@@ -1141,6 +1141,79 @@ class Rig:
         print("PASS virtual router: DHCP routes and opt-out, NAT default, TCP/UDP/ICMP firewall and lifecycle",
               flush=True)
 
+    def router_service_check(self):
+        router = "/v1/routers/wake-router"
+        services = router + "/services"
+        self.call(data={"name": "wake-router", "interfaces": [
+            {"lan": "wake-clients", "cidr": "10.49.10.0/24"},
+            {"lan": "wake-backend", "cidr": "10.49.20.0/24"},
+        ]}, resource="/v1/routers", status=201)
+
+        def start(name, lan):
+            boot = self.config(disk=str(self.profile_disk(name)), fast_boot=True)
+            guest = self.make_vm(name, boot, network="lan", lan=lan)
+            self.login(guest)
+            return guest
+
+        client = start("wake-client", "wake-clients")
+        template = start("wake-template", "wake-backend")
+        self.guest_echo(template)
+        self.cmd(template, "killall remu-echo && echo STOPPED", "STOPPED")
+        self.cmd(template, "(sleep 3; exec /tmp/remu-echo) >/tmp/service-wake.log 2>&1 & echo ARMED", "ARMED")
+        snapshot = self.snapshot(template)
+        self.snapshot_result(template, snapshot)
+        self.stop(template)
+
+        config = {"name": "echo", "lan": "wake-clients", "address": "10.49.10.3", "port": 18080,
+                  "source": "10.49.10.2/32", "guest_port": 29173, "snapshot_id": snapshot,
+                  "idle_timeout_secs": 2, "request_timeout_secs": 15}
+        path = self.directory / "service.json"
+        path.write_text(json.dumps(config))
+        status = json.loads(self.cli("router", "service", "create", "wake-router", "--config", str(path),
+                                     capture_output=True, text=True).stdout)
+        expect(self.call(resource=services) == [status], "REST service list differs from CLI registration")
+        expect(not status["instances"], "registering the service started an idle VM")
+        self.call(data=config, resource=services, status=409)
+        self.call(data={**config, "name": "duplicate"}, resource=services, status=400)
+        self.call(data={"snapshot_id": snapshot}, status=409)
+        self.call(resource=router, method="DELETE", status=400)
+        denied = start("wake-denied", "wake-clients")
+        expect(self.call("/" + denied)["lan"]["address"] == "10.49.10.4", "VIP was not reserved from DHCP")
+
+        def blocked(guest, address, port):
+            self.cmd(guest, f"if nc -z -w 2 {address} {port} >/dev/null 2>&1; "
+                            "then echo UNEXPECTED; else echo BLOCKED; fi", "BLOCKED", seconds=8)
+
+        blocked(denied, "10.49.10.3", 18080)
+        blocked(client, "10.49.10.3", 18081)
+        expect(not self.call("/echo", resource=services)["instances"], "blocked access woke the VM")
+
+        instance_ids = []
+        for suffix in ("first", "again"):
+            self.send(client, f"printf '%s%s' wake-lan- {suffix} | nc -w 15 10.49.10.3 18080")
+            wait(lambda: self.call("/echo", resource=services)["queued"] == 1,
+                 "first connection was not held while the VM was waking", 10)
+            self.text(client, r"\nwake-lan-" + suffix, seconds=20)
+            served = self.call("/echo", resource=services)
+            expect(len(served["instances"]) == 1 and served["config"]["snapshot_id"] == snapshot,
+                   "service did not restore its backend snapshot")
+            instance_ids.append(served["instances"][0]["id"])
+            backend = self.call("/" + instance_ids[-1])
+            expect(backend["snapshot_base"] == snapshot and backend["lan"]["name"] == "wake-backend",
+                   "restored instance did not use the saved LAN and snapshot")
+            wait(lambda: not self.call("/echo", resource=services)["instances"],
+                 "service did not return to zero running VMs", 15)
+        expect(instance_ids[0] != instance_ids[1], "second request did not restore a fresh instance")
+        self.call("/echo", resource=services, method="DELETE", status=204)
+        blocked(client, "10.49.10.3", 18080)
+        restored = self.make_vm("wake-manual", snapshot=snapshot)
+        self.stop(restored)
+        self.call(resource=router, method="DELETE", status=204)
+        for guest in (client, denied):
+            self.stop(guest)
+        print("PASS router service: original Alpine LAN requests held through snapshot restore, idle shutdown and repeat wake",
+              flush=True)
+
     def bridge_check(self):
         suffix = os.urandom(2).hex()
         bridge, tap = "rmb" + suffix, "rmt" + suffix
@@ -1277,7 +1350,7 @@ def main():
     parser.add_argument("--bridge", action="store_true", help="also test a temporary TAP bridge and DHCP")
     parser.add_argument("--work-dir", type=Path, help="save the test directory instead of removing it")
     parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock", "autoscale", "lan",
-                                           "multi-lan", "nat-lan", "iptables-lan", "router"))
+                                           "multi-lan", "nat-lan", "iptables-lan", "router", "router-service"))
     args = parser.parse_args()
 
     with contextlib.ExitStack() as cleanup:
@@ -1307,6 +1380,8 @@ def main():
             rig.iptables_lan_check()
         if args.only in (None, "router"):
             rig.router_check()
+        if args.only in (None, "router-service"):
+            rig.router_service_check()
         if args.only in (None, "link"):
             rig.bridge_link_check()
         if args.bridge or args.only == "bridge":

@@ -203,6 +203,38 @@ remu router delete office
 
 REST에서는 `POST /v1/routers`로 생성하고, `GET /v1/routers`와 `GET /v1/routers/{name}`으로 조회합니다. `PUT /v1/routers/{name}`에 전체 JSON을 보내면 LAN 연결과 규칙을 교체하며 `DELETE /v1/routers/{name}`으로 제거합니다. Alpine 통합 테스트에서 이 기능만 확인하려면 기존 인수에 `--only router`를 추가합니다.
 
+#### 사설 LAN 서비스 자동 기동
+
+동작 중인 서비스를 포함한 스냅샷을 저장하고 원본 VM을 종료합니다. `service.json`에 요청을 받을 LAN의 전용 IP와 TCP 포트, 대상 스냅샷과 게스트 포트를 지정합니다. 아래 예에서는 `office` 라우터의 `lan-a`에서 `10.42.10.100:80`으로 접속합니다.
+
+```json
+{
+  "name": "web",
+  "lan": "lan-a",
+  "address": "10.42.10.100",
+  "port": 80,
+  "source": "10.42.10.0/24",
+  "snapshot_id": "<snapshot-id>",
+  "guest_port": 80,
+  "idle_timeout_secs": 60,
+  "request_timeout_secs": 120,
+  "max_pending": 64
+}
+```
+
+```sh
+remu router service create office --config service.json
+remu router service list office
+remu router service status office web
+remu router service delete office web
+```
+
+서비스 IP는 해당 LAN에서 예약되며, 그 LAN의 VM이 접속할 수 있습니다. `source`에 단일 IP 또는 CIDR을 지정하면 그 범위에서 오는 TCP 연결만 허용합니다. 생략하면 서비스 LAN 전체에 허용합니다. 이 등록이 해당 서비스 포트의 접근 정책이며, 일반 라우터 방화벽은 LAN 간 직접 라우팅에 적용됩니다. 대상 스냅샷은 NAT 전용이거나 라우터에 연결된 단일 LAN을 사용해야 합니다. 대상의 LAN IP도 서비스를 삭제할 때까지 예약됩니다.
+
+백엔드가 0대인 상태에서 TCP 연결을 받으면 기존 연결을 대기시키고 VM 한 대를 복원합니다. 게스트 포트에서 연결을 받아들인 뒤 대기 중인 데이터를 전달합니다. 백엔드에는 중계 연결의 주소가 표시됩니다. 단일 LAN 백엔드에서는 해당 LAN의 DHCP 주소이며, NAT 백엔드에서는 `10.0.2.2`입니다. 시간 제한이나 대기 한도에 도달하면 연결을 닫습니다. 마지막 연결이 끝나고 유휴 조건을 충족하면 VM을 종료하며 다음 요청에 같은 스냅샷을 사용합니다. 서비스 설정은 `remud`의 실행 기간 동안 유지됩니다.
+
+REST에서는 `/v1/routers/{router}/services`에 `POST` 또는 `GET`으로 생성·목록 조회를 합니다. `/v1/routers/{router}/services/{service}`에 `GET` 또는 `DELETE`로 상태를 조회하거나 제거합니다. Alpine 검증은 `tests/alpine.py`의 기존 인수에 `--only router-service`를 추가해 실행합니다.
+
 ### Alpine 중계 VM에서 LAN 간 TCP 80 전달
 
 VM A는 `lan1`, 중계 VM B는 `lan1`과 `lan2`, HTTP 서버 VM C는 `lan2`에 연결합니다. 실행 전 Alpine 이미지 B에 `apk add iptables`, 이미지 C에 `apk add busybox-extras`로 패키지를 설치합니다. 패키지 설치에 NAT를 사용했다면 설치가 끝난 VM을 종료한 뒤 아래 구성으로 시작합니다.

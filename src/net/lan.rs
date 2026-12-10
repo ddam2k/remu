@@ -103,6 +103,7 @@ impl Lans {
         requested: &[LanAttachment],
         saved: &[LanLease],
         with_nat: bool,
+        reservation: Option<&str>,
     ) -> Result<Vec<Arc<Port>>> {
         let mut lans = self.segments.lock().unwrap();
         let mut segments: Vec<Arc<Segment>> = Vec::with_capacity(requested.len());
@@ -142,16 +143,12 @@ impl Lans {
         let mut ports = Vec::with_capacity(requested.len());
         let routers = self.routers.read().unwrap();
         for (i, (entry, segment)) in requested.iter().zip(&segments).enumerate() {
-            ports.push(
-                segment.attach(
-                    &entry.name,
-                    saved.get(i).map(|lease| lease.address),
-                    routers
-                        .interface(&entry.name)
-                        .map(|interface| interface.gateway),
-                    self.routers.clone(),
-                )?,
-            );
+            ports.push(segment.attach(
+                &entry.name,
+                saved.get(i).map(|lease| lease.address),
+                &routers.reserved_ips(&entry.name, reservation),
+                self.routers.clone(),
+            )?);
         }
         // Publish new LANs only after all addresses have been reserved.
         for (entry, segment) in requested.iter().zip(segments) {
@@ -186,7 +183,7 @@ impl Segment {
         self: &Arc<Self>,
         name: &str,
         saved: Option<Ipv4Addr>,
-        gateway: Option<Ipv4Addr>,
+        reserved: &[Ipv4Addr],
         routers: Arc<RwLock<Routers>>,
     ) -> Result<Arc<Port>> {
         let mut switch = self.switch.lock().unwrap();
@@ -198,20 +195,22 @@ impl Segment {
                 "saved address is outside LAN {name}"
             );
             ensure!(
-                gateway != Some(address) && !switch.ports.contains_key(&mac(address)),
+                !reserved.contains(&address) && !switch.ports.contains_key(&mac(address)),
                 "address {address} is already in use on LAN {name}"
             );
             address
         } else {
-            let reserved =
-                usize::from(gateway.is_some_and(|ip| (first..end).contains(&ip.to_bits())));
+            let reserved_in_pool = reserved
+                .iter()
+                .filter(|ip| (first..end).contains(&ip.to_bits()))
+                .count();
             ensure!(
-                switch.ports.len() + reserved < (end - first) as usize,
+                switch.ports.len() + reserved_in_pool < (end - first) as usize,
                 "LAN {name} has no free IPv4 addresses"
             );
             let Some(next) = (switch.next..end).chain(first..switch.next).find(|&next| {
                 let ip = Ipv4Addr::from(next);
-                gateway != Some(ip) && !switch.ports.contains_key(&mac(ip))
+                !reserved.contains(&ip) && !switch.ports.contains_key(&mac(ip))
             }) else {
                 bail!("LAN {name} has no free IPv4 addresses");
             };
@@ -245,6 +244,17 @@ impl Port {
         mac(self.lease.address)
     }
 
+    pub(super) fn proxy_endpoint(&self) -> (Ipv4Addr, u8, [u8; 6]) {
+        let subnet = self.segment.subnet;
+        let address = subnet.server();
+        let routers = self.routers.read().unwrap();
+        let source = routers
+            .interface(&self.lease.name)
+            .filter(|interface| interface.gateway == address)
+            .map_or(SERVER_MAC, |interface| interface.mac());
+        (address, subnet.prefix as u8, source)
+    }
+
     pub(super) fn send(&self, frame: &[u8]) -> bool {
         let source = self.mac();
         if frame[6..12] != source {
@@ -252,6 +262,16 @@ impl Port {
         }
         let subnet = self.segment.subnet;
         let server = subnet.server();
+        if let Some(target) = arp_target(frame)
+            && let Some(sender) = self
+                .routers
+                .read()
+                .unwrap()
+                .service_arp(&self.lease.name, target)
+        {
+            enqueue(&self.frames, arp_reply(frame, sender, target).into());
+            return true;
+        }
         if let Some(target) = arp_target(frame)
             && let Some(sender) = self
                 .routers
@@ -300,6 +320,13 @@ impl Port {
         }
 
         let dest: [u8; 6] = frame[..6].try_into().unwrap();
+        if dest[..2] == router::SERVICE_MAC_PREFIX {
+            self.routers
+                .read()
+                .unwrap()
+                .service_ingress(&self.lease, frame, &self.frames);
+            return true;
+        }
         if dest[..2] == router::GATEWAY_MAC_PREFIX {
             self.routers.read().unwrap().forward(&self.lease, frame);
             return true;
