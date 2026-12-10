@@ -104,8 +104,10 @@ async fn create(
         min: config.min,
         max: config.max,
         idle_timeout_secs: config.idle_timeout_secs,
+        scale_in_delay_secs: config.scale_in_delay_secs,
         connections_per_second: config.connections_per_second,
         connections_last_second: 0,
+        connection_demand: 0,
         queued: 0,
         active: 0,
         snapshot_id: config.snapshot_id.clone(),
@@ -170,6 +172,10 @@ fn validate(inner: &super::Inner, mut config: AutoscaleConfig) -> Result<Autosca
         "connections_per_second must be positive"
     );
     ensure!(
+        config.scale_in_delay_secs > 0,
+        "scale_in_delay_secs must be positive"
+    );
+    ensure!(
         config.request_timeout_secs > 0 && config.max_pending > 0,
         "request_timeout_secs and max_pending must be positive"
     );
@@ -204,15 +210,21 @@ struct Waiting {
     assignment: Option<(String, Receipt)>,
 }
 
+struct Active {
+    since: Instant,
+    receipt: Receipt,
+}
+
 struct Member {
     entry: Arc<Entry>,
     id: String,
     state: State,
     ready: bool,
+    draining: bool,
     next_route: Instant,
     last_route: Instant,
     connecting: usize,
-    active: Vec<Receipt>,
+    active: Vec<Active>,
 }
 
 impl Member {
@@ -259,18 +271,21 @@ impl Rate {
 
     fn record(&mut self, now: Instant) {
         let slot = self.slot(now);
-        let bucket = &mut self.buckets[(slot % 10) as usize];
+        let bucket = &mut self.buckets[slot as usize % self.buckets.len()];
         if bucket.0 != slot {
             *bucket = (slot, 0);
         }
         bucket.1 = bucket.1.saturating_add(1);
     }
 
-    fn count(&self, now: Instant) -> u64 {
-        let slot = self.slot(now);
+    fn window_start(&self, now: Instant) -> u64 {
+        self.slot(now).saturating_sub(self.buckets.len() as u64 - 1)
+    }
+
+    fn count(&self, window_start: u64) -> u64 {
         self.buckets
             .iter()
-            .filter(|(bucket, _)| slot - bucket < 10)
+            .filter(|(bucket, _)| *bucket >= window_start)
             .fold(0u64, |count, (_, n)| count.saturating_add(*n))
     }
 }
@@ -284,6 +299,7 @@ struct Controller {
     waiting: VecDeque<Waiting>,
     rate: Rate,
     last_connection: Instant,
+    low_demand_since: Option<Instant>,
     next_launch: Instant,
     next_capture: Instant,
     capture: Option<(Arc<Entry>, String)>,
@@ -305,7 +321,26 @@ impl Controller {
         }
     }
 
-    fn reap(&mut self, group: &Group, now: Instant) {
+    fn connection_counts(&self, now: Instant) -> (u64, u64) {
+        let window_start = self.rate.window_start(now);
+        let recent = self.rate.count(window_start);
+        // Connections already counted at arrival only add demand again once
+        // that bucket leaves the window and the connection is still open.
+        let older = self
+            .waiting
+            .iter()
+            .map(|waiting| waiting.since)
+            .chain(
+                self.members
+                    .iter()
+                    .flat_map(|member| member.active.iter().map(|active| active.since)),
+            )
+            .filter(|since| self.rate.slot(*since) < window_start)
+            .count();
+        (recent, recent.saturating_add(older as u64))
+    }
+
+    fn refresh(&mut self, group: &Group, now: Instant) -> u64 {
         for member in &mut self.members {
             let guest = member.info();
             member.state = guest.state;
@@ -325,6 +360,7 @@ impl Controller {
                 true
             }
         });
+        let (recent, demand) = self.connection_counts(now);
         let mut view = group.status.lock().unwrap();
         view.instances = self
             .members
@@ -333,13 +369,17 @@ impl Controller {
                 id: member.id.clone(),
                 state: member.state,
                 ready: member.ready && member.state == State::Running,
+                draining: member.draining,
+                active: member.active.len(),
             })
             .collect();
         view.queued = self.waiting.len();
         view.active = self.members.iter().map(|member| member.active.len()).sum();
-        view.connections_last_second = self.rate.count(now);
+        view.connections_last_second = recent;
+        view.connection_demand = demand;
         view.snapshot_id.clone_from(&self.snapshot_id);
         view.error.clone_from(&self.error);
+        demand
     }
 
     fn collect_routes(&mut self, now: Instant) {
@@ -347,7 +387,7 @@ impl Controller {
             member.connecting = 0;
             member
                 .active
-                .retain(|receipt| receipt.state() == Delivery::Connected);
+                .retain(|active| active.receipt.state() == Delivery::Connected);
         }
         let timeout = Duration::from_secs(self.config.request_timeout_secs);
         self.waiting.retain_mut(|waiting| {
@@ -373,7 +413,10 @@ impl Controller {
                     if let Some(member) = member {
                         member.ready = true;
                         if state == Delivery::Connected {
-                            member.active.push(receipt);
+                            member.active.push(Active {
+                                since: waiting.since,
+                                receipt,
+                            });
                         }
                     }
                     false
@@ -389,14 +432,16 @@ impl Controller {
         });
     }
 
-    fn launch(&mut self, limit: usize, now: Instant) {
-        let count = self
-            .members
+    fn serving(&self) -> usize {
+        self.members
             .iter()
-            .filter(|member| member.state != State::Stopping)
-            .count();
+            .filter(|member| !member.draining && member.state != State::Stopping)
+            .count()
+    }
+
+    fn launch(&mut self, limit: usize, now: Instant) {
         let growing = limit
-            .saturating_sub(count)
+            .saturating_sub(self.serving())
             .min(usize::from(self.config.max) - self.members.len());
         if now < self.next_launch {
             return;
@@ -427,6 +472,7 @@ impl Controller {
                     id: guest.id,
                     state: State::Starting,
                     ready: false,
+                    draining: false,
                     next_route: now,
                     last_route: now,
                     connecting: 0,
@@ -460,8 +506,8 @@ impl Controller {
         self.capture = None;
     }
 
-    fn idle(&mut self, minimum: usize, now: Instant) {
-        if minimum == 0 && self.snapshot_id.is_empty() {
+    fn scale_to_zero(&mut self, now: Instant) {
+        if self.snapshot_id.is_empty() {
             if self.capture.is_some() {
                 return;
             }
@@ -490,37 +536,79 @@ impl Controller {
                 self.error = "guest TCP service never became ready; no snapshot was saved".into();
             }
         }
-        let live = self
+        for member in &mut self.members {
+            if member.state != State::Stopping {
+                member.stop();
+            }
+        }
+    }
+
+    fn finish_or_cancel_drain(&mut self, target: usize) {
+        let need_capacity = target > self.serving();
+        if let Some(member) = self
             .members
             .iter_mut()
-            .filter(|member| member.state != State::Stopping);
-        for member in live.skip(minimum) {
-            member.stop();
+            .find(|member| member.draining && member.state != State::Stopping)
+        {
+            if need_capacity {
+                member.draining = false;
+            } else if member.load() == 0 {
+                member.stop();
+            }
         }
+    }
+
+    fn scale_in(&mut self, target: usize, now: Instant) {
+        let reducible = self.members.len() > target.max(1)
+            && self
+                .members
+                .iter()
+                .all(|member| member.state == State::Running && !member.draining)
+            && self
+                .waiting
+                .iter()
+                .all(|waiting| waiting.assignment.is_some());
+        if !reducible {
+            self.low_demand_since = None;
+            return;
+        }
+        let since = *self.low_demand_since.get_or_insert(now);
+        if now.duration_since(since) < Duration::from_secs(self.config.scale_in_delay_secs) {
+            return;
+        }
+        if let Some(member) = self
+            .members
+            .iter_mut()
+            .min_by_key(|member| (member.ready, member.load(), member.last_route))
+        {
+            member.draining = true;
+            if member.load() == 0 {
+                member.stop();
+            }
+        }
+        self.low_demand_since = None;
     }
 
     fn step(&mut self, group: &Group, now: Instant) {
         self.capture_result(now);
         self.collect_routes(now);
-        self.reap(group, now);
+        let demand = self.refresh(group, now);
         let minimum = usize::from(self.config.min);
         let idle = self.waiting.is_empty()
             && self.members.iter().all(|member| member.load() == 0)
             && now.duration_since(self.last_connection)
                 >= Duration::from_secs(self.config.idle_timeout_secs);
-        if idle {
-            self.idle(minimum, now);
-            self.launch(minimum, now);
+        if minimum == 0 && idle {
+            self.low_demand_since = None;
+            self.scale_to_zero(now);
             return;
         }
-        let rate = self
-            .rate
-            .count(now)
-            .div_ceil(u64::from(self.config.connections_per_second));
-        let demand = rate
-            .max(u64::from(!self.waiting.is_empty()))
+        let required = demand
+            .div_ceil(u64::from(self.config.connections_per_second))
             .min(u64::from(self.config.max)) as usize;
-        self.launch(minimum.max(demand), now);
+        let target = minimum.max(required);
+        self.finish_or_cancel_drain(target);
+        self.launch(target, now);
         for waiting in self
             .waiting
             .iter_mut()
@@ -531,6 +619,7 @@ impl Controller {
                 .iter_mut()
                 .filter(|member| {
                     member.state == State::Running
+                        && !member.draining
                         && member.next_route <= now
                         && member.load() < MAX_ROUTES_PER_VM
                         && member.connecting < MAX_HANDSHAKES_PER_VM
@@ -543,6 +632,7 @@ impl Controller {
                 break;
             }
         }
+        self.scale_in(target, now);
     }
 }
 
@@ -568,6 +658,7 @@ async fn run(
             buckets: [(0, 0); 10],
         },
         last_connection: now,
+        low_demand_since: None,
         next_launch: now,
         next_capture: now,
         capture: None,
@@ -598,7 +689,7 @@ async fn run(
         member.stop();
     }
     while !controller.members.is_empty() {
-        controller.reap(&group, Instant::now());
+        controller.refresh(&group, Instant::now());
         if !controller.members.is_empty() {
             tokio::time::sleep(TICK).await;
         }

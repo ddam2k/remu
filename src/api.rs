@@ -83,6 +83,7 @@ pub struct AutoscaleConfig {
     pub max: u16,
     pub connections_per_second: u32,
     pub idle_timeout_secs: u64,
+    pub scale_in_delay_secs: u64,
     pub request_timeout_secs: u64,
     pub max_pending: usize,
     pub boot: Option<Boot>,
@@ -99,6 +100,7 @@ impl Default for AutoscaleConfig {
             max: 4,
             connections_per_second: 10,
             idle_timeout_secs: 60,
+            scale_in_delay_secs: 30,
             request_timeout_secs: 120,
             max_pending: 512,
             boot: None,
@@ -115,8 +117,11 @@ pub struct AutoscaleStatus {
     pub min: u16,
     pub max: u16,
     pub idle_timeout_secs: u64,
+    pub scale_in_delay_secs: u64,
     pub connections_per_second: u32,
     pub connections_last_second: u64,
+    #[serde(default)]
+    pub connection_demand: u64,
     pub queued: usize,
     pub active: usize,
     pub snapshot_id: String,
@@ -129,6 +134,10 @@ pub struct AutoscaleInstance {
     pub id: String,
     pub state: State,
     pub ready: bool,
+    #[serde(default)]
+    pub draining: bool,
+    #[serde(default)]
+    pub active: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]

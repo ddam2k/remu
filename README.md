@@ -134,13 +134,14 @@ remu autoscale list
 remu autoscale delete web
 ```
 
-- 최근 약 1초간 수락한 새 TCP 연결 수를 `--connections-per-second`로 나누어 올림한 값으로 증설하고, `min`과 `max` 범위를 적용합니다. HTTP keep-alive처럼 이미 열린 연결의 메시지는 같은 TCP 연결에 속합니다.
-- 새 연결이 `--idle-timeout-secs`(기본 60초) 동안 없고 대기·전송 중인 연결도 없으면 `min`까지 줄입니다. `min=0`이고 그룹에 스냅샷이 없으면 VM 한 대의 전체 스냅샷이 저장된 후 종료합니다. 이미 스냅샷이 있으면 그 이미지를 재사용합니다. 기록 실패 시 VM을 유지하고 저장을 재시도합니다. 준비에 실패한 VM은 스냅샷 없이 종료하고, 다음 요청에서 다시 부팅합니다.
+- 총 연결 수요는 최근 약 1초간 수락한 새 TCP 연결 수와, 그보다 먼저 수락했으면서 아직 대기 또는 처리 중인 연결 수의 합입니다. 각 연결은 한 번만 집계합니다. 총 수요를 VM당 기준값인 `--connections-per-second`로 나누어 올림하고 `min`과 `max` 범위를 적용합니다. 상태의 `connections_last_second`는 최근 새 연결만, `connection_demand`는 계산에 쓰인 총 수요를 표시합니다. HTTP keep-alive처럼 이미 열린 연결의 메시지는 같은 TCP 연결에 속합니다.
+- 계산한 필요 대수가 현재 대수보다 적은 상태가 `--scale-in-delay-secs`(기본 30초) 동안 유지되면 VM 한 대를 줄입니다. 준비된 VM을 우선 유지하고, 종료 대상에는 새 TCP 연결을 할당하지 않습니다. 기존 연결이 끝나면 종료하고 다음 감축을 위해 유지 시간을 다시 셉니다. 연결 수요가 다시 늘면 진행 중인 드레인을 취소할 수 있습니다. 이 방식으로는 `max(min, 1)`대까지 줄입니다.
+- `min=0`인 그룹은 새 연결이 `--idle-timeout-secs`(기본 60초) 동안 없고 대기·전송 중인 연결도 모두 끝났을 때만 0대로 줄입니다. 그룹에 스냅샷이 없으면 VM 한 대의 전체 스냅샷이 저장된 후 종료합니다. 이미 스냅샷이 있으면 그 이미지를 재사용합니다. 저장에 실패하면 VM을 유지하고 재시도합니다. 준비에 실패한 VM은 스냅샷 없이 종료하고 다음 요청에서 다시 부팅합니다.
 - 0대일 때 새 TCP 연결을 호스트에서 수락한 후 게스트 포트의 TCP 핸드셰이크가 완료되면 바이트를 전달합니다. 대기 한도는 기본 512개이며 `--max-pending`과 `--request-timeout-secs`(기본 120초)로 조정합니다. 대기열이 꽉 차거나 시간이 만료된 연결은 닫습니다. 이미 전달을 시작한 연결은 해당 VM에 유지됩니다.
 - `--disk`는 초기 부팅용 읽기 전용 템플릿입니다. 기존 NAT 스냅샷을 사용하려면 `--snapshot <snapshot-id>`를 지정합니다. VM마다 쓰기 오버레이가 있으며, 기존 스냅샷으로 돌아갈 때 이후의 로컬 디스크 변경은 다음 복제본에 반영되지 않습니다.
-- 그룹이 VM 수명 주기를 관리하며, 상태의 `ready`는 해당 VM에서 게스트 TCP 연결이 한 번 이상 성립했음을 나타냅니다. 그룹은 remud가 실행되는 동안 활성화됩니다. 저장된 스냅샷 ID는 `status`에서 확인할 수 있으며, 서버 재시작 후 해당 ID로 그룹을 다시 만들 수 있습니다.
+- 그룹이 VM 수명 주기를 관리하며, 상태의 `ready`는 게스트 TCP 연결이 한 번 이상 성립했음을, `draining`은 기존 연결이 끝나기를 기다리는 중임을 나타냅니다. VM별 `active`에서 전달 중인 연결 수를 확인할 수 있습니다. 그룹은 remud가 실행되는 동안 활성화됩니다. 저장된 스냅샷 ID는 `status`에서 확인할 수 있으며, 서버 재시작 후 해당 ID로 그룹을 다시 만들 수 있습니다.
 
-REST API에서는 `POST /v1/autoscale`로 그룹을 만들고, `GET /v1/autoscale`과 `GET /v1/autoscale/{group}`으로 상태를 조회합니다. `DELETE /v1/autoscale/{group}`은 TCP 리스너를 닫고 그룹 VM을 종료합니다. 생성 요청은 `name`, `listen`, `guest_port`, `min`, `max`, `connections_per_second`, `idle_timeout_secs`, `request_timeout_secs`, `max_pending`과 부팅 원본인 `boot` 또는 `snapshot_id`를 받습니다. 호스트 리스너에 0번 포트를 지정하면 실제 배정된 주소를 응답으로 반환합니다.
+REST API에서는 `POST /v1/autoscale`로 그룹을 만들고, `GET /v1/autoscale`과 `GET /v1/autoscale/{group}`으로 상태를 조회합니다. `DELETE /v1/autoscale/{group}`은 TCP 리스너를 닫고 그룹 VM을 종료합니다. 생성 요청은 `name`, `listen`, `guest_port`, `min`, `max`, `connections_per_second`, `idle_timeout_secs`, `scale_in_delay_secs`, `request_timeout_secs`, `max_pending`과 부팅 원본인 `boot` 또는 `snapshot_id`를 받습니다. 호스트 리스너에 0번 포트를 지정하면 실제 배정된 주소를 응답으로 반환합니다.
 
 ## REST API
 

@@ -319,8 +319,10 @@ class Rig:
         def api(suffix="", **kwargs):
             return self.call(suffix, resource="/v1/autoscale", **kwargs)
 
+        group_name = "echo"
+
         def status():
-            return api("/echo")
+            return api(f"/{group_name}")
 
         def exchange(sock, data):
             sock.sendall(data)
@@ -372,10 +374,10 @@ class Rig:
         expect(len(first) == 1, f"single request created extra VMs: {first}")
         self.call(f"/{first[0]['id']}/stop", {}, status=409)
 
-        def burst():
+        def burst(count=12, timeout=25):
             with contextlib.ExitStack() as cleanup:
-                clients = [cleanup.enter_context(socket.create_connection(endpoint, timeout=25))
-                           for _ in range(12)]
+                clients = [cleanup.enter_context(socket.create_connection(endpoint, timeout=timeout))
+                           for _ in range(count)]
                 messages = [f"burst-{index}".encode() for index in range(len(clients))]
                 for client, payload in zip(clients, messages):
                     client.sendall(payload)
@@ -428,6 +430,110 @@ class Rig:
                 raise AssertionError("deleted listener still accepts connections")
         except ConnectionRefusedError:
             pass
+
+        group_name = "scale-in"
+        reduced = {**options, "name": group_name, "scale_in_delay_secs": 2, "snapshot_id": snapshot}
+        del reduced["boot"]
+        api(data={**reduced, "scale_in_delay_secs": 0}, status=400)
+        group = api(data=reduced, status=201)
+        expect(group["scale_in_delay_secs"] == 2, "REST did not set the scale-in delay")
+        endpoint = ("127.0.0.1", int(group["listen"].rsplit(":", 1)[1]))
+        wait(ready, "snapshot group did not scale out to three ready VMs", 20)
+        wait(lambda: status()["active"] == 0, "burst connections did not finish", 5)
+
+        def attempt():
+            with socket.create_connection(endpoint, timeout=3) as client:
+                exchange(client, b"low-rate request")
+            time.sleep(0.45)
+
+        with contextlib.ExitStack() as cleanup:
+            held = {}
+            for index in range(3):
+                client = cleanup.enter_context(socket.create_connection(endpoint, timeout=12))
+
+                def owner():
+                    members = status()["instances"]
+                    return next((vm["id"] for vm in members if vm["active"] and vm["id"] not in held), None)
+
+                ident = wait(owner, f"open connection {index} was not assigned to a separate VM", 3)
+                held[ident] = client
+
+            def drain():
+                members = status()["instances"]
+                draining = [vm for vm in members if vm["draining"]]
+                if draining:
+                    expect(len(members) == 3 and len(draining) == 1 and draining[0]["active"] == 1,
+                           f"scale-in stopped a VM with an open connection: {members}")
+                    return draining[0]["id"]
+                return None
+
+            draining = wait(drain, "low demand did not choose one VM to drain", 6)
+            for ident, client in held.items():
+                if ident != draining:
+                    exchange(client, b"existing connection to a serving VM")
+            burst(count=3, timeout=3)
+            for _ in range(6):
+                attempt()
+                expect(drain() == draining, "the VM was stopped or a second VM began draining too soon")
+            exchange(held[draining], b"last connection to the draining VM")
+
+        def low_until(count):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                members = status()["instances"]
+                expect(len(members) >= count, f"scale-in skipped {count} VMs under live traffic")
+                if len(members) == count:
+                    return time.monotonic()
+                attempt()
+            raise AssertionError(f"low, ongoing connection rate did not scale to {count}: {status()}")
+
+        reduced_to_two = low_until(2)
+        reduced_to_one = low_until(1)
+        expect(reduced_to_one - reduced_to_two >= 1.4, "the next VM stopped without a fresh low-rate interval")
+        for _ in range(10):
+            attempt()
+            expect(len(status()["instances"]) == 1, "low ongoing traffic scaled the last VM to zero")
+        time.sleep(1.1)
+        with contextlib.ExitStack() as cleanup:
+            clients = []
+            for count in range(1, 5):
+                clients.append(cleanup.enter_context(socket.create_connection(endpoint, timeout=10)))
+
+                def counted():
+                    current = status()
+                    expect(current["connection_demand"] <= count,
+                           f"recent connections were counted twice: {current}")
+                    return current["active"] == count and current["connection_demand"] == count
+
+                wait(counted, f"connection {count} was not included in demand", 5)
+                if count < 4:
+                    wait(lambda: status()["connections_last_second"] == 0,
+                         "recent connection did not age out", 3)
+                    current = status()
+                    expect(current["connection_demand"] == count and len(current["instances"]) == 1,
+                           f"aged connections disappeared or triggered too much capacity: {current}")
+
+            wait(lambda: len(status()["instances"]) == 2,
+                 "four live connections at a low arrival rate did not scale out", 10)
+            wait(lambda: status()["connections_last_second"] == 0, "arrival window did not clear", 3)
+            time.sleep(2.4)
+            current = status()
+            expect(current["connections_last_second"] == 0 and current["connection_demand"] == 4
+                   and len(current["instances"]) == 2 and not any(vm["draining"] for vm in current["instances"]),
+                   f"ongoing sessions did not maintain required capacity: {current}")
+            for client in clients:
+                exchange(client, b"active connection counted for scaling")
+        low_until(1)
+        print("PASS four ongoing TCP connections maintain two VMs after the arrival window clears",
+              flush=True)
+
+        time.sleep(1)
+        expect(len(status()["instances"]) == 1, "the last VM stopped before the full idle timeout")
+        sleeping = wait(zero, "the last VM did not stop after the original idle timeout", 12)
+        expect(sleeping["snapshot_id"] == snapshot, "scale-to-zero stopped reusing the snapshot")
+        self.cli("autoscale", "delete", group_name)
+        print("PASS sustained low-rate scale-in: 3 to 2 to 1, existing TCP drain, and unchanged scale-to-zero",
+              flush=True)
 
         warm = json.loads(self.cli("autoscale", "create", "--name", "warm", "--guest-port", "29173",
                                    "--snapshot", snapshot, "--min", "1", "--max", "2",

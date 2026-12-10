@@ -68,10 +68,14 @@ struct AutoscaleCreate {
     min: u16,
     #[arg(long, default_value_t = AutoscaleConfig::default().max)]
     max: u16,
+    /// Per-VM budget for recent and still-open TCP connections combined.
     #[arg(long, default_value_t = AutoscaleConfig::default().connections_per_second)]
     connections_per_second: u32,
     #[arg(long, default_value_t = AutoscaleConfig::default().idle_timeout_secs)]
     idle_timeout_secs: u64,
+    /// How long demand must stay below serving capacity before draining one VM.
+    #[arg(long, default_value_t = AutoscaleConfig::default().scale_in_delay_secs)]
+    scale_in_delay_secs: u64,
     #[arg(long, default_value_t = AutoscaleConfig::default().request_timeout_secs)]
     request_timeout_secs: u64,
     #[arg(long, default_value_t = AutoscaleConfig::default().max_pending)]
@@ -413,6 +417,7 @@ impl Client {
                     max: options.max,
                     connections_per_second: options.connections_per_second,
                     idle_timeout_secs: options.idle_timeout_secs,
+                    scale_in_delay_secs: options.scale_in_delay_secs,
                     request_timeout_secs: options.request_timeout_secs,
                     max_pending: options.max_pending,
                     snapshot_id: options.snapshot.unwrap_or_default(),
