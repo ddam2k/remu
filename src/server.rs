@@ -1,4 +1,5 @@
 mod autoscale;
+mod routers;
 mod snapshots;
 
 use crate::{
@@ -167,6 +168,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
     }));
     let router = Router::new()
         .merge(autoscale::routes())
+        .merge(routers::routes())
         .route("/v1/vms", get(list).post(create))
         .route("/v1/vms/{vm}", get(status))
         .route("/v1/vms/{vm}/pause", post(pause))

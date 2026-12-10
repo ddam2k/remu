@@ -180,7 +180,7 @@ impl Nat {
         let payload = &packet[offset..total];
         if packet[9] == 17 && payload.len() >= 8 && be16(payload, 0) == 68 && be16(payload, 2) == 67
         {
-            if let Some(reply) = NAT_DHCP.reply(&payload[8..], self.mac) {
+            if let Some(reply) = NAT_DHCP.reply(&payload[8..], self.mac, &[]) {
                 push(
                     out,
                     udp_frame(

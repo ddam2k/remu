@@ -3,7 +3,7 @@ use clap::{Args, Parser, Subcommand};
 use remu::{
     api::{
         self, AutoscaleConfig, AutoscaleStatus, Boot, Guest, LanAttachment, Request, RestoreClock,
-        Snapshot, SnapshotKind, SnapshotState, State,
+        RouterConfig, Snapshot, SnapshotKind, SnapshotState, State,
     },
     boot, disk,
 };
@@ -39,8 +39,30 @@ enum Command {
     #[command(subcommand)]
     Autoscale(AutoscaleCommand),
     #[command(subcommand)]
+    Router(RouterCommand),
+    #[command(subcommand)]
     Disk(DiskCommand),
     OvmfLicense,
+}
+#[derive(Subcommand)]
+enum RouterCommand {
+    /// Create a virtual router from a JSON configuration.
+    Create {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Replace a router's LAN attachments, route advertisements and firewall rules.
+    Update {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    List,
+    Status {
+        name: String,
+    },
+    Delete {
+        name: String,
+    },
 }
 #[derive(Subcommand)]
 enum AutoscaleCommand {
@@ -294,6 +316,9 @@ fn main() -> Result<()> {
         Command::Autoscale(command) => {
             Client::new(options.api_url, &options.token_file)?.execute_autoscale(command)
         }
+        Command::Router(command) => {
+            Client::new(options.api_url, &options.token_file)?.execute_router(command)
+        }
     }
 }
 
@@ -497,6 +522,56 @@ impl Client {
                 checked(
                     self.agent
                         .delete(format!("{}{path}/{name}", self.url))
+                        .header("Authorization", format!("Bearer {}", self.token))
+                        .call()?,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_router(&self, command: RouterCommand) -> Result<()> {
+        let collection = api::ROUTERS_PATH;
+        let resource = |name: &str| {
+            ensure!(
+                (1..=48).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+                "invalid router name"
+            );
+            Ok(format!("{collection}/{name}"))
+        };
+        let update = matches!(&command, RouterCommand::Update { .. });
+        match command {
+            RouterCommand::Create { config } | RouterCommand::Update { config } => {
+                let file = fs::File::open(&config)
+                    .with_context(|| format!("open {}", config.display()))?;
+                let config: RouterConfig = serde_json::from_reader(file)?;
+                let request = if update {
+                    self.agent
+                        .put(format!("{}{}", self.url, resource(&config.name)?))
+                } else {
+                    self.agent.post(format!("{}{collection}", self.url))
+                };
+                let response = request
+                    .header("Authorization", format!("Bearer {}", self.token))
+                    .send_json(&config)?;
+                let config: RouterConfig = checked(response)?.body_mut().read_json()?;
+                println!("{}", serde_json::to_string_pretty(&config)?);
+            }
+            RouterCommand::List => {
+                let routers: Vec<RouterConfig> = self.get(collection)?;
+                println!("{}", serde_json::to_string_pretty(&routers)?);
+            }
+            RouterCommand::Status { name } => {
+                let config: RouterConfig = self.get(&resource(&name)?)?;
+                println!("{}", serde_json::to_string_pretty(&config)?);
+            }
+            RouterCommand::Delete { name } => {
+                checked(
+                    self.agent
+                        .delete(format!("{}{}", self.url, resource(&name)?))
                         .header("Authorization", format!("Bearer {}", self.token))
                         .call()?,
                 )?;

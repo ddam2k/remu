@@ -170,6 +170,39 @@ remu vm status alpine-nat-lan
 
 REST에서는 `"network":"nat","lans":[{"name":"app","cidr":"10.42.20.0/24"}]`를 사용합니다. `--hostfwd`는 NAT NIC로 연결합니다. 스냅샷 복원 시 NAT와 각 LAN의 연결 구성 및 LAN 주소를 복구합니다. 호스트 포트 포워딩 규칙이 필요하면 복원 요청에도 지정합니다.
 
+### remud 가상 라우터
+
+가상 라우터에 연결된 LAN 사이에서 허용된 IPv4 패킷을 전달합니다. 라우팅에는 remu가 각 LAN의 VM에 할당한 주소를 사용합니다. 아래 `router.json`은 `lan-a`의 VM이 `lan-b`의 `10.42.20.2`에서 TCP 80으로 실행되는 서비스에 직접 접속하도록 허용합니다.
+
+```json
+{
+  "name": "office",
+  "interfaces": [
+    {"lan": "lan-a", "cidr": "10.42.10.0/24", "gateway": "10.42.10.1"},
+    {"lan": "lan-b", "cidr": "10.42.20.0/24", "gateway": "10.42.20.1"}
+  ],
+  "rules": [
+    {"action": "allow", "from": "lan-a", "to": "lan-b", "source": "10.42.10.0/24",
+     "destination": "10.42.20.2/32", "protocol": "tcp", "port": 80}
+  ]
+}
+```
+
+```sh
+remu router create --config router.json
+remu router list
+remu router status office
+remu router update --config router.json
+remu router delete office
+```
+
+- `interfaces`에 LAN과 게이트웨이 IP를 지정합니다. 새 LAN을 만들 때는 `cidr`이 필요합니다. 이미 있는 LAN은 `cidr`을 생략하면 기존 서브넷을 사용합니다. `gateway`를 생략하면 서브넷의 첫 사용 가능 주소를 사용합니다. 한 LAN은 하나의 라우터에 연결되며, 라우터에 연결한 LAN의 서브넷은 서로 겹치지 않아야 합니다.
+- 연결된 서브넷으로 가는 경로를 DHCP 옵션 121로 배포합니다. 해당 옵션을 지원하는 게스트는 주소를 받을 때 경로도 설정합니다. 각 인터페이스에 `"advertise_routes": false`를 지정해 경로 배포를 끌 수 있습니다. NAT를 함께 사용하는 VM은 인터넷용 기본 경로를 유지합니다.
+- 방화벽 규칙은 위에서부터 평가하고 첫 일치 규칙을 적용합니다. 기본 정책은 차단입니다. `source`와 `destination`을 생략하면 해당 LAN 전체에 적용되며, 단일 IP 또는 CIDR로 범위를 좁힐 수 있습니다. `protocol`은 `tcp`, `udp`, `icmp` 중 하나입니다. TCP·UDP에서 `port`를 생략하면 해당 프로토콜의 모든 목적지 포트가 일치합니다. ICMP 규칙은 echo 요청과 응답에 적용됩니다.
+- 라우터는 허용된 연결의 응답을 추적해 반환합니다. IP 주소는 그대로 전달하며 IPv4 조각과 IP 옵션이 포함된 패킷은 차단합니다. 설정을 교체하면 이전 연결 추적 상태가 초기화됩니다. DHCP 경로는 게스트의 다음 주소 획득 시 배포되고 방화벽은 즉시 적용됩니다. 설정은 `remud`의 실행 기간 동안 유지되므로 재시작 시 JSON을 다시 적용합니다.
+
+REST에서는 `POST /v1/routers`로 생성하고, `GET /v1/routers`와 `GET /v1/routers/{name}`으로 조회합니다. `PUT /v1/routers/{name}`에 전체 JSON을 보내면 LAN 연결과 규칙을 교체하며 `DELETE /v1/routers/{name}`으로 제거합니다. Alpine 통합 테스트에서 이 기능만 확인하려면 기존 인수에 `--only router`를 추가합니다.
+
 ### Alpine 중계 VM에서 LAN 간 TCP 80 전달
 
 VM A는 `lan1`, 중계 VM B는 `lan1`과 `lan2`, HTTP 서버 VM C는 `lan2`에 연결합니다. 실행 전 Alpine 이미지 B에 `apk add iptables`, 이미지 C에 `apk add busybox-extras`로 패키지를 설치합니다. 패키지 설치에 NAT를 사용했다면 설치가 끝난 VM을 종료한 뒤 아래 구성으로 시작합니다.

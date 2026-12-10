@@ -704,17 +704,19 @@ class Rig:
         print(f"PASS default/snapshot RTC modes and legacy snapshot handling, "
               f"saved RTC {before[1]}, default {default[1]}, preserved {kept[1]}", flush=True)
 
-    def guest_echo(self, vm):
+    def guest_echo(self, vm, tcp_port=29173):
         executable = self.directory / "echo-fixture"
         source = Path(__file__).resolve().with_name("echo.c")
         subprocess.run(["cc", "-Os", "-static", "-nostdlib", "-fno-stack-protector", "-fno-pie",
-            "-no-pie", "-Wl,--build-id=none,-z,noseparate-code", "-s", "-o", executable, source], check=True)
+            "-no-pie", "-Wl,--build-id=none,-z,noseparate-code", f"-DTEST_TCP_PORT={tcp_port}",
+            "-s", "-o", executable, source], check=True)
         encoded = base64.b64encode(executable.read_bytes()).decode()
+        path = "/tmp/remu-echo" if tcp_port == 29173 else f"/tmp/remu-echo-{tcp_port}"
         for start in range(0, len(encoded), 384):
             mode = ">" if start == 0 else ">>"
-            self.cmd(vm, f"printf '%s' '{encoded[start:start+384]}' {mode}/tmp/remu-echo.b64 && echo OK", "OK")
-        self.cmd(vm, "base64 -d /tmp/remu-echo.b64 >/tmp/remu-echo && chmod +x /tmp/remu-echo && echo OK", "OK")
-        self.cmd(vm, "/tmp/remu-echo >/tmp/remu-echo.log 2>&1 & p=$!; sleep 0.15; kill -0 $p && echo OK", "OK")
+            self.cmd(vm, f"printf '%s' '{encoded[start:start+384]}' {mode}{path}.b64 && echo OK", "OK")
+        self.cmd(vm, f"base64 -d {path}.b64 >{path} && chmod +x {path} && echo OK", "OK")
+        self.cmd(vm, f"{path} >{path}.log 2>&1 & p=$!; sleep 0.15; kill -0 $p && echo OK", "OK")
 
     def boot_checks(self):
         for firmware in ("bios", "uefi"):
@@ -1055,6 +1057,90 @@ class Rig:
         print(f"PASS iptables LAN forwarding: A {a_ip} -> B {b_lan1}:80 -> C {c_ip}:80 returned HTTP 200; "
               "direct A-to-C traffic dropped", flush=True)
 
+    def router_check(self):
+        routers = "/v1/routers"
+        resource = "/lan-router"
+        config = {
+            "name": "lan-router",
+            "interfaces": [
+                {"lan": "route-a", "cidr": "10.48.10.0/24", "gateway": "10.48.10.2"},
+                {"lan": "route-b", "cidr": "10.48.20.0/24"},
+            ],
+            "rules": [{"from": "route-a", "to": "route-b", "source": "10.48.10.3/32",
+                       "destination": "10.48.20.2", "protocol": "tcp", "port": 29173, "action": "allow"}],
+        }
+        path = self.directory / "router.json"
+        path.write_text(json.dumps(config))
+        self.call(resource=routers, auth=False, status=401)
+        created = json.loads(self.cli("router", "create", "--config", str(path), capture_output=True, text=True).stdout)
+        expect(created["interfaces"][1]["gateway"] == "10.48.20.1", "default gateway address was not filled in")
+        expect(self.call(resource, resource=routers) == created, "REST and CLI router configuration differ")
+        self.call(data=config, resource=routers, status=409)
+        self.call(data={**config, "name": "conflict"}, resource=routers, status=400)
+        self.call(data={"name": "overlap", "interfaces": [{"lan": "overlap1", "cidr": "10.50.0.0/24"},
+                                                            {"lan": "overlap2", "cidr": "10.50.0.0/25"}]},
+                  resource=routers, status=400)
+
+        a = self.make_vm("router-a", self.config(disk=str(self.profile_disk("router-a")), fast_boot=True),
+                         network="nat", lan="route-a")
+        b = self.make_vm("router-b", self.config(disk=str(self.profile_disk("router-b")), fast_boot=True),
+                         network="lan", lan="route-b")
+        for guest in (a, b):
+            self.login(guest)
+            self.guest_echo(guest)
+        self.guest_echo(b, tcp_port=29175)
+        self.cmd(a, "ip link set eth1 up && udhcpc -n -q -i eth1 && echo DHCP-READY",
+                 r"[\s\S]*?\nDHCP-READY", seconds=15)
+        self.cmd(a, "ip -4 -o addr show dev eth1", r".* 10\.48\.10\.3/24 ")
+        self.cmd(a, "ip -4 route show exact 10.48.20.0/24", r"10\.48\.20\.0/24 via 10\.48\.10\.2 dev eth1\b")
+        self.cmd(a, "ip -4 route show default", r"default via 10\.0\.2\.2 dev eth0\b")
+        self.cmd(b, "ip -4 route show exact 10.48.10.0/24", r"10\.48\.10\.0/24 via 10\.48\.20\.1 dev eth0\b")
+        self.cmd(b, "printf local-open | nc -w 3 10.48.20.2 29175", "local-open")
+
+        def allowed():
+            self.cmd(a, "printf routed-payload | nc -w 3 10.48.20.2 29173", "routed-payload", seconds=8)
+
+        def blocked(guest, destination, port):
+            self.cmd(guest, f"if printf deny-test | timeout 3 nc -w 2 {destination} {port} >/dev/null 2>&1; "
+                            "then echo UNEXPECTED; else echo BLOCKED; fi", "BLOCKED", seconds=8)
+
+        allowed()
+        blocked(a, "10.48.20.2", 29175)
+        blocked(b, "10.48.10.3", 29173)
+        invalid = {**config, "interfaces": [{**config["interfaces"][0], "gateway": "10.48.10.3"},
+                                            config["interfaces"][1]]}
+        self.call(resource, data=invalid, resource=routers, method="PUT", status=400)
+        allowed()
+
+        tcp = config["rules"][0]
+        deny = {**tcp, "action": "deny"}
+        udp = {**tcp, "protocol": "udp", "port": 29174}
+        icmp = {key: value for key, value in tcp.items() if key != "port"}
+        icmp["protocol"] = "icmp"
+        self.call(resource, data={**config, "rules": [deny, tcp, udp, icmp]}, resource=routers, method="PUT")
+        blocked(a, "10.48.20.2", 29173)
+        self.cmd(a, "printf udp-routed | nc -u -w 2 10.48.20.2 29174", "udp-routed", seconds=8)
+        self.cmd(a, "ping -c 1 -W 2 10.48.20.2 | grep '1 packets received'",
+                 "1 packets transmitted, 1 packets received", seconds=8)
+
+        interfaces = [config["interfaces"][0], {**config["interfaces"][1], "advertise_routes": False}]
+        self.call(resource, data={**config, "interfaces": interfaces}, resource=routers, method="PUT")
+        c = self.make_vm("router-c", self.config(disk=str(self.profile_disk("router-c")), fast_boot=True),
+                         network="lan", lan="route-b")
+        self.login(c)
+        self.cmd(c, 'test -z "$(ip -4 route show exact 10.48.10.0/24)" && echo NOT-ADVERTISED',
+                 "NOT-ADVERTISED")
+        self.cli("router", "update", "--config", str(path), stdout=subprocess.DEVNULL)
+        allowed()
+        self.cli("router", "delete", "lan-router")
+        self.call(resource, resource=routers, status=404)
+        expect(self.call(resource=routers) == [], "router deletion did not remove the resource")
+        blocked(a, "10.48.20.2", 29173)
+        for guest in (a, b, c):
+            self.stop(guest)
+        print("PASS virtual router: DHCP routes and opt-out, NAT default, TCP/UDP/ICMP firewall and lifecycle",
+              flush=True)
+
     def bridge_check(self):
         suffix = os.urandom(2).hex()
         bridge, tap = "rmb" + suffix, "rmt" + suffix
@@ -1191,7 +1277,7 @@ def main():
     parser.add_argument("--bridge", action="store_true", help="also test a temporary TAP bridge and DHCP")
     parser.add_argument("--work-dir", type=Path, help="save the test directory instead of removing it")
     parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock", "autoscale", "lan",
-                                           "multi-lan", "nat-lan", "iptables-lan"))
+                                           "multi-lan", "nat-lan", "iptables-lan", "router"))
     args = parser.parse_args()
 
     with contextlib.ExitStack() as cleanup:
@@ -1219,6 +1305,8 @@ def main():
             rig.nat_lan_check()
         if args.only in (None, "iptables-lan"):
             rig.iptables_lan_check()
+        if args.only in (None, "router"):
+            rig.router_check()
         if args.only in (None, "link"):
             rig.bridge_link_check()
         if args.bridge or args.only == "bridge":

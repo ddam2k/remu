@@ -1,3 +1,5 @@
+mod router;
+
 use super::{
     GATEWAY, NAT_MASK, NAT_PREFIX, QUEUE,
     dhcp::Dhcp,
@@ -5,10 +7,11 @@ use super::{
 };
 use crate::api::{LanAttachment, LanLease};
 use anyhow::{Context, Result, bail, ensure};
+use router::Routers;
 use std::{
     collections::{HashMap, VecDeque},
     net::{Ipv4Addr, SocketAddrV4},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
 const DEFAULT_CIDR: &str = "10.42.0.0/24";
@@ -89,7 +92,10 @@ pub(super) fn validate(name: &str, cidr: &str) -> Result<()> {
 }
 
 #[derive(Default)]
-pub(crate) struct Lans(Mutex<HashMap<String, Arc<Segment>>>);
+pub(crate) struct Lans {
+    segments: Mutex<HashMap<String, Arc<Segment>>>,
+    routers: Arc<RwLock<Routers>>,
+}
 
 impl Lans {
     pub(crate) fn attach(
@@ -98,7 +104,7 @@ impl Lans {
         saved: &[LanLease],
         with_nat: bool,
     ) -> Result<Vec<Arc<Port>>> {
-        let mut lans = self.0.lock().unwrap();
+        let mut lans = self.segments.lock().unwrap();
         let mut segments: Vec<Arc<Segment>> = Vec::with_capacity(requested.len());
         for entry in requested {
             let wanted = (!entry.cidr.is_empty())
@@ -114,13 +120,7 @@ impl Lans {
                 segment.clone()
             } else {
                 let subnet = wanted.unwrap_or_else(|| Subnet::parse(DEFAULT_CIDR).unwrap());
-                Arc::new(Segment {
-                    subnet,
-                    switch: Mutex::new(Switch {
-                        next: subnet.first(),
-                        ports: HashMap::new(),
-                    }),
-                })
+                Arc::new(Segment::new(subnet))
             };
             ensure!(
                 !with_nat || !NAT_SUBNET.overlaps(segment.subnet),
@@ -140,8 +140,18 @@ impl Lans {
             segments.push(segment);
         }
         let mut ports = Vec::with_capacity(requested.len());
+        let routers = self.routers.read().unwrap();
         for (i, (entry, segment)) in requested.iter().zip(&segments).enumerate() {
-            ports.push(segment.attach(&entry.name, saved.get(i).map(|lease| lease.address))?);
+            ports.push(
+                segment.attach(
+                    &entry.name,
+                    saved.get(i).map(|lease| lease.address),
+                    routers
+                        .interface(&entry.name)
+                        .map(|interface| interface.gateway),
+                    self.routers.clone(),
+                )?,
+            );
         }
         // Publish new LANs only after all addresses have been reserved.
         for (entry, segment) in requested.iter().zip(segments) {
@@ -162,7 +172,23 @@ struct Switch {
 }
 
 impl Segment {
-    fn attach(self: &Arc<Self>, name: &str, saved: Option<Ipv4Addr>) -> Result<Arc<Port>> {
+    fn new(subnet: Subnet) -> Self {
+        Self {
+            subnet,
+            switch: Mutex::new(Switch {
+                next: subnet.first(),
+                ports: HashMap::new(),
+            }),
+        }
+    }
+
+    fn attach(
+        self: &Arc<Self>,
+        name: &str,
+        saved: Option<Ipv4Addr>,
+        gateway: Option<Ipv4Addr>,
+        routers: Arc<RwLock<Routers>>,
+    ) -> Result<Arc<Port>> {
         let mut switch = self.switch.lock().unwrap();
         let first = self.subnet.first();
         let end = self.subnet.end();
@@ -172,19 +198,21 @@ impl Segment {
                 "saved address is outside LAN {name}"
             );
             ensure!(
-                !switch.ports.contains_key(&mac(address)),
+                gateway != Some(address) && !switch.ports.contains_key(&mac(address)),
                 "address {address} is already in use on LAN {name}"
             );
             address
         } else {
+            let reserved =
+                usize::from(gateway.is_some_and(|ip| (first..end).contains(&ip.to_bits())));
             ensure!(
-                switch.ports.len() < (end - first) as usize,
+                switch.ports.len() + reserved < (end - first) as usize,
                 "LAN {name} has no free IPv4 addresses"
             );
-            let Some(next) = (switch.next..end)
-                .chain(first..switch.next)
-                .find(|next| !switch.ports.contains_key(&mac(Ipv4Addr::from(*next))))
-            else {
+            let Some(next) = (switch.next..end).chain(first..switch.next).find(|&next| {
+                let ip = Ipv4Addr::from(next);
+                gateway != Some(ip) && !switch.ports.contains_key(&mac(ip))
+            }) else {
                 bail!("LAN {name} has no free IPv4 addresses");
             };
             switch.next = if next + 1 == end { first } else { next + 1 };
@@ -194,6 +222,7 @@ impl Segment {
         switch.ports.insert(mac(address), frames.clone());
         Ok(Arc::new(Port {
             segment: self.clone(),
+            routers,
             lease: LanLease {
                 name: name.into(),
                 cidr: self.subnet.cidr(),
@@ -206,6 +235,7 @@ impl Segment {
 
 pub(crate) struct Port {
     segment: Arc<Segment>,
+    routers: Arc<RwLock<Routers>>,
     pub(crate) lease: LanLease,
     frames: Arc<Frames>,
 }
@@ -222,8 +252,17 @@ impl Port {
         }
         let subnet = self.segment.subnet;
         let server = subnet.server();
-        if arp_target(frame) == Some(server) {
-            enqueue(&self.frames, arp_reply(frame, SERVER_MAC, server).into());
+        if let Some(target) = arp_target(frame)
+            && let Some(sender) = self
+                .routers
+                .read()
+                .unwrap()
+                .interface(&self.lease.name)
+                .filter(|interface| target == interface.gateway)
+                .map(|interface| interface.mac())
+                .or_else(|| (target == server).then_some(SERVER_MAC))
+        {
+            enqueue(&self.frames, arp_reply(frame, sender, target).into());
             return true;
         }
         if let Some(payload) = dhcp_payload(frame) {
@@ -234,7 +273,13 @@ impl Port {
                 router: None,
                 dns: None,
             };
-            if let Some(reply) = dhcp.reply(payload, source) {
+            let routers = self.routers.read().unwrap();
+            let interface = routers.interface(&self.lease.name);
+            let routes = interface.map_or(&[][..], |interface| interface.dhcp_routes.as_slice());
+            let server_mac = interface
+                .filter(|interface| interface.gateway == server)
+                .map_or(SERVER_MAC, |interface| interface.mac());
+            if let Some(reply) = dhcp.reply(payload, source, routes) {
                 enqueue(
                     &self.frames,
                     udp_frame(
@@ -243,7 +288,7 @@ impl Port {
                         } else {
                             [255; 6]
                         },
-                        SERVER_MAC,
+                        server_mac,
                         SocketAddrV4::new(server, 67),
                         SocketAddrV4::new(reply.unicast.unwrap_or(Ipv4Addr::BROADCAST), 68),
                         &reply.data,
@@ -255,6 +300,10 @@ impl Port {
         }
 
         let dest: [u8; 6] = frame[..6].try_into().unwrap();
+        if dest[..2] == router::GATEWAY_MAC_PREFIX {
+            self.routers.read().unwrap().forward(&self.lease, frame);
+            return true;
+        }
         let switch = self.segment.switch.lock().unwrap();
         if dest[0] & 1 != 0 {
             let frame: Arc<[u8]> = frame.into();

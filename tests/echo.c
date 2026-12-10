@@ -1,4 +1,7 @@
 /* A tiny Linux x86-64 TCP/UDP echo service for the Alpine network tests. */
+#ifndef TEST_TCP_PORT
+#define TEST_TCP_PORT 29173
+#endif
 typedef unsigned long usize;
 struct address { unsigned short family, port; unsigned int ip; unsigned char pad[8]; };
 
@@ -24,8 +27,8 @@ static long bind_port(int type, unsigned short port)
 
 void _start(void)
 {
-    long tcp = bind_port(1, 29173);
-    long udp = bind_port(2, 29174);
+    long tcp = bind_port(1, TEST_TCP_PORT);
+    long udp = bind_port(2, TEST_TCP_PORT + 1);
     if (call(50, tcp, 4, 0, 0, 0, 0) < 0)
         call(60, 2, 0, 0, 0, 0, 0);
     struct { int fd; short events, revents; } fds[2] = { { tcp, 1, 0 }, { udp, 1, 0 } };

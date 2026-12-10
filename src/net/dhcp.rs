@@ -15,7 +15,7 @@ pub(super) struct Reply {
 }
 
 impl Dhcp {
-    pub(super) fn reply(&self, data: &[u8], mac: [u8; 6]) -> Option<Reply> {
+    pub(super) fn reply(&self, data: &[u8], mac: [u8; 6], routes: &[u8]) -> Option<Reply> {
         if data.len() < 240
             || data[0] != 1
             || data[1] != 1
@@ -85,6 +85,10 @@ impl Dhcp {
             if let Some(dns) = self.dns {
                 response.extend([6, 4]);
                 response.extend(dns.octets());
+            }
+            if !routes.is_empty() {
+                response.extend([121, u8::try_from(routes.len()).ok()?]);
+                response.extend(routes);
             }
             if kind != 8 {
                 response.extend([51, 4, 0, 0, 0x0e, 0x10]);
