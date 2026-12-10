@@ -100,6 +100,18 @@ impl Machine {
         mac: [u8; 6],
         devices: Option<Devices>,
     ) -> Result<Self> {
+        let network = Network::open(request, cfg.no_network, mac)?;
+        Self::with_network(cfg, memory, disk, network, mac, devices)
+    }
+
+    pub(crate) fn with_network(
+        cfg: Boot,
+        memory: Memory,
+        disk: Option<Disk>,
+        network: Option<Network>,
+        mac: [u8; 6],
+        devices: Option<Devices>,
+    ) -> Result<Self> {
         let cd = [Cd::open(&cfg.cdrom)?, Cd::open(&cfg.seed)?];
         let ide_disk = disk.is_some() && cfg.disk_controller == "ide";
         let virt_disk = disk.is_some() && !ide_disk;
@@ -140,7 +152,6 @@ impl Machine {
             pci[4][0x3c] = 10;
             pci[4][0x3d] = 1;
         }
-        let network = Network::open(request, cfg.no_network, mac)?;
         let mut rtl = None;
         if network.is_some() {
             pci[3][0xb] = 2;

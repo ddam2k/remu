@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 pub const LISTEN: &str = "127.0.0.1:8080";
 pub const ROOT: &str = "remu-snapshots";
@@ -66,6 +66,10 @@ pub struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore_clock: Option<RestoreClock>,
     pub network: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub lan: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub lan_cidr: String,
     pub bridge_interface: String,
     pub bridge_link: String,
     pub bridge_key: String,
@@ -189,11 +193,20 @@ impl State {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LanLease {
+    pub name: String,
+    pub cidr: String,
+    pub address: Ipv4Addr,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Guest {
     pub id: String,
     pub name: String,
     pub state: State,
     pub can_snapshot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan: Option<LanLease>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reported_pages: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]

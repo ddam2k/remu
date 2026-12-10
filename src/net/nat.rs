@@ -1,5 +1,8 @@
 use super::{
-    DNS, GATEWAY, GUEST, MAX, QUEUE, push,
+    DNS, GATEWAY, GUEST, MAX, QUEUE,
+    dhcp::Dhcp,
+    ipv4::{arp_reply, arp_target, be16, checksum, ether, ip, ip_frame, udp_frame},
+    push,
     routed::{Claim, RoutedTcp},
 };
 use anyhow::{Context, Result};
@@ -19,6 +22,13 @@ use std::{
 };
 
 const ROUTER_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0, 2, 2];
+const NAT_DHCP: Dhcp = Dhcp {
+    server: GATEWAY,
+    address: GUEST,
+    mask: Ipv4Addr::new(255, 255, 255, 0),
+    router: Some(GATEWAY),
+    dns: Some(DNS),
+};
 const SESSION_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_SESSIONS: usize = 256;
 const FORWARD_HANDSHAKE: Duration = Duration::from_secs(1);
@@ -149,16 +159,10 @@ impl Nat {
             return;
         }
         if frame[12..14] == [8, 6] {
-            if frame.len() >= 42 && frame[14..22] == [0, 1, 8, 0, 6, 4, 0, 1] {
-                let target = ip(&frame[38..42]);
-                if target == GATEWAY || target == DNS {
-                    let mut reply = ether(&self.mac, 0x0806);
-                    reply.extend_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
-                    reply.extend_from_slice(&ROUTER_MAC);
-                    reply.extend_from_slice(&target.octets());
-                    reply.extend_from_slice(&frame[22..32]);
-                    push(out, reply);
-                }
+            if let Some(target) = arp_target(frame)
+                && (target == GATEWAY || target == DNS)
+            {
+                push(out, arp_reply(frame, ROUTER_MAC, target));
             }
             return;
         }
@@ -176,14 +180,15 @@ impl Nat {
         let payload = &packet[offset..total];
         if packet[9] == 17 && payload.len() >= 8 && be16(payload, 0) == 68 && be16(payload, 2) == 67
         {
-            if let Some(data) = dhcp(&payload[8..], self.mac) {
+            if let Some(reply) = NAT_DHCP.reply(&payload[8..], self.mac) {
                 push(
                     out,
                     udp_frame(
                         [255; 6],
+                        ROUTER_MAC,
                         SocketAddrV4::new(GATEWAY, 67),
                         SocketAddrV4::new(Ipv4Addr::BROADCAST, 68),
-                        &data,
+                        &reply.data,
                     ),
                 );
             }
@@ -227,7 +232,7 @@ impl Nat {
                     reply[3] = 0;
                     let sum = checksum(&reply);
                     reply[2..4].copy_from_slice(&sum.to_be_bytes());
-                    push(out, ip_frame(self.mac, dst, src, 1, &reply));
+                    push(out, ip_frame(self.mac, ROUTER_MAC, dst, src, 1, &reply));
                 } else if self.icmp.len() < 64 {
                     self.ping(src, dst, payload);
                 }
@@ -465,7 +470,7 @@ impl Nat {
         });
         self.iface.poll(time, &mut self.nic, &mut self.sockets);
         for packet in self.nic.tx.drain(..) {
-            let mut frame = ether(&self.mac, 0x0800);
+            let mut frame = ether(self.mac, ROUTER_MAC, 0x0800);
             frame.extend(packet);
             if frame.len() <= MAX {
                 push(out, frame);
@@ -479,7 +484,10 @@ impl Nat {
                     break;
                 };
                 flow.active = Instant::now();
-                push(out, udp_frame(mac, key.remote, key.guest, &buffer[..n]));
+                push(
+                    out,
+                    udp_frame(mac, ROUTER_MAC, key.remote, key.guest, &buffer[..n]),
+                );
             }
             flow.active.elapsed() < Duration::from_secs(60)
         });
@@ -493,7 +501,10 @@ impl Nat {
                     forward.peers.clear();
                 }
                 forward.peers.insert(remote, SocketAddr::V4(sender));
-                push(out, udp_frame(mac, remote, forward.guest, &buffer[..n]));
+                push(
+                    out,
+                    udp_frame(mac, ROUTER_MAC, remote, forward.guest, &buffer[..n]),
+                );
             }
         }
         self.icmp.retain(|flow| {
@@ -531,7 +542,10 @@ impl Nat {
                 reply[2..4].fill(0);
                 let sum = checksum(reply);
                 reply[2..4].copy_from_slice(&sum.to_be_bytes());
-                push(out, ip_frame(mac, flow.dest, flow.source, 1, reply));
+                push(
+                    out,
+                    ip_frame(mac, ROUTER_MAC, flow.dest, flow.source, 1, reply),
+                );
                 return false;
             }
             flow.since.elapsed() < Duration::from_secs(5)
@@ -632,117 +646,6 @@ fn visible(mut address: SocketAddrV4) -> SocketAddrV4 {
     }
     address
 }
-fn ip(data: &[u8]) -> Ipv4Addr {
-    Ipv4Addr::from(<[u8; 4]>::try_from(data).unwrap())
-}
-fn be16(data: &[u8], offset: usize) -> u16 {
-    u16::from_be_bytes(data[offset..offset + 2].try_into().unwrap())
-}
-fn ether(mac: &[u8; 6], kind: u16) -> Vec<u8> {
-    [&mac[..], &ROUTER_MAC, &kind.to_be_bytes()].concat()
-}
-fn checksum(data: &[u8]) -> u16 {
-    let mut total: u32 = data
-        .chunks(2)
-        .map(|chunk| u32::from(chunk[0]) * 256 + u32::from(*chunk.get(1).unwrap_or(&0)))
-        .sum();
-    while total > 65535 {
-        total = (total & 65535) + (total >> 16);
-    }
-    !(total as u16)
-}
-fn ip_frame(mac: [u8; 6], source: Ipv4Addr, dest: Ipv4Addr, protocol: u8, data: &[u8]) -> Vec<u8> {
-    let mut frame = ether(&mac, 0x0800);
-    let mut header = [0; 20];
-    header[0] = 0x45;
-    header[2..4].copy_from_slice(&((20 + data.len()) as u16).to_be_bytes());
-    header[8] = 64;
-    header[9] = protocol;
-    header[12..16].copy_from_slice(&source.octets());
-    header[16..20].copy_from_slice(&dest.octets());
-    let sum = checksum(&header);
-    header[10..12].copy_from_slice(&sum.to_be_bytes());
-    frame.extend(header);
-    frame.extend(data);
-    frame
-}
-fn udp_frame(mac: [u8; 6], source: SocketAddrV4, dest: SocketAddrV4, payload: &[u8]) -> Vec<u8> {
-    let mut data = Vec::with_capacity(8 + payload.len());
-    data.extend(source.port().to_be_bytes());
-    data.extend(dest.port().to_be_bytes());
-    data.extend(((8 + payload.len()) as u16).to_be_bytes());
-    data.extend([0, 0]);
-    data.extend(payload);
-    ip_frame(mac, *source.ip(), *dest.ip(), 17, &data)
-}
-fn dhcp(data: &[u8], mac: [u8; 6]) -> Option<Vec<u8>> {
-    if data.len() < 240
-        || data[0] != 1
-        || data[1] != 1
-        || data[2] != 6
-        || data[28..34] != mac
-        || data[236..240] != [99, 130, 83, 99]
-    {
-        return None;
-    }
-    let mut pos = 240;
-    let mut kind = 0;
-    let mut requested = None;
-    let mut server = None;
-    while let Some(&code) = data.get(pos) {
-        pos += 1;
-        if code == 255 {
-            break;
-        }
-        if code == 0 {
-            continue;
-        }
-        let len = usize::from(*data.get(pos)?);
-        pos += 1;
-        let content = data.get(pos..pos + len)?;
-        pos += len;
-        match (code, len) {
-            (53, 1) => kind = content[0],
-            (50, 4) => requested = Some(ip(content)),
-            (54, 4) => server = Some(ip(content)),
-            _ => {}
-        }
-    }
-    if server.is_some_and(|id| id != GATEWAY) {
-        return None;
-    }
-    let invalid = requested.is_some_and(|ip| ip != GUEST);
-    let reply = match kind {
-        1 => 2,
-        3 if invalid => 6,
-        3 | 8 => 5,
-        _ => return None,
-    };
-    let mut response = vec![0; 240];
-    response[0] = 2;
-    response[1] = 1;
-    response[2] = 6;
-    response[4..8].copy_from_slice(&data[4..8]);
-    response[10..12].copy_from_slice(&data[10..12]);
-    if reply != 6 && kind != 8 {
-        response[16..20].copy_from_slice(&GUEST.octets());
-    }
-    response[20..24].copy_from_slice(&GATEWAY.octets());
-    response[28..34].copy_from_slice(&mac);
-    response[236..240].copy_from_slice(&[99, 130, 83, 99]);
-    response.extend([53, 1, reply, 54, 4]);
-    response.extend(GATEWAY.octets());
-    if reply != 6 {
-        response.extend([1, 4, 255, 255, 255, 0, 3, 4]);
-        response.extend(GATEWAY.octets());
-        response.extend([6, 4]);
-        response.extend(DNS.octets());
-        response.extend([51, 4, 0, 0, 0x0e, 0x10]);
-    }
-    response.push(255);
-    Some(response)
-}
-
 #[derive(Default)]
 struct IpDevice {
     rx: VecDeque<Vec<u8>>,

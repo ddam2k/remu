@@ -1,9 +1,14 @@
+mod dhcp;
+mod ipv4;
+mod lan;
 mod nat;
 mod routed;
 
+pub(crate) use lan::{Lans, Port as LanPort};
+
 pub(crate) use routed::{Delivery, Receipt, RoutedTcp};
 
-use crate::api::Request;
+use crate::api::{LanLease, Request};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
@@ -13,6 +18,7 @@ use std::{
     os::fd::{AsRawFd, RawFd},
     os::unix::fs::OpenOptionsExt,
     process::{Child, Command, Stdio},
+    sync::Arc,
     time::Duration,
 };
 
@@ -59,8 +65,15 @@ pub fn forward(text: &str) -> Result<Forward> {
         guest: address(guest, GUEST)?,
     })
 }
+pub(crate) fn mode(request: &Request) -> &str {
+    if request.network.is_empty() {
+        "nat"
+    } else {
+        &request.network
+    }
+}
 pub fn bridge_mode(request: &Request) -> bool {
-    request.network == "bridge"
+    mode(request) == "bridge"
 }
 pub fn validate(request: &Request, no_network: bool) -> Result<()> {
     for rule in &request.hostfwd {
@@ -72,14 +85,30 @@ pub fn validate(request: &Request, no_network: bool) -> Result<()> {
             "port forwarding requires networking"
         );
     }
-    match request.network.as_str() {
-        "" | "nat" => ensure!(
+    if !bridge_mode(request) {
+        ensure!(
             request.bridge_link.is_empty()
                 && request.bridge_interface.is_empty()
                 && request.bridge_key.is_empty()
                 && request.bridge_helper.is_empty(),
             "bridge options require network=bridge"
-        ),
+        );
+    }
+    if mode(request) != "lan" {
+        ensure!(
+            request.lan.is_empty() && request.lan_cidr.is_empty(),
+            "LAN options require network=lan"
+        );
+    }
+    match mode(request) {
+        "nat" => {}
+        "lan" => {
+            ensure!(
+                !no_network && request.hostfwd.is_empty(),
+                "LAN networking cannot be disabled or use host port forwarding"
+            );
+            lan::validate(&request.lan, &request.lan_cidr)?;
+        }
         "bridge" => {
             ensure!(
                 !no_network && request.hostfwd.is_empty(),
@@ -107,7 +136,7 @@ pub fn validate(request: &Request, no_network: bool) -> Result<()> {
                 );
             }
         }
-        _ => anyhow::bail!("network must be nat or bridge"),
+        _ => anyhow::bail!("network must be nat, lan or bridge"),
     }
     Ok(())
 }
@@ -127,6 +156,7 @@ pub struct Network {
 }
 enum Backend {
     Nat(Box<nat::Nat>),
+    Lan(Arc<LanPort>),
     Tap(File),
     Link(Link),
 }
@@ -136,7 +166,11 @@ impl Network {
         if disabled {
             return Ok(None);
         }
-        let backend = if !bridge_mode(request) {
+        ensure!(
+            mode(request) != "lan",
+            "LAN mode needs a remud LAN membership"
+        );
+        let backend = if mode(request) == "nat" {
             Backend::Nat(Box::new(nat::Nat::new(mac, &request.hostfwd)?))
         } else if !request.bridge_interface.is_empty() {
             let name = &request.bridge_interface;
@@ -167,6 +201,20 @@ impl Network {
             rx: VecDeque::new(),
         }))
     }
+    pub(crate) fn lan(port: Arc<LanPort>) -> Self {
+        Self {
+            backend: Backend::Lan(port),
+            rx: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn lease(&self) -> Option<&LanLease> {
+        match &self.backend {
+            Backend::Lan(port) => Some(&port.lease),
+            _ => None,
+        }
+    }
+
     pub fn send(&mut self, frame: &[u8]) -> bool {
         if !(14..=MAX).contains(&frame.len()) {
             return false;
@@ -176,6 +224,7 @@ impl Network {
                 nat.ingress(frame, &mut self.rx);
                 true
             }
+            Backend::Lan(port) => port.send(frame),
             Backend::Tap(tap) => tap.write(frame).is_ok_and(|n| n == frame.len()),
             Backend::Link(link) => link.send(frame),
         }
@@ -189,6 +238,7 @@ impl Network {
     pub fn poll(&mut self) {
         match &mut self.backend {
             Backend::Nat(nat) => nat.poll(&mut self.rx),
+            Backend::Lan(_) => {}
             Backend::Tap(tap) => {
                 let mut data = [0; MAX + 1];
                 for _ in 0..64 {
@@ -202,6 +252,9 @@ impl Network {
         }
     }
     pub fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
+        if let Backend::Lan(port) = &self.backend {
+            return port.receive(out);
+        }
         let frame = self.rx.pop_front()?;
         if frame.len() > out.len() {
             return None;

@@ -51,6 +51,7 @@ struct Inner {
     store: Store,
     guests: Mutex<HashMap<String, Arc<Entry>>>,
     autoscale: Mutex<HashMap<String, Arc<autoscale::Group>>>,
+    lans: net::Lans,
     shutdown: AtomicBool,
     boot_slots: Arc<Semaphore>,
     boot_vcpu_limit: usize,
@@ -156,6 +157,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         store: Store::new(root),
         guests: Mutex::new(HashMap::new()),
         autoscale: Mutex::new(HashMap::new()),
+        lans: net::Lans::default(),
         shutdown: AtomicBool::new(false),
         boot_slots: Arc::new(Semaphore::new(boot_vcpu_limit)),
         boot_vcpu_limit,
@@ -347,13 +349,17 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         if request.network.is_empty() {
             request.network = manifest.network.clone();
         }
-        if (if request.network.is_empty() {
-            "nat"
-        } else {
-            &request.network
-        }) != manifest.network
-        {
+        if net::mode(&request) != manifest.network {
             return Err(bad("restore requires the saved network mode"));
+        }
+        if let Some(lan) = &manifest.lan {
+            if request.lan.is_empty() {
+                request.lan.clone_from(&lan.name);
+            }
+            if !request.lan_cidr.is_empty() && request.lan_cidr != lan.cidr {
+                return Err(bad("LAN restore requires the saved IPv4 subnet"));
+            }
+            request.lan_cidr.clone_from(&lan.cidr);
         }
         net::validate(&request, manifest.boot.no_network).map_err(bad)?;
         restored = Some(manifest);
@@ -380,11 +386,33 @@ fn start_guest(
     managed: bool,
 ) -> Http<(Guest, Arc<Entry>)> {
     let id = format!("vm-{}", api::random_id().map_err(internal)?);
+    let lan = if net::mode(&request) == "lan" {
+        let saved = restored.as_ref().and_then(|manifest| manifest.lan.as_ref());
+        let lan = app
+            .0
+            .lans
+            .attach(
+                &request.lan,
+                &request.lan_cidr,
+                saved.map(|lease| lease.address),
+            )
+            .map_err(|error| conflict(&error.to_string()))?;
+        if restored
+            .as_ref()
+            .is_some_and(|manifest| manifest.devices.mac != lan.mac())
+        {
+            return Err(bad("saved LAN identity does not match the guest MAC"));
+        }
+        Some(lan)
+    } else {
+        None
+    };
     let guest = Guest {
         id: id.clone(),
         name: request.name.clone(),
         state: State::Starting,
         can_snapshot: false,
+        lan: lan.as_ref().map(|port| port.lease.clone()),
         reported_pages: 0,
         snapshot_base: request.snapshot_id.clone(),
         error: String::new(),
@@ -428,7 +456,7 @@ fn start_guest(
         .spawn(move || {
             let _ = worker.worker.set(thread::current());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                work(&inner, &worker, request, restored, &runtime)
+                work(&inner, &worker, request, restored, lan, &runtime)
             }));
             let error = match result {
                 Ok(Ok(())) => None,
@@ -684,15 +712,12 @@ fn work(
     entry: &Entry,
     request: Request,
     restored: Option<Manifest>,
+    lan: Option<Arc<net::LanPort>>,
     runtime: &Handle,
 ) -> Result<()> {
-    let network = if net::bridge_mode(&request) {
-        "bridge"
-    } else {
-        "nat"
-    };
+    let network = net::mode(&request);
     let mut disk = None;
-    let mut mac = DEFAULT_MAC;
+    let mut mac = lan.as_deref().map_or(DEFAULT_MAC, net::LanPort::mac);
     let mut images: Option<Arc<Images>> = None;
     let restored = match restored {
         None if !request.snapshot_id.is_empty() => {
@@ -753,11 +778,16 @@ fn work(
                 None if entry.managed => Some(Disk::open_private(Path::new(&active.disk))?),
                 None => Some(Disk::open(Path::new(&active.disk), active.create_disk_gib)?),
             };
-            let board = Machine::new(
+            let network = if let Some(port) = &lan {
+                Some(net::Network::lan(port.clone()))
+            } else {
+                net::Network::open(&request, active.no_network, mac)?
+            };
+            let board = Machine::with_network(
                 active.clone(),
                 memory,
                 disk,
-                &request,
+                network,
                 mac,
                 restore_devices.take(),
             )?;

@@ -775,6 +775,65 @@ class Rig:
         self.stop(vm)
         print("PASS OVMF disk, persistent variables, networking disabled, exit-on-reboot and both fast-boot fallback paths", flush=True)
 
+    def lan_check(self):
+        name = "peer-lan"
+        cidr = "10.44.16.0/27"
+        images = [self.profile_disk(f"lan-{i}") for i in range(3)]
+        boots = [self.config(disk=str(image), fast_boot=True) for image in images]
+        request = {"network": "lan", "lan": name}
+        self.call(data={"boot": boots[0], "network": "lan"}, status=400)
+        self.call(data={"boot": boots[0], "lan": name}, status=400)
+        self.call(data={"boot": boots[0], **request, "lan_cidr": "10.44.16.2/27"}, status=400)
+
+        a = self.cli("vm", "start", "--name", "lan-a", "--fast-boot", "--mem", "512",
+                     "--network", "lan", "--lan", name, "--lan-cidr", cidr, str(images[0]),
+                     capture_output=True, text=True).stdout.strip()
+        self.logs["lan-a"] = a
+        self.call(data={"boot": boots[1], **request, "lan_cidr": "10.44.17.0/27"}, status=409)
+        b = self.make_vm("lan-b", boots[1], **request)
+        other = self.make_vm("lan-other", boots[2], network="lan", lan="other-lan", lan_cidr=cidr)
+
+        addrs = {}
+        for guest, group in [(a, name), (b, name), (other, "other-lan")]:
+            self.login(guest)
+            lease = self.call("/" + guest)["lan"]
+            expect(lease["name"] == group and lease["cidr"] == cidr, f"incorrect LAN lease: {lease}")
+            address = lease["address"]
+            self.cmd(guest, "ip -4 -o addr show dev eth0", rf".* {re.escape(address)}/27 ")
+            addrs[guest] = address
+        expect(addrs[a] != addrs[b], f"LAN assigned an address twice: {addrs}")
+        expect(addrs[a] == addrs[other], "separate LANs did not allocate independently")
+
+        for guest, peer in ((a, b), (b, a)):
+            self.cmd(guest, f"ping -c 1 -W 2 {addrs[peer]} | grep '1 packets received'",
+                     "1 packets transmitted, 1 packets received")
+        self.guest_echo(b)
+        self.cmd(a, f"printf remu-lan-payload | nc -w 3 {addrs[b]} 29173", "remu-lan-payload")
+        self.cmd(other, f"ping -c 1 -W 1 {addrs[b]} >/dev/null 2>&1 || echo ISOLATED", "ISOLATED")
+
+        snapshot = self.snapshot(a)
+        self.snapshot_result(a, snapshot)
+        self.call(data={"snapshot_id": snapshot}, status=409)
+        self.call(data={"snapshot_id": snapshot, "lan_cidr": "10.44.17.0/27"}, status=400)
+        clone = self.make_vm("lan-isolated-clone", snapshot=snapshot, lan="clone-lan")
+        expect(self.call("/" + clone)["lan"] == {"name": "clone-lan", "cidr": cidr, "address": addrs[a]},
+               "LAN clone did not retain the restored address in its own LAN")
+        self.cmd(clone, f"ping -c 1 -W 1 {addrs[b]} >/dev/null 2>&1 || echo ISOLATED", "ISOLATED")
+        self.stop(clone)
+
+        self.stop(a)
+        restored = self.make_vm("lan-restored", snapshot=snapshot)
+        expect(self.call("/" + restored)["lan"] == {"name": name, "cidr": cidr, "address": addrs[a]},
+               "snapshot restore did not rejoin its LAN with the saved lease")
+        self.cmd(restored, f"ping -c 1 -W 2 {addrs[b]} | grep '1 packets received'",
+                 "1 packets transmitted, 1 packets received")
+        self.cmd(b, f"ping -c 1 -W 2 {addrs[a]} | grep '1 packets received'",
+                 "1 packets transmitted, 1 packets received")
+        for guest in (restored, b, other):
+            self.stop(guest)
+        print("PASS shared virtual LAN: DHCP subnet and unique leases, ICMP/TCP, isolation, and snapshot identity",
+              flush=True)
+
     def bridge_check(self):
         suffix = os.urandom(2).hex()
         bridge, tap = "rmb" + suffix, "rmt" + suffix
@@ -910,7 +969,7 @@ def main():
         parser.add_argument("--" + name, type=lambda value: Path(value).resolve(), required=True)
     parser.add_argument("--bridge", action="store_true", help="also test a temporary TAP bridge and DHCP")
     parser.add_argument("--work-dir", type=Path, help="save the test directory instead of removing it")
-    parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock", "autoscale"))
+    parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock", "autoscale", "lan"))
     args = parser.parse_args()
 
     with contextlib.ExitStack() as cleanup:
@@ -930,6 +989,8 @@ def main():
             rig.restore_clock_check()
         if args.only in (None, "boot"):
             rig.boot_checks()
+        if args.only in (None, "lan"):
+            rig.lan_check()
         if args.only in (None, "link"):
             rig.bridge_link_check()
         if args.bridge or args.only == "bridge":

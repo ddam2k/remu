@@ -113,7 +113,7 @@ enum DiskCommand {
 #[derive(Subcommand)]
 enum VmCommand {
     Start(Box<Start>),
-    Restore(Restore),
+    Restore(Box<Restore>),
     List,
     Status {
         vm: String,
@@ -154,6 +154,12 @@ struct Network {
     name: String,
     #[arg(long, default_value = "")]
     network: String,
+    /// Name of the shared virtual LAN.
+    #[arg(long, default_value = "")]
+    lan: String,
+    /// IPv4 network for a new LAN (default 10.42.0.0/24).
+    #[arg(long, default_value = "")]
+    lan_cidr: String,
     #[arg(long, default_value = "")]
     bridge_interface: String,
     #[arg(long, default_value = "")]
@@ -174,6 +180,8 @@ impl Network {
         Request {
             name: self.name,
             network: self.network,
+            lan: self.lan,
+            lan_cidr: self.lan_cidr,
             bridge_interface: self.bridge_interface,
             bridge_link: self.bridge_link,
             bridge_key: self.bridge_key,

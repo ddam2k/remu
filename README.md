@@ -43,7 +43,7 @@ remu vm send alpine 'poweroff'
 | 펌웨어 | `--firmware bios\|uefi`, `--bios /usr/share/seabios/bios.bin`, `--debug-firmware` |
 | 커널 직접 부팅 | `--kernel`, `--initrd`, `--append` |
 | 빠른 부팅 | `--fast-boot`, `--no-fast-boot` |
-| 네트워크 | `--nic virtio-net\|rtl8139`, `--no-network`, `--network nat\|bridge` |
+| 네트워크 | `--nic virtio-net\|rtl8139`, `--no-network`, `--network nat\|lan\|bridge` |
 | 페이지 회수 | `--free-page-reporting`과 게스트의 `virtio_balloon` 드라이버 |
 
 CLI의 디스크 부팅 기본값은 UEFI, 빠른 부팅, VirtIO 블록, VirtIO 네트워크입니다. REST의 생략 기본값은 SeaBIOS, IDE, RTL8139, RAM 2048 MiB, vCPU 1개입니다. OVMF의 변수 파일은 디스크 옆의 `.uefi-vars.fd`에 유지됩니다. 라이선스는 `remu ovmf-license`에서 확인할 수 있습니다.
@@ -121,6 +121,20 @@ sudo python3 tests/alpine_ptp.py --bin target/release --disk alpine-ptp.img \
 ```
 
 테스트는 `sfdisk`, `losetup`, `e2fsck`, `debugfs`를 사용합니다. `kvm-clock` 시간원으로 VM을 직접 부팅해 저장하고, 지정된 보관 시간 뒤 네트워크가 없는 복제본을 복원합니다. 복원 명령은 REST API로 보내고, 게스트 시각 보정은 스냅샷 디스크의 chrony 로그로 확인합니다.
+
+## VM 간 가상 LAN
+
+같은 `remud`에서 같은 이름의 LAN에 연결한 VM은 하나의 IPv4 서브넷에서 DHCP로 서로 다른 주소를 받고, IP 주소로 직접 통신할 수 있습니다. 게스트 인터페이스는 DHCP를 사용하도록 설정합니다.
+
+```sh
+remu vm start --name alpine-a --network lan --lan app --lan-cidr 10.42.20.0/24 alpine-a.img
+remu vm start --name alpine-b --network lan --lan app alpine-b.img
+remu vm status alpine-a
+```
+
+LAN 이름은 서브넷과 별개로 네트워크를 구분합니다. 서로 다른 이름의 LAN은 같은 CIDR을 사용해도 분리됩니다. 첫 VM이 서브넷을 정하며, `--lan-cidr`를 생략하면 `10.42.0.0/24`를 사용합니다. 해당 이름의 서브넷은 `remud`가 종료될 때까지 유지됩니다. 예약된 주소는 VM 상태의 `lan.address`에서 확인할 수 있습니다. 가상 LAN은 게스트 간 통신을 제공하며, 외부 네트워크 접근이 필요한 경우 기존 NAT 또는 브리지 모드를 사용할 수 있습니다.
+
+REST에서는 `POST /v1/vms`의 부팅 요청에 `"network":"lan","lan":"app","lan_cidr":"10.42.20.0/24"`를 지정합니다. LAN 스냅샷은 이름, 서브넷, 주소를 저장합니다. 복원 시 같은 주소가 이미 사용 중이면 충돌을 반환합니다. 원본과 동시에 실행할 복제본은 `remu vm restore --lan another-lan <snapshot-id>`로 같은 서브넷을 사용하는 별도 LAN에 복원할 수 있습니다.
 
 ## TCP 오토스케일
 

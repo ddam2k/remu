@@ -1,5 +1,5 @@
 use crate::{
-    api::{Boot, Delta, Snapshot, SnapshotKind, valid_snapshot_id},
+    api::{Boot, Delta, LanLease, Snapshot, SnapshotKind, valid_snapshot_id},
     disk::{self, Disk},
     kvm::{Saved, Vm},
     machine::Devices,
@@ -21,6 +21,8 @@ pub struct Manifest {
     version: u32,
     pub boot: Boot,
     pub network: String,
+    #[serde(default)]
+    pub lan: Option<LanLease>,
     pub parent: String,
     pub kvm: Saved,
     pub devices: Devices,
@@ -30,6 +32,8 @@ struct ManifestRef<'a> {
     version: u32,
     boot: &'a Boot,
     network: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lan: Option<&'a LanLease>,
     parent: &'a str,
     kvm: &'a Saved,
     devices: &'a Devices,
@@ -62,6 +66,10 @@ impl Store {
         let manifest: Manifest = serde_json::from_reader(BufReader::new(file))?;
         ensure!(manifest.version == 1, "unsupported remu snapshot format");
         manifest.devices.validate()?;
+        ensure!(
+            (manifest.network == "lan") == manifest.lan.is_some(),
+            "invalid snapshot LAN metadata"
+        );
         Ok(manifest)
     }
     pub fn images(&self, id: &str, last: &Manifest) -> Result<Arc<Images>> {
@@ -157,6 +165,10 @@ impl Store {
             version: 1,
             boot: config,
             network,
+            lan: machine
+                .network
+                .as_ref()
+                .and_then(crate::net::Network::lease),
             parent: &job.parent,
             kvm: &saved,
             devices: &machine.devices,
