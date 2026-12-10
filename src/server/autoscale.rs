@@ -3,7 +3,7 @@ use super::{
 };
 use crate::{
     api::{
-        self, AutoscaleConfig, AutoscaleInstance, AutoscaleStatus, Guest, Request, SnapshotKind,
+        self, AutoscaleConfig, AutoscaleInstance, AutoscaleStatus, Request, SnapshotKind,
         SnapshotState, State,
     },
     boot,
@@ -33,6 +33,8 @@ const RETRY: Duration = Duration::from_secs(1);
 const ROUTE_RETRY: Duration = Duration::from_millis(100);
 const MAX_ROUTES_PER_VM: usize = 128;
 const MAX_HANDSHAKES_PER_VM: usize = 4;
+const RESOURCE_WARMUP: Duration = Duration::from_secs(3);
+const RESOURCE_SAMPLE_MAX_AGE: Duration = Duration::from_secs(4);
 
 pub(super) struct Group {
     status: Mutex<AutoscaleStatus>,
@@ -108,6 +110,11 @@ async fn create(
         connections_per_second: config.connections_per_second,
         connections_last_second: 0,
         connection_demand: 0,
+        cpu_target_percent: config.cpu_target_percent,
+        memory_target_percent: config.memory_target_percent,
+        cpu_percent: None,
+        memory_percent: None,
+        resource_metrics_ready: false,
         queued: 0,
         active: 0,
         snapshot_id: config.snapshot_id.clone(),
@@ -163,6 +170,15 @@ fn validate(inner: &super::Inner, mut config: AutoscaleConfig) -> Result<Autosca
         "group name must contain 1–48 ASCII letters, digits, hyphens or underscores"
     );
     ensure!(config.guest_port != 0, "guest_port is required");
+    for (name, target) in [
+        ("cpu_target_percent", config.cpu_target_percent),
+        ("memory_target_percent", config.memory_target_percent),
+    ] {
+        ensure!(
+            target.is_none_or(|target| (1..=100).contains(&target)),
+            "{name} must be 1–100"
+        );
+    }
     ensure!(
         config.max != 0 && config.min <= config.max,
         "require 0 <= min <= max and max >= 1"
@@ -184,6 +200,7 @@ fn validate(inner: &super::Inner, mut config: AutoscaleConfig) -> Result<Autosca
         "provide exactly one of boot or snapshot_id"
     );
     if let Some(template) = &mut config.boot {
+        template.memory_stats |= config.memory_target_percent.is_some();
         boot::validate(template)?;
         if template.fast_boot {
             *template = boot::profile(template)?;
@@ -199,6 +216,10 @@ fn validate(inner: &super::Inner, mut config: AutoscaleConfig) -> Result<Autosca
         ensure!(
             !manifest.boot.no_network && manifest.network == "nat",
             "autoscale requires a NAT-enabled snapshot"
+        );
+        ensure!(
+            config.memory_target_percent.is_none() || manifest.boot.memory_stats,
+            "memory autoscaling requires a snapshot taken with memory_stats enabled"
         );
     }
     Ok(config)
@@ -225,13 +246,12 @@ struct Member {
     last_route: Instant,
     connecting: usize,
     active: Vec<Active>,
+    running_since: Instant,
+    cpu_percent: Option<f64>,
+    memory_percent: Option<f64>,
 }
 
 impl Member {
-    fn info(&self) -> Guest {
-        self.entry.state.lock().unwrap().info.clone()
-    }
-
     fn stop(&mut self) {
         self.state = stop_guest(&self.entry).state;
     }
@@ -290,6 +310,35 @@ impl Rate {
     }
 }
 
+#[derive(Default)]
+struct Load {
+    sum: f64,
+    samples: usize,
+}
+
+impl Load {
+    fn add(&mut self, sample: Option<f64>) {
+        if let Some(sample) = sample {
+            self.sum += sample;
+            self.samples += 1;
+        }
+    }
+
+    fn average(&self) -> Option<f64> {
+        (self.samples != 0).then(|| self.sum / self.samples as f64)
+    }
+
+    fn required(&self, target: Option<u8>) -> usize {
+        target.map_or(0, |target| (self.sum / f64::from(target)).ceil() as usize)
+    }
+}
+
+struct Demand {
+    connections: u64,
+    resource_vms: usize,
+    metrics_ready: bool,
+}
+
 struct Controller {
     app: App,
     config: AutoscaleConfig,
@@ -340,17 +389,31 @@ impl Controller {
         (recent, recent.saturating_add(older as u64))
     }
 
-    fn refresh(&mut self, group: &Group, now: Instant) -> u64 {
+    fn refresh(&mut self, group: &Group, now: Instant) -> Demand {
+        let mut cpu = Load::default();
+        let mut memory = Load::default();
         for member in &mut self.members {
-            let guest = member.info();
-            member.state = guest.state;
-            if self.snapshot_id.is_empty() && !guest.snapshot_base.is_empty() {
-                self.snapshot_id = guest.snapshot_base;
+            let state = member.entry.state.lock().unwrap();
+            if member.state != State::Running && state.info.state == State::Running {
+                member.running_since = now;
             }
-            if guest.state == State::Failed {
-                self.error = guest.error;
+            member.state = state.info.state;
+            if self.snapshot_id.is_empty() && !state.info.snapshot_base.is_empty() {
+                self.snapshot_id.clone_from(&state.info.snapshot_base);
+            }
+            if member.state == State::Failed {
+                self.error.clone_from(&state.info.error);
                 self.next_launch = now + RETRY;
             }
+            let warmed = member.state == State::Running
+                && now.duration_since(member.running_since) >= RESOURCE_WARMUP;
+            let fresh = |sample: &super::ResourceSample| {
+                warmed && now.saturating_duration_since(sample.at) <= RESOURCE_SAMPLE_MAX_AGE
+            };
+            member.cpu_percent = state.cpu.filter(fresh).map(|sample| sample.percent);
+            member.memory_percent = state.memory.filter(fresh).map(|sample| sample.percent);
+            cpu.add(member.cpu_percent);
+            memory.add(member.memory_percent);
         }
         self.members.retain(|member| {
             if member.state.finished() {
@@ -360,7 +423,14 @@ impl Controller {
                 true
             }
         });
-        let (recent, demand) = self.connection_counts(now);
+        let (recent, connections) = self.connection_counts(now);
+        let monitored = self
+            .members
+            .iter()
+            .filter(|member| member.state != State::Stopping)
+            .count();
+        let metrics_ready = (self.config.cpu_target_percent.is_none() || cpu.samples == monitored)
+            && (self.config.memory_target_percent.is_none() || memory.samples == monitored);
         let mut view = group.status.lock().unwrap();
         view.instances = self
             .members
@@ -371,15 +441,26 @@ impl Controller {
                 ready: member.ready && member.state == State::Running,
                 draining: member.draining,
                 active: member.active.len(),
+                cpu_percent: member.cpu_percent,
+                memory_percent: member.memory_percent,
             })
             .collect();
         view.queued = self.waiting.len();
         view.active = self.members.iter().map(|member| member.active.len()).sum();
         view.connections_last_second = recent;
-        view.connection_demand = demand;
+        view.connection_demand = connections;
+        view.cpu_percent = cpu.average();
+        view.memory_percent = memory.average();
+        view.resource_metrics_ready = metrics_ready;
         view.snapshot_id.clone_from(&self.snapshot_id);
         view.error.clone_from(&self.error);
-        demand
+        Demand {
+            connections,
+            resource_vms: cpu
+                .required(self.config.cpu_target_percent)
+                .max(memory.required(self.config.memory_target_percent)),
+            metrics_ready,
+        }
     }
 
     fn collect_routes(&mut self, now: Instant) {
@@ -477,6 +558,9 @@ impl Controller {
                     last_route: now,
                     connecting: 0,
                     active: Vec::new(),
+                    running_since: now,
+                    cpu_percent: None,
+                    memory_percent: None,
                 }),
                 Err(error) => {
                     self.error = error.1;
@@ -598,15 +682,19 @@ impl Controller {
             && self.members.iter().all(|member| member.load() == 0)
             && now.duration_since(self.last_connection)
                 >= Duration::from_secs(self.config.idle_timeout_secs);
-        if minimum == 0 && idle {
+        if minimum == 0 && idle && demand.metrics_ready && demand.resource_vms <= 1 {
             self.low_demand_since = None;
             self.scale_to_zero(now);
             return;
         }
-        let required = demand
+        let tcp_vms = demand
+            .connections
             .div_ceil(u64::from(self.config.connections_per_second))
             .min(u64::from(self.config.max)) as usize;
-        let target = minimum.max(required);
+        let target = minimum
+            .max(tcp_vms)
+            .max(demand.resource_vms)
+            .min(usize::from(self.config.max));
         self.finish_or_cancel_drain(target);
         self.launch(target, now);
         for waiting in self
@@ -632,7 +720,11 @@ impl Controller {
                 break;
             }
         }
-        self.scale_in(target, now);
+        if demand.metrics_ready {
+            self.scale_in(target, now);
+        } else {
+            self.low_demand_since = None;
+        }
     }
 }
 

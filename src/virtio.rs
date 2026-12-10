@@ -15,7 +15,11 @@ const AVAIL_EVENT: u64 = USED + 4 + 8 * SIZE as u64;
 const RING_LEN: usize = AVAIL_EVENT as usize + 2;
 const MAX_FRAME: usize = 1518;
 const NET_HEADER: usize = 10;
+const BALLOON_STATS: u32 = 1 << 1;
 const REPORTING: u32 = 1 << 5;
+const STAT_SIZE: usize = 10;
+const STAT_MEMTOTAL: u16 = 5;
+const STAT_MEMAVAILABLE: u16 = 6;
 const POISON: u32 = 1 << 4;
 const FLUSH: u32 = 1 << 9;
 const EVENT_IDX: u32 = 1 << 29;
@@ -131,7 +135,7 @@ impl Queue {
 pub enum Kind {
     Block,
     Network,
-    Balloon,
+    Balloon { reporting: bool, stats: bool },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -142,6 +146,8 @@ pub struct Virtio {
     status: u8,
     pub interrupt: u8,
     balloon: [u8; 16],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stats_queue: Option<Queue>,
     pub reported_pages: u64,
     #[serde(skip)]
     block_chain: Vec<Descriptor>,
@@ -176,7 +182,7 @@ impl Virtio {
                     &mut config[..]
                 }
                 Kind::Network => &mut mac[..],
-                Kind::Balloon => &mut self.balloon[..],
+                Kind::Balloon { .. } => &mut self.balloon[..],
             };
             let mut output = [0; 4];
             for (i, out) in output[..width].iter_mut().enumerate() {
@@ -184,7 +190,7 @@ impl Virtio {
                 if let Some(byte) = bytes.get_mut(index) {
                     if write
                         && (matches!(kind, Kind::Network)
-                            || matches!(kind, Kind::Balloon)
+                            || matches!(kind, Kind::Balloon { .. })
                                 && ((4..8).contains(&index)
                                     || index >= 12 && self.features & POISON != 0))
                     {
@@ -198,17 +204,17 @@ impl Virtio {
         let features = match kind {
             Kind::Block => (1 << 1) | (1 << 2) | FLUSH | EVENT_IDX,
             Kind::Network => 1 << 5,
-            Kind::Balloon => POISON | REPORTING,
+            Kind::Balloon { reporting, stats } => {
+                (if reporting { POISON | REPORTING } else { 0 })
+                    | (if stats { BALLOON_STATS } else { 0 })
+            }
         };
         let nr = match kind {
             Kind::Block => 1,
             Kind::Network => 2,
-            Kind::Balloon => {
-                if self.features & REPORTING != 0 {
-                    3
-                } else {
-                    2
-                }
+            Kind::Balloon { .. } => {
+                2 + u16::from(self.features & REPORTING != 0)
+                    + u16::from(self.features & BALLOON_STATS != 0)
             }
         };
         match (offset, width) {
@@ -220,7 +226,14 @@ impl Virtio {
                 self.features
             }
             (8, 4) if self.selected < nr => {
-                let queue = &mut self.queues[self.selected as usize];
+                let queue = if matches!(kind, Kind::Balloon { .. })
+                    && self.selected == 2
+                    && self.features & BALLOON_STATS != 0
+                {
+                    self.stats_queue.get_or_insert_with(Queue::default)
+                } else {
+                    &mut self.queues[usize::from(self.selected.min(2))]
+                };
                 if write {
                     *queue = Queue {
                         page: value,
@@ -251,7 +264,13 @@ impl Virtio {
                                 self.tx(memory, net);
                             }
                         }
-                        Kind::Balloon => self.report(memory, value as usize),
+                        Kind::Balloon { .. } => {
+                            // The guest publishes the stats buffer via a kick.
+                            // Keep it until the next host sample requests an update.
+                            if value != 2 || self.features & BALLOON_STATS == 0 {
+                                self.report(memory, (value as usize).min(2));
+                            }
+                        }
                     }
                 }
                 0
@@ -418,8 +437,58 @@ impl Virtio {
         }
     }
 
+    pub(crate) fn poll_memory_stats(
+        &mut self,
+        memory: &mut Memory,
+        command: u8,
+    ) -> Option<Option<f64>> {
+        if !self.ready(command) || self.features & BALLOON_STATS == 0 {
+            return None;
+        }
+        let queue = self.stats_queue.as_mut()?;
+        if queue.available(memory) == 0 {
+            return None;
+        }
+        let head = queue.head(memory);
+        let usage = queue
+            .descriptors(memory, head, SIZE as usize)
+            .and_then(|chain| {
+                let mut stats = [0; 1024];
+                let mut len = 0;
+                for item in chain {
+                    if item.write
+                        || item.len > stats.len() - len
+                        || !memory.read(item.addr, &mut stats[len..len + item.len])
+                    {
+                        return None;
+                    }
+                    len += item.len;
+                }
+                let mut total = None;
+                let mut available = None;
+                let (records, trailing) = stats[..len].as_chunks::<STAT_SIZE>();
+                if !trailing.is_empty() {
+                    return None;
+                }
+                for stat in records {
+                    match le16(stat, 0) {
+                        STAT_MEMTOTAL => total = Some(le64(stat, 2)),
+                        STAT_MEMAVAILABLE => available = Some(le64(stat, 2)),
+                        _ => {}
+                    }
+                }
+                let total = total?;
+                let available = available?;
+                (total != 0 && available <= total)
+                    .then(|| (total - available) as f64 * 100.0 / total as f64)
+            });
+        self.interrupt |= u8::from(queue.complete(memory, head, 0));
+        Some(usage)
+    }
+
     fn report(&mut self, memory: &mut Memory, index: usize) {
         let rings = self.queues;
+        let stats_queue = self.stats_queue;
         let queue = &mut self.queues[index];
         for _ in 0..queue.available(memory) {
             let head = queue.head(memory);
@@ -433,7 +502,7 @@ impl Virtio {
                         && item.addr.is_multiple_of(PAGE as u64)
                         && item.len != 0
                         && item.len.is_multiple_of(PAGE)
-                        && rings.iter().all(|ring| {
+                        && rings.iter().copied().chain(stats_queue).all(|ring| {
                             ring.page == 0
                                 || item.addr + item.len as u64 <= ring.base()
                                 || ring.base() + RING_LEN as u64 <= item.addr

@@ -568,6 +568,67 @@ class Rig:
         print("PASS TCP autoscale: rate and max, active drain, one idle snapshot, held wake, min floor and bounded hold",
               flush=True)
 
+        def resource_status(name):
+            return api(f"/{name}")
+
+        def stable(name, count):
+            current = resource_status(name)
+            expect(current["connection_demand"] == 0, f"{name} test unexpectedly generated TCP demand")
+            return current if current["resource_metrics_ready"] and len(current["instances"]) == count else None
+
+        def wait_resources(name, count, message):
+            try:
+                return wait(lambda: stable(name, count), message, 30)
+            except AssertionError as error:
+                raise AssertionError(f"{error}: {resource_status(name)}") from error
+
+        service = dict(listen="127.0.0.1:0", guest_port=29173, min=1, max=2, scale_in_delay_secs=2)
+        api(data={**service, "name": "invalid-cpu", "boot": template, "cpu_target_percent": 0}, status=400)
+        api(data={**service, "name": "legacy-memory", "snapshot_id": snapshot, "memory_target_percent": 45},
+            status=400)
+
+        cpu = json.loads(self.cli("autoscale", "create", "--name", "cpu", "--guest-port", "29173",
+                                  "--disk", str(image), "--cpus", "2", "--min", "1", "--max", "2",
+                                  "--cpu-target-percent", "30", "--scale-in-delay-secs", "2",
+                                  capture_output=True, text=True).stdout)
+        expect(cpu["cpu_target_percent"] == 30, "CLI did not set the CPU scaling target")
+        initial = wait_resources("cpu", 1, "CPU group did not become measurable")
+        owner = initial["instances"][0]["id"]
+        self.login(owner)
+        task = self.cmd(owner, "sh -c 'while :; do :; done' >/dev/null 2>&1 & echo $!", r"(\d+)")[1]
+        hot = wait_resources("cpu", 2, "CPU load did not scale the zero-TCP-demand group out")
+        expect(any(instance["cpu_percent"] > 30 for instance in hot["instances"]),
+               f"no source vCPU usage exceeded target: {hot}")
+        self.cmd(owner, f"kill {task} && echo STOPPED", "STOPPED")
+        wait_resources("cpu", 1, "CPU group did not scale in after the workload ended")
+        self.cli("autoscale", "delete", "cpu")
+        print("PASS CPU autoscale out and in with zero TCP demand", flush=True)
+
+        memory = api(data={**service, "name": "memory", "boot": {**template, "free_page_reporting": True},
+                           "memory_target_percent": 45}, status=201)
+        expect(memory["memory_target_percent"] == 45, "REST omitted the memory scaling target")
+        initial = wait_resources("memory", 1, "Alpine did not report VirtIO guest memory stats")
+        owner = initial["instances"][0]["id"]
+        self.login(owner)
+        self.cmd(owner, "dd if=/dev/zero of=/tmp/remu-memory-load bs=1M count=210 2>/dev/null && echo ALLOCATED",
+                 "ALLOCATED")
+        hot = wait_resources("memory", 2, "memory use did not scale the zero-TCP-demand group out")
+        expect(any(instance["memory_percent"] > 45 for instance in hot["instances"]),
+               f"no source VM exceeded the memory target: {hot}")
+        self.cmd(owner, "rm /tmp/remu-memory-load && echo RELEASED", "RELEASED")
+        reduced_memory = wait_resources("memory", 1, "memory group did not scale in after release")
+        owner = reduced_memory["instances"][0]["id"]
+        expect(self.call(f"/{owner}")["reported_pages"] > 0, "stats queue broke free-page reporting")
+        memory_snapshot = self.snapshot(owner)
+        self.snapshot_result(owner, memory_snapshot)
+        self.cli("autoscale", "delete", "memory")
+        api(data={**service, "name": "memory-restored", "snapshot_id": memory_snapshot,
+                  "memory_target_percent": 45}, status=201)
+        wait_resources("memory-restored", 1, "restored VM did not refresh its guest memory stats")
+        self.cli("autoscale", "delete", "memory-restored")
+        print("PASS memory autoscale out and in, free-page reporting, and fresh stats after snapshot restore",
+              flush=True)
+
     def restore_clock_check(self):
         def clocks(vm):
             match = self.cmd(

@@ -86,6 +86,9 @@ pub struct Machine {
     block_pending: bool,
     console_at: Option<u64>,
     input_needed: usize,
+    next_memory_sample: u64,
+    stats_primed: bool,
+    memory_sample: Option<f64>,
 }
 
 impl Machine {
@@ -157,7 +160,7 @@ impl Machine {
                 pci[3][4] = 1;
             }
         }
-        if cfg.free_page_reporting {
+        if cfg.free_page_reporting || cfg.memory_stats {
             p32(&mut pci[6], 0, 0x10021af4);
             p32(&mut pci[6], 0x10, 0xc241);
             p32(&mut pci[6], 0x2c, 0x00051af4);
@@ -231,6 +234,9 @@ impl Machine {
             block_pending: false,
             console_at: None,
             input_needed: 0,
+            next_memory_sample: 0,
+            stats_primed: false,
+            memory_sample: None,
         })
     }
 
@@ -281,6 +287,7 @@ impl Machine {
             .into_iter()
             .chain(self.devices.cmos.deadline(now))
             .chain(self.console_at)
+            .chain(self.cfg.memory_stats.then_some(self.next_memory_sample))
             .chain(
                 self.network
                     .is_some()
@@ -346,9 +353,27 @@ impl Machine {
         }
     }
 
+    pub(crate) fn take_memory_sample(&mut self) -> Option<f64> {
+        self.memory_sample.take()
+    }
+
     pub fn poll(&mut self) {
         self.process_block();
         let now = self.now();
+        if self.cfg.memory_stats && now >= self.next_memory_sample {
+            self.next_memory_sample = now + 1_000_000_000;
+            if let Some(sample) = self
+                .devices
+                .balloon
+                .poll_memory_stats(&mut self.memory, self.devices.pci[6][4])
+            {
+                // A restored queue can still contain a sample from the source VM.
+                if self.stats_primed {
+                    self.memory_sample = sample;
+                }
+                self.stats_primed = true;
+            }
+        }
         self.devices.cmos.poll(now);
         self.devices.uart.advance(now);
         if let Some(network) = &mut self.network {
@@ -407,7 +432,14 @@ impl Machine {
         for (slot, kind, size) in [
             (3, Kind::Network, if self.rtl.is_some() { 256 } else { 32 }),
             (4, Kind::Block, 64),
-            (6, Kind::Balloon, 64),
+            (
+                6,
+                Kind::Balloon {
+                    reporting: self.cfg.free_page_reporting,
+                    stats: self.cfg.memory_stats,
+                },
+                64,
+            ),
         ] {
             let config = &d.pci[slot];
             let base = le32(config, 0x10) & !(size - 1);
@@ -423,7 +455,7 @@ impl Machine {
             let v = match kind {
                 Kind::Block => &mut d.block,
                 Kind::Network => &mut d.nic,
-                Kind::Balloon => &mut d.balloon,
+                Kind::Balloon { .. } => &mut d.balloon,
             };
             if slot == 4
                 && offset == 16

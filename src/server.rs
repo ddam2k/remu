@@ -71,6 +71,14 @@ struct EntryState {
     input: VecDeque<Vec<u8>>,
     input_size: usize,
     routed: VecDeque<net::RoutedTcp>,
+    cpu: Option<ResourceSample>,
+    memory: Option<ResourceSample>,
+}
+
+#[derive(Clone, Copy)]
+struct ResourceSample {
+    percent: f64,
+    at: Instant,
 }
 impl Entry {
     async fn wait_for_boot_cancel(&self) {
@@ -391,6 +399,8 @@ fn start_guest(
             input: VecDeque::new(),
             input_size: 0,
             routed: VecDeque::new(),
+            cpu: None,
+            memory: None,
         }),
         changed: Condvar::new(),
         worker: OnceLock::new(),
@@ -774,6 +784,8 @@ fn work(
             }
             state.info.state = State::Running;
             state.info.can_snapshot = boot::can_snapshot(&active);
+            state.cpu = None;
+            state.memory = None;
             if reboot_clear_base {
                 state.info.snapshot_base.clear();
                 state.fail_pending("guest restarted before capture");
@@ -814,7 +826,7 @@ fn work(
                 continue;
             }
             drop(state);
-            let outcome = vm.run(|board| {
+            let outcome = vm.run(entry.managed, |board, cpu| {
                 let data = board.ready_output();
                 if !data.is_empty()
                     && boot_slot
@@ -844,6 +856,18 @@ fn work(
                     return Ok(true);
                 }
                 state.info.reported_pages = board.devices.reported_pages();
+                if let Some(percent) = cpu {
+                    state.cpu = Some(ResourceSample {
+                        percent,
+                        at: Instant::now(),
+                    });
+                }
+                if let Some(percent) = board.take_memory_sample() {
+                    state.memory = Some(ResourceSample {
+                        percent,
+                        at: Instant::now(),
+                    });
+                }
                 for route in state.routed.drain(..) {
                     if let Some(network) = &mut board.network {
                         network.route_tcp(route);

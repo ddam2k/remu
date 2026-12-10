@@ -26,6 +26,8 @@ pub struct Boot {
     pub nic: String,
     pub no_network: bool,
     pub free_page_reporting: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub memory_stats: bool,
     pub debug_firmware: bool,
 }
 
@@ -49,6 +51,7 @@ impl Default for Boot {
             nic: "rtl8139".into(),
             no_network: false,
             free_page_reporting: false,
+            memory_stats: false,
             debug_firmware: false,
         }
     }
@@ -82,6 +85,10 @@ pub struct AutoscaleConfig {
     pub min: u16,
     pub max: u16,
     pub connections_per_second: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_target_percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_target_percent: Option<u8>,
     pub idle_timeout_secs: u64,
     pub scale_in_delay_secs: u64,
     pub request_timeout_secs: u64,
@@ -99,6 +106,8 @@ impl Default for AutoscaleConfig {
             min: 0,
             max: 4,
             connections_per_second: 10,
+            cpu_target_percent: None,
+            memory_target_percent: None,
             idle_timeout_secs: 60,
             scale_in_delay_secs: 30,
             request_timeout_secs: 120,
@@ -122,6 +131,12 @@ pub struct AutoscaleStatus {
     pub connections_last_second: u64,
     #[serde(default)]
     pub connection_demand: u64,
+    pub cpu_target_percent: Option<u8>,
+    pub memory_target_percent: Option<u8>,
+    pub cpu_percent: Option<f64>,
+    pub memory_percent: Option<f64>,
+    #[serde(default)]
+    pub resource_metrics_ready: bool,
     pub queued: usize,
     pub active: usize,
     pub snapshot_id: String,
@@ -138,6 +153,8 @@ pub struct AutoscaleInstance {
     pub draining: bool,
     #[serde(default)]
     pub active: usize,
+    pub cpu_percent: Option<f64>,
+    pub memory_percent: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]

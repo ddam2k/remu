@@ -141,7 +141,19 @@ remu autoscale delete web
 - `--disk`는 초기 부팅용 읽기 전용 템플릿입니다. 기존 NAT 스냅샷을 사용하려면 `--snapshot <snapshot-id>`를 지정합니다. VM마다 쓰기 오버레이가 있으며, 기존 스냅샷으로 돌아갈 때 이후의 로컬 디스크 변경은 다음 복제본에 반영되지 않습니다.
 - 그룹이 VM 수명 주기를 관리하며, 상태의 `ready`는 게스트 TCP 연결이 한 번 이상 성립했음을, `draining`은 기존 연결이 끝나기를 기다리는 중임을 나타냅니다. VM별 `active`에서 전달 중인 연결 수를 확인할 수 있습니다. 그룹은 remud가 실행되는 동안 활성화됩니다. 저장된 스냅샷 ID는 `status`에서 확인할 수 있으며, 서버 재시작 후 해당 ID로 그룹을 다시 만들 수 있습니다.
 
-REST API에서는 `POST /v1/autoscale`로 그룹을 만들고, `GET /v1/autoscale`과 `GET /v1/autoscale/{group}`으로 상태를 조회합니다. `DELETE /v1/autoscale/{group}`은 TCP 리스너를 닫고 그룹 VM을 종료합니다. 생성 요청은 `name`, `listen`, `guest_port`, `min`, `max`, `connections_per_second`, `idle_timeout_secs`, `scale_in_delay_secs`, `request_timeout_secs`, `max_pending`과 부팅 원본인 `boot` 또는 `snapshot_id`를 받습니다. 호스트 리스너에 0번 포트를 지정하면 실제 배정된 주소를 응답으로 반환합니다.
+CPU와 게스트 메모리도 증설·감축 기준으로 설정할 수 있습니다.
+
+```sh
+remu autoscale create --name web --listen 127.0.0.1:8081 --guest-port 80 \
+  --disk alpine.img --min 1 --max 8 --cpu-target-percent 65 --memory-target-percent 75
+```
+
+- CPU는 1초 동안 VM의 vCPU 스레드가 사용한 CPU 시간을 설정된 vCPU 수로 나눈 비율입니다. 메모리는 VirtIO balloon 통계로 읽은 게스트의 `(MemTotal - MemAvailable) / MemTotal`입니다.
+- 지표마다 VM별 사용률을 합한 뒤 설정한 목표치로 나누어 올림합니다. TCP 연결 수요, CPU, 메모리에서 계산한 대수 중 가장 큰 값을 적용합니다. 감축은 기존 지연과 연결 드레인을 따르며, 설정한 지표의 표본이 충분해야 진행합니다. `min=0` 그룹은 TCP 유휴 조건과 함께 CPU·메모리 수요가 목표치 이내일 때 0대로 줄입니다.
+- 목표를 설정한 지표만 규모 결정에 사용합니다. CPU는 기존 스냅샷에서 사용할 수 있습니다. 메모리 목표를 지정한 디스크 기반 그룹은 자동으로 통계를 활성화하며, 게스트 커널에 `virtio_balloon` 드라이버가 필요합니다. 스냅샷 기반 그룹은 `remu vm start --memory-stats` 또는 `boot.memory_stats: true`로 시작한 VM의 스냅샷을 사용합니다.
+- 그룹과 VM별 `cpu_percent`, `memory_percent`를 상태에서 조회할 수 있습니다. 실행 후 3초가 지난 VM부터 집계하며, 그룹 수치는 유효한 VM 표본의 평균입니다. `resource_metrics_ready`는 설정한 모든 지표의 최신 표본을 수집했음을 나타냅니다.
+
+REST API에서는 `POST /v1/autoscale`로 그룹을 만들고, `GET /v1/autoscale`과 `GET /v1/autoscale/{group}`으로 상태를 조회합니다. `DELETE /v1/autoscale/{group}`은 TCP 리스너를 닫고 그룹 VM을 종료합니다. 생성 요청은 `name`, `listen`, `guest_port`, `min`, `max`, `connections_per_second`, `cpu_target_percent`, `memory_target_percent`, `idle_timeout_secs`, `scale_in_delay_secs`, `request_timeout_secs`, `max_pending`과 부팅 원본인 `boot` 또는 `snapshot_id`를 받습니다. 호스트 리스너에 0번 포트를 지정하면 실제 배정된 주소를 응답으로 반환합니다.
 
 ## REST API
 

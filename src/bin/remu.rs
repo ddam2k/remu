@@ -71,6 +71,12 @@ struct AutoscaleCreate {
     /// Per-VM budget for recent and still-open TCP connections combined.
     #[arg(long, default_value_t = AutoscaleConfig::default().connections_per_second)]
     connections_per_second: u32,
+    /// Target vCPU utilization per VM (1–100%).
+    #[arg(long)]
+    cpu_target_percent: Option<u8>,
+    /// Target guest memory utilization per VM (1–100%).
+    #[arg(long)]
+    memory_target_percent: Option<u8>,
     #[arg(long, default_value_t = AutoscaleConfig::default().idle_timeout_secs)]
     idle_timeout_secs: u64,
     /// How long demand must stay below serving capacity before draining one VM.
@@ -217,6 +223,9 @@ struct Start {
     no_network: bool,
     #[arg(long)]
     free_page_reporting: bool,
+    /// Offer guest memory usage statistics via the VirtIO balloon device.
+    #[arg(long)]
+    memory_stats: bool,
     #[arg(long)]
     debug_firmware: bool,
 }
@@ -327,6 +336,7 @@ impl Client {
                     nic: start.nic,
                     no_network: start.no_network,
                     free_page_reporting: start.free_page_reporting,
+                    memory_stats: start.memory_stats,
                     debug_firmware: start.debug_firmware,
                 });
                 self.start(request, no_wait)
@@ -416,6 +426,8 @@ impl Client {
                     min: options.min,
                     max: options.max,
                     connections_per_second: options.connections_per_second,
+                    cpu_target_percent: options.cpu_target_percent,
+                    memory_target_percent: options.memory_target_percent,
                     idle_timeout_secs: options.idle_timeout_secs,
                     scale_in_delay_secs: options.scale_in_delay_secs,
                     request_timeout_secs: options.request_timeout_secs,
