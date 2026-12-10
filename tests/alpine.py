@@ -971,6 +971,90 @@ class Rig:
         self.stop(peer)
         print("PASS NAT+LAN: public HTTPS, LAN ICMP/TCP, NAT port forwarding, and snapshot restore", flush=True)
 
+    def iptables_lan_check(self):
+        lan1, lan2 = "lan1", "lan2"
+        cidr1, cidr2 = "10.42.10.0/24", "10.42.20.0/24"
+        relay_disk = self.profile_disk("iptables-lan-b")
+        relay_boot = self.config(disk=str(relay_disk), fast_boot=True)
+        setup = self.make_vm("iptables-lan-setup", relay_boot, network="nat")
+        self.login(setup)
+        self.cmd(setup, "apk add --no-cache iptables busybox-extras && sync && echo PACKAGES-READY",
+                 r"[\s\S]*?\nPACKAGES-READY", seconds=90)
+        self.send(setup, "poweroff")
+        self.state_is(setup, "stopped")
+
+        server_disk = self.directory / "iptables-lan-c.img"
+        copy(relay_disk, server_disk)
+        copy(relay_disk.with_suffix(".img.boot.json"), server_disk.with_suffix(".img.boot.json"))
+        client_disk = self.profile_disk("iptables-lan-a")
+
+        a = self.make_vm("iptables-lan-a", self.config(disk=str(client_disk), fast_boot=True),
+                         network="lan", lan=lan1, lan_cidr=cidr1)
+        b = self.make_vm("iptables-lan-b", relay_boot, network="lan",
+                         lans=[{"name": lan1}, {"name": lan2, "cidr": cidr2}])
+        c = self.make_vm("iptables-lan-c", self.config(disk=str(server_disk), fast_boot=True),
+                         network="lan", lan=lan2)
+
+        for guest in (a, b, c):
+            self.login(guest)
+            self.cmd(guest, 'test -z "$(ip -4 route show default)" && echo NO-DEFAULT', "NO-DEFAULT")
+        self.cmd(b, "ip link set eth1 up && udhcpc -n -q -i eth1 && echo DHCP-READY",
+                 r"[\s\S]*?\nDHCP-READY", seconds=15)
+        leases = [self.call("/" + guest)["lans"] for guest in (a, b, c)]
+        expect([[lease["name"] for lease in group] for group in leases] == [[lan1], [lan1, lan2], [lan2]],
+               f"incorrect iptables test topology: {leases}")
+        a_ip, = (lease["address"] for lease in leases[0])
+        b_lan1, b_lan2 = (lease["address"] for lease in leases[1])
+        c_ip, = (lease["address"] for lease in leases[2])
+        for guest, iface, address in ((a, "eth0", a_ip), (b, "eth0", b_lan1),
+                                      (b, "eth1", b_lan2), (c, "eth0", c_ip)):
+            self.cmd(guest, f"ip -4 -o addr show dev {iface}", rf".* {re.escape(address)}/24 ")
+
+        body = "pong-from-C-" + os.urandom(5).hex()
+        self.cmd(c, f"mkdir -p /tmp/ping-http && echo {body} >/tmp/ping-http/ping && echo READY", "READY")
+        self.cmd(c, f"/bin/busybox-extras httpd -f -vv -p {c_ip}:80 -h /tmp/ping-http "
+                    ">/tmp/ping-http.log 2>&1 & p=$!; sleep 0.2; kill -0 $p && echo LISTENING", "LISTENING")
+        self.cmd(b, f"wget -qO- -T 5 http://{c_ip}/ping", body)
+        self.cmd(c, ": > /tmp/ping-http.log && echo LOG-CLEARED", "LOG-CLEARED")
+
+        def check_blocked(address):
+            self.cmd(a, f"if wget -T 2 -qO /dev/null http://{address}/ping 2>/dev/null; "
+                        "then echo UNEXPECTED; else echo BLOCKED; fi", "BLOCKED", seconds=10)
+
+        check_blocked(b_lan1)
+        rules = [
+            "iptables -P FORWARD DROP",
+            f"iptables -A FORWARD -i eth0 -o eth1 -s {cidr1} -p tcp -d {c_ip} --dport 80 "
+            f"-m conntrack --ctstate NEW,ESTABLISHED --ctorigdst {b_lan1} --ctorigdstport 80 -j ACCEPT",
+            f"iptables -A FORWARD -i eth1 -o eth0 -s {c_ip} -p tcp --sport 80 "
+            f"-m conntrack --ctstate ESTABLISHED --ctorigdst {b_lan1} --ctorigdstport 80 -j ACCEPT",
+            f"iptables -t nat -A PREROUTING -i eth0 -s {cidr1} -p tcp -d {b_lan1} --dport 80 "
+            f"-j DNAT --to-destination {c_ip}:80",
+            f"iptables -t nat -A POSTROUTING -o eth1 -p tcp -d {c_ip} --dport 80 "
+            f"-m conntrack --ctorigdst {b_lan1} --ctorigdstport 80 -j MASQUERADE",
+            "sysctl -qw net.ipv4.ip_forward=1",
+        ]
+        for rule in rules:
+            self.cmd(b, rule + " && echo RULE-APPLIED", "RULE-APPLIED", seconds=8)
+
+        self.cmd(a, f"wget -T 5 -S -O /tmp/relayed-ping http://{b_lan1}/ping "
+                    "&& printf 'BODY=' && cat /tmp/relayed-ping",
+                 rf"[\s\S]*?HTTP/1\.[01] 200 OK[\s\S]*?BODY={body}", seconds=12)
+        self.cmd(c, "cat /tmp/ping-http.log", rf"[\s\S]*?{re.escape(b_lan2)}:\d+[\s\S]*?/ping")
+        for table, chain, target, count in (("nat", "PREROUTING", "DNAT", 1),
+                                            ("nat", "POSTROUTING", "MASQUERADE", 1),
+                                            ("filter", "FORWARD", "ACCEPT", 2)):
+            self.cmd(b, f"iptables -t {table} -vnxL {chain} | "
+                        f"awk '$3==\"{target}\" {{ printf \"%s \", $1 }} END {{ print \"END\" }}'",
+                     r"[1-9]\d* " * count + "END")
+
+        self.cmd(a, f"ip route add {c_ip}/32 via {b_lan1} && echo ROUTE-ADDED", "ROUTE-ADDED")
+        check_blocked(c_ip)
+        for guest in (a, b, c):
+            self.stop(guest)
+        print(f"PASS iptables LAN forwarding: A {a_ip} -> B {b_lan1}:80 -> C {c_ip}:80 returned HTTP 200; "
+              "direct A-to-C traffic dropped", flush=True)
+
     def bridge_check(self):
         suffix = os.urandom(2).hex()
         bridge, tap = "rmb" + suffix, "rmt" + suffix
@@ -1106,7 +1190,8 @@ def main():
         parser.add_argument("--" + name, type=lambda value: Path(value).resolve(), required=True)
     parser.add_argument("--bridge", action="store_true", help="also test a temporary TAP bridge and DHCP")
     parser.add_argument("--work-dir", type=Path, help="save the test directory instead of removing it")
-    parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock", "autoscale", "lan", "multi-lan", "nat-lan"))
+    parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock", "autoscale", "lan",
+                                           "multi-lan", "nat-lan", "iptables-lan"))
     args = parser.parse_args()
 
     with contextlib.ExitStack() as cleanup:
@@ -1132,6 +1217,8 @@ def main():
             rig.multi_lan_check()
         if args.only in (None, "nat-lan"):
             rig.nat_lan_check()
+        if args.only in (None, "iptables-lan"):
+            rig.iptables_lan_check()
         if args.only in (None, "link"):
             rig.bridge_link_check()
         if args.bridge or args.only == "bridge":

@@ -170,6 +170,50 @@ remu vm status alpine-nat-lan
 
 REST에서는 `"network":"nat","lans":[{"name":"app","cidr":"10.42.20.0/24"}]`를 사용합니다. `--hostfwd`는 NAT NIC로 연결합니다. 스냅샷 복원 시 NAT와 각 LAN의 연결 구성 및 LAN 주소를 복구합니다. 호스트 포트 포워딩 규칙이 필요하면 복원 요청에도 지정합니다.
 
+### Alpine 중계 VM에서 LAN 간 TCP 80 전달
+
+VM A는 `lan1`, 중계 VM B는 `lan1`과 `lan2`, HTTP 서버 VM C는 `lan2`에 연결합니다. 실행 전 Alpine 이미지 B에 `apk add iptables`, 이미지 C에 `apk add busybox-extras`로 패키지를 설치합니다. 패키지 설치에 NAT를 사용했다면 설치가 끝난 VM을 종료한 뒤 아래 구성으로 시작합니다.
+
+```sh
+remu vm start --name A --network lan --lan lan1=10.42.10.0/24 alpine-a.img
+remu vm start --name B --network lan --lan lan1 --lan lan2=10.42.20.0/24 alpine-b.img
+remu vm start --name C --network lan --lan lan2 alpine-c.img
+remu vm status B
+remu vm status C
+```
+
+각 게스트 NIC는 DHCP를 사용합니다. 아래 예시는 B의 `eth0`이 `lan1`의 `10.42.10.3`, `eth1`이 `lan2`의 `10.42.20.2`를 받고, C가 `10.42.20.3`을 받은 경우입니다. `vm status`의 `lans`와 게스트의 `ip -4 addr`로 실제 주소와 인터페이스 이름을 확인합니다. Alpine B에서 `eth1`의 DHCP가 아직 시작되지 않았다면 `ip link set eth1 up`과 `udhcpc -n -q -i eth1`로 주소를 받을 수 있습니다.
+
+C의 콘솔에서 `/ping` 응답을 제공하는 HTTP 서버를 실행합니다.
+
+```sh
+mkdir -p /tmp/ping-http
+printf 'pong-from-C\n' > /tmp/ping-http/ping
+/bin/busybox-extras httpd -f -p 10.42.20.3:80 -h /tmp/ping-http
+```
+
+새 전용 중계 VM B의 콘솔에서 다음 규칙을 한 번 적용합니다. `FORWARD`의 기본 정책은 `DROP`이며, B의 `lan1` 주소로 들어온 TCP 80 연결과 그 응답만 허용합니다.
+
+```sh
+B_LAN1=10.42.10.3
+C_LAN2=10.42.20.3
+
+iptables -P FORWARD DROP
+iptables -A FORWARD -i eth0 -o eth1 -s 10.42.10.0/24 -p tcp -d "$C_LAN2" --dport 80 \
+  -m conntrack --ctstate NEW,ESTABLISHED --ctorigdst "$B_LAN1" --ctorigdstport 80 -j ACCEPT
+iptables -A FORWARD -i eth1 -o eth0 -s "$C_LAN2" -p tcp --sport 80 \
+  -m conntrack --ctstate ESTABLISHED --ctorigdst "$B_LAN1" --ctorigdstport 80 -j ACCEPT
+iptables -t nat -A PREROUTING -i eth0 -s 10.42.10.0/24 -p tcp -d "$B_LAN1" --dport 80 \
+  -j DNAT --to-destination "$C_LAN2:80"
+iptables -t nat -A POSTROUTING -o eth1 -p tcp -d "$C_LAN2" --dport 80 \
+  -m conntrack --ctorigdst "$B_LAN1" --ctorigdstport 80 -j MASQUERADE
+sysctl -w net.ipv4.ip_forward=1
+```
+
+`MASQUERADE`는 C가 응답을 B의 `lan2` 주소로 돌려보낼 수 있게 합니다. A에서 `wget -qO- http://10.42.10.3/ping`을 실행하면 `pong-from-C`가 반환됩니다. 이 예제의 포워딩 규칙 및 IP 포워딩 설정은 B의 실행 중 상태에 적용됩니다.
+
+`tests/alpine.py`의 기존 Alpine 테스트 인수에 `--only iptables-lan`을 추가하면 이 테스트만 실행할 수 있습니다. Alpine 미러에 접속할 수 있는 NAT VM에서 패키지를 설치하고, 그 VM을 종료한 뒤 LAN 전용 VM 세 대를 실행합니다. A에서 받은 HTTP 200과 C의 요청 로그, B의 DNAT·MASQUERADE·FORWARD 카운터를 확인합니다. A에 C로 향하는 경로를 추가해도 B의 포트 포워딩을 거치지 않는 직접 접속이 차단되는지 검사합니다.
+
 ## TCP 오토스케일
 
 서비스가 부팅 시 실행되는 Alpine RAW 이미지와 직접 부팅 프로필을 준비합니다. 아래 예시는 호스트 TCP 8081로 들어온 연결을 복제 VM의 80번 포트로 보냅니다.
