@@ -80,24 +80,22 @@ impl Store {
         ensure!(manifest.version == 1, "unsupported remu snapshot format");
         manifest.devices.validate()?;
         let leases = manifest.lan_leases();
+        let first_lan_nic = usize::from(manifest.network != "lan");
         let nic_count = manifest.devices.network_macs().count();
-        if manifest.network == "lan" {
-            ensure!(
-                !(manifest.lan.is_some() && !manifest.lans.is_empty())
-                    && nic_count == leases.len()
-                    && manifest
-                        .devices
-                        .network_macs()
-                        .zip(leases)
-                        .all(|(mac, lease)| mac == crate::net::lan_mac(lease.address)),
-                "invalid snapshot LAN metadata"
-            );
-        } else {
-            ensure!(
-                leases.is_empty() && nic_count == 1,
-                "invalid snapshot LAN metadata"
-            );
-        }
+        let lan_enabled =
+            !manifest.boot.no_network && matches!(manifest.network.as_str(), "lan" | "nat");
+        ensure!(
+            (lan_enabled || leases.is_empty())
+                && !(manifest.lan.is_some() && !manifest.lans.is_empty())
+                && nic_count == leases.len() + first_lan_nic
+                && manifest
+                    .devices
+                    .network_macs()
+                    .skip(first_lan_nic)
+                    .zip(leases)
+                    .all(|(mac, lease)| mac == crate::net::lan_mac(lease.address)),
+            "invalid snapshot LAN metadata"
+        );
         Ok(manifest)
     }
     pub fn images(&self, id: &str, last: &Manifest) -> Result<Arc<Images>> {
@@ -190,9 +188,9 @@ impl Store {
                 })
             }
         };
-        let (lan, lans) = match leases.as_slice() {
-            [lease] => (Some(lease), &[][..]),
-            leases => (None, leases),
+        let (lan, lans) = match (network, leases.as_slice()) {
+            ("lan", [lease]) => (Some(lease), &[][..]),
+            (_, leases) => (None, leases),
         };
         let manifest = ManifestRef {
             version: 1,

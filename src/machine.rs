@@ -66,7 +66,7 @@ impl Devices {
 
     pub fn validate(&self) -> Result<()> {
         anyhow::ensure!(
-            self.extra_nics.len() < crate::net::MAX_LANS
+            self.extra_nics.len() < crate::net::MAX_NICS
                 && self.pci.len() == DEVS.len() + self.extra_nics.len()
                 && self.pci.iter().all(|row| row.len() == 256)
                 && self.pci[DEVS.len()..]

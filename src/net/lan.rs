@@ -1,5 +1,5 @@
 use super::{
-    QUEUE,
+    GATEWAY, NAT_MASK, NAT_PREFIX, QUEUE,
     dhcp::Dhcp,
     ipv4::{arp_reply, arp_target, be16, udp_frame},
 };
@@ -13,6 +13,11 @@ use std::{
 
 const DEFAULT_CIDR: &str = "10.42.0.0/24";
 const SERVER_MAC: [u8; 6] = [0x02, 0xff, 0, 0, 0, 1];
+const NAT_SUBNET: Subnet = Subnet {
+    network: GATEWAY.to_bits() & NAT_MASK.to_bits(),
+    prefix: NAT_PREFIX as u32,
+    mask: NAT_MASK.to_bits(),
+};
 type Frames = Mutex<VecDeque<Arc<[u8]>>>;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -91,6 +96,7 @@ impl Lans {
         &self,
         requested: &[LanAttachment],
         saved: &[LanLease],
+        with_nat: bool,
     ) -> Result<Vec<Arc<Port>>> {
         let mut lans = self.0.lock().unwrap();
         let mut segments: Vec<Arc<Segment>> = Vec::with_capacity(requested.len());
@@ -116,6 +122,13 @@ impl Lans {
                     }),
                 })
             };
+            ensure!(
+                !with_nat || !NAT_SUBNET.overlaps(segment.subnet),
+                "LAN {} ({}) overlaps the NAT subnet {}",
+                entry.name,
+                segment.subnet.cidr(),
+                NAT_SUBNET.cidr()
+            );
             ensure!(
                 !segments
                     .iter()

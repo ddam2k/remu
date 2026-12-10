@@ -1,5 +1,5 @@
 use super::{
-    DNS, GATEWAY, GUEST, MAX, QUEUE,
+    DNS, GATEWAY, GUEST, MAX, NAT_MASK, NAT_PREFIX, QUEUE,
     dhcp::Dhcp,
     ipv4::{arp_reply, arp_target, be16, checksum, ether, ip, ip_frame, udp_frame},
     push,
@@ -25,7 +25,7 @@ const ROUTER_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0, 2, 2];
 const NAT_DHCP: Dhcp = Dhcp {
     server: GATEWAY,
     address: GUEST,
-    mask: Ipv4Addr::new(255, 255, 255, 0),
+    mask: NAT_MASK,
     router: Some(GATEWAY),
     dns: Some(DNS),
 };
@@ -93,7 +93,7 @@ impl Nat {
         let mut iface = Interface::new(config, &mut nic, SimTime::from_millis(0));
         iface.update_ip_addrs(|addresses| {
             addresses
-                .push(IpCidr::new(IpAddress::Ipv4(GATEWAY), 24))
+                .push(IpCidr::new(IpAddress::Ipv4(GATEWAY), NAT_PREFIX))
                 .unwrap();
         });
         iface.routes_mut().add_default_ipv4_route(GATEWAY).unwrap();

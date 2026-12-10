@@ -909,6 +909,68 @@ class Rig:
         self.stop(firmware_vm)
         print("PASS UEFI Alpine: DHCP on eight LAN interfaces and attachment limit", flush=True)
 
+    def nat_lan_check(self):
+        name, cidr = "nat-lan-shared", "10.47.20.0/24"
+        image = self.profile_disk("nat-lan")
+        boot = self.config(disk=str(image), fast_boot=True)
+        request = {"boot": boot, "network": "nat"}
+        self.call(data={**request, "lan": name, "lan_cidr": "10.0.0.0/16"}, status=409)
+        self.call(data={**request, "boot": {**boot, "no_network": True}, "lan": name}, status=400)
+        excessive = [{"name": f"nat-lan-{i}", "cidr": f"10.47.{i}.0/24"} for i in range(8)]
+        self.call(data={**request, "lans": excessive}, status=400)
+
+        tcp_port = port()
+        hostfwd = f"tcp:{tcp_port}-:29173"
+        vm = self.cli("vm", "start", "--name", "nat-lan", "--fast-boot", "--mem", "512",
+                      "--network", "nat", "--lan", f"{name}={cidr}", "--hostfwd", hostfwd,
+                      str(image), capture_output=True, text=True).stdout.strip()
+        self.logs["nat-lan"] = vm
+        peer_image = self.profile_disk("nat-lan-peer")
+        peer = self.make_vm("nat-lan-peer", self.config(disk=str(peer_image), fast_boot=True),
+                            network="lan", lan=name)
+        self.login(vm)
+        self.login(peer)
+        self.guest_echo(vm)
+        self.guest_echo(peer)
+        self.cmd(vm, "ip link set eth1 up && udhcpc -n -q -i eth1 && echo DHCP-READY",
+                 r"[\s\S]*?\nDHCP-READY", seconds=15)
+
+        lease, = self.call("/" + vm)["lans"]
+        peer_ip = self.call("/" + peer)["lan"]["address"]
+        expect(lease["name"] == name and lease["cidr"] == cidr, f"incorrect NAT+LAN lease: {lease}")
+
+        def check(guest):
+            self.cmd(guest, "ip -4 -o addr show dev eth0", r".* 10\.0\.2\.15/24 ")
+            self.cmd(guest, "ip -4 -o addr show dev eth1", rf".* {re.escape(lease['address'])}/24 ")
+            self.cmd(guest, "ip -4 route show default", r"default via 10\.0\.2\.2 dev eth0\b")
+            self.cmd(guest, "grep '^nameserver ' /etc/resolv.conf", r"nameserver 10\.0\.2\.3\b")
+            self.cmd(guest, f"ping -I eth1 -c 1 -W 2 {peer_ip} | grep '1 packets received'",
+                     "1 packets transmitted, 1 packets received")
+            self.cmd(peer, f"ping -c 1 -W 2 {lease['address']} | grep '1 packets received'",
+                     "1 packets transmitted, 1 packets received")
+            self.cmd(guest, f"printf nat-lan-data | nc -w 3 {peer_ip} 29173", "nat-lan-data")
+            self.cmd(guest, "wget -Y off -T 12 -O /tmp/remu-mirrors https://dl-cdn.alpinelinux.org/alpine/MIRRORS.txt"
+                     " && grep -Fq 'dl-cdn.alpinelinux.org/alpine/' /tmp/remu-mirrors && echo HTTPS-OK",
+                     r"[\s\S]*?\nHTTPS-OK", seconds=25)
+            with socket.create_connection(("127.0.0.1", tcp_port), timeout=5) as conn:
+                conn.sendall(b"nat-forward")
+                expect(conn.recv(32) == b"nat-forward", "NAT forwarding failed on a VM attached to a LAN")
+
+        check(vm)
+        snapshot = self.snapshot(vm)
+        self.snapshot_result(vm, snapshot)
+        self.call(data={"snapshot_id": snapshot}, status=409)
+        self.call(data={"snapshot_id": snapshot, "network": "lan"}, status=400)
+        self.call(data={"snapshot_id": snapshot, "name": "hybrid-autoscale", "guest_port": 29173},
+                  status=400, resource="/v1/autoscale")
+        self.stop(vm)
+        restored = self.make_vm("nat-lan-restored", snapshot=snapshot, hostfwd=[hostfwd])
+        expect(self.call("/" + restored)["lans"] == [lease], "NAT+LAN restore changed the LAN lease")
+        check(restored)
+        self.stop(restored)
+        self.stop(peer)
+        print("PASS NAT+LAN: public HTTPS, LAN ICMP/TCP, NAT port forwarding, and snapshot restore", flush=True)
+
     def bridge_check(self):
         suffix = os.urandom(2).hex()
         bridge, tap = "rmb" + suffix, "rmt" + suffix
@@ -1044,7 +1106,7 @@ def main():
         parser.add_argument("--" + name, type=lambda value: Path(value).resolve(), required=True)
     parser.add_argument("--bridge", action="store_true", help="also test a temporary TAP bridge and DHCP")
     parser.add_argument("--work-dir", type=Path, help="save the test directory instead of removing it")
-    parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock", "autoscale", "lan", "multi-lan"))
+    parser.add_argument("--only", choices=("function", "boot", "bridge", "link", "clock", "autoscale", "lan", "multi-lan", "nat-lan"))
     args = parser.parse_args()
 
     with contextlib.ExitStack() as cleanup:
@@ -1068,6 +1130,8 @@ def main():
             rig.lan_check()
         if args.only in (None, "multi-lan"):
             rig.multi_lan_check()
+        if args.only in (None, "nat-lan"):
+            rig.nat_lan_check()
         if args.only in (None, "link"):
             rig.bridge_link_check()
         if args.bridge or args.only == "bridge":

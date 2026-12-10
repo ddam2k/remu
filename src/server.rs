@@ -355,7 +355,7 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         if net::mode(&request) != manifest.network {
             return Err(bad("restore requires the saved network mode"));
         }
-        if manifest.network == "lan" {
+        if matches!(manifest.network.as_str(), "lan" | "nat") {
             restore_lans(&mut request, manifest.lan_leases()).map_err(bad)?;
         }
         net::validate(&request, manifest.boot.no_network).map_err(bad)?;
@@ -416,15 +416,15 @@ fn start_guest(
     managed: bool,
 ) -> Http<(Guest, Arc<Entry>)> {
     let id = format!("vm-{}", api::random_id().map_err(internal)?);
-    let lans = if net::mode(&request) == "lan" {
+    let requested = net::lan_requests(&request).map_err(bad)?;
+    let lans = if requested.is_empty() {
+        Vec::new()
+    } else {
         let saved = restored.as_ref().map_or(&[][..], Manifest::lan_leases);
-        let requested = net::lan_requests(&request).map_err(bad)?;
         app.0
             .lans
-            .attach(&requested, saved)
+            .attach(&requested, saved, net::mode(&request) == "nat")
             .map_err(|error| conflict(&error.to_string()))?
-    } else {
-        Vec::new()
     };
     let guest = Guest {
         id: id.clone(),
@@ -737,7 +737,13 @@ fn work(
 ) -> Result<()> {
     let network = net::mode(&request);
     let mut disk = None;
-    let mut mac = lans.first().map_or(DEFAULT_MAC, |port| port.mac());
+    let mut mac = if network == "lan" {
+        lans.first()
+            .context("missing primary LAN attachment")?
+            .mac()
+    } else {
+        DEFAULT_MAC
+    };
     let mut images: Option<Arc<Images>> = None;
     let restored = match restored {
         None if !request.snapshot_id.is_empty() => {
@@ -799,10 +805,11 @@ fn work(
                 None => Some(Disk::open(Path::new(&active.disk), active.create_disk_gib)?),
             };
             let mut ports = lans.iter();
-            let network = if let Some(port) = ports.next() {
+            let network = if network == "lan" {
+                let port = ports.next().context("missing primary LAN attachment")?;
                 Some(net::Network::lan(port.clone()))
             } else {
-                net::Network::open(&request, active.no_network, mac)?
+                net::Network::open_primary(&request, active.no_network, mac)?
             };
             let extra_networks = ports
                 .map(|port| (net::Network::lan(port.clone()), port.mac()))

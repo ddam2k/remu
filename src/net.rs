@@ -25,9 +25,11 @@ use std::{
 pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 pub const DNS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
 pub const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+const NAT_PREFIX: u8 = 24;
+const NAT_MASK: Ipv4Addr = Ipv4Addr::from_bits(u32::MAX << (32 - NAT_PREFIX));
 const MAX: usize = 1518;
 const QUEUE: usize = 256;
-pub(crate) const MAX_LANS: usize = 8;
+pub(crate) const MAX_NICS: usize = 8;
 
 #[derive(Clone, Copy)]
 pub struct Forward {
@@ -113,34 +115,27 @@ pub fn validate(request: &Request, no_network: bool) -> Result<()> {
             "bridge options require network=bridge"
         );
     }
-    if mode(request) != "lan" {
-        ensure!(
-            request.lan.is_empty() && request.lan_cidr.is_empty() && request.lans.is_empty(),
-            "LAN options require network=lan"
-        );
-    }
-    match mode(request) {
-        "nat" => {}
+    let lans = lan_requests(request)?;
+    let mode = mode(request);
+    match mode {
+        "nat" => {
+            ensure!(
+                lans.is_empty() || (request.network == "nat" && !no_network),
+                "LAN attachments with NAT require explicit network=nat and networking enabled"
+            );
+        }
         "lan" => {
             ensure!(
                 !no_network && request.hostfwd.is_empty(),
                 "LAN networking cannot be disabled or use host port forwarding"
             );
-            let lans = lan_requests(request)?;
-            ensure!(
-                (1..=MAX_LANS).contains(&lans.len()),
-                "provide between 1 and {MAX_LANS} LAN attachments"
-            );
-            for (i, entry) in lans.iter().enumerate() {
-                lan::validate(&entry.name, &entry.cidr)?;
-                ensure!(
-                    !lans[..i].iter().any(|prior| prior.name == entry.name),
-                    "duplicate LAN {}",
-                    entry.name
-                );
-            }
+            ensure!(!lans.is_empty(), "provide at least one LAN attachment");
         }
         "bridge" => {
+            ensure!(
+                lans.is_empty(),
+                "LAN attachments require network=lan or network=nat"
+            );
             ensure!(
                 !no_network && request.hostfwd.is_empty(),
                 "bridge networking cannot be disabled or use port forwarding"
@@ -169,6 +164,19 @@ pub fn validate(request: &Request, no_network: bool) -> Result<()> {
         }
         _ => anyhow::bail!("network must be nat, lan or bridge"),
     }
+    let max_lans = MAX_NICS - usize::from(mode == "nat");
+    ensure!(
+        lans.len() <= max_lans,
+        "at most {max_lans} LAN attachments with network={mode}"
+    );
+    for (i, entry) in lans.iter().enumerate() {
+        lan::validate(&entry.name, &entry.cidr)?;
+        ensure!(
+            !lans[..i].iter().any(|prior| prior.name == entry.name),
+            "duplicate LAN {}",
+            entry.name
+        );
+    }
     Ok(())
 }
 
@@ -193,6 +201,18 @@ enum Backend {
 }
 impl Network {
     pub fn open(request: &Request, disabled: bool, mac: [u8; 6]) -> Result<Option<Self>> {
+        ensure!(
+            lan_requests(request)?.is_empty(),
+            "LAN attachments need a remud LAN membership"
+        );
+        Self::open_primary(request, disabled, mac)
+    }
+
+    pub(crate) fn open_primary(
+        request: &Request,
+        disabled: bool,
+        mac: [u8; 6],
+    ) -> Result<Option<Self>> {
         validate(request, disabled)?;
         if disabled {
             return Ok(None);

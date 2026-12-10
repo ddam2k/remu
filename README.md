@@ -132,7 +132,7 @@ remu vm start --name alpine-b --network lan --lan app alpine-b.img
 remu vm status alpine-a
 ```
 
-LAN 이름은 서브넷과 별개로 네트워크를 구분합니다. 서로 다른 이름의 LAN은 같은 CIDR을 사용해도 분리됩니다. 첫 VM이 서브넷을 정하며, `--lan-cidr`를 생략하면 `10.42.0.0/24`를 사용합니다. 해당 이름의 서브넷은 `remud`가 종료될 때까지 유지됩니다. 예약된 주소는 VM 상태의 `lan.address`에서 확인할 수 있습니다. 가상 LAN은 게스트 간 통신을 제공하며, 외부 네트워크 접근이 필요한 경우 기존 NAT 또는 브리지 모드를 사용할 수 있습니다.
+LAN 이름은 서브넷과 별개로 네트워크를 구분합니다. 서로 다른 이름의 LAN은 같은 CIDR을 사용해도 분리됩니다. 첫 VM이 서브넷을 정하며, `--lan-cidr`를 생략하면 `10.42.0.0/24`를 사용합니다. 해당 이름의 서브넷은 `remud`가 종료될 때까지 유지됩니다. 예약된 주소는 VM 상태의 `lan.address`에서 확인할 수 있습니다.
 
 REST에서는 `POST /v1/vms`의 부팅 요청에 `"network":"lan","lan":"app","lan_cidr":"10.42.20.0/24"`를 지정합니다. LAN 스냅샷은 이름, 서브넷, 주소를 저장합니다. 복원 시 같은 주소가 이미 사용 중이면 충돌을 반환합니다. 원본과 동시에 실행할 복제본은 `remu vm restore --lan another-lan <snapshot-id>`로 같은 서브넷을 사용하는 별도 LAN에 복원할 수 있습니다.
 
@@ -156,6 +156,19 @@ iface eth1 inet dhcp
 ```
 
 REST 요청은 `"network":"lan","lans":[{"name":"app","cidr":"10.42.20.0/24"},{"name":"db","cidr":"10.42.30.0/24"}]`를 사용합니다. 이미 존재하는 LAN은 `cidr`을 생략할 수 있습니다. VM 상태의 `lans`에는 요청 순서대로 LAN별 주소가 표시됩니다. 스냅샷은 각 NIC의 LAN과 주소를 보존합니다. 복제본을 다른 LAN에 붙일 때는 저장된 NIC 순서대로 모든 LAN 이름을 지정하고 각 NIC의 기존 서브넷을 사용합니다.
+
+### NAT와 가상 LAN 동시 사용
+
+`--network nat`에 `--lan`을 함께 지정하면 첫 NIC는 NAT에, 나머지 NIC는 가상 LAN에 연결됩니다. 각 NIC에서 DHCP를 사용하면 NAT가 기본 게이트웨이와 DNS를 제공하고, LAN마다 해당 서브넷의 주소를 받습니다. NAT용 NIC 하나와 LAN용 NIC를 최대 7개 연결할 수 있습니다. LAN의 서브넷은 서로 겹치지 않아야 하며 NAT 서브넷 `10.0.2.0/24`도 피해야 합니다.
+
+```sh
+remu vm start --name alpine-nat-lan --network nat \
+  --lan app=10.42.20.0/24 alpine-a.img
+remu vm start --name alpine-peer --network lan --lan app alpine-b.img
+remu vm status alpine-nat-lan
+```
+
+REST에서는 `"network":"nat","lans":[{"name":"app","cidr":"10.42.20.0/24"}]`를 사용합니다. `--hostfwd`는 NAT NIC로 연결합니다. 스냅샷 복원 시 NAT와 각 LAN의 연결 구성 및 LAN 주소를 복구합니다. 호스트 포트 포워딩 규칙이 필요하면 복원 요청에도 지정합니다.
 
 ## TCP 오토스케일
 

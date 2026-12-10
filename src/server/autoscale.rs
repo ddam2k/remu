@@ -214,8 +214,10 @@ fn validate(inner: &super::Inner, mut config: AutoscaleConfig) -> Result<Autosca
     } else {
         let manifest = inner.store.manifest(&config.snapshot_id)?;
         ensure!(
-            !manifest.boot.no_network && manifest.network == "nat",
-            "autoscale requires a NAT-enabled snapshot"
+            !manifest.boot.no_network
+                && manifest.network == "nat"
+                && manifest.lan_leases().is_empty(),
+            "autoscale requires a NAT snapshot without LAN attachments"
         );
         ensure!(
             config.memory_target_percent.is_none() || manifest.boot.memory_stats,
