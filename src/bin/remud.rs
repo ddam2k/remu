@@ -1,7 +1,15 @@
-use anyhow::Result;
-use clap::Parser;
-use remu::{api, server};
-use std::{net::SocketAddr, path::PathBuf};
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, ValueEnum};
+use remu::{api, cluster, server};
+use std::{fs, net::SocketAddr, os::unix::fs::DirBuilderExt, path::PathBuf};
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Role {
+    Combined,
+    Controller,
+    Node,
+    Standalone,
+}
 
 #[derive(Parser)]
 #[command(version, about = "Manage Linux KVM virtual machines over REST")]
@@ -12,9 +20,73 @@ struct Options {
     snapshots: PathBuf,
     #[arg(long)]
     token_file: Option<PathBuf>,
+    #[arg(long, value_enum, default_value = "combined")]
+    role: Role,
+    #[arg(long, env = "REMU_DATABASE_URL", hide_env_values = true)]
+    database_url: Option<String>,
+    #[arg(long, default_value = "default")]
+    cluster: String,
+    #[arg(long, default_value = "127.0.0.1:8081")]
+    node_listen: SocketAddr,
+    #[arg(long)]
+    node_name: Option<String>,
+    #[arg(long)]
+    node_url: Option<String>,
 }
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
-    server::serve(options.listen, options.snapshots, options.token_file).await
+    if matches!(options.role, Role::Node | Role::Standalone) {
+        return server::serve(options.listen, options.snapshots, options.token_file).await;
+    }
+    let database = options
+        .database_url
+        .context("REMU_DATABASE_URL is required for combined and controller roles")?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&options.snapshots)?;
+    let token = options
+        .token_file
+        .unwrap_or_else(|| options.snapshots.join("api.token"));
+    if matches!(options.role, Role::Controller) {
+        return cluster::serve(options.listen, token, database, options.cluster, None).await;
+    }
+    ensure!(
+        options.node_listen != options.listen && options.node_listen.port() != 0,
+        "combined mode requires a separate, fixed node listener"
+    );
+    let node_name = match options.node_name {
+        Some(name) => name,
+        None => fs::read_to_string("/proc/sys/kernel/hostname")?
+            .trim()
+            .to_owned(),
+    };
+    ensure!(
+        cluster::valid_name(&node_name),
+        "provide a valid --node-name"
+    );
+    let node_token = options.snapshots.join("node-api.token");
+    ensure!(
+        node_token != token,
+        "cluster and local node require separate token files"
+    );
+    let local = cluster::RegisterNode {
+        name: node_name,
+        url: options
+            .node_url
+            .unwrap_or_else(|| format!("http://{}", options.node_listen)),
+        token: server::token_at(&node_token)?,
+    };
+    tokio::try_join!(
+        server::serve(options.node_listen, options.snapshots, Some(node_token)),
+        cluster::serve(
+            options.listen,
+            token,
+            database,
+            options.cluster,
+            Some(local)
+        ),
+    )?;
+    Ok(())
 }

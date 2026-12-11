@@ -25,11 +25,6 @@ use std::{
     time::Duration,
 };
 
-pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
-pub const DNS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
-pub const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
-const NAT_PREFIX: u8 = 24;
-const NAT_MASK: Ipv4Addr = Ipv4Addr::from_bits(u32::MAX << (32 - NAT_PREFIX));
 const MAX: usize = 1518;
 const QUEUE: usize = 256;
 pub(crate) const MAX_NICS: usize = 8;
@@ -68,12 +63,12 @@ pub fn forward(text: &str) -> Result<Forward> {
     Ok(Forward {
         tcp: protocol == "tcp",
         host: address(host, Ipv4Addr::LOCALHOST)?,
-        guest: address(guest, GUEST)?,
+        guest: address(guest, Ipv4Addr::UNSPECIFIED)?,
     })
 }
 pub(crate) fn mode(request: &Request) -> &str {
     if request.network.is_empty() {
-        "nat"
+        "lan"
     } else {
         &request.network
     }
@@ -85,17 +80,27 @@ pub fn bridge_mode(request: &Request) -> bool {
 pub(crate) fn lan_requests(request: &Request) -> Result<Vec<LanAttachment>> {
     if request.lans.is_empty() {
         if request.lan.is_empty() && request.lan_cidr.is_empty() {
-            return Ok(Vec::new());
+            return Ok(if mode(request) == "lan" {
+                vec![LanAttachment {
+                    name: "default".into(),
+                    cidr: String::new(),
+                    nat: true,
+                }]
+            } else {
+                Vec::new()
+            });
         }
         return Ok(vec![LanAttachment {
             name: request.lan.clone(),
             cidr: request.lan_cidr.clone(),
+            nat: request.lan_nat,
         }]);
     }
     ensure!(
         request.lan.is_empty() && request.lan_cidr.is_empty(),
         "use either lans or lan/lan_cidr"
     );
+    ensure!(!request.lan_nat, "use lans[].nat with multiple LANs");
     Ok(request.lans.clone())
 }
 
@@ -120,25 +125,23 @@ pub fn validate(request: &Request, no_network: bool) -> Result<()> {
     }
     let lans = lan_requests(request)?;
     let mode = mode(request);
+    ensure!(
+        !request.lan_nat || mode == "lan",
+        "LAN NAT requires network=lan"
+    );
     match mode {
-        "nat" => {
-            ensure!(
-                lans.is_empty() || (request.network == "nat" && !no_network),
-                "LAN attachments with NAT require explicit network=nat and networking enabled"
-            );
-        }
         "lan" => {
             ensure!(
-                !no_network && request.hostfwd.is_empty(),
-                "LAN networking cannot be disabled or use host port forwarding"
+                !no_network || (request.lan.is_empty() && request.lans.is_empty()),
+                "LAN networking cannot be disabled"
             );
-            ensure!(!lans.is_empty(), "provide at least one LAN attachment");
+            ensure!(
+                request.hostfwd.is_empty() || lans.first().is_some_and(|lan| lan.nat),
+                "host port forwarding requires NAT on the primary LAN"
+            );
         }
         "bridge" => {
-            ensure!(
-                lans.is_empty(),
-                "LAN attachments require network=lan or network=nat"
-            );
+            ensure!(lans.is_empty(), "LAN attachments require network=lan");
             ensure!(
                 !no_network && request.hostfwd.is_empty(),
                 "bridge networking cannot be disabled or use port forwarding"
@@ -165,9 +168,9 @@ pub fn validate(request: &Request, no_network: bool) -> Result<()> {
                 );
             }
         }
-        _ => anyhow::bail!("network must be nat, lan or bridge"),
+        _ => anyhow::bail!("network must be lan or bridge"),
     }
-    let max_lans = MAX_NICS - usize::from(mode == "nat");
+    let max_lans = MAX_NICS;
     ensure!(
         lans.len() <= max_lans,
         "at most {max_lans} LAN attachments with network={mode}"
@@ -198,20 +201,22 @@ pub struct Network {
     counters: Arc<stats::Counters>,
 }
 enum Backend {
-    Nat(Box<nat::Nat>),
     Lan {
         port: Arc<LanPort>,
         tcp: Option<Box<virtual_tcp::VirtualTcp<()>>>,
+        nat: Option<Box<nat::Nat>>,
     },
     Tap(File),
     Link(Link),
 }
 impl Network {
     pub fn open(request: &Request, disabled: bool, mac: [u8; 6]) -> Result<Option<Self>> {
-        ensure!(
-            lan_requests(request)?.is_empty(),
-            "LAN attachments need a remud LAN membership"
-        );
+        if !disabled {
+            ensure!(
+                lan_requests(request)?.is_empty(),
+                "LAN attachments need a remud LAN membership"
+            );
+        }
         Self::open_primary(request, disabled, mac)
     }
 
@@ -228,9 +233,7 @@ impl Network {
             mode(request) != "lan",
             "LAN mode needs a remud LAN membership"
         );
-        let backend = if mode(request) == "nat" {
-            Backend::Nat(Box::new(nat::Nat::new(mac, &request.hostfwd)?))
-        } else if !request.bridge_interface.is_empty() {
+        let backend = if !request.bridge_interface.is_empty() {
             let name = &request.bridge_interface;
             ensure!(
                 std::path::Path::new(&format!("/sys/class/net/{name}/tun_flags")).is_file(),
@@ -260,17 +263,34 @@ impl Network {
             counters: Arc::default(),
         }))
     }
-    pub(crate) fn lan(port: Arc<LanPort>) -> Self {
-        Self {
-            backend: Backend::Lan { port, tcp: None },
+    pub(crate) fn lan(port: Arc<LanPort>, hostfwd: &[String]) -> Result<Self> {
+        let nat = if port.lease.nat {
+            let (router_mac, gateway) = port.nat_gateway().unwrap();
+            let (_, prefix, _) = port.proxy_endpoint();
+            Some(Box::new(nat::Nat::new(
+                port.mac(),
+                router_mac,
+                gateway,
+                port.lease.address,
+                prefix,
+                hostfwd,
+            )?))
+        } else {
+            None
+        };
+        Ok(Self {
+            backend: Backend::Lan {
+                port,
+                tcp: None,
+                nat,
+            },
             rx: VecDeque::new(),
             counters: Arc::default(),
-        }
+        })
     }
 
     pub(crate) fn monitor(&self) -> NetworkMonitor {
         let network = match &self.backend {
-            Backend::Nat(_) => "nat",
             Backend::Lan { .. } => "lan",
             Backend::Tap(_) | Backend::Link(_) => "bridge",
         };
@@ -297,13 +317,18 @@ impl Network {
             return false;
         }
         let sent = match &mut self.backend {
-            Backend::Nat(nat) => {
-                nat.ingress(frame, &mut self.rx);
-                true
-            }
-            Backend::Lan { port, tcp } => {
-                (frame[6..12] == port.mac() && tcp.as_mut().is_some_and(|tcp| tcp.ingress(frame)))
-                    || port.send(frame)
+            Backend::Lan { port, tcp, nat } => {
+                if frame[6..12] == port.mac() && tcp.as_mut().is_some_and(|tcp| tcp.ingress(frame))
+                {
+                    true
+                } else if frame[6..12] == port.mac()
+                    && nat.as_ref().is_some_and(|nat| nat.accepts(frame))
+                {
+                    nat.as_mut().unwrap().ingress(frame, &mut self.rx);
+                    true
+                } else {
+                    port.send(frame)
+                }
             }
             Backend::Tap(tap) => tap.write(frame).is_ok_and(|n| n == frame.len()),
             Backend::Link(link) => link.send(frame),
@@ -315,8 +340,7 @@ impl Network {
     }
     pub(crate) fn route_tcp(&mut self, request: RoutedTcp) {
         match &mut self.backend {
-            Backend::Nat(nat) => nat.route_tcp(request),
-            Backend::Lan { port, tcp } => {
+            Backend::Lan { port, tcp, .. } => {
                 if tcp.is_none() {
                     let (address, prefix, _) = port.proxy_endpoint();
                     *tcp = virtual_tcp::VirtualTcp::new(address, prefix)
@@ -333,8 +357,10 @@ impl Network {
 
     pub fn poll(&mut self) {
         match &mut self.backend {
-            Backend::Nat(nat) => nat.poll(&mut self.rx),
-            Backend::Lan { port, tcp } => {
+            Backend::Lan { port, tcp, nat } => {
+                if let Some(nat) = nat {
+                    nat.poll(&mut self.rx);
+                }
                 if let Some(tcp) = tcp
                     && tcp.active()
                 {

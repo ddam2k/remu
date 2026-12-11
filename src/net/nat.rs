@@ -1,11 +1,10 @@
 use super::{
-    DNS, GATEWAY, GUEST, MAX, NAT_MASK, NAT_PREFIX, QUEUE,
-    dhcp::Dhcp,
-    ipv4::{arp_reply, arp_target, be16, checksum, ether, ip, ip_frame, udp_frame},
+    MAX, QUEUE,
+    ipv4::{be16, checksum, ether, ip, ip_frame, udp_frame},
     push,
-    routed::{Claim, ProxyStream, RoutedTcp},
+    routed::{Claim, ProxyStream},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
@@ -21,18 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ROUTER_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0, 2, 2];
-const NAT_DHCP: Dhcp = Dhcp {
-    server: GATEWAY,
-    address: GUEST,
-    mask: NAT_MASK,
-    router: Some(GATEWAY),
-    dns: Some(DNS),
-};
 const SESSION_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_SESSIONS: usize = 256;
 const FORWARD_HANDSHAKE: Duration = Duration::from_secs(1);
-const FIRST_ROUTED_PORT: u16 = 49152;
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
 struct Flow {
@@ -71,6 +61,9 @@ struct IcmpFlow {
 
 pub struct Nat {
     mac: [u8; 6],
+    router_mac: [u8; 6],
+    gateway: Ipv4Addr,
+    guest: Ipv4Addr,
     nic: IpDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -81,10 +74,16 @@ pub struct Nat {
     tcp_fwd: Vec<(TcpListener, SocketAddrV4)>,
     udp_fwd: Vec<UdpForward>,
     resolver: Ipv4Addr,
-    routed_port: u16,
 }
 impl Nat {
-    pub fn new(mac: [u8; 6], rules: &[String]) -> Result<Self> {
+    pub fn new(
+        mac: [u8; 6],
+        router_mac: [u8; 6],
+        gateway: Ipv4Addr,
+        guest: Ipv4Addr,
+        prefix: u8,
+        rules: &[String],
+    ) -> Result<Self> {
         let mut nic = IpDevice::default();
         let mut config = Config::new(HardwareAddress::Ip);
         let mut random = [0; 8];
@@ -93,15 +92,22 @@ impl Nat {
         let mut iface = Interface::new(config, &mut nic, SimTime::from_millis(0));
         iface.update_ip_addrs(|addresses| {
             addresses
-                .push(IpCidr::new(IpAddress::Ipv4(GATEWAY), NAT_PREFIX))
+                .push(IpCidr::new(IpAddress::Ipv4(gateway), prefix))
                 .unwrap();
         });
-        iface.routes_mut().add_default_ipv4_route(GATEWAY).unwrap();
+        iface.routes_mut().add_default_ipv4_route(gateway).unwrap();
         iface.set_any_ip(true);
         let mut tcp_fwd = Vec::new();
         let mut udp_fwd = Vec::new();
         for entry in rules {
-            let rule = super::forward(entry)?;
+            let mut rule = super::forward(entry)?;
+            if rule.guest.ip().is_unspecified() {
+                rule.guest.set_ip(guest);
+            }
+            ensure!(
+                rule.guest.ip() == &guest,
+                "host forwarding target must be this VM's LAN address"
+            );
             if rule.tcp {
                 let listener = TcpListener::bind(rule.host)
                     .with_context(|| format!("bind TCP {}", rule.host))?;
@@ -131,6 +137,9 @@ impl Nat {
             .unwrap_or(Ipv4Addr::new(1, 1, 1, 1));
         Ok(Self {
             mac,
+            router_mac,
+            gateway,
+            guest,
             nic,
             iface,
             sockets: SocketSet::new(Vec::new()),
@@ -141,29 +150,22 @@ impl Nat {
             tcp_fwd,
             udp_fwd,
             resolver,
-            routed_port: FIRST_ROUTED_PORT
-                + u16::from_le_bytes([random[0], random[1]]) % (u16::MAX - FIRST_ROUTED_PORT + 1),
         })
     }
-    fn host_ip(&self, ipv4: Ipv4Addr) -> Ipv4Addr {
-        if ipv4 == DNS {
+    fn host_ip(&self, ipv4: Ipv4Addr, port: u16) -> Ipv4Addr {
+        if ipv4 == self.gateway && port == 53 {
             self.resolver
-        } else if ipv4 == GATEWAY {
+        } else if ipv4 == self.gateway {
             Ipv4Addr::LOCALHOST
         } else {
             ipv4
         }
     }
+    pub fn accepts(&self, frame: &[u8]) -> bool {
+        frame[..6] == self.router_mac && frame[12..14] == [8, 0]
+    }
     pub fn ingress(&mut self, frame: &[u8], out: &mut VecDeque<Vec<u8>>) {
         if frame.len() < 14 {
-            return;
-        }
-        if frame[12..14] == [8, 6] {
-            if let Some(target) = arp_target(frame)
-                && (target == GATEWAY || target == DNS)
-            {
-                push(out, arp_reply(frame, ROUTER_MAC, target));
-            }
             return;
         }
         let packet = &frame[14..];
@@ -178,23 +180,7 @@ impl Nat {
         let src = ip(&packet[12..16]);
         let dst = ip(&packet[16..20]);
         let payload = &packet[offset..total];
-        if packet[9] == 17 && payload.len() >= 8 && be16(payload, 0) == 68 && be16(payload, 2) == 67
-        {
-            if let Some(reply) = NAT_DHCP.reply(&payload[8..], self.mac, &[]) {
-                push(
-                    out,
-                    udp_frame(
-                        [255; 6],
-                        ROUTER_MAC,
-                        SocketAddrV4::new(GATEWAY, 67),
-                        SocketAddrV4::new(Ipv4Addr::BROADCAST, 68),
-                        &reply.data,
-                    ),
-                );
-            }
-            return;
-        }
-        if src.is_unspecified() || src.is_multicast() || dst.is_multicast() || dst.is_broadcast() {
+        if src != self.guest || dst.is_multicast() || dst.is_broadcast() {
             return;
         }
         match packet[9] {
@@ -225,14 +211,17 @@ impl Nat {
                 self.udp_send(flow, &payload[8..len]);
             }
             1 if payload.len() >= 8 && payload[0] == 8 && payload[1] == 0 => {
-                if dst == GATEWAY || dst == DNS {
+                if dst == self.gateway {
                     let mut reply = payload.to_vec();
                     reply[0] = 0;
                     reply[2] = 0;
                     reply[3] = 0;
                     let sum = checksum(&reply);
                     reply[2..4].copy_from_slice(&sum.to_be_bytes());
-                    push(out, ip_frame(self.mac, ROUTER_MAC, dst, src, 1, &reply));
+                    push(
+                        out,
+                        ip_frame(self.mac, self.router_mac, dst, src, 1, &reply),
+                    );
                 } else if self.icmp.len() < 64 {
                     self.ping(src, dst, payload);
                 }
@@ -242,7 +231,10 @@ impl Nat {
     }
 
     fn outbound_tcp(&mut self, flow: Flow) {
-        let address = SocketAddrV4::new(self.host_ip(*flow.remote.ip()), flow.remote.port());
+        let address = SocketAddrV4::new(
+            self.host_ip(*flow.remote.ip(), flow.remote.port()),
+            flow.remote.port(),
+        );
         let Ok(stream) = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) else {
             return;
         };
@@ -288,7 +280,7 @@ impl Nat {
                     continue;
                 }
                 let _ = stream.set_nodelay(true);
-                let remote = visible(remote);
+                let remote = visible(remote, self.gateway);
                 let flow = Flow {
                     guest: *guest,
                     remote,
@@ -320,41 +312,6 @@ impl Nat {
         }
     }
 
-    pub(crate) fn route_tcp(&mut self, request: RoutedTcp) {
-        if self.tcp.len() >= MAX_SESSIONS || request.claim.cancelled() {
-            return;
-        }
-        let guest = SocketAddrV4::new(GUEST, request.port);
-        let flow = loop {
-            let remote = SocketAddrV4::new(GATEWAY, self.routed_port);
-            self.routed_port = self.routed_port.checked_add(1).unwrap_or(FIRST_ROUTED_PORT);
-            let flow = Flow { guest, remote };
-            if !self.tcp.contains_key(&flow) {
-                break flow;
-            }
-        };
-        let mut socket = tcp_socket();
-        if socket
-            .connect(self.iface.context(), endpoint(guest), endpoint(flow.remote))
-            .is_err()
-        {
-            return;
-        }
-        request.stream.nodelay();
-        self.tcp.insert(
-            flow,
-            TcpFlow {
-                handle: self.sockets.add(socket),
-                stream: request.stream,
-                connecting: false,
-                host_eof: false,
-                guest_eof: false,
-                since: Instant::now(),
-                claim: Some(request.claim),
-            },
-        );
-    }
-
     fn udp_send(&mut self, flow: Flow, data: &[u8]) {
         for forward in &self.udp_fwd {
             if flow.guest == forward.guest
@@ -372,7 +329,10 @@ impl Nat {
         if self.udp.len() >= MAX_SESSIONS {
             return;
         }
-        let dest = SocketAddrV4::new(self.host_ip(*flow.remote.ip()), flow.remote.port());
+        let dest = SocketAddrV4::new(
+            self.host_ip(*flow.remote.ip(), flow.remote.port()),
+            flow.remote.port(),
+        );
         if let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
             && socket.set_nonblocking(true).is_ok()
             && socket.connect(dest).is_ok()
@@ -470,7 +430,7 @@ impl Nat {
         });
         self.iface.poll(time, &mut self.nic, &mut self.sockets);
         for packet in self.nic.tx.drain(..) {
-            let mut frame = ether(self.mac, ROUTER_MAC, 0x0800);
+            let mut frame = ether(self.mac, self.router_mac, 0x0800);
             frame.extend(packet);
             if frame.len() <= MAX {
                 push(out, frame);
@@ -478,6 +438,8 @@ impl Nat {
         }
         let mut buffer = [0; MAX - 42];
         let mac = self.mac;
+        let router_mac = self.router_mac;
+        let gateway = self.gateway;
         self.udp.retain(|key, flow| {
             for _ in 0..8 {
                 let Ok(n) = flow.socket.recv(&mut buffer) else {
@@ -486,7 +448,7 @@ impl Nat {
                 flow.active = Instant::now();
                 push(
                     out,
-                    udp_frame(mac, ROUTER_MAC, key.remote, key.guest, &buffer[..n]),
+                    udp_frame(mac, router_mac, key.remote, key.guest, &buffer[..n]),
                 );
             }
             flow.active.elapsed() < Duration::from_secs(60)
@@ -496,14 +458,14 @@ impl Nat {
                 let Ok((n, SocketAddr::V4(sender))) = forward.socket.recv_from(&mut buffer) else {
                     break;
                 };
-                let remote = visible(sender);
+                let remote = visible(sender, gateway);
                 if forward.peers.len() >= MAX_SESSIONS && !forward.peers.contains_key(&remote) {
                     forward.peers.clear();
                 }
                 forward.peers.insert(remote, SocketAddr::V4(sender));
                 push(
                     out,
-                    udp_frame(mac, ROUTER_MAC, remote, forward.guest, &buffer[..n]),
+                    udp_frame(mac, router_mac, remote, forward.guest, &buffer[..n]),
                 );
             }
         }
@@ -544,7 +506,7 @@ impl Nat {
                 reply[2..4].copy_from_slice(&sum.to_be_bytes());
                 push(
                     out,
-                    ip_frame(mac, ROUTER_MAC, flow.dest, flow.source, 1, reply),
+                    ip_frame(mac, router_mac, flow.dest, flow.source, 1, reply),
                 );
                 return false;
             }
@@ -642,9 +604,9 @@ pub(super) fn pump_tcp(socket: &mut tcp::Socket<'_>, flow: &mut TcpFlow) {
 pub(super) fn endpoint(value: SocketAddrV4) -> IpEndpoint {
     IpEndpoint::new(IpAddress::Ipv4(*value.ip()), value.port())
 }
-fn visible(mut address: SocketAddrV4) -> SocketAddrV4 {
+fn visible(mut address: SocketAddrV4, gateway: Ipv4Addr) -> SocketAddrV4 {
     if address.ip().is_loopback() {
-        address.set_ip(GATEWAY);
+        address.set_ip(gateway);
     }
     address
 }

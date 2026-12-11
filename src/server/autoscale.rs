@@ -58,7 +58,6 @@ enum Ingress {
     Host(TcpListener),
     Lan {
         clients: mpsc::Receiver<ProxyStream>,
-        snapshot_lan: bool,
     },
 }
 
@@ -185,7 +184,6 @@ pub(super) fn start_lan_service(
     app: App,
     config: AutoscaleConfig,
     id: String,
-    snapshot_lan: bool,
     clients: mpsc::Receiver<ProxyStream>,
 ) -> Arc<Group> {
     let (group, _, done) = new_group(&config, config.listen);
@@ -194,10 +192,7 @@ pub(super) fn start_lan_service(
         group.clone(),
         config,
         id,
-        Ingress::Lan {
-            clients,
-            snapshot_lan,
-        },
+        Ingress::Lan { clients },
         done,
     ));
     group
@@ -277,9 +272,10 @@ fn validate(inner: &super::Inner, mut config: AutoscaleConfig) -> Result<Autosca
         let manifest = inner.store.manifest(&config.snapshot_id)?;
         ensure!(
             !manifest.boot.no_network
-                && manifest.network == "nat"
-                && manifest.lan_leases().is_empty(),
-            "autoscale requires a NAT snapshot without LAN attachments"
+                && manifest.network == "lan"
+                && manifest.lan_leases().len() == 1
+                && manifest.lan_leases()[0].nat,
+            "autoscale requires a snapshot with NAT enabled on one LAN"
         );
         ensure!(
             config.memory_target_percent.is_none() || manifest.boot.memory_stats,
@@ -418,7 +414,6 @@ struct Controller {
     next_capture: Instant,
     capture: Option<(Arc<Entry>, String)>,
     snapshot_id: String,
-    snapshot_lan: bool,
     error: String,
 }
 
@@ -611,11 +606,11 @@ impl Controller {
                 ),
                 boot,
                 snapshot_id: self.snapshot_id.clone(),
-                network: "nat".into(),
+                network: "lan".into(),
                 exit_on_reboot: true,
                 ..Request::default()
             };
-            let result = if self.snapshot_lan {
+            let result = if !self.snapshot_id.is_empty() {
                 self.app
                     .0
                     .store
@@ -624,10 +619,17 @@ impl Controller {
                     .and_then(|manifest| {
                         request.network.clone_from(&manifest.network);
                         restore_lans(&mut request, manifest.lan_leases()).map_err(bad)?;
-                        start_guest(&self.app, request, Some(manifest), true, Some(&self.id))
+                        start_guest(
+                            &self.app,
+                            request,
+                            Some(manifest),
+                            true,
+                            Some(&self.id),
+                            None,
+                        )
                     })
             } else {
-                start_guest(&self.app, request, None, true, None)
+                start_guest(&self.app, request, None, true, None, None)
             };
             match result {
                 Ok((guest, entry)) => self.members.push(Member {
@@ -822,13 +824,6 @@ async fn run(
     let mut controller = Controller {
         app,
         snapshot_id: config.snapshot_id.clone(),
-        snapshot_lan: matches!(
-            &ingress,
-            Ingress::Lan {
-                snapshot_lan: true,
-                ..
-            }
-        ),
         config,
         id,
         next_member: 0,

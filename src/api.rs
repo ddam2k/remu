@@ -70,6 +70,8 @@ pub struct Request {
     pub lan: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub lan_cidr: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lan_nat: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lans: Vec<LanAttachment>,
     pub bridge_interface: String,
@@ -300,6 +302,8 @@ pub struct LanAttachment {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cidr: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nat: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -307,6 +311,8 @@ pub struct LanLease {
     pub name: String,
     pub cidr: String,
     pub address: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nat: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -354,6 +360,16 @@ pub struct Guest {
     pub name: String,
     pub state: State,
     pub can_snapshot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan: Option<LanLease>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

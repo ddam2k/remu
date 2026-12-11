@@ -101,9 +101,14 @@ impl Lans {
                     "provide a CIDR for new LAN {}",
                     entry.lan
                 );
-                Arc::new(Segment::new(Subnet::parse(&entry.cidr)?))
+                Arc::new(Segment::new(Subnet::parse(&entry.cidr)?, false))
             };
             let subnet = segment.subnet;
+            ensure!(
+                !segment.nat,
+                "LAN {} has NAT enabled and cannot attach a virtual router",
+                entry.lan
+            );
             ensure!(
                 !interfaces
                     .values()

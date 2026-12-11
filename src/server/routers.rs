@@ -178,12 +178,10 @@ async fn create_service(
         .map_err(internal)?
         .map_err(bad)?;
     let backend = match (manifest.network.as_str(), manifest.lan_leases()) {
-        ("nat", []) => None,
+        ("lan", [lease]) if lease.nat => None,
         ("lan", [lease]) => Some(lease),
         _ => {
-            return Err(bad(
-                "router services require a NAT-only or single-LAN snapshot",
-            ));
+            return Err(bad("router services require a single-LAN snapshot"));
         }
     };
     if manifest.boot.no_network {
@@ -218,7 +216,6 @@ async fn create_service(
             ..AutoscaleConfig::default()
         },
         id,
-        backend.is_some(),
         clients,
     );
     tokio::spawn(listener.run(accept));

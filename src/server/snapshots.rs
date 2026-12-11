@@ -80,10 +80,9 @@ impl Store {
         ensure!(manifest.version == 1, "unsupported remu snapshot format");
         manifest.devices.validate()?;
         let leases = manifest.lan_leases();
-        let first_lan_nic = usize::from(manifest.network != "lan");
+        let first_lan_nic = usize::from(manifest.network == "bridge" && !manifest.boot.no_network);
         let nic_count = manifest.devices.network_macs().count();
-        let lan_enabled =
-            !manifest.boot.no_network && matches!(manifest.network.as_str(), "lan" | "nat");
+        let lan_enabled = !manifest.boot.no_network && manifest.network == "lan";
         ensure!(
             (lan_enabled || leases.is_empty())
                 && !(manifest.lan.is_some() && !manifest.lans.is_empty())

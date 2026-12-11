@@ -150,7 +150,7 @@ class Remu(Guest):
             port = sock.getsockname()[1]
         address = f"127.0.0.1:{port}"
         self.vmm = cleanup.enter_context(subprocess.Popen(
-            [args.remud, "--listen", address, "--snapshots", root], stderr=subprocess.DEVNULL))
+            [args.remud, "--role", "standalone", "--listen", address, "--snapshots", root], stderr=subprocess.DEVNULL))
         cleanup.callback(stop_process, self.vmm)
         self.addr = "http://" + address
         self.token = root / "api.token"

@@ -8,7 +8,7 @@ Linux x86-64, KVM 접근 권한, Rust 1.88 이상이 필요합니다. SeaBIOS �
 
 ```sh
 cargo build --release --locked
-target/release/remud --listen 127.0.0.1:8080 --snapshots remu-snapshots
+target/release/remud --role standalone --listen 127.0.0.1:8080 --snapshots remu-snapshots
 ```
 
 서버는 루프백에서 수신하고 첫 실행 시 스냅샷 디렉터리에 `api.token`을 만듭니다. CLI는 `REMU_API_URL`, `REMU_TOKEN_FILE` 또는 각 전역 플래그를 읽습니다. VM 미디어 경로는 서버가 실행된 디렉터리를 기준으로 해석합니다. `disk create`의 경로는 CLI 기준입니다.
@@ -33,6 +33,30 @@ remu vm send alpine 'poweroff'
 
 시리얼 콘솔은 COM1 `ttyS0`, 115200 8N1입니다. ISO 부트 메뉴의 커널 인수에 `console=ttyS0,115200n8`을 추가하면 설치 화면을 시리얼에서 볼 수 있습니다. 대화형 콘솔에서 Ctrl+]는 접속을 종료하고 Ctrl+C는 게스트에 전달됩니다. 정상적인 게스트 종료에는 `poweroff`를 사용합니다. `--exit-on-reboot`를 지정하면 게스트 리셋 시 VM을 종료합니다.
 
+## 클러스터 관리
+
+기본 실행 모드 `combined`는 클러스터 관리 API와 로컬 KVM 노드를 함께 구동합니다. `REMU_DATABASE_URL`에 PostgreSQL 연결 정보를 설정하세요. 최초 실행 시 해당 DB에 클러스터 테이블을 생성하므로 DB 계정에 대상 스키마의 테이블 생성 권한이 필요합니다. 1차 PostgreSQL 연결은 TLS 없이 이루어지므로 신뢰된 사설망에서 사용합니다. 기존 로컬 전용 사용은 `--role standalone`으로 실행합니다.
+
+```sh
+# REMU_DATABASE_URL은 서비스를 실행하는 환경에서 설정
+target/release/remud --cluster lab --node-name lab-a --snapshots remu-snapshots
+
+# 다른 터미널
+target/release/remu cluster status
+target/release/remu node list
+target/release/remu node show lab-a
+target/release/remu vm start --name alpine --cdrom /path/to/alpine.iso --mem 512
+target/release/remu vm list --node lab-a
+```
+
+컨트롤러는 요청한 부팅 파일이 있고 CPU·메모리·스토리지 조건을 충족하는 노드 중 남은 vCPU, RAM, 디스크 순으로 가용량이 많은 곳을 선택합니다. `vm start --node NAME`으로 노드를 고정할 수 있습니다. 시작 요청의 응답이 끊겼다면 동일한 `--request-id ID`와 옵션으로 재시도해 기존 VM ID를 받을 수 있습니다. 부팅 파일은 대상 노드의 로컬 경로를 사용하며, 스케줄링 대상 디스크는 해당 노드의 `--snapshots`와 같은 파일시스템에 둡니다.
+
+`--role controller`와 `--role node`로 역할을 따로 실행할 수도 있습니다. 컨트롤러 CLI에서 `remu node add NAME --url URL --node-token-file PATH`로 등록하고 `remu node delete NAME`으로 제거합니다. URL은 로컬호스트 HTTP 또는 HTTPS를 사용합니다. 서로 다른 호스트의 경우 노드의 루프백 API 앞에 HTTPS 프록시를 두고, `combined` 노드는 `--node-url`로 모든 컨트롤러에서 접근 가능한 주소를 지정합니다. 등록 해제는 노드에 실행 중인 VM이 없을 때만 허용하며 VM 디스크 파일은 삭제하지 않습니다.
+
+1차 구현은 노드 관리, VM 배치, 상태·가용 자원 조회를 제공합니다. 노드 간 VXLAN, 공용 NAT와 교차 노드 스냅샷 복원은 후속 범위입니다. [클러스터 설계](docs/cluster-design.md) · [네트워크 통합 설계](docs/cluster-network-design.md) · [클러스터 API 명세](docs/cluster-api.md)
+
+PostgreSQL과 KVM 통합 동작은 `python3 tests/cluster.py --bin target/release --iso /path/to/alpine.iso`로 확인할 수 있습니다. 두 컨트롤러와 두 노드 프로세스를 현재 호스트의 루프백에서 실행합니다.
+
 ## 부팅 및 장치
 
 | 기능 | 옵션 |
@@ -43,7 +67,7 @@ remu vm send alpine 'poweroff'
 | 펌웨어 | `--firmware bios\|uefi`, `--bios /usr/share/seabios/bios.bin`, `--debug-firmware` |
 | 커널 직접 부팅 | `--kernel`, `--initrd`, `--append` |
 | 빠른 부팅 | `--fast-boot`, `--no-fast-boot` |
-| 네트워크 | `--nic virtio-net\|rtl8139`, `--no-network`, `--network nat\|lan\|bridge` |
+| 네트워크 | `--nic virtio-net\|rtl8139`, `--no-network`, `--network lan\|bridge`, `--lan-nat` |
 | 페이지 회수 | `--free-page-reporting`과 게스트의 `virtio_balloon` 드라이버 |
 
 CLI의 디스크 부팅 기본값은 UEFI, 빠른 부팅, VirtIO 블록, VirtIO 네트워크입니다. REST의 생략 기본값은 SeaBIOS, IDE, RTL8139, RAM 2048 MiB, vCPU 1개입니다. OVMF의 변수 파일은 디스크 옆의 `.uefi-vars.fd`에 유지됩니다. 라이선스는 `remu ovmf-license`에서 확인할 수 있습니다.
@@ -61,7 +85,7 @@ remu vm start --name alpine --mem 512 --free-page-reporting alpine-install.img
 
 ## 네트워크
 
-NAT의 기본 주소는 `10.0.2.15/24`, 게이트웨이는 `10.0.2.2`, 게스트 DNS는 `10.0.2.3`입니다. 포트 포워딩은 TCP와 UDP를 지원하며 반복 지정할 수 있습니다. 생략 시 호스트 IP는 `127.0.0.1`, 게스트 IP는 `10.0.2.15`입니다.
+네트워크 옵션을 생략하면 `default` LAN(`10.42.0.0/24`)에 연결하고 NAT를 켭니다. 첫 게스트 주소는 `10.42.0.2`, 게이트웨이와 DNS는 `10.42.0.1`입니다. 포트 포워딩은 TCP와 UDP를 지원하며 반복 지정할 수 있습니다. 호스트 IP를 생략하면 `127.0.0.1`, 게스트 IP를 생략하면 해당 VM의 LAN 주소를 사용합니다.
 
 ```sh
 remu vm start --hostfwd tcp:8081-:80 --hostfwd udp:5353-:53 alpine-install.img
@@ -78,7 +102,7 @@ rustc --edition 2024 -O src/bin/remu-bridge-relay.rs -o remu-bridge-relay.exe
 
 `remu vm status <vm>`이나 `GET /v1/vms/{vm}`으로 `network_stats`를 확인할 수 있습니다. `GET /v1/vms`도 VM별로 같은 필드를 반환합니다. `rx_bytes`, `rx_packets`는 게스트 NIC로 전달된 수신량이고, `tx_bytes`, `tx_packets`는 게스트 NIC에서 백엔드가 받아들인 송신량입니다. 바이트는 Ethernet 프레임 길이를 기준으로 셉니다.
 
-`network_stats`의 최상위 값은 VM 전체 합계이며, `interfaces`에는 가상 NIC 순서대로 NAT·LAN·브리지별 누적값이 표시됩니다. LAN 인터페이스는 `lan`에 연결된 LAN 이름도 표시합니다. 게스트 재부팅으로 카운터가 초기화되지 않으며, 새로 복원한 VM은 새 카운터로 시작합니다. 일반 VM은 종료 후 상태에서도 최종값을 확인할 수 있습니다. Alpine 검증은 `tests/alpine.py`의 기존 인수에 `--only network-metrics`를 추가해 실행합니다.
+`network_stats`의 최상위 값은 VM 전체 합계이며, `interfaces`에는 가상 NIC 순서대로 LAN·브리지별 누적값이 표시됩니다. LAN 인터페이스는 `lan`에 연결된 LAN 이름도 표시합니다. 게스트 재부팅으로 카운터가 초기화되지 않으며, 새로 복원한 VM은 새 카운터로 시작합니다. 일반 VM은 종료 후 상태에서도 최종값을 확인할 수 있습니다. Alpine 검증은 `tests/alpine.py`의 기존 인수에 `--only network-metrics`를 추가해 실행합니다.
 
 ## 스냅샷
 
@@ -93,7 +117,7 @@ remu vm restore --name alpine-a <snapshot-id>
 remu vm restore --name alpine-b <snapshot-id>
 ```
 
-서버 재시작 후에도 스냅샷으로 복원할 수 있습니다. 같은 스냅샷으로 복원한 VM은 읽기 전용 기반 이미지를 공유하고, RAM과 디스크 변경은 VM별 사본에 기록합니다. 변경을 보관하려면 복원한 VM에서 스냅샷을 만듭니다. NAT 포트 포워딩은 각 복원 요청에서 지정하며 VM마다 호스트 포트를 다르게 사용합니다. 브리지 복원은 저장된 MAC을 사용합니다. 기존 외부 연결에는 다시 접속해야 합니다. 스냅샷은 같은 KVM CPU 모델에서 재개하며 Go `lemu` 스냅샷과는 파일 형식이 다릅니다.
+서버 재시작 후에도 스냅샷으로 복원할 수 있습니다. 같은 스냅샷으로 복원한 VM은 읽기 전용 기반 이미지를 공유하고, RAM과 디스크 변경은 VM별 사본에 기록합니다. 변경을 보관하려면 복원한 VM에서 스냅샷을 만듭니다. LAN NAT 포트 포워딩은 각 복원 요청에서 지정하며 VM마다 호스트 포트를 다르게 사용합니다. 브리지 복원은 저장된 MAC을 사용합니다. 기존 외부 연결에는 다시 접속해야 합니다. 스냅샷은 같은 KVM CPU 모델에서 재개하며 Go `lemu` 스냅샷과는 파일 형식이 다릅니다.
 
 스냅샷 복원 시 기본값인 `--clock rtc`는 가상 RTC를 호스트 UTC로 맞추고 KVM 시계는 저장된 값으로 복원합니다. `--clock snapshot`은 저장된 RTC도 그대로 사용합니다. `--clock realtime`은 가상 RTC를 맞추고 호스트에서 흐른 시간도 KVM 시계에 더합니다. 이 모드는 호스트 KVM의 `KVM_CLOCK_REALTIME` 지원과 호스트 타임스탬프가 포함된 스냅샷이 필요합니다. 게스트가 `kvm-clock`을 사용하는 경우 경과 시간과 타이머에도 영향을 줄 수 있습니다. 저장 전부터 있던 시스템 시각 오차는 이 모드에서도 남습니다. `tsc` 같은 다른 시간원을 사용하는 게스트에서 시스템 시각까지 동기화하려면 게스트의 시간 동기화 기능이 필요합니다.
 
@@ -130,7 +154,7 @@ sudo python3 tests/alpine_ptp.py --bin target/release --disk alpine-ptp.img \
 
 ## VM 간 가상 LAN
 
-같은 `remud`에서 같은 이름의 LAN에 연결한 VM은 하나의 IPv4 서브넷에서 DHCP로 서로 다른 주소를 받고, IP 주소로 직접 통신할 수 있습니다. 게스트 인터페이스는 DHCP를 사용하도록 설정합니다.
+같은 `remud`에서 같은 이름의 LAN에 연결한 VM은 하나의 IPv4 서브넷에서 DHCP로 서로 다른 주소를 받고, IP 주소로 직접 통신할 수 있습니다. 게스트 인터페이스는 DHCP를 사용하도록 설정합니다. NAT를 켤 때는 해당 LAN을 쓰는 모든 VM에 `--lan-nat`를 지정합니다.
 
 ```sh
 remu vm start --name alpine-a --network lan --lan app --lan-cidr 10.42.20.0/24 alpine-a.img
@@ -163,18 +187,18 @@ iface eth1 inet dhcp
 
 REST 요청은 `"network":"lan","lans":[{"name":"app","cidr":"10.42.20.0/24"},{"name":"db","cidr":"10.42.30.0/24"}]`를 사용합니다. 이미 존재하는 LAN은 `cidr`을 생략할 수 있습니다. VM 상태의 `lans`에는 요청 순서대로 LAN별 주소가 표시됩니다. 스냅샷은 각 NIC의 LAN과 주소를 보존합니다. 복제본을 다른 LAN에 붙일 때는 저장된 NIC 순서대로 모든 LAN 이름을 지정하고 각 NIC의 기존 서브넷을 사용합니다.
 
-### NAT와 가상 LAN 동시 사용
+### LAN에서 NAT 사용
 
-`--network nat`에 `--lan`을 함께 지정하면 첫 NIC는 NAT에, 나머지 NIC는 가상 LAN에 연결됩니다. 각 NIC에서 DHCP를 사용하면 NAT가 기본 게이트웨이와 DNS를 제공하고, LAN마다 해당 서브넷의 주소를 받습니다. NAT용 NIC 하나와 LAN용 NIC를 최대 7개 연결할 수 있습니다. LAN의 서브넷은 서로 겹치지 않아야 하며 NAT 서브넷 `10.0.2.0/24`도 피해야 합니다.
+`--network lan --lan app=10.42.20.0/24 --lan-nat`를 지정하면 NIC 한 개에서 사설 LAN 통신과 인터넷 접속을 함께 사용합니다. DHCP는 `10.42.20.1`을 기본 게이트웨이와 DNS로 배포합니다. 여러 LAN을 붙이면 CLI의 `--lan-nat`는 첫 LAN에 적용됩니다.
 
 ```sh
-remu vm start --name alpine-nat-lan --network nat \
-  --lan app=10.42.20.0/24 alpine-a.img
-remu vm start --name alpine-peer --network lan --lan app alpine-b.img
-remu vm status alpine-nat-lan
+remu vm start --name alpine-a --network lan \
+  --lan app=10.42.20.0/24 --lan-nat alpine-a.img
+remu vm start --name alpine-b --network lan --lan app --lan-nat alpine-b.img
+remu vm status alpine-a
 ```
 
-REST에서는 `"network":"nat","lans":[{"name":"app","cidr":"10.42.20.0/24"}]`를 사용합니다. `--hostfwd`는 NAT NIC로 연결합니다. 스냅샷 복원 시 NAT와 각 LAN의 연결 구성 및 LAN 주소를 복구합니다. 호스트 포트 포워딩 규칙이 필요하면 복원 요청에도 지정합니다.
+REST에서는 `"network":"lan","lans":[{"name":"app","cidr":"10.42.20.0/24","nat":true}]`를 사용합니다. `--hostfwd`는 NAT가 켜진 첫 LAN NIC에 연결합니다. 스냅샷은 LAN 주소와 NAT 설정을 저장합니다. 포트 포워딩 규칙은 복원 요청에도 지정합니다. `network=nat` 요청은 지원하지 않습니다.
 
 ### remud 가상 라우터
 
@@ -235,9 +259,9 @@ remu router service status office web
 remu router service delete office web
 ```
 
-서비스 IP는 해당 LAN에서 예약되며, 그 LAN의 VM이 접속할 수 있습니다. `source`에 단일 IP 또는 CIDR을 지정하면 그 범위에서 오는 TCP 연결만 허용합니다. 생략하면 서비스 LAN 전체에 허용합니다. 이 등록이 해당 서비스 포트의 접근 정책이며, 일반 라우터 방화벽은 LAN 간 직접 라우팅에 적용됩니다. 대상 스냅샷은 NAT 전용이거나 라우터에 연결된 단일 LAN을 사용해야 합니다. 대상의 LAN IP도 서비스를 삭제할 때까지 예약됩니다.
+서비스 IP는 해당 LAN에서 예약되며, 그 LAN의 VM이 접속할 수 있습니다. `source`에 단일 IP 또는 CIDR을 지정하면 그 범위에서 오는 TCP 연결만 허용합니다. 생략하면 서비스 LAN 전체에 허용합니다. 이 등록이 해당 서비스 포트의 접근 정책이며, 일반 라우터 방화벽은 LAN 간 직접 라우팅에 적용됩니다. 대상 스냅샷은 NAT를 켠 단일 LAN 또는 라우터에 연결된 단일 LAN을 사용해야 합니다. 대상의 LAN IP도 서비스를 삭제할 때까지 예약됩니다.
 
-백엔드가 0대인 상태에서 TCP 연결을 받으면 기존 연결을 대기시키고 VM 한 대를 복원합니다. 게스트 포트에서 연결을 받아들인 뒤 대기 중인 데이터를 전달합니다. 백엔드에는 중계 연결의 주소가 표시됩니다. 단일 LAN 백엔드에서는 해당 LAN의 DHCP 주소이며, NAT 백엔드에서는 `10.0.2.2`입니다. 시간 제한이나 대기 한도에 도달하면 연결을 닫습니다. 마지막 연결이 끝나고 유휴 조건을 충족하면 VM을 종료하며 다음 요청에 같은 스냅샷을 사용합니다. 서비스 설정은 `remud`의 실행 기간 동안 유지됩니다.
+백엔드가 0대인 상태에서 TCP 연결을 받으면 기존 연결을 대기시키고 VM 한 대를 복원합니다. 게스트 포트에서 연결을 받아들인 뒤 대기 중인 데이터를 전달합니다. 백엔드에는 중계 연결의 주소가 표시됩니다. 단일 LAN 백엔드에서는 해당 LAN의 DHCP 주소이며, NAT를 켠 LAN 백엔드에서는 해당 LAN의 게이트웨이 주소입니다. 시간 제한이나 대기 한도에 도달하면 연결을 닫습니다. 마지막 연결이 끝나고 유휴 조건을 충족하면 VM을 종료하며 다음 요청에 같은 스냅샷을 사용합니다. 서비스 설정은 `remud`의 실행 기간 동안 유지됩니다.
 
 REST에서는 `/v1/routers/{router}/services`에 `POST` 또는 `GET`으로 생성·목록 조회를 합니다. `/v1/routers/{router}/services/{service}`에 `GET` 또는 `DELETE`로 상태를 조회하거나 제거합니다. Alpine 검증은 `tests/alpine.py`의 기존 인수에 `--only router-service`를 추가해 실행합니다.
 
@@ -303,7 +327,7 @@ remu autoscale delete web
 - 계산한 필요 대수가 현재 대수보다 적은 상태가 `--scale-in-delay-secs`(기본 30초) 동안 유지되면 VM 한 대를 줄입니다. 준비된 VM을 우선 유지하고, 종료 대상에는 새 TCP 연결을 할당하지 않습니다. 기존 연결이 끝나면 종료하고 다음 감축을 위해 유지 시간을 다시 셉니다. 연결 수요가 다시 늘면 진행 중인 드레인을 취소할 수 있습니다. 이 방식으로는 `max(min, 1)`대까지 줄입니다.
 - `min=0`인 그룹은 새 연결이 `--idle-timeout-secs`(기본 60초) 동안 없고 대기·전송 중인 연결도 모두 끝났을 때만 0대로 줄입니다. 그룹에 스냅샷이 없으면 VM 한 대의 전체 스냅샷이 저장된 후 종료합니다. 이미 스냅샷이 있으면 그 이미지를 재사용합니다. 저장에 실패하면 VM을 유지하고 재시도합니다. 준비에 실패한 VM은 스냅샷 없이 종료하고 다음 요청에서 다시 부팅합니다.
 - 0대일 때 새 TCP 연결을 호스트에서 수락한 후 게스트 포트의 TCP 핸드셰이크가 완료되면 바이트를 전달합니다. 대기 한도는 기본 512개이며 `--max-pending`과 `--request-timeout-secs`(기본 120초)로 조정합니다. 대기열이 꽉 차거나 시간이 만료된 연결은 닫습니다. 이미 전달을 시작한 연결은 해당 VM에 유지됩니다.
-- `--disk`는 초기 부팅용 읽기 전용 템플릿입니다. 기존 NAT 스냅샷을 사용하려면 `--snapshot <snapshot-id>`를 지정합니다. VM마다 쓰기 오버레이가 있으며, 기존 스냅샷으로 돌아갈 때 이후의 로컬 디스크 변경은 다음 복제본에 반영되지 않습니다.
+- `--disk`는 초기 부팅용 읽기 전용 템플릿입니다. LAN NAT 스냅샷을 사용하려면 `--snapshot <snapshot-id>`를 지정합니다. VM마다 쓰기 오버레이가 있으며, 기존 스냅샷으로 돌아갈 때 이후의 로컬 디스크 변경은 다음 복제본에 반영되지 않습니다.
 - 그룹이 VM 수명 주기를 관리하며, 상태의 `ready`는 게스트 TCP 연결이 한 번 이상 성립했음을, `draining`은 기존 연결이 끝나기를 기다리는 중임을 나타냅니다. VM별 `active`에서 전달 중인 연결 수를 확인할 수 있습니다. 그룹은 remud가 실행되는 동안 활성화됩니다. 저장된 스냅샷 ID는 `status`에서 확인할 수 있으며, 서버 재시작 후 해당 ID로 그룹을 다시 만들 수 있습니다.
 
 CPU와 게스트 메모리도 증설·감축 기준으로 설정할 수 있습니다.

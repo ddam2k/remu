@@ -1,0 +1,489 @@
+# remu 클러스터 API 명세
+
+이 문서는 현재 구현된 **1차 클러스터 API**를 설명한다. 예시의 ID, 주소, 용량, 시각은 형식을 보여주는 값이다. 실제 응답의 자원 수치와 VM 상태는 실행 환경에 따라 달라진다. 후속 네트워크 API의 목표와 결정 사항은 [클러스터 네트워크 통합 설계](cluster-network-design.md)에 있으며 아직 구현된 API가 아니다. 클러스터 설계와 실행 방법은 [클러스터 설계](cluster-design.md)와 [README](../README.md#클러스터-관리)를 참고한다.
+
+## 연결과 공통 규칙
+
+`combined`와 `controller` 역할의 관리 API는 기본적으로 `http://127.0.0.1:8080`에서 수신한다. `combined`의 로컬 노드 API는 기본적으로 `http://127.0.0.1:8081`에서 수신한다. 모든 요청은 해당 API의 토큰을 `Authorization: Bearer <token>`으로 전달한다. 두 API의 토큰은 서로 다르다. 노드 API는 컨트롤러가 노드 자원과 VM 실행 상태를 확인할 때 사용한다.
+
+JSON 요청에는 `Content-Type: application/json`을 사용한다. 크기 제한은 요청 본문 64 KiB다. 오류 응답은 `{"error":"설명"}` 형태다. `401`은 토큰 오류, `400`은 요청 형식·값 오류, `404`는 리소스 부재, `409`는 상태·자원 충돌, `503`은 컨트롤러가 노드나 PostgreSQL 작업을 완료할 수 없는 상태를 나타낸다. JSON으로 반환하는 VM 상태는 `starting`, `running`, `pausing`, `paused`, `resuming`, `stopping`, `stopped`, `failed` 중 하나다.
+
+아래 HTTP 예시에는 `Authorization`을 모두 표시했다. `<cluster-token>`과 `<node-token>`을 실제 토큰으로 바꿔야 한다. 노드 이름은 영숫자, `-`, `_`로 이루어진 1~48자다.
+
+### 공통 응답 객체
+
+`NodeStatus`의 `total`, `allocated`, `available`은 각각 `cpus`, `memory_mib`, `disk_bytes`를 담는다. `disk_bytes`는 바이트, `memory_mib`는 MiB다. `ready` 노드만 `available`에 배치 가능 자원을 표시한다. 마지막 보고가 15초 이상 지난 노드는 `unreachable`이 되며 배치 가능 자원은 0이다. `last_seen_unix_ms`는 마지막 관측의 Unix 밀리초다.
+
+`Guest`의 `id`는 `vm-` 뒤에 32자리 16진수가 붙는다. `node`는 소유 노드 이름이며, 연결이 끊긴 노드의 VM에는 `unreachable: true`가 붙는다. `cpus`, `memory_mib`, `disk_bytes`는 할당량이다. 디스크가 없는 VM에서는 `disk_bytes`가 생략될 수 있다. `network_stats`는 VM별 누적 네트워크 카운터다. 아래 VM 응답에는 이 필드를 포함한 대표 형태를 사용한다.
+
+## 컨트롤러 관리 API
+
+### GET /v1/cluster/status
+
+등록된 노드와 VM 수, `ready` 노드의 배치 가능 자원을 조회한다.
+
+```http
+GET /v1/cluster/status HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{
+  "name": "lab",
+  "nodes": 2,
+  "ready_nodes": 2,
+  "vms": 1,
+  "active_vms": 1,
+  "available": {
+    "cpus": 11,
+    "memory_mib": 22528,
+    "disk_bytes": 85899345920
+  }
+}
+```
+
+### POST /v1/nodes
+
+접속 가능한 노드 API의 주소와 노드 토큰을 등록한다. 컨트롤러는 등록 전에 해당 노드의 `GET /v1/node/resources`를 호출한다. 같은 이름·주소·토큰의 재등록은 기존 노드를 반환한다. 다른 값과 이름 또는 주소가 겹치면 `409`를 반환한다. URL은 HTTPS origin 또는 루프백 HTTP origin을 사용한다.
+
+```http
+POST /v1/nodes HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+
+{
+  "name": "node-b",
+  "url": "http://127.0.0.1:8082",
+  "token": "<node-token>"
+}
+
+HTTP/1.1 201 Created
+Content-Type: application/json
+
+{
+  "name": "node-b",
+  "url": "http://127.0.0.1:8082",
+  "state": "pending",
+  "total": {"cpus": 0, "memory_mib": 0, "disk_bytes": 0},
+  "allocated": {"cpus": 0, "memory_mib": 0, "disk_bytes": 0},
+  "available": {"cpus": 0, "memory_mib": 0, "disk_bytes": 0},
+  "active_vms": 0,
+  "last_seen_unix_ms": null
+}
+```
+
+등록 응답 직후에는 `pending`일 수 있다. 주기적인 노드 자원 보고가 반영되면 `ready`가 된다. `combined` 역할의 로컬 노드는 데몬 시작 시 자동 등록된다.
+
+### GET /v1/nodes
+
+클러스터의 모든 노드 상태를 이름순으로 조회한다.
+
+```http
+GET /v1/nodes HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+[
+  {
+    "name": "node-a",
+    "url": "http://127.0.0.1:8081",
+    "state": "ready",
+    "total": {"cpus": 8, "memory_mib": 16384, "disk_bytes": 107374182400},
+    "allocated": {"cpus": 2, "memory_mib": 1024, "disk_bytes": 4294967296},
+    "available": {"cpus": 6, "memory_mib": 12288, "disk_bytes": 53687091200},
+    "active_vms": 1,
+    "last_seen_unix_ms": 1796947200000
+  }
+]
+```
+
+### GET /v1/nodes/{node}
+
+이름으로 한 노드의 상태를 조회한다. 등록되지 않은 이름은 `404`를 반환한다.
+
+```http
+GET /v1/nodes/node-a HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{
+  "name": "node-a",
+  "url": "http://127.0.0.1:8081",
+  "state": "ready",
+  "total": {"cpus": 8, "memory_mib": 16384, "disk_bytes": 107374182400},
+  "allocated": {"cpus": 2, "memory_mib": 1024, "disk_bytes": 4294967296},
+  "available": {"cpus": 6, "memory_mib": 12288, "disk_bytes": 53687091200},
+  "active_vms": 1,
+  "last_seen_unix_ms": 1796947200000
+}
+```
+
+### DELETE /v1/nodes/{node}
+
+노드를 등록 해제한다. 활성 VM이 있거나 마지막 보고가 끊긴 노드는 `409`를 반환한다. 등록 해제 시 해당 노드의 클러스터 VM 기록을 삭제한다. 호스트 디스크 파일은 이 API로 삭제하지 않는다.
+
+```http
+DELETE /v1/nodes/node-b HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 204 No Content
+```
+
+충돌 응답 예시는 다음과 같다.
+
+```http
+HTTP/1.1 409 Conflict
+Content-Type: application/json
+
+{"error":"stop the node's active VMs before removing it"}
+```
+
+### GET /v1/vms
+
+등록된 모든 노드의 VM을 이름과 ID 순서로 조회한다. 노드가 연결되지 않아도 마지막으로 관측한 VM 상태를 보여주며, 이때 `unreachable`을 표시한다.
+
+```http
+GET /v1/vms HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+[
+  {
+    "id": "vm-0123456789abcdef0123456789abcdef",
+    "name": "alpine",
+    "state": "running",
+    "can_snapshot": true,
+    "node": "node-a",
+    "cpus": 2,
+    "memory_mib": 1024,
+    "disk_bytes": 4294967296,
+    "network_stats": {
+      "rx_bytes": 0,
+      "rx_packets": 0,
+      "tx_bytes": 0,
+      "tx_packets": 0,
+      "interfaces": []
+    }
+  }
+]
+```
+
+### POST /v1/vms
+
+새 VM의 부팅 설정을 요청한다. 컨트롤러가 부팅 파일과 저장 공간을 확인한 뒤, 요청한 자원을 수용할 수 있는 `ready` 노드 중 가용 vCPU·메모리·디스크 순으로 가장 여유가 많은 노드를 선택한다. 성공 시 `202`와 `starting` 상태의 VM을 반환한다. 실행 완료는 `GET /v1/vms/{vm}`으로 확인한다.
+
+`X-Remu-Target-Node`로 노드 이름을 고정할 수 있다. `Idempotency-Key`를 사용하면 같은 본문과 같은 대상 노드로 재시도할 때 기존 VM ID를 받는다. 키는 영숫자, `-`, `_`로 이루어진 1~48자다. 같은 키를 다른 요청에 사용하면 `409`를 반환한다. `boot`의 생략 필드에는 REST 기본값이 적용되므로 예시처럼 디스크 컨트롤러와 펌웨어를 명시하는 편이 명확하다.
+
+```http
+POST /v1/vms HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+Idempotency-Key: create-alpine-001
+X-Remu-Target-Node: node-a
+
+{
+  "name": "alpine",
+  "network": "",
+  "boot": {
+    "disk": "/srv/remu/alpine.img",
+    "disk_controller": "virtio-blk",
+    "firmware": "uefi",
+    "memory_mib": 1024,
+    "cpus": 2,
+    "no_network": true
+  }
+}
+
+HTTP/1.1 202 Accepted
+Content-Type: application/json
+
+{
+  "id": "vm-0123456789abcdef0123456789abcdef",
+  "name": "alpine",
+  "state": "starting",
+  "can_snapshot": false,
+  "node": "node-a",
+  "cpus": 2,
+  "memory_mib": 1024,
+  "disk_bytes": 4294967296,
+  "network_stats": {
+    "rx_bytes": 0,
+    "rx_packets": 0,
+    "tx_bytes": 0,
+    "tx_packets": 0,
+    "interfaces": []
+  }
+}
+```
+
+`boot.create_disk_gib`로 새 RAW 디스크를 만들 수 있다. 기존 디스크를 사용할 때는 대상 노드에서 해당 파일을 읽을 수 있어야 한다. 디스크는 노드의 스냅샷 디렉터리와 같은 파일시스템에 둔다. 1차 클러스터 API는 `network: ""` 또는 `network: "lan"`으로 해당 노드의 기본 LAN NAT를 사용한다. 이름을 지정한 LAN과 노드 간 공용 사설망은 후속 범위다. 스냅샷에서 새 VM을 만드는 요청도 후속 범위다.
+
+### GET /v1/vms/{vm}
+
+VM ID 또는 고유한 이름으로 현재 상태를 조회한다. 이름이 모호하면 `409`를 반환한다.
+
+```http
+GET /v1/vms/vm-0123456789abcdef0123456789abcdef HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{
+  "id": "vm-0123456789abcdef0123456789abcdef",
+  "name": "alpine",
+  "state": "running",
+  "can_snapshot": false,
+  "node": "node-a",
+  "cpus": 2,
+  "memory_mib": 1024,
+  "disk_bytes": 4294967296,
+  "network_stats": {
+    "rx_bytes": 0,
+    "rx_packets": 0,
+    "tx_bytes": 0,
+    "tx_packets": 0,
+    "interfaces": []
+  }
+}
+```
+
+예시 VM은 UEFI 부팅이므로 `can_snapshot`이 `false`다. 커널 직접 부팅 등 스냅샷 조건을 충족하면 `true`가 될 수 있다.
+
+### POST /v1/vms/{vm}/pause
+
+실행 중인 VM의 일시 정지를 요청한다. 응답 직후 상태는 `pausing`이며, 완료 시 `paused`가 된다.
+
+```http
+POST /v1/vms/vm-0123456789abcdef0123456789abcdef/pause HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+
+{}
+
+HTTP/1.1 202 Accepted
+Content-Type: application/json
+
+{
+  "id": "vm-0123456789abcdef0123456789abcdef",
+  "name": "alpine",
+  "state": "pausing",
+  "can_snapshot": false,
+  "cpus": 2,
+  "memory_mib": 1024,
+  "disk_bytes": 4294967296,
+  "network_stats": {"rx_bytes": 0, "rx_packets": 0, "tx_bytes": 0, "tx_packets": 0, "interfaces": []}
+}
+```
+
+이 요청은 노드에 전달되므로 응답의 `node` 필드가 생략될 수 있다.
+
+### POST /v1/vms/{vm}/resume
+
+일시 정지된 VM의 재개를 요청한다. 응답 직후 상태는 `resuming`이며, 완료 시 `running`이 된다.
+
+```http
+POST /v1/vms/vm-0123456789abcdef0123456789abcdef/resume HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+
+{}
+
+HTTP/1.1 202 Accepted
+Content-Type: application/json
+
+{
+  "id": "vm-0123456789abcdef0123456789abcdef",
+  "name": "alpine",
+  "state": "resuming",
+  "can_snapshot": false,
+  "cpus": 2,
+  "memory_mib": 1024,
+  "disk_bytes": 4294967296,
+  "network_stats": {"rx_bytes": 0, "rx_packets": 0, "tx_bytes": 0, "tx_packets": 0, "interfaces": []}
+}
+```
+
+### POST /v1/vms/{vm}/stop
+
+VM 종료를 요청하고 PostgreSQL의 원하는 상태를 `stopped`로 바꾼다. 응답의 VM 상태는 아직 `running`일 수 있다. `GET /v1/vms/{vm}`에서 `stopped`를 확인한다. 시작이 노드에서 확인되지 않은 VM의 종료 요청은 `409`를 반환할 수 있다.
+
+```http
+POST /v1/vms/vm-0123456789abcdef0123456789abcdef/stop HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+
+{}
+
+HTTP/1.1 202 Accepted
+Content-Type: application/json
+
+{
+  "id": "vm-0123456789abcdef0123456789abcdef",
+  "name": "alpine",
+  "state": "running",
+  "can_snapshot": false,
+  "node": "node-a",
+  "cpus": 2,
+  "memory_mib": 1024,
+  "disk_bytes": 4294967296,
+  "network_stats": {"rx_bytes": 0, "rx_packets": 0, "tx_bytes": 0, "tx_packets": 0, "interfaces": []}
+}
+```
+
+### GET /v1/vms/{vm}/console
+
+시리얼 콘솔의 현재 버퍼를 UTF-8 텍스트로 읽는다. `offset`은 이전 응답의 `X-Remu-Console-Offset` 값을 사용한다. 오래된 offset은 현재 버퍼의 시작으로 맞춰진다.
+
+```http
+GET /v1/vms/vm-0123456789abcdef0123456789abcdef/console?offset=0 HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 200 OK
+Content-Type: text/plain; charset=utf-8
+X-Remu-Console-Offset: 42
+
+Welcome to Alpine Linux
+localhost:~#
+```
+
+### POST /v1/vms/{vm}/console
+
+시리얼 입력을 바이트 그대로 전달한다. 본문 길이는 1~4096바이트이며, 명령을 실행하려면 끝에 CR 바이트(`\r`)를 붙인다. VM이 실행 중이어야 한다.
+
+```http
+POST /v1/vms/vm-0123456789abcdef0123456789abcdef/console HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+Content-Type: application/octet-stream
+
+uname -a\r
+
+HTTP/1.1 204 No Content
+```
+
+위의 `\r` 표기는 실제 요청에서 한 바이트의 carriage return으로 보낸다.
+
+### POST /v1/vms/{vm}/snapshots
+
+소유 노드에 스냅샷 생성을 요청한다. `type`은 `full` 또는 `incremental`이다. 생략하면 `full`이다. VM의 `can_snapshot`이 `false`이면 `409`를 반환한다.
+
+```http
+POST /v1/vms/vm-0123456789abcdef0123456789abcdef/snapshots HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+
+{"type":"full"}
+
+HTTP/1.1 202 Accepted
+Content-Type: application/json
+Location: /v1/vms/vm-0123456789abcdef0123456789abcdef/snapshots/snap-0123456789abcdef0123456789abcdef
+
+{
+  "id": "snap-0123456789abcdef0123456789abcdef",
+  "state": "saving",
+  "type": "full",
+  "parent": "",
+  "pause_ms": 0,
+  "error": ""
+}
+```
+
+현재 1차 클러스터는 스냅샷 작업을 소유 노드에 전달한다. 스냅샷에서 새 VM을 만드는 클러스터 복원 API는 제공하지 않는다.
+
+### GET /v1/vms/{vm}/snapshots/{id}
+
+해당 VM의 스냅샷 작업 상태를 조회한다. `state`는 작업 중 `saving`, 완료 후 `complete`, 실패 시 `failed`로 바뀐다.
+
+```http
+GET /v1/vms/vm-0123456789abcdef0123456789abcdef/snapshots/snap-0123456789abcdef0123456789abcdef HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{
+  "id": "snap-0123456789abcdef0123456789abcdef",
+  "state": "complete",
+  "type": "full",
+  "parent": "",
+  "pause_ms": 46,
+  "error": "",
+  "delta": {"memory_bytes": 134217728, "disk_bytes": 268435456}
+}
+```
+
+## 노드 내부 API
+
+노드 API에는 별도의 `<node-token>`을 사용한다. 이 엔드포인트는 컨트롤러의 노드 상태 수집과 배치 가능성 확인에 쓰인다.
+
+### GET /v1/node/resources
+
+노드 인스턴스 ID, 호스트 자원과 로컬 VM 목록을 반환한다. `memory_available_mib`는 호스트의 `MemAvailable`, `disk_free_bytes`는 스냅샷 디렉터리가 있는 파일시스템의 가용 공간이다.
+
+```http
+GET /v1/node/resources HTTP/1.1
+Host: 127.0.0.1:8081
+Authorization: Bearer <node-token>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{
+  "instance": "0123456789abcdef0123456789abcdef",
+  "total": {"cpus": 8, "memory_mib": 16384, "disk_bytes": 107374182400},
+  "memory_available_mib": 12288,
+  "disk_free_bytes": 53687091200,
+  "guests": []
+}
+```
+
+### POST /v1/node/inspect
+
+요청한 `Boot` 설정의 파일과 디스크 사용 가능 여부를 확인한다. 반환하는 `bytes`는 논리 디스크 크기이며, `reserve_bytes`는 배치 시 확보할 디스크 공간이다.
+
+```http
+POST /v1/node/inspect HTTP/1.1
+Host: 127.0.0.1:8081
+Authorization: Bearer <node-token>
+Content-Type: application/json
+
+{
+  "disk": "/srv/remu/alpine.img",
+  "disk_controller": "virtio-blk",
+  "firmware": "uefi",
+  "memory_mib": 1024,
+  "cpus": 2,
+  "no_network": true
+}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"bytes":4294967296,"reserve_bytes":3758096384}
+```
+
+새 디스크는 `create_disk_gib`을 지정하고 해당 경로가 아직 없을 때 검사한다. 디스크가 없는 부팅에서는 `{"bytes":0,"reserve_bytes":0}`을 반환한다. 부팅 파일이 없거나 디스크 경로를 사용할 수 없으면 `409`를 반환한다. 컨트롤러는 이 API의 결과와 노드 자원을 확인하고 VM을 배치한다.
+
+노드의 로컬 `/v1/vms` 계열 API는 컨트롤러가 VM 실행과 콘솔·스냅샷 작업을 전달하는 데 사용한다. 클러스터 사용자는 위의 컨트롤러 주소로 같은 경로를 호출한다. 노드에 직접 요청하면 클러스터의 배치와 자원 예약 절차를 거치지 않는다.

@@ -1,0 +1,564 @@
+use super::{db::*, *};
+use crate::{
+    api::{self, Guest, Request},
+    boot,
+};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{Uri, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use serde_json::json;
+use subtle::ConstantTimeEq;
+
+struct Error(StatusCode, String);
+type Http<T> = std::result::Result<T, Error>;
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+fn bad(message: impl Into<String>) -> Error {
+    Error(StatusCode::BAD_REQUEST, message.into())
+}
+fn conflict(message: impl Into<String>) -> Error {
+    Error(StatusCode::CONFLICT, message.into())
+}
+fn missing(message: impl Into<String>) -> Error {
+    Error(StatusCode::NOT_FOUND, message.into())
+}
+fn unavailable(message: impl Into<String>) -> Error {
+    Error(StatusCode::SERVICE_UNAVAILABLE, message.into())
+}
+fn internal(error: impl std::fmt::Display) -> Error {
+    eprintln!("cluster API: {error}");
+    unavailable("cluster operation unavailable")
+}
+
+fn auth(controller: &Controller, headers: &HeaderMap) -> Http<()> {
+    let valid = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|value| bool::from(value.as_bytes().ct_eq(controller.0.token.as_bytes())));
+    if valid {
+        Ok(())
+    } else {
+        Err(Error(
+            StatusCode::UNAUTHORIZED,
+            "invalid bearer token".into(),
+        ))
+    }
+}
+
+pub(super) fn router(controller: Controller) -> Router {
+    Router::new()
+        .route("/v1/cluster/status", get(cluster_status))
+        .route("/v1/nodes", get(node_list).post(node_add))
+        .route("/v1/nodes/{node}", get(node_show).delete(node_delete))
+        .route("/v1/vms", get(vm_list).post(vm_start))
+        .route("/v1/vms/{vm}", get(vm_status))
+        .route(
+            "/v1/vms/{vm}/{action}",
+            get(proxy_action).post(proxy_action),
+        )
+        .route("/v1/vms/{vm}/snapshots/{id}", get(proxy_snapshot))
+        .layer(DefaultBodyLimit::max(64 << 10))
+        .with_state(controller)
+}
+
+fn endpoint(body: RegisterNode) -> Http<Endpoint> {
+    let url: Uri = body.url.parse().map_err(|_| bad("invalid node URL"))?;
+    let loopback = url
+        .host()
+        .and_then(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok()
+        })
+        .is_some_and(|ip| ip.is_loopback());
+    if !valid_name(&body.name)
+        || body.token.is_empty()
+        || body.token.len() > 4096
+        || !body.token.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(bad("invalid node name or token"));
+    }
+    if !matches!(url.scheme_str(), Some("https")) && !(url.scheme_str() == Some("http") && loopback)
+        || url
+            .authority()
+            .is_none_or(|authority| authority.as_str().contains('@'))
+        || !matches!(url.path(), "" | "/")
+        || url.query().is_some()
+    {
+        return Err(bad(
+            "node URL must be an HTTPS origin or loopback HTTP origin",
+        ));
+    }
+    Ok(Endpoint {
+        name: body.name,
+        url: body.url.trim_end_matches('/').to_owned(),
+        token: body.token,
+    })
+}
+
+async fn register(controller: &Controller, endpoint: Endpoint) -> Http<NodeStatus> {
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    let nodes = controller.nodes(&tx).await.map_err(internal)?;
+    if let Some(existing) = nodes
+        .iter()
+        .find(|n| n.endpoint.name == endpoint.name || n.endpoint.url == endpoint.url)
+    {
+        if existing.endpoint.name == endpoint.name
+            && existing.endpoint.url == endpoint.url
+            && bool::from(
+                existing
+                    .endpoint
+                    .token
+                    .as_bytes()
+                    .ct_eq(endpoint.token.as_bytes()),
+            )
+        {
+            let tracked = controller.tracked(&tx).await.map_err(internal)?;
+            return Ok(existing.status(&tracked));
+        }
+        return Err(conflict("node name or URL already registered"));
+    }
+    tx.execute(
+        "INSERT INTO remu_cluster_node(cluster,name,url,token) VALUES($1,$2,$3,$4)",
+        &[
+            &controller.0.name,
+            &endpoint.name,
+            &endpoint.url,
+            &endpoint.token,
+        ],
+    )
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(StoredNode {
+        endpoint,
+        sample: None,
+        fresh: false,
+        seen: None,
+    }
+    .status(&[]))
+}
+
+pub(super) async fn register_local(controller: &Controller, body: RegisterNode) -> Result<()> {
+    let endpoint = endpoint(body).map_err(|error| anyhow::anyhow!(error.1))?;
+    register(controller, endpoint)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.1))?;
+    Ok(())
+}
+
+async fn node_add(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Json(body): Json<RegisterNode>,
+) -> Http<(StatusCode, Json<NodeStatus>)> {
+    auth(&controller, &headers)?;
+    let endpoint = endpoint(body)?;
+    let response = controller
+        .node_request(
+            endpoint.clone(),
+            Method::GET,
+            "/v1/node/resources".into(),
+            Bytes::new(),
+            None,
+        )
+        .await
+        .map_err(|_| unavailable("cannot connect to node"))?;
+    if !response.status.is_success()
+        || serde_json::from_slice::<NodeSample>(&response.body).is_err()
+    {
+        return Err(conflict(
+            "node rejected the credential or does not support the cluster resource API",
+        ));
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(register(&controller, endpoint).await?),
+    ))
+}
+
+async fn node_list(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+) -> Http<Json<Vec<NodeStatus>>> {
+    auth(&controller, &headers)?;
+    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+    Ok(Json(
+        nodes.iter().map(|node| node.status(&tracked)).collect(),
+    ))
+}
+
+async fn node_show(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<Json<NodeStatus>> {
+    let Json(nodes) = node_list(State(controller), headers).await?;
+    nodes
+        .into_iter()
+        .find(|node| node.name == name)
+        .map(Json)
+        .ok_or_else(|| missing("node not found"))
+}
+
+async fn node_delete(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<StatusCode> {
+    auth(&controller, &headers)?;
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    let nodes = controller.nodes(&tx).await.map_err(internal)?;
+    let tracked = controller.tracked(&tx).await.map_err(internal)?;
+    let node = nodes
+        .iter()
+        .find(|node| node.endpoint.name == name)
+        .ok_or_else(|| missing("node not found"))?;
+    if node.seen.is_some() && !node.fresh {
+        return Err(conflict("cannot remove an unreachable node"));
+    }
+    if node.status(&tracked).active_vms > 0 {
+        return Err(conflict("stop the node's active VMs before removing it"));
+    }
+    tx.execute(
+        "DELETE FROM remu_cluster_vm WHERE cluster=$1 AND node=$2",
+        &[&controller.0.name, &name],
+    )
+    .await
+    .map_err(internal)?;
+    tx.execute(
+        "DELETE FROM remu_cluster_node WHERE cluster=$1 AND name=$2",
+        &[&controller.0.name, &name],
+    )
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn guests(nodes: &[StoredNode], tracked: &[TrackedVm]) -> Vec<Guest> {
+    let mut guests = Vec::new();
+    for node in nodes {
+        let name = &node.endpoint.name;
+        for vm in tracked.iter().filter(|vm| &vm.node == name) {
+            let mut guest = vm.guest.clone();
+            guest.node = Some(name.clone());
+            guest.unreachable = !node.fresh;
+            guests.push(guest);
+        }
+        if let Some(sample) = &node.sample {
+            for guest in sample
+                .guests
+                .iter()
+                .filter(|guest| !tracked.iter().any(|vm| vm.guest.id == guest.id))
+            {
+                let mut guest = guest.clone();
+                guest.node = Some(name.clone());
+                guest.unreachable = !node.fresh;
+                guests.push(guest);
+            }
+        }
+    }
+    guests.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+    guests
+}
+
+fn lookup(guests: Vec<Guest>, reference: &str) -> Http<Guest> {
+    let mut matches = guests
+        .into_iter()
+        .filter(|guest| guest.id == reference || guest.name == reference)
+        .collect::<Vec<_>>();
+    matches.sort_by_key(|guest| (&guest.id != reference, guest.state.finished()));
+    match matches.as_slice() {
+        [guest] => Ok(guest.clone()),
+        [first, ..] if first.id == reference => Ok(first.clone()),
+        [first, second, ..] if !first.state.finished() && second.state.finished() => {
+            Ok(first.clone())
+        }
+        [] => Err(missing("VM not found")),
+        _ => Err(conflict("ambiguous VM name; use the VM ID")),
+    }
+}
+
+async fn cluster_status(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+) -> Http<Json<ClusterStatus>> {
+    auth(&controller, &headers)?;
+    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+    let statuses = nodes
+        .iter()
+        .map(|node| node.status(&tracked))
+        .collect::<Vec<_>>();
+    let guests = guests(&nodes, &tracked);
+    Ok(Json(ClusterStatus {
+        name: controller.0.name.clone(),
+        nodes: nodes.len(),
+        ready_nodes: nodes.iter().filter(|node| node.fresh).count(),
+        vms: guests.len(),
+        active_vms: guests
+            .iter()
+            .filter(|guest| !guest.state.finished())
+            .count(),
+        available: statuses.iter().fold(Resources::default(), |total, status| {
+            total.add(status.available)
+        }),
+    }))
+}
+
+async fn vm_list(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+) -> Http<Json<Vec<Guest>>> {
+    auth(&controller, &headers)?;
+    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+    Ok(Json(guests(&nodes, &tracked)))
+}
+
+async fn vm_status(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(vm): Path<String>,
+) -> Http<Json<Guest>> {
+    let Json(list) = vm_list(State(controller), headers).await?;
+    Ok(Json(lookup(list, &vm)?))
+}
+
+async fn vm_start(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Json(request): Json<Request>,
+) -> Http<(StatusCode, Json<Guest>)> {
+    auth(&controller, &headers)?;
+    let boot = request.boot.as_ref().ok_or_else(|| {
+        bad("cluster snapshot restore is outside this phase; provide boot settings")
+    })?;
+    if !request.snapshot_id.is_empty()
+        || request.restore_clock.is_some()
+        || request.name.len() > 128
+        || request.name.chars().any(char::is_control)
+    {
+        return Err(bad("invalid cluster VM request"));
+    }
+    if !matches!(request.network.as_str(), "" | "lan")
+        || !request.lans.is_empty()
+        || !request.lan.is_empty()
+        || request.lan_nat
+    {
+        return Err(bad(
+            "cluster LAN and bridge networking are outside this phase",
+        ));
+    }
+    boot::validate(boot).map_err(|error| bad(error.to_string()))?;
+    crate::net::validate(&request, boot.no_network).map_err(|error| bad(error.to_string()))?;
+    let target = headers
+        .get("x-remu-target-node")
+        .map(|value| value.to_str().map_err(|_| bad("invalid node name")))
+        .transpose()?;
+    if target.is_some_and(|name| !valid_name(name)) {
+        return Err(bad("invalid node name"));
+    }
+    let request_key = headers
+        .get("idempotency-key")
+        .map(|value| value.to_str().map_err(|_| bad("invalid request ID")))
+        .transpose()?;
+    if request_key.is_some_and(|key| !valid_name(key)) {
+        return Err(bad("invalid request ID"));
+    }
+    let (nodes, _) = controller.inventory().await.map_err(internal)?;
+    let body = Bytes::from(serde_json::to_vec(boot).map_err(internal)?);
+    let mut tasks = tokio::task::JoinSet::new();
+    for node in nodes
+        .into_iter()
+        .filter(|node| node.fresh && target.is_none_or(|name| name == node.endpoint.name))
+    {
+        let controller = controller.clone();
+        let body = body.clone();
+        let instance = node
+            .sample
+            .as_ref()
+            .map(|sample| sample.instance.clone())
+            .unwrap_or_default();
+        tasks.spawn(async move {
+            let name = node.endpoint.name.clone();
+            let reply = controller
+                .node_request(
+                    node.endpoint,
+                    Method::POST,
+                    "/v1/node/inspect".into(),
+                    body,
+                    None,
+                )
+                .await
+                .ok()?;
+            if !reply.status.is_success() {
+                return None;
+            }
+            Some((
+                name,
+                instance,
+                serde_json::from_slice::<DiskDemand>(&reply.body).ok()?,
+            ))
+        });
+    }
+    let mut candidates = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        if let Some(candidate) = result.map_err(internal)? {
+            candidates.push(candidate);
+        }
+    }
+    let guest = match controller
+        .reserve(request, &candidates, request_key, target)
+        .await
+        .map_err(internal)?
+    {
+        Reservation::Guest(guest) => guest,
+        Reservation::Unavailable => {
+            return Err(conflict(
+                "no ready node has the required boot files and available CPU, memory and storage",
+            ));
+        }
+        Reservation::KeyConflict => {
+            return Err(conflict(
+                "request ID is already used by a different VM request",
+            ));
+        }
+    };
+    Ok((StatusCode::ACCEPTED, Json(guest)))
+}
+
+async fn proxy_action(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path((vm, action)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    if !matches!(
+        (&method, action.as_str()),
+        (
+            &Method::POST,
+            "pause" | "resume" | "stop" | "snapshots" | "console"
+        ) | (&Method::GET, "console")
+    ) {
+        return Err(missing("unknown VM action"));
+    }
+    let action = if action == "console" && uri.query().is_some() {
+        let query = uri.query().unwrap_or_default();
+        if !query
+            .strip_prefix("offset=")
+            .is_some_and(|offset| offset.parse::<u64>().is_ok())
+        {
+            return Err(bad("invalid console offset"));
+        }
+        format!("{action}?{query}")
+    } else {
+        action
+    };
+    proxy(&controller, &vm, method, &action, body).await
+}
+
+async fn proxy_snapshot(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path((vm, id)): Path<(String, String)>,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    if !api::valid_snapshot_id(&id) {
+        return Err(bad("invalid snapshot ID"));
+    }
+    proxy(
+        &controller,
+        &vm,
+        Method::GET,
+        &format!("snapshots/{id}"),
+        Bytes::new(),
+    )
+    .await
+}
+
+async fn proxy(
+    controller: &Controller,
+    vm: &str,
+    method: Method,
+    path: &str,
+    body: Bytes,
+) -> Http<Response> {
+    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+    let guest = lookup(guests(&nodes, &tracked), vm)?;
+    let node = nodes
+        .into_iter()
+        .find(|node| Some(&node.endpoint.name) == guest.node.as_ref())
+        .ok_or_else(|| unavailable("node unavailable"))?;
+    if !node.fresh {
+        return Err(unavailable("node unreachable"));
+    }
+    if method == Method::POST
+        && path == "stop"
+        && let Some(vm) = tracked.iter().find(|vm| vm.guest.id == guest.id)
+    {
+        if guest.state.finished() {
+            return Ok(Json(guest).into_response());
+        }
+        if !vm.observed {
+            return Err(conflict("VM start has not yet been confirmed"));
+        }
+        let slot = controller.db().await.map_err(internal)?;
+        slot.as_ref()
+            .unwrap()
+            .execute(
+                "UPDATE remu_cluster_vm SET desired='stopped',next_attempt=clock_timestamp()
+             WHERE cluster=$1 AND id=$2 AND desired<>'stopped'",
+                &[&controller.0.name, &guest.id],
+            )
+            .await
+            .map_err(internal)?;
+        return Ok((StatusCode::ACCEPTED, Json(guest)).into_response());
+    }
+    let reply = controller
+        .node_request(
+            node.endpoint,
+            method,
+            format!("/v1/vms/{}/{path}", guest.id),
+            body,
+            None,
+        )
+        .await
+        .map_err(|_| unavailable("node request failed"))?;
+    let mut response = (reply.status, reply.body).into_response();
+    for key in [
+        header::CONTENT_TYPE.as_str(),
+        header::LOCATION.as_str(),
+        api::CONSOLE_OFFSET,
+    ] {
+        if let Some(value) = reply.headers.get(key) {
+            response.headers_mut().insert(key, value.clone());
+        }
+    }
+    Ok(response)
+}

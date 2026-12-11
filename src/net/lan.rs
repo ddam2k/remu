@@ -1,7 +1,7 @@
 mod router;
 
 use super::{
-    GATEWAY, NAT_MASK, NAT_PREFIX, QUEUE,
+    QUEUE,
     dhcp::Dhcp,
     ipv4::{arp_reply, arp_target, be16, udp_frame},
 };
@@ -16,11 +16,6 @@ use std::{
 
 const DEFAULT_CIDR: &str = "10.42.0.0/24";
 const SERVER_MAC: [u8; 6] = [0x02, 0xff, 0, 0, 0, 1];
-const NAT_SUBNET: Subnet = Subnet {
-    network: GATEWAY.to_bits() & NAT_MASK.to_bits(),
-    prefix: NAT_PREFIX as u32,
-    mask: NAT_MASK.to_bits(),
-};
 type Frames = Mutex<VecDeque<Arc<[u8]>>>;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -102,7 +97,6 @@ impl Lans {
         &self,
         requested: &[LanAttachment],
         saved: &[LanLease],
-        with_nat: bool,
         reservation: Option<&str>,
     ) -> Result<Vec<Arc<Port>>> {
         let mut lans = self.segments.lock().unwrap();
@@ -118,18 +112,17 @@ impl Lans {
                     entry.name,
                     segment.subnet.cidr()
                 );
+                ensure!(
+                    entry.nat == segment.nat,
+                    "LAN {} already has NAT={} configured",
+                    entry.name,
+                    segment.nat
+                );
                 segment.clone()
             } else {
                 let subnet = wanted.unwrap_or_else(|| Subnet::parse(DEFAULT_CIDR).unwrap());
-                Arc::new(Segment::new(subnet))
+                Arc::new(Segment::new(subnet, entry.nat))
             };
-            ensure!(
-                !with_nat || !NAT_SUBNET.overlaps(segment.subnet),
-                "LAN {} ({}) overlaps the NAT subnet {}",
-                entry.name,
-                segment.subnet.cidr(),
-                NAT_SUBNET.cidr()
-            );
             ensure!(
                 !segments
                     .iter()
@@ -160,6 +153,7 @@ impl Lans {
 
 struct Segment {
     subnet: Subnet,
+    nat: bool,
     switch: Mutex<Switch>,
 }
 
@@ -169,9 +163,10 @@ struct Switch {
 }
 
 impl Segment {
-    fn new(subnet: Subnet) -> Self {
+    fn new(subnet: Subnet, nat: bool) -> Self {
         Self {
             subnet,
+            nat,
             switch: Mutex::new(Switch {
                 next: subnet.first(),
                 ports: HashMap::new(),
@@ -226,6 +221,7 @@ impl Segment {
                 name: name.into(),
                 cidr: self.subnet.cidr(),
                 address,
+                nat: self.nat,
             },
             frames,
         }))
@@ -242,6 +238,12 @@ pub(crate) struct Port {
 impl Port {
     pub(crate) fn mac(&self) -> [u8; 6] {
         mac(self.lease.address)
+    }
+
+    pub(super) fn nat_gateway(&self) -> Option<([u8; 6], Ipv4Addr)> {
+        self.lease
+            .nat
+            .then_some((SERVER_MAC, self.segment.subnet.server()))
     }
 
     pub(super) fn proxy_endpoint(&self) -> (Ipv4Addr, u8, [u8; 6]) {
@@ -290,8 +292,8 @@ impl Port {
                 server,
                 address: self.lease.address,
                 mask: Ipv4Addr::from(subnet.mask),
-                router: None,
-                dns: None,
+                router: self.segment.nat.then_some(server),
+                dns: self.segment.nat.then_some(server),
             };
             let routers = self.routers.read().unwrap();
             let interface = routers.interface(&self.lease.name);

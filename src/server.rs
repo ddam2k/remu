@@ -1,4 +1,5 @@
 mod autoscale;
+mod node;
 mod routers;
 mod snapshots;
 
@@ -51,6 +52,7 @@ const BOOT_CONSOLE_QUIET: Duration = Duration::from_millis(750);
 #[derive(Clone)]
 struct App(Arc<Inner>);
 struct Inner {
+    instance: String,
     token: String,
     store: Store,
     guests: Mutex<HashMap<String, Arc<Entry>>>,
@@ -171,6 +173,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
     // while a burst of new Linux guests enters early boot.
     let boot_vcpu_limit = thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
     let app = App(Arc::new(Inner {
+        instance: api::random_id()?,
         token,
         store: Store::new(root),
         guests: Mutex::new(HashMap::new()),
@@ -184,6 +187,8 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
     let router = Router::new()
         .merge(autoscale::routes())
         .merge(routers::routes())
+        .route("/v1/node/resources", get(node::resources))
+        .route("/v1/node/inspect", post(node::inspect))
         .route("/v1/vms", get(list).post(create))
         .route("/v1/vms/{vm}", get(status))
         .route("/v1/vms/{vm}/pause", post(pause))
@@ -230,7 +235,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
     Ok(())
 }
 
-fn token_at(path: &Path) -> Result<String> {
+pub fn token_at(path: &Path) -> Result<String> {
     let candidate = format!("{}{}", api::random_id()?, api::random_id()?);
     if !path.exists() {
         let dir = path
@@ -348,6 +353,12 @@ async fn status(
 
 async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> Http<Response> {
     app.auth(&headers)?;
+    if headers
+        .get(crate::cluster::INSTANCE_HEADER)
+        .is_some_and(|value| value.as_bytes() != app.0.instance.as_bytes())
+    {
+        return Err(conflict("node daemon instance changed"));
+    }
     let mut request: Request = serde_json::from_slice(&body).map_err(bad)?;
     if request.boot.is_some() == !request.snapshot_id.is_empty() {
         return Err(bad("provide exactly one of boot or snapshot_id"));
@@ -372,7 +383,7 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         if net::mode(&request) != manifest.network {
             return Err(bad("restore requires the saved network mode"));
         }
-        if matches!(manifest.network.as_str(), "lan" | "nat") {
+        if manifest.network == "lan" {
             restore_lans(&mut request, manifest.lan_leases()).map_err(bad)?;
         }
         net::validate(&request, manifest.boot.no_network).map_err(bad)?;
@@ -384,7 +395,23 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         boot::validate(boot).map_err(bad)?;
         net::validate(&request, boot.no_network).map_err(bad)?;
     }
-    let (guest, _) = start_guest(&app, request, restored, false, None)?;
+    let requested_id = headers
+        .get(crate::cluster::VM_ID_HEADER)
+        .map(|value| value.to_str().map_err(bad))
+        .transpose()?;
+    if let Some(id) = requested_id {
+        if !crate::cluster::valid_vm_id(id) {
+            return Err(bad("invalid cluster VM ID"));
+        }
+        if let Some(entry) = app.0.guests.lock().unwrap().get(id) {
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(entry.state.lock().unwrap().guest()),
+            )
+                .into_response());
+        }
+    }
+    let (guest, _) = start_guest(&app, request, restored, false, None, requested_id)?;
     Ok((
         StatusCode::ACCEPTED,
         [(header::LOCATION, format!("/v1/vms/{}", guest.id))],
@@ -394,16 +421,20 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
 }
 
 fn restore_lans(request: &mut Request, saved: &[LanLease]) -> Result<()> {
-    let mut lans = net::lan_requests(request)?;
-    if lans.is_empty() {
-        lans = saved
+    let implicit = request.lans.is_empty() && request.lan.is_empty() && request.lan_cidr.is_empty();
+    let mut lans = if implicit {
+        saved
             .iter()
             .map(|lease| LanAttachment {
                 name: lease.name.clone(),
                 cidr: lease.cidr.clone(),
+                nat: lease.nat,
             })
-            .collect();
+            .collect()
     } else {
+        net::lan_requests(request)?
+    };
+    if !implicit {
         ensure!(
             lans.len() == saved.len(),
             "LAN restore requires the saved NIC count and order"
@@ -418,10 +449,16 @@ fn restore_lans(request: &mut Request, saved: &[LanLease]) -> Result<()> {
                 "LAN restore requires the saved IPv4 subnet for each NIC"
             );
             entry.cidr.clone_from(&lease.cidr);
+            ensure!(
+                !entry.nat || lease.nat,
+                "LAN restore requires the saved NAT setting"
+            );
+            entry.nat = lease.nat;
         }
     }
     request.lan.clear();
     request.lan_cidr.clear();
+    request.lan_nat = false;
     request.lans = lans;
     Ok(())
 }
@@ -432,23 +469,48 @@ fn start_guest(
     restored: Option<Manifest>,
     managed: bool,
     reservation: Option<&str>,
+    requested_id: Option<&str>,
 ) -> Http<(Guest, Arc<Entry>)> {
-    let id = format!("vm-{}", api::random_id().map_err(internal)?);
-    let requested = net::lan_requests(&request).map_err(bad)?;
+    let id = match requested_id {
+        Some(id) => id.to_owned(),
+        None => format!("vm-{}", api::random_id().map_err(internal)?),
+    };
+    let config = restored
+        .as_ref()
+        .map(|manifest| &manifest.boot)
+        .or(request.boot.as_ref());
+    let requested = if config.is_some_and(|boot| boot.no_network) {
+        Vec::new()
+    } else {
+        net::lan_requests(&request).map_err(bad)?
+    };
     let lans = if requested.is_empty() {
         Vec::new()
     } else {
         let saved = restored.as_ref().map_or(&[][..], Manifest::lan_leases);
         app.0
             .lans
-            .attach(&requested, saved, net::mode(&request) == "nat", reservation)
+            .attach(&requested, saved, reservation)
             .map_err(|error| conflict(&error.to_string()))?
     };
+    if let Some(primary) = lans.first() {
+        for rule in &request.hostfwd {
+            let destination = net::forward(rule).map_err(bad)?.guest;
+            if !destination.ip().is_unspecified() && *destination.ip() != primary.lease.address {
+                return Err(bad("host forwarding target must be this VM's LAN address"));
+            }
+        }
+    }
     let guest = Guest {
         id: id.clone(),
         name: request.name.clone(),
         state: State::Starting,
         can_snapshot: false,
+        node: None,
+        unreachable: false,
+        cpus: config.map(|boot| boot.cpus),
+        memory_mib: config.map(|boot| boot.memory_mib),
+        disk_bytes: None,
         lan: lans.first().map(|port| port.lease.clone()),
         lans: lans.iter().map(|port| port.lease.clone()).collect(),
         network_stats: NetworkStats::default(),
@@ -476,6 +538,9 @@ fn start_guest(
         managed,
     });
     let mut guests = app.0.guests.lock().unwrap();
+    if let Some(existing) = guests.get(&id) {
+        return Ok((existing.state.lock().unwrap().guest(), existing.clone()));
+    }
     if app.0.shutdown.load(Ordering::Acquire) {
         return Err(conflict("server is shutting down"));
     }
@@ -562,6 +627,12 @@ async fn stop(
     UrlPath(vm): UrlPath<String>,
 ) -> Http<Response> {
     let entry = app.guest(&headers, &vm)?;
+    if headers
+        .get(crate::cluster::INSTANCE_HEADER)
+        .is_some_and(|value| value.as_bytes() != app.0.instance.as_bytes())
+    {
+        return Err(conflict("node daemon instance changed"));
+    }
     if entry.managed {
         return Err(conflict("VM lifecycle is owned by its autoscale group"));
     }
@@ -758,9 +829,7 @@ fn work(
     let network = net::mode(&request);
     let mut disk = None;
     let mut mac = if network == "lan" {
-        lans.first()
-            .context("missing primary LAN attachment")?
-            .mac()
+        lans.first().map_or(DEFAULT_MAC, |port| port.mac())
     } else {
         DEFAULT_MAC
     };
@@ -825,15 +894,17 @@ fn work(
                 None => Some(Disk::open(Path::new(&active.disk), active.create_disk_gib)?),
             };
             let mut ports = lans.iter();
-            let network = if network == "lan" {
+            let network = if active.no_network {
+                None
+            } else if network == "lan" {
                 let port = ports.next().context("missing primary LAN attachment")?;
-                Some(net::Network::lan(port.clone()))
+                Some(net::Network::lan(port.clone(), &request.hostfwd)?)
             } else {
                 net::Network::open_primary(&request, active.no_network, mac)?
             };
             let extra_networks = ports
-                .map(|port| (net::Network::lan(port.clone()), port.mac()))
-                .collect();
+                .map(|port| Ok((net::Network::lan(port.clone(), &[])?, port.mac())))
+                .collect::<Result<Vec<_>>>()?;
             let mut board = Machine::with_networks(
                 active.clone(),
                 memory,
@@ -861,12 +932,14 @@ fn work(
             Err(error) => return Err(error),
         };
         {
+            let board = vm.board.get_mut().unwrap();
             let mut state = entry.state.lock().unwrap();
             if state.info.state == State::Stopping {
-                return vm.board.get_mut().unwrap().flush();
+                return board.flush();
             }
             state.info.state = State::Running;
             state.info.can_snapshot = boot::can_snapshot(&active);
+            state.info.disk_bytes = board.disk.as_ref().map(|disk| disk.len);
             state.cpu = None;
             state.memory = None;
             if reboot_clear_base {

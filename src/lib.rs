@@ -3,6 +3,7 @@ compile_error!("remu currently targets x86-64 Linux hosts");
 
 pub mod api;
 pub mod boot;
+pub mod cluster;
 pub mod disk;
 pub mod kvm;
 pub mod machine;

@@ -4,6 +4,7 @@ import argparse
 import base64
 import contextlib
 import http.server
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -54,7 +55,7 @@ class Rig:
 
     def start_server(self):
         self.process = subprocess.Popen(
-            [self.args.bin / "remud", "--listen", self.address.removeprefix("http://"),
+            [self.args.bin / "remud", "--role", "standalone", "--listen", self.address.removeprefix("http://"),
              "--snapshots", self.state],
             cwd=self.directory,
         )
@@ -176,7 +177,9 @@ class Rig:
         return image
 
     def expect_dns(self, vm):
-        self.cmd(vm, r"nslookup example.com 10.0.2.3 | grep -q 'Name:' && echo OK", r"OK", 20)
+        lan = self.call("/" + vm)["lan"]
+        gateway = ipaddress.IPv4Network(lan["cidr"]).network_address + 1
+        self.cmd(vm, f"nslookup example.com {gateway} | grep -q 'Name:' && echo OK", r"OK", 20)
 
     def function_checks(self):
         self.call(auth=False, status=401)
@@ -198,8 +201,8 @@ class Rig:
                           hostfwd=[f"tcp:{tcp_port}-:29173", f"udp:{udp_port}-:29174"])
         self.login(vm)
         self.cmd(vm, "grep -c '^processor' /proc/cpuinfo", "2")
-        self.cmd(vm, "ip -4 -o addr show dev eth0", r".*10\.0\.2\.15/24")
-        self.cmd(vm, "ping -c 1 -W 2 10.0.2.2 | grep '1 packets received'", "1 packets transmitted, 1 packets received")
+        self.cmd(vm, "ip -4 -o addr show dev eth0", rf".*{re.escape(self.call('/' + vm)['lan']['address'])}/24")
+        self.cmd(vm, "ping -c 1 -W 2 10.42.0.1 | grep '1 packets received'", "1 packets transmitted, 1 packets received")
         self.expect_dns(vm)
         self.cmd(vm, "test -b /dev/vda && test -e /sys/bus/pci/devices/0000:00:05.0 && echo OK", "OK")
         self.send(vm, "modprobe virtio_balloon; sync; echo 3 >/proc/sys/vm/drop_caches; dd if=/dev/zero of=/dev/shm/report bs=1M count=120; rm /dev/shm/report")
@@ -215,7 +218,7 @@ class Rig:
             httpd = cleanup.enter_context(http.server.HTTPServer(("127.0.0.1", 0), Handler))
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             cleanup.callback(httpd.shutdown)
-            self.cmd(vm, f"wget -qO- http://10.0.2.2:{httpd.server_port}/", "host-nat-ok")
+            self.cmd(vm, f"wget -qO- http://10.42.0.1:{httpd.server_port}/", "host-nat-ok")
             self.guest_echo(vm)
 
             def guest_tcp():
@@ -739,7 +742,7 @@ class Rig:
         self.login(vm)
         self.cmd(vm, r"test -b /dev/sda && grep -q 'MemTotal: *[23][0-9]\{6\} kB' /proc/meminfo && echo OK", "OK")
         self.cmd(vm, "grep -c '^processor' /proc/cpuinfo", "3")
-        self.cmd(vm, "ip -4 -o addr show dev eth0", r".*10\.0\.2\.15/24")
+        self.cmd(vm, "ip -4 -o addr show dev eth0", rf".*{re.escape(self.call('/' + vm)['lan']['address'])}/24")
         self.expect_dns(vm)
         self.cmd(vm, "echo ide-dma >/root/remu-ide; sync; cat /root/remu-ide", "ide-dma")
         self.send(vm, "reboot -f")
@@ -751,7 +754,8 @@ class Rig:
             cdrom=str(self.args.standard_iso), firmware="bios", order="cdrom",
             memory_mib=512, cpus=1, nic="rtl8139"))
         self.login(vm, live=True)
-        self.cmd(vm, "ip link set eth0 up && udhcpc -i eth0 -q -n >/dev/null 2>&1 && ip -4 -o addr show dev eth0", r".*10\.0\.2\.15/24")
+        self.cmd(vm, "ip link set eth0 up && udhcpc -i eth0 -q -n >/dev/null 2>&1 && ip -4 -o addr show dev eth0",
+                 rf".*{re.escape(self.call('/' + vm)['lan']['address'])}/24")
         self.expect_dns(vm)
         self.stop(vm)
         print("PASS RTL8139 DMA, DHCP and DNS with Alpine Standard", flush=True)
@@ -915,38 +919,38 @@ class Rig:
         name, cidr = "nat-lan-shared", "10.47.20.0/24"
         image = self.profile_disk("nat-lan")
         boot = self.config(disk=str(image), fast_boot=True)
-        request = {"boot": boot, "network": "nat"}
-        self.call(data={**request, "lan": name, "lan_cidr": "10.0.0.0/16"}, status=409)
-        self.call(data={**request, "boot": {**boot, "no_network": True}, "lan": name}, status=400)
-        excessive = [{"name": f"nat-lan-{i}", "cidr": f"10.47.{i}.0/24"} for i in range(8)]
-        self.call(data={**request, "lans": excessive}, status=400)
+        request = {"boot": boot, "network": "lan", "lan": name, "lan_cidr": cidr, "lan_nat": True}
+        self.call(data={"boot": boot, "network": "nat"}, status=400)
+        self.call(data={"boot": boot, "network": "lan", "lan": name,
+                        "hostfwd": [f"tcp:{port()}-:29173"]}, status=400)
+        self.call(data={**request, "boot": {**boot, "no_network": True}}, status=400)
+        excessive = [{"name": f"nat-lan-{i}", "cidr": f"10.47.{i}.0/24"} for i in range(9)]
+        self.call(data={"boot": boot, "network": "lan", "lans": excessive}, status=400)
 
         tcp_port = port()
         hostfwd = f"tcp:{tcp_port}-:29173"
         vm = self.cli("vm", "start", "--name", "nat-lan", "--fast-boot", "--mem", "512",
-                      "--network", "nat", "--lan", f"{name}={cidr}", "--hostfwd", hostfwd,
+                      "--network", "lan", "--lan", f"{name}={cidr}", "--lan-nat", "--hostfwd", hostfwd,
                       str(image), capture_output=True, text=True).stdout.strip()
         self.logs["nat-lan"] = vm
         peer_image = self.profile_disk("nat-lan-peer")
         peer = self.make_vm("nat-lan-peer", self.config(disk=str(peer_image), fast_boot=True),
-                            network="lan", lan=name)
+                            network="lan", lan=name, lan_nat=True)
         self.login(vm)
         self.login(peer)
         self.guest_echo(vm)
         self.guest_echo(peer)
-        self.cmd(vm, "ip link set eth1 up && udhcpc -n -q -i eth1 && echo DHCP-READY",
-                 r"[\s\S]*?\nDHCP-READY", seconds=15)
-
         lease, = self.call("/" + vm)["lans"]
         peer_ip = self.call("/" + peer)["lan"]["address"]
-        expect(lease["name"] == name and lease["cidr"] == cidr, f"incorrect NAT+LAN lease: {lease}")
+        expect(lease["name"] == name and lease["cidr"] == cidr and lease["nat"],
+               f"incorrect LAN NAT lease: {lease}")
+        self.call(data={"boot": boot, "network": "lan", "lan": name}, status=409)
 
         def check(guest):
-            self.cmd(guest, "ip -4 -o addr show dev eth0", r".* 10\.0\.2\.15/24 ")
-            self.cmd(guest, "ip -4 -o addr show dev eth1", rf".* {re.escape(lease['address'])}/24 ")
-            self.cmd(guest, "ip -4 route show default", r"default via 10\.0\.2\.2 dev eth0\b")
-            self.cmd(guest, "grep '^nameserver ' /etc/resolv.conf", r"nameserver 10\.0\.2\.3\b")
-            self.cmd(guest, f"ping -I eth1 -c 1 -W 2 {peer_ip} | grep '1 packets received'",
+            self.cmd(guest, "ip -4 -o addr show dev eth0", rf".* {re.escape(lease['address'])}/24 ")
+            self.cmd(guest, "ip -4 route show default", r"default via 10\.47\.20\.1 dev eth0\b")
+            self.cmd(guest, "grep '^nameserver ' /etc/resolv.conf", r"nameserver 10\.47\.20\.1\b")
+            self.cmd(guest, f"ping -c 1 -W 2 {peer_ip} | grep '1 packets received'",
                      "1 packets transmitted, 1 packets received")
             self.cmd(peer, f"ping -c 1 -W 2 {lease['address']} | grep '1 packets received'",
                      "1 packets transmitted, 1 packets received")
@@ -962,16 +966,14 @@ class Rig:
         snapshot = self.snapshot(vm)
         self.snapshot_result(vm, snapshot)
         self.call(data={"snapshot_id": snapshot}, status=409)
-        self.call(data={"snapshot_id": snapshot, "network": "lan"}, status=400)
-        self.call(data={"snapshot_id": snapshot, "name": "hybrid-autoscale", "guest_port": 29173},
-                  status=400, resource="/v1/autoscale")
+        self.call(data={"snapshot_id": snapshot, "network": "nat"}, status=400)
         self.stop(vm)
         restored = self.make_vm("nat-lan-restored", snapshot=snapshot, hostfwd=[hostfwd])
-        expect(self.call("/" + restored)["lans"] == [lease], "NAT+LAN restore changed the LAN lease")
+        expect(self.call("/" + restored)["lans"] == [lease], "LAN NAT restore changed the LAN lease")
         check(restored)
         self.stop(restored)
         self.stop(peer)
-        print("PASS NAT+LAN: public HTTPS, LAN ICMP/TCP, NAT port forwarding, and snapshot restore", flush=True)
+        print("PASS LAN NAT: public HTTPS, LAN ICMP/TCP, port forwarding, and snapshot restore", flush=True)
 
     def network_metrics_check(self):
         def start(name, **network):
@@ -981,7 +983,8 @@ class Rig:
             return guest
 
         lan = "metered"
-        a = start("network-metrics-a", network="nat", lan=lan, lan_cidr="10.50.10.0/24")
+        a = start("network-metrics-a", network="lan", lans=[
+            {"name": "default", "nat": True}, {"name": lan, "cidr": "10.50.10.0/24"}])
         b = start("network-metrics-b", network="lan", lan=lan)
         self.cmd(a, "ip link set eth1 up && udhcpc -n -q -i eth1 && echo DHCP-READY",
                  r"[\s\S]*?\nDHCP-READY", seconds=15)
@@ -999,7 +1002,7 @@ class Rig:
         start_a = stats(a)["interfaces"]
         start_b = stats(b)["interfaces"][0]
         expect([(nic["index"], nic["network"], nic.get("lan")) for nic in start_a] ==
-               [(0, "nat", None), (1, "lan", lan)], f"unexpected NIC counters: {start_a}")
+               [(0, "lan", "default"), (1, "lan", lan)], f"unexpected NIC counters: {start_a}")
         expect(start_b["network"] == "lan" and start_b["lan"] == lan, f"unexpected peer NIC: {start_b}")
         self.cmd(a, f"for i in 1 2 3 4; do n=$(head -c 384 /dev/zero | nc -w 3 {peer} 29173 | wc -c); "
                     'test "$n" -eq 384 || break; done; test "$n" -eq 384 && echo LAN-OK', "LAN-OK")
@@ -1028,7 +1031,7 @@ class Rig:
             httpd = cleanup.enter_context(http.server.HTTPServer(("127.0.0.1", 0), Handler))
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             cleanup.callback(httpd.shutdown)
-            self.cmd(a, f"wget -qO /tmp/network-download http://10.0.2.2:{httpd.server_port}/ && "
+            self.cmd(a, f"wget -qO /tmp/network-download http://10.42.0.1:{httpd.server_port}/ && "
                         f'test "$(wc -c </tmp/network-download)" -eq {len(payload)} && echo NAT-OK', "NAT-OK")
         after_nat = stats(a)["interfaces"][0]
         expect(after_nat["rx_bytes"] - start_nat["rx_bytes"] >= len(payload), "NAT download bytes were not counted")
@@ -1054,7 +1057,7 @@ class Rig:
         cidr1, cidr2 = "10.42.10.0/24", "10.42.20.0/24"
         relay_disk = self.profile_disk("iptables-lan-b")
         relay_boot = self.config(disk=str(relay_disk), fast_boot=True)
-        setup = self.make_vm("iptables-lan-setup", relay_boot, network="nat")
+        setup = self.make_vm("iptables-lan-setup", relay_boot)
         self.login(setup)
         self.cmd(setup, "apk add --no-cache iptables busybox-extras && sync && echo PACKAGES-READY",
                  r"[\s\S]*?\nPACKAGES-READY", seconds=90)
@@ -1158,7 +1161,7 @@ class Rig:
                   resource=routers, status=400)
 
         a = self.make_vm("router-a", self.config(disk=str(self.profile_disk("router-a")), fast_boot=True),
-                         network="nat", lan="route-a")
+                         network="lan", lans=[{"name": "default", "nat": True}, {"name": "route-a"}])
         b = self.make_vm("router-b", self.config(disk=str(self.profile_disk("router-b")), fast_boot=True),
                          network="lan", lan="route-b")
         for guest in (a, b):
@@ -1169,7 +1172,7 @@ class Rig:
                  r"[\s\S]*?\nDHCP-READY", seconds=15)
         self.cmd(a, "ip -4 -o addr show dev eth1", r".* 10\.48\.10\.3/24 ")
         self.cmd(a, "ip -4 route show exact 10.48.20.0/24", r"10\.48\.20\.0/24 via 10\.48\.10\.2 dev eth1\b")
-        self.cmd(a, "ip -4 route show default", r"default via 10\.0\.2\.2 dev eth0\b")
+        self.cmd(a, "ip -4 route show default", r"default via 10\.42\.0\.1 dev eth0\b")
         self.cmd(b, "ip -4 route show exact 10.48.10.0/24", r"10\.48\.10\.0/24 via 10\.48\.20\.1 dev eth0\b")
         self.cmd(b, "printf local-open | nc -w 3 10.48.20.2 29175", "local-open")
 

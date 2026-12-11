@@ -1,0 +1,213 @@
+mod db;
+mod routes;
+
+use crate::api::Guest;
+use anyhow::{Context, Result, ensure};
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, Method, StatusCode},
+};
+use serde::{Deserialize, Serialize};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::Mutex;
+use tokio_postgres::{Client, Config};
+
+pub const VM_ID_HEADER: &str = "x-remu-vm-id";
+pub const INSTANCE_HEADER: &str = "x-remu-node-instance";
+
+pub(crate) fn valid_vm_id(id: &str) -> bool {
+    id.strip_prefix("vm-")
+        .is_some_and(|value| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+pub fn valid_name(value: &str) -> bool {
+    (1..=48).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct Resources {
+    pub cpus: u64,
+    pub memory_mib: u64,
+    pub disk_bytes: u64,
+}
+
+impl Resources {
+    fn add(self, other: Self) -> Self {
+        Self {
+            cpus: self.cpus.saturating_add(other.cpus),
+            memory_mib: self.memory_mib.saturating_add(other.memory_mib),
+            disk_bytes: self.disk_bytes.saturating_add(other.disk_bytes),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub(crate) struct DiskDemand {
+    pub bytes: u64,
+    pub reserve_bytes: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct NodeSample {
+    pub instance: String,
+    pub total: Resources,
+    pub memory_available_mib: u64,
+    pub disk_free_bytes: u64,
+    pub guests: Vec<Guest>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterNode {
+    pub name: String,
+    pub url: String,
+    pub token: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct NodeStatus {
+    pub name: String,
+    pub url: String,
+    pub state: String,
+    pub total: Resources,
+    pub allocated: Resources,
+    pub available: Resources,
+    pub active_vms: usize,
+    pub last_seen_unix_ms: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ClusterStatus {
+    pub name: String,
+    pub nodes: usize,
+    pub ready_nodes: usize,
+    pub vms: usize,
+    pub active_vms: usize,
+    pub available: Resources,
+}
+
+#[derive(Clone)]
+struct Endpoint {
+    name: String,
+    url: String,
+    token: String,
+}
+
+#[derive(Clone)]
+struct Controller(Arc<Inner>);
+
+struct Inner {
+    name: String,
+    token: String,
+    database: Config,
+    client: Mutex<Option<Client>>,
+    agent: ureq::Agent,
+}
+
+struct NodeReply {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Controller {
+    async fn node_request(
+        &self,
+        node: Endpoint,
+        method: Method,
+        path: String,
+        body: Bytes,
+        identity: Option<(String, String)>,
+    ) -> Result<NodeReply> {
+        let agent = self.0.agent.clone();
+        tokio::task::spawn_blocking(move || {
+            let url = format!("{}{path}", node.url);
+            let auth = format!("Bearer {}", node.token);
+            let mut response = match method {
+                Method::GET => agent.get(url).header("Authorization", auth).call()?,
+                Method::POST => {
+                    let mut request = agent
+                        .post(url)
+                        .header("Authorization", auth)
+                        .header("Content-Type", "application/json");
+                    if let Some((id, instance)) = identity {
+                        request = request
+                            .header(VM_ID_HEADER, id)
+                            .header(INSTANCE_HEADER, instance);
+                    }
+                    request.send(body.as_ref())?
+                }
+                _ => anyhow::bail!("unsupported node method"),
+            };
+            Ok(NodeReply {
+                status: response.status(),
+                headers: response.headers().clone(),
+                body: response
+                    .body_mut()
+                    .with_config()
+                    .limit(16 << 20)
+                    .read_to_vec()?,
+            })
+        })
+        .await?
+    }
+}
+
+pub async fn serve(
+    listen: SocketAddr,
+    token_file: PathBuf,
+    database: String,
+    name: String,
+    local: Option<RegisterNode>,
+) -> Result<()> {
+    ensure!(
+        listen.ip().is_loopback(),
+        "cluster REST listener must use a loopback IP"
+    );
+    ensure!(valid_name(&name), "invalid cluster name");
+    let database: Config = database
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid PostgreSQL connection configuration"))?;
+    let controller = Controller(Arc::new(Inner {
+        token: crate::server::token_at(&token_file)?,
+        database,
+        name,
+        client: Mutex::new(None),
+        agent: ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(3)))
+            .max_redirects(0)
+            .proxy(None)
+            .build()
+            .new_agent(),
+    }));
+    controller
+        .init()
+        .await
+        .context("initialize cluster database")?;
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    if let Some(local) = local {
+        routes::register_local(&controller, local).await?;
+    }
+    let monitor = tokio::spawn(controller.clone().monitor());
+    let dispatch = tokio::spawn(controller.clone().dispatch());
+    eprintln!(
+        "remud cluster listening at http://{}",
+        listener.local_addr()?
+    );
+    let result = axum::serve(listener, routes::router(controller))
+        .with_graceful_shutdown(async {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("register SIGTERM");
+            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+        })
+        .await;
+    monitor.abort();
+    dispatch.abort();
+    result?;
+    Ok(())
+}

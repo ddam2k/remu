@@ -6,7 +6,7 @@ use remu::{
         RouterConfig, RouterServiceConfig, RouterServiceStatus, Snapshot, SnapshotKind,
         SnapshotState, State,
     },
-    boot, disk,
+    boot, cluster, disk,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -38,12 +38,40 @@ enum Command {
     #[command(subcommand)]
     Vm(VmCommand),
     #[command(subcommand)]
+    Node(NodeCommand),
+    #[command(subcommand)]
+    Cluster(ClusterCommand),
+    #[command(subcommand)]
     Autoscale(AutoscaleCommand),
     #[command(subcommand)]
     Router(RouterCommand),
     #[command(subcommand)]
     Disk(DiskCommand),
     OvmfLicense,
+}
+
+#[derive(Subcommand)]
+enum ClusterCommand {
+    Status,
+}
+
+#[derive(Subcommand)]
+enum NodeCommand {
+    #[command(visible_alias = "join")]
+    Add {
+        name: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        node_token_file: PathBuf,
+    },
+    List,
+    Show {
+        name: String,
+    },
+    Delete {
+        name: String,
+    },
 }
 #[derive(Subcommand)]
 enum RouterCommand {
@@ -161,7 +189,10 @@ enum DiskCommand {
 enum VmCommand {
     Start(Box<Start>),
     Restore(Box<Restore>),
-    List,
+    List {
+        #[arg(long)]
+        node: Option<String>,
+    },
     Status {
         vm: String,
     },
@@ -207,6 +238,9 @@ struct Network {
     /// IPv4 network for a single LAN (default 10.42.0.0/24 for a new LAN).
     #[arg(long, default_value = "")]
     lan_cidr: String,
+    /// Enable internet NAT on the primary LAN.
+    #[arg(long)]
+    lan_nat: bool,
     #[arg(long, default_value = "")]
     bridge_interface: String,
     #[arg(long, default_value = "")]
@@ -236,6 +270,7 @@ impl Network {
                 Ok(LanAttachment {
                     name: name.into(),
                     cidr: cidr.into(),
+                    nat: self.lan_nat && self.lan.first() == Some(value),
                 })
             })
             .collect::<Result<_>>()?;
@@ -254,11 +289,16 @@ impl Network {
         } else if !lans.is_empty() {
             ensure!(lan_cidr.is_empty(), "use --lan NAME=CIDR for multiple LANs");
         }
+        ensure!(
+            !self.lan_nat || !self.lan.is_empty(),
+            "--lan-nat requires --lan"
+        );
         Ok(Request {
             name: self.name,
             network: self.network,
             lan,
             lan_cidr,
+            lan_nat: self.lan_nat && lans.is_empty(),
             lans,
             bridge_interface: self.bridge_interface,
             bridge_link: self.bridge_link,
@@ -272,6 +312,11 @@ impl Network {
 }
 #[derive(Args)]
 struct Start {
+    #[arg(long)]
+    node: Option<String>,
+    /// Reuse this ID when retrying the same cluster start request.
+    #[arg(long)]
+    request_id: Option<String>,
     #[command(flatten)]
     network: Network,
     disk: Option<String>,
@@ -338,6 +383,13 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Vm(command) => Client::new(options.api_url, &options.token_file)?.execute(command),
+        Command::Node(command) => Client::new(options.api_url, &options.token_file)?.nodes(command),
+        Command::Cluster(ClusterCommand::Status) => {
+            let client = Client::new(options.api_url, &options.token_file)?;
+            let status: cluster::ClusterStatus = client.get("/v1/cluster/status")?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            Ok(())
+        }
         Command::Autoscale(command) => {
             Client::new(options.api_url, &options.token_file)?.execute_autoscale(command)
         }
@@ -354,6 +406,57 @@ struct Client {
 }
 
 impl Client {
+    fn nodes(&self, command: NodeCommand) -> Result<()> {
+        match command {
+            NodeCommand::Add {
+                name,
+                url,
+                node_token_file,
+            } => {
+                let token = fs::read_to_string(node_token_file)?.trim().to_owned();
+                let node: cluster::NodeStatus =
+                    self.post("/v1/nodes", &cluster::RegisterNode { name, url, token })?;
+                println!("{}", serde_json::to_string_pretty(&node)?);
+            }
+            NodeCommand::List => {
+                let nodes: Vec<cluster::NodeStatus> = self.get("/v1/nodes")?;
+                println!(
+                    "{:<18} {:<13} {:>5} {:>10} {:>14} {:>5}",
+                    "NODE", "STATE", "VCPU", "MEM(MiB)", "DISK FREE", "VMS"
+                );
+                for node in nodes {
+                    println!(
+                        "{:<18} {:<13} {:>5} {:>10} {:>14} {:>5}",
+                        node.name,
+                        node.state,
+                        node.available.cpus,
+                        node.available.memory_mib,
+                        disk_capacity(node.available.disk_bytes),
+                        node.active_vms
+                    );
+                }
+            }
+            NodeCommand::Show { name } => {
+                let node: cluster::NodeStatus = self.get(&named_resource("/v1/nodes", &name)?)?;
+                println!("{}", serde_json::to_string_pretty(&node)?);
+            }
+            NodeCommand::Delete { name } => {
+                checked(
+                    self.agent
+                        .delete(format!(
+                            "{}{}",
+                            self.url,
+                            named_resource("/v1/nodes", &name)?
+                        ))
+                        .header("Authorization", format!("Bearer {}", self.token))
+                        .call()?,
+                )?;
+                println!("{name} deleted");
+            }
+        }
+        Ok(())
+    }
+
     fn new(url: String, token: &Path) -> Result<Self> {
         let url = url.trim_end_matches('/').to_owned();
         ensure!(
@@ -428,24 +531,48 @@ impl Client {
                     memory_stats: start.memory_stats,
                     debug_firmware: start.debug_firmware,
                 });
-                self.start(request, no_wait)
+                self.start(
+                    request,
+                    no_wait,
+                    start.node.as_deref(),
+                    start.request_id.as_deref(),
+                )
             }
             VmCommand::Restore(restore) => {
                 let no_wait = restore.network.no_wait;
                 let mut request = restore.network.request()?;
                 request.snapshot_id = restore.snapshot_id;
                 request.restore_clock = restore.clock;
-                self.start(request, no_wait)
+                self.start(request, no_wait, None, None)
             }
-            VmCommand::List => {
+            VmCommand::List { node } => {
                 let guests: Vec<Guest> = self.get("/v1/vms")?;
-                println!("{:<36} {:<18} STATE", "ID", "NAME");
-                for guest in guests {
+                println!(
+                    "{:<36} {:<18} {:<13} {:>4} {:>8} {:>14}  NODE",
+                    "ID", "NAME", "STATE", "VCPU", "MEM(MiB)", "DISK"
+                );
+                for guest in guests.into_iter().filter(|guest| {
+                    node.as_ref()
+                        .is_none_or(|name| guest.node.as_ref() == Some(name))
+                }) {
+                    let cpus = guest.cpus.map_or_else(|| "-".into(), |n| n.to_string());
+                    let memory = guest
+                        .memory_mib
+                        .map_or_else(|| "-".into(), |n| n.to_string());
+                    let disk = guest.disk_bytes.map_or_else(|| "-".into(), disk_capacity);
                     println!(
-                        "{:<36} {:<18} {}",
+                        "{:<36} {:<18} {:<13} {:>4} {:>8} {:>14}  {}",
                         guest.id,
                         guest.name,
-                        state_name(guest.state)
+                        if guest.unreachable {
+                            "unreachable"
+                        } else {
+                            state_name(guest.state)
+                        },
+                        cpus,
+                        memory,
+                        disk,
+                        guest.node.as_deref().unwrap_or("-"),
                     );
                 }
                 Ok(())
@@ -685,8 +812,26 @@ impl Client {
         )?;
         Ok(())
     }
-    fn start(&self, request: Request, no_wait: bool) -> Result<()> {
-        let guest: Guest = self.post("/v1/vms", &request)?;
+    fn start(
+        &self,
+        request: Request,
+        no_wait: bool,
+        node: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Result<()> {
+        let mut call = self
+            .agent
+            .post(format!("{}/v1/vms", self.url))
+            .header("Authorization", format!("Bearer {}", self.token));
+        if let Some(node) = node {
+            ensure!(cluster::valid_name(node), "invalid node name");
+            call = call.header("x-remu-target-node", node);
+        }
+        if let Some(request_id) = request_id {
+            ensure!(cluster::valid_name(request_id), "invalid request ID");
+            call = call.header("Idempotency-Key", request_id);
+        }
+        let guest: Guest = checked(call.send_json(&request)?)?.body_mut().read_json()?;
         if !no_wait {
             self.wait_vm(&guest.id, State::Running)?;
         }
@@ -831,6 +976,15 @@ fn wait(start: Instant, timeout: Duration) -> Result<()> {
     thread::sleep(Duration::from_millis(50));
     Ok(())
 }
+fn disk_capacity(bytes: u64) -> String {
+    for (size, unit) in [(1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")] {
+        if bytes != 0 && bytes % size == 0 {
+            return format!("{} {unit}", bytes / size);
+        }
+    }
+    format!("{bytes} B")
+}
+
 fn state_name(state: State) -> &'static str {
     match state {
         State::Starting => "starting",
