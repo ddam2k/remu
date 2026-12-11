@@ -2,6 +2,8 @@
 
 `remu`는 x86-64 Linux 호스트에서 Alpine 같은 x86-64 게스트를 실행하는 Rust VMM입니다. `remud`가 `/dev/kvm`을 직접 열어 vCPU와 메모리를 관리하고, Rust로 구현된 PC 장치와 REST API를 제공합니다. `remu` CLI는 REST로 서버에 연결하거나 로컬에 빈 RAW 디스크를 만듭니다.
 
+Ceph RBD 서버를 단일 호스트에 구성하는 절차는 [Ceph RBD 설치 문서](docs/ceph-rbd-install.md)에 있습니다. `remu`의 RBD 디스크 연결은 후속 단계입니다.
+
 ## 빌드 및 실행
 
 Linux x86-64, KVM 접근 권한, Rust 1.88 이상이 필요합니다. SeaBIOS 부팅에는 배포판의 독립 SeaBIOS ROM을 설치하거나 `--bios`를 지정합니다. 직접 부팅에는 펌웨어 파일이 필요 없으며, UEFI 부팅에는 바이너리에 포함된 OVMF를 사용합니다.
