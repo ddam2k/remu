@@ -344,6 +344,7 @@ struct Controller(Arc<Inner>);
 
 struct Inner {
     name: String,
+    default_network_mtu: u32,
     token: String,
     database: Config,
     client: Mutex<Option<Client>>,
@@ -410,12 +411,17 @@ pub async fn serve(
     database: String,
     name: String,
     local: Option<RegisterNode>,
+    default_network_mtu: u32,
 ) -> Result<()> {
     ensure!(
         listen.ip().is_loopback(),
         "cluster REST listener must use a loopback IP"
     );
     ensure!(valid_name(&name), "invalid cluster name");
+    ensure!(
+        (576..=9000).contains(&default_network_mtu),
+        "default network MTU must be 576–9000"
+    );
     let database: Config = database
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid PostgreSQL connection configuration"))?;
@@ -423,6 +429,7 @@ pub async fn serve(
         token: crate::server::token_at(&token_file)?,
         database,
         name,
+        default_network_mtu,
         client: Mutex::new(None),
         agent: ureq::Agent::config_builder()
             .http_status_as_error(false)

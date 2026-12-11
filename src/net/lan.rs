@@ -784,6 +784,7 @@ impl Lans {
             ports.push(segment.attach(
                 &entry.name,
                 saved.get(i).map(|lease| lease.address),
+                saved.get(i).and_then(|lease| lease.mtu),
                 &routers.reserved_ips(&entry.name, reservation),
                 self.routers.clone(),
             )?);
@@ -1046,6 +1047,7 @@ impl Segment {
         self: &Arc<Self>,
         name: &str,
         saved: Option<Ipv4Addr>,
+        mtu: Option<u32>,
         reserved: &[Ipv4Addr],
         routers: Arc<RwLock<Routers>>,
     ) -> Result<Arc<Port>> {
@@ -1090,6 +1092,7 @@ impl Segment {
                 cidr: self.subnet.cidr(),
                 address,
                 nat: self.nat,
+                mtu,
             },
             frames,
         }))
@@ -1165,6 +1168,7 @@ impl Port {
                 mask: Ipv4Addr::from(subnet.mask),
                 router: self.segment.nat.then_some(server),
                 dns: self.segment.nat.then_some(server),
+                mtu: self.lease.mtu.and_then(|mtu| u16::try_from(mtu).ok()),
             };
             let routers = self.routers.read().unwrap();
             let interface = routers.interface(&self.lease.name);
@@ -1375,6 +1379,7 @@ mod uplink_tests {
                     cidr: "10.99.0.0/24".into(),
                     address,
                     nat: false,
+                    mtu: None,
                 }],
                 None,
             )

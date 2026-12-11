@@ -7,6 +7,7 @@ pub(super) struct Dhcp {
     pub(super) mask: Ipv4Addr,
     pub(super) router: Option<Ipv4Addr>,
     pub(super) dns: Option<Ipv4Addr>,
+    pub(super) mtu: Option<u16>,
 }
 
 pub(super) struct Reply {
@@ -85,6 +86,10 @@ impl Dhcp {
             if let Some(dns) = self.dns {
                 response.extend([6, 4]);
                 response.extend(dns.octets());
+            }
+            if let Some(mtu) = self.mtu {
+                response.extend([26, 2]);
+                response.extend(mtu.to_be_bytes());
             }
             if !routes.is_empty() {
                 response.extend([121, u8::try_from(routes.len()).ok()?]);

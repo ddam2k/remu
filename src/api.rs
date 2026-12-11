@@ -321,6 +321,8 @@ pub struct LanLease {
     pub address: Ipv4Addr,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nat: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

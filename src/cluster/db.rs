@@ -173,8 +173,8 @@ impl Controller {
         )
         .await?;
         tx.execute(
-            "INSERT INTO remu_cluster_network(cluster,name,vni,mtu,nat_enabled,gateway_ip) VALUES($1,'default',1,1450,true,'10.42.0.1') ON CONFLICT DO NOTHING",
-            &[&self.0.name],
+            "INSERT INTO remu_cluster_network(cluster,name,vni,mtu,nat_enabled,gateway_ip) VALUES($1,'default',1,$2,true,'10.42.0.1') ON CONFLICT DO NOTHING",
+            &[&self.0.name, &(self.0.default_network_mtu as i32)],
         ).await?;
         tx.execute("UPDATE remu_cluster_network SET gateway_ip='10.42.0.1'::inet WHERE cluster=$1 AND name='default' AND gateway_ip IS NULL",
             &[&self.0.name]).await?;
@@ -576,7 +576,7 @@ impl Controller {
                           AND nn.node=net.gateway_node AND nn.ready
                           AND nn.applied_generation=net.generation
                           AND nn.instance=n.sample->>'instance'
-                          AND n.observed_at>clock_timestamp()-interval '15 seconds')
+                          AND n.observed_at>clock_timestamp()-interval '15 seconds'),net.mtu
                  FROM remu_cluster_network net WHERE net.cluster=$1 AND net.name=$2 AND net.kind='overlay'",
                 &[&self.0.name,&entry.name],
             ).await? else {
@@ -596,7 +596,7 @@ impl Controller {
                     entry.name
                 )));
             }
-            networks.push((entry.name.clone(), cidr, nat));
+            networks.push((entry.name.clone(), cidr, nat, row.get::<_, i32>(3) as u32));
         }
         let ready_rows = tx
             .query(
@@ -621,7 +621,7 @@ impl Controller {
                 })?;
                 let available = node.status(&tracked).available;
                 if !node.fresh
-                    || networks.iter().any(|(name, _, _)| {
+                    || networks.iter().any(|(name, _, _, _)| {
                         !ready_networks.contains(&(node.endpoint.name.clone(), name.clone()))
                     })
                     || available.cpus < u64::from(boot.cpus)
@@ -674,7 +674,7 @@ impl Controller {
         dispatch_request.lan_nat = false;
         dispatch_request.lans.clear();
         dispatch_request.source_node.clear();
-        for (index, (name, cidr, nat)) in networks.iter().enumerate() {
+        for (index, (name, cidr, nat, mtu)) in networks.iter().enumerate() {
             let (_, first, end) = crate::net::network_range(cidr)?;
             let rows = tx.query(
                 "SELECT host(address) FROM remu_cluster_network_lease WHERE cluster=$1 AND network=$2",
@@ -717,6 +717,7 @@ impl Controller {
                 cidr: cidr.clone(),
                 address,
                 nat: *nat,
+                mtu: Some(*mtu),
             });
         }
         guest.lan = dispatch_request.cluster_leases.first().cloned();
@@ -855,6 +856,7 @@ mod tests {
         let name = format!("ipam-{}", api::random_id()?);
         let controller = Controller(Arc::new(Inner {
             name: name.clone(),
+            default_network_mtu: 1450,
             token: "test".into(),
             database: database.parse()?,
             client: Mutex::new(None),

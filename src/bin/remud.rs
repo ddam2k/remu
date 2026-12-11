@@ -39,6 +39,8 @@ struct Options {
     node_url: Option<String>,
     #[arg(long)]
     underlay_ip: Option<Ipv4Addr>,
+    #[arg(long, default_value_t = 1450)]
+    default_network_mtu: u32,
 }
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -57,7 +59,15 @@ async fn main() -> Result<()> {
         .token_file
         .unwrap_or_else(|| options.snapshots.join("api.token"));
     if matches!(options.role, Role::Controller) {
-        return cluster::serve(options.listen, token, database, options.cluster, None).await;
+        return cluster::serve(
+            options.listen,
+            token,
+            database,
+            options.cluster,
+            None,
+            options.default_network_mtu,
+        )
+        .await;
     }
     ensure!(
         options.node_listen != options.listen && options.node_listen.port() != 0,
@@ -93,7 +103,8 @@ async fn main() -> Result<()> {
             token,
             database,
             options.cluster,
-            Some(local)
+            Some(local),
+            options.default_network_mtu,
         ),
     )?;
     Ok(())
