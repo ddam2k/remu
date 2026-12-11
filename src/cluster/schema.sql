@@ -112,13 +112,16 @@ ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS last_scale_at ti
 CREATE TABLE IF NOT EXISTS remu_cluster_forward (
     cluster text NOT NULL REFERENCES remu_cluster(name),
     name text NOT NULL,
-    protocol text NOT NULL CHECK (protocol IN ('tcp')),
+    protocol text NOT NULL CHECK (protocol IN ('tcp','udp')),
     external_port integer NOT NULL CHECK (external_port BETWEEN 1 AND 65535),
     config jsonb NOT NULL,
     generation bigint NOT NULL DEFAULT 1,
     deleting boolean NOT NULL DEFAULT false,
     PRIMARY KEY (cluster, name)
 );
+ALTER TABLE remu_cluster_forward DROP CONSTRAINT IF EXISTS remu_cluster_forward_protocol_check;
+ALTER TABLE remu_cluster_forward ADD CONSTRAINT remu_cluster_forward_protocol_check
+    CHECK (protocol IN ('tcp','udp'));
 CREATE UNIQUE INDEX IF NOT EXISTS remu_cluster_forward_port
     ON remu_cluster_forward(cluster, protocol, external_port) WHERE NOT deleting;
 

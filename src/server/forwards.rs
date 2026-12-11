@@ -18,7 +18,9 @@ pub(super) async fn apply(
         || !valid_name(&wanted.lan)
         || wanted.generation <= 0
         || wanted.external_port == 0
+        || !matches!(wanted.protocol.as_str(), "tcp" | "udp")
         || wanted.targets.len() > 128
+        || (wanted.protocol == "udp" && wanted.targets.len() != 1)
         || wanted.targets.iter().any(|target| target.port() == 0)
     {
         return Err(bad("invalid cluster forward"));
@@ -48,6 +50,7 @@ pub(super) async fn apply(
             &wanted.lan,
             ForwardRule {
                 name: wanted.name,
+                protocol: wanted.protocol,
                 bind: SocketAddrV4::new(wanted.bind_ip, wanted.external_port),
                 targets: wanted.targets,
                 request_timeout_secs: wanted.request_timeout_secs,

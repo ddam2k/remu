@@ -70,7 +70,7 @@ pub(super) fn router(controller: Controller) -> Router {
         )
         .route(
             "/v1/network-forwards/{name}",
-            get(forward_show).delete(forward_delete),
+            get(forward_show).put(forward_update).delete(forward_delete),
         )
         .route(
             "/v1/service-groups",
@@ -169,7 +169,10 @@ async fn forward_create(
     Json(config): Json<NetworkForwardConfig>,
 ) -> Http<(StatusCode, Json<NetworkForwardStatus>)> {
     auth(&controller, &headers)?;
-    if !valid_name(&config.name) || config.protocol != "tcp" || config.external_port == 0 {
+    if !valid_name(&config.name)
+        || !matches!(config.protocol.as_str(), "tcp" | "udp")
+        || config.external_port == 0
+    {
         return Err(bad("invalid network forward"));
     }
     let mut slot = controller.db().await.map_err(internal)?;
@@ -226,6 +229,9 @@ async fn forward_create(
             lan.clone()
         }
         ForwardTarget::ServiceGroup { name } => {
+            if config.protocol != "tcp" {
+                return Err(bad("service group forwards require TCP"));
+            }
             if !valid_name(name) {
                 return Err(bad("invalid service group target"));
             }
@@ -241,6 +247,23 @@ async fn forward_create(
             row.get(0)
         }
     };
+    if config.protocol == "udp"
+        && tx
+            .query_opt(
+                "SELECT 1 FROM remu_cluster_forward
+                 WHERE cluster=$1 AND protocol='udp' AND NOT deleting
+                   AND config->'target'=$2::jsonb",
+                &[
+                    &controller.0.name,
+                    &serde_json::to_value(&config.target).map_err(internal)?,
+                ],
+            )
+            .await
+            .map_err(internal)?
+            .is_some()
+    {
+        return Err(conflict("UDP target already has a forward"));
+    }
     let gateway = tx
         .query_opt(
             "SELECT net.nat_enabled,
@@ -286,6 +309,154 @@ async fn forward_create(
         .await?
         .0;
     Ok((StatusCode::CREATED, Json(status)))
+}
+
+async fn forward_update(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(config): Json<NetworkForwardConfig>,
+) -> Http<Json<NetworkForwardStatus>> {
+    auth(&controller, &headers)?;
+    if !valid_name(&name) || config.name != name {
+        return Err(bad("forward name does not match the URL"));
+    }
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    let row = tx
+        .query_opt(
+            "SELECT config FROM remu_cluster_forward
+         WHERE cluster=$1 AND name=$2 AND NOT deleting FOR UPDATE",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| missing("network forward not found"))?;
+    let old: NetworkForwardConfig = serde_json::from_value(row.get(0)).map_err(internal)?;
+    if config.protocol != old.protocol || config.external_port != old.external_port {
+        return Err(bad(
+            "forward protocol and external port cannot change in place",
+        ));
+    }
+    let old_lan: String = match &old.target {
+        ForwardTarget::LanIp { lan, .. } => lan.clone(),
+        ForwardTarget::ServiceGroup { name } => tx
+            .query_one(
+                "SELECT config->>'lan' FROM remu_cluster_service_group
+             WHERE cluster=$1 AND name=$2",
+                &[&controller.0.name, name],
+            )
+            .await
+            .map_err(internal)?
+            .get(0),
+    };
+    let lan: String = match &config.target {
+        ForwardTarget::LanIp { lan, ip, port } => {
+            if !valid_name(lan) || *port == 0 {
+                return Err(bad("invalid fixed LAN target"));
+            }
+            if tx
+                .query_opt(
+                    "SELECT 1 FROM remu_cluster_network_lease
+                 WHERE cluster=$1 AND network=$2 AND address=$3::text::inet",
+                    &[&controller.0.name, lan, &ip.to_string()],
+                )
+                .await
+                .map_err(internal)?
+                .is_none()
+            {
+                return Err(bad("fixed target IP must be reserved in its LAN"));
+            }
+            lan.clone()
+        }
+        ForwardTarget::ServiceGroup { name } => {
+            if config.protocol != "tcp" || !valid_name(name) {
+                return Err(bad("service group forwards require TCP and a valid name"));
+            }
+            tx.query_opt(
+                "SELECT config->>'lan' FROM remu_cluster_service_group
+                 WHERE cluster=$1 AND name=$2 AND NOT deleting",
+                &[&controller.0.name, name],
+            )
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| bad("service group target does not exist"))?
+            .get(0)
+        }
+    };
+    if lan != old_lan {
+        return Err(bad("changing the forward LAN requires delete and create"));
+    }
+    let gateway = tx
+        .query_one(
+            "SELECT net.nat_enabled,
+            EXISTS(SELECT 1 FROM remu_cluster_node_network nn
+                JOIN remu_cluster_node n ON n.cluster=nn.cluster AND n.name=nn.node
+                WHERE nn.cluster=net.cluster AND nn.network=net.name
+                  AND nn.node=net.gateway_node AND nn.ready
+                  AND nn.applied_generation=net.generation
+                  AND nn.instance=n.sample->>'instance'
+                  AND n.observed_at>clock_timestamp()-interval '15 seconds')
+         FROM remu_cluster_network net WHERE net.cluster=$1 AND net.name=$2",
+            &[&controller.0.name, &lan],
+        )
+        .await
+        .map_err(internal)?;
+    if !gateway.get::<_, bool>(0) || !gateway.get::<_, bool>(1) {
+        return Err(conflict("forward LAN requires a ready NAT gateway"));
+    }
+    let target_json = serde_json::to_value(&config.target).map_err(internal)?;
+    if config.protocol == "udp"
+        && tx
+            .query_opt(
+                "SELECT 1 FROM remu_cluster_forward
+         WHERE cluster=$1 AND protocol='udp' AND NOT deleting AND name<>$2
+           AND config->'target'=$3::jsonb",
+                &[&controller.0.name, &name, &target_json],
+            )
+            .await
+            .map_err(internal)?
+            .is_some()
+    {
+        return Err(conflict("UDP target already has a forward"));
+    }
+    if target_json != serde_json::to_value(&old.target).map_err(internal)? {
+        tx.execute(
+            "UPDATE remu_cluster_forward SET config=$3,generation=generation+1
+             WHERE cluster=$1 AND name=$2",
+            &[
+                &controller.0.name,
+                &name,
+                &serde_json::to_value(&config).map_err(internal)?,
+            ],
+        )
+        .await
+        .map_err(internal)?;
+        if let ForwardTarget::LanIp { lan, ip, .. } = &old.target {
+            tx.execute(
+                "DELETE FROM remu_cluster_network_lease l
+                 WHERE l.cluster=$1 AND l.network=$2 AND l.address=$3::text::inet
+                   AND l.state='held' AND NOT EXISTS (
+                    SELECT 1 FROM remu_cluster_forward f
+                    WHERE f.cluster=l.cluster AND NOT f.deleting
+                      AND f.config->'target'->>'type'='lan_ip'
+                      AND f.config->'target'->>'lan'=l.network
+                      AND f.config->'target'->>'ip'=host(l.address))",
+                &[&controller.0.name, lan, &ip.to_string()],
+            )
+            .await
+            .map_err(internal)?;
+        }
+    }
+    tx.commit().await.map_err(internal)?;
+    drop(slot);
+    forward_show(State(controller), headers, Path(name)).await
 }
 
 async fn forward_delete(

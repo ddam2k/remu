@@ -159,10 +159,10 @@ impl Controller {
         } else {
             0
         };
-        if version < 6 {
+        if version < 7 {
             tx.batch_execute(include_str!("schema.sql")).await?;
             tx.execute(
-                "INSERT INTO remu_schema_version(version) VALUES(6) ON CONFLICT DO NOTHING",
+                "INSERT INTO remu_schema_version(version) VALUES(7) ON CONFLICT DO NOTHING",
                 &[],
             )
             .await?;

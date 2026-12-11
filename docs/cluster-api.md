@@ -597,7 +597,7 @@ HTTP/1.1 202 Accepted
 
 ### POST /v1/network-forwards
 
-TCP 외부 포트를 클러스터 전체에서 예약한다. 대상은 NAT 게이트웨이가 준비된 LAN의 임대 IP 또는 서비스 그룹이다. 생성 직후 노드 리스너는 `ready=false`일 수 있으므로 상태를 조회해야 한다. 게이트웨이가 없으면 `409`다.
+TCP 또는 UDP 외부 포트를 클러스터 전체에서 예약한다. UDP는 고정 LAN IP 대상만 지원하고, 서비스 그룹 대상은 TCP만 지원한다. 대상 LAN에는 NAT 게이트웨이가 준비되어 있어야 한다. 생성 직후 노드 리스너는 `ready=false`일 수 있으므로 상태를 조회해야 한다. 게이트웨이가 없거나 같은 UDP 게스트 `LAN/IP:PORT`를 이미 포워딩하면 `409`다.
 
 ```http
 POST /v1/network-forwards HTTP/1.1
@@ -637,6 +637,30 @@ Content-Type: application/json
 
 목록 경로는 이 객체들의 JSON 배열이다. `ready`는 해당 노드가 최신 세대의 포트 바인드를 완료했고 최근 상태 보고가 있는 경우에만 `true`다. 대상 VM이 정지해도 고정 IP 임대와 규칙은 유지된다.
 
+### PUT /v1/network-forwards/{name}
+
+같은 LAN 안에서 고정 IP 또는 서비스 그룹 대상을 바꾼다. 프로토콜·외부 포트·대상 LAN은 유지해야 한다. 기존 TCP 연결은 기존 대상에 남고 새 연결부터 갱신된 대상을 쓴다. 노드별 적용은 비동기이므로 `ready`를 다시 확인한다.
+
+```http
+PUT /v1/network-forwards/web HTTP/1.1
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+
+{"name":"web","protocol":"tcp","external_port":8443,
+ "target":{"type":"lan_ip","lan":"app","ip":"10.42.20.3","port":8080}}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"name":"web","protocol":"tcp","external_port":8443,
+ "target":{"type":"lan_ip","lan":"app","ip":"10.42.20.3","port":8080},
+ "generation":2,"deleting":false,
+ "nodes":[{"name":"node-a","applied_generation":1,"ready":false,
+           "bind_ip":"0.0.0.0","targets":["10.42.20.2:80"],"error":null}]}
+```
+
+CLI는 `remu network forward update web --lan app --target 10.42.20.3:8080` 또는 `--service-group NAME`을 사용한다. LAN을 옮기려면 기존 규칙을 삭제한 뒤 새 LAN으로 생성한다.
+
 ### DELETE /v1/network-forwards/{name}
 
 ```http
@@ -646,7 +670,7 @@ Authorization: Bearer <cluster-token>
 HTTP/1.1 202 Accepted
 ```
 
-각 노드의 리스너를 제거한 뒤 규칙을 삭제한다. 삭제 완료 뒤 조회는 `404`다. 현재 규칙 갱신 `PUT`과 UDP 포워딩은 지원하지 않는다.
+각 노드의 리스너를 제거한 뒤 규칙을 삭제한다. 삭제 완료 뒤 조회는 `404`다. UDP는 원본 클라이언트 IP를 보존하지만, 같은 클라이언트 `IP:PORT`가 여러 수신 노드를 통해 동일한 게스트로 접속하면 게스트에 보이는 출발지 포트는 달라질 수 있다.
 
 ## 노드 내부 API
 

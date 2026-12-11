@@ -93,6 +93,15 @@ enum NetworkForwardCommand {
         #[arg(long)]
         service_group: Option<String>,
     },
+    Update {
+        name: String,
+        #[arg(long)]
+        lan: Option<String>,
+        #[arg(long)]
+        target: Option<SocketAddrV4>,
+        #[arg(long)]
+        service_group: Option<String>,
+    },
     List,
     Show {
         name: String,
@@ -651,6 +660,37 @@ impl Client {
                         target,
                     },
                 )?;
+                println!("{}", serde_json::to_string_pretty(&forward)?);
+            }
+            NetworkForwardCommand::Update {
+                name,
+                lan,
+                target,
+                service_group,
+            } => {
+                let target = match (lan, target, service_group) {
+                    (Some(lan), Some(target), None) => cluster::ForwardTarget::LanIp {
+                        lan,
+                        ip: *target.ip(),
+                        port: target.port(),
+                    },
+                    (None, None, Some(name)) => cluster::ForwardTarget::ServiceGroup { name },
+                    _ => bail!("choose --lan and --target, or --service-group"),
+                };
+                let path = named_resource("/v1/network-forwards", &name)?;
+                let current: cluster::NetworkForwardStatus = self.get(&path)?;
+                let config = cluster::NetworkForwardConfig {
+                    target,
+                    ..current.config
+                };
+                let forward: cluster::NetworkForwardStatus = checked(
+                    self.agent
+                        .put(format!("{}{}", self.url, path))
+                        .header("Authorization", format!("Bearer {}", self.token))
+                        .send_json(&config)?,
+                )?
+                .body_mut()
+                .read_json()?;
                 println!("{}", serde_json::to_string_pretty(&forward)?);
             }
             NetworkForwardCommand::List => {

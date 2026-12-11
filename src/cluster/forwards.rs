@@ -161,6 +161,7 @@ impl Controller {
                         generation,
                         bind_ip: node.ingress_bind_ip,
                         external_port: config.external_port,
+                        protocol: config.protocol.clone(),
                         targets: targets.clone(),
                         request_timeout_secs: timeout,
                     })?,

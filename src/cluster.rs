@@ -168,6 +168,7 @@ pub struct ForwardApply {
     pub generation: i64,
     pub bind_ip: Ipv4Addr,
     pub external_port: u16,
+    pub protocol: String,
     pub targets: Vec<std::net::SocketAddrV4>,
     #[serde(default)]
     pub request_timeout_secs: u32,

@@ -13,7 +13,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     io::{Read, Write},
-    net::{Ipv4Addr, SocketAddrV4, TcpListener},
+    net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -25,6 +25,7 @@ use std::{
 
 const DEFAULT_CIDR: &str = "10.42.0.0/24";
 const SERVER_MAC: [u8; 6] = [0x02, 0xff, 0, 0, 0, 1];
+const MAX_UDP_FORWARD_FLOWS: usize = 4096;
 type Frames = Mutex<VecDeque<Arc<[u8]>>>;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -121,6 +122,7 @@ struct Uplink {
 #[derive(Clone, Debug)]
 pub(crate) struct ForwardRule {
     pub name: String,
+    pub protocol: String,
     pub bind: SocketAddrV4,
     pub targets: Vec<SocketAddrV4>,
     pub request_timeout_secs: u32,
@@ -152,6 +154,59 @@ struct ForwardListener {
     pending: VecDeque<PendingForward>,
 }
 
+struct UdpForwardListener {
+    rule: ForwardRule,
+    socket: UdpSocket,
+}
+
+struct UdpForwardFlow {
+    ingress: [u8; 6],
+    rule: Option<String>,
+    original_remote: SocketAddrV4,
+    last: Instant,
+}
+
+fn udp_packet(frame: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4, &[u8])> {
+    if frame.len() < 42
+        || frame[12..14] != [8, 0]
+        || frame[14] != 0x45
+        || frame[23] != 17
+        || be16(frame, 20) & 0x3fff != 0
+    {
+        return None;
+    }
+    let total = usize::from(be16(frame, 16));
+    let udp_len = usize::from(be16(frame, 38));
+    if total < 28 || 14 + total > frame.len() || udp_len < 8 || udp_len > total - 20 {
+        return None;
+    }
+    let source = SocketAddrV4::new(ip(&frame[26..30]), be16(frame, 34));
+    let dest = SocketAddrV4::new(ip(&frame[30..34]), be16(frame, 36));
+    Some((source, dest, &frame[42..34 + udp_len]))
+}
+
+fn deliver_udp_response(
+    frame: &[u8],
+    local_ingress_mac: [u8; 6],
+    flows: &mut HashMap<ForwardFlow, UdpForwardFlow>,
+    listeners: &HashMap<String, UdpForwardListener>,
+) -> bool {
+    if frame.get(..6) != Some(&local_ingress_mac) {
+        return false;
+    }
+    let Some((guest, remote, payload)) = udp_packet(frame) else {
+        return false;
+    };
+    let Some(flow) = flows.get_mut(&ForwardFlow { guest, remote }) else {
+        return false;
+    };
+    flow.last = Instant::now();
+    if let Some(socket) = flow.rule.as_ref().and_then(|name| listeners.get(name)) {
+        let _ = socket.socket.send_to(payload, remote);
+    }
+    true
+}
+
 struct PendingForward {
     stream: std::net::TcpStream,
     remote: SocketAddrV4,
@@ -168,6 +223,14 @@ impl ForwardListener {
             recent: VecDeque::new(),
             pending: VecDeque::new(),
         })
+    }
+}
+
+impl UdpForwardListener {
+    fn bind(rule: ForwardRule) -> std::io::Result<Self> {
+        let socket = UdpSocket::bind(rule.bind)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self { rule, socket })
     }
 }
 
@@ -238,6 +301,8 @@ impl Lans {
                 let mut replies = VecDeque::new();
                 let mut forward_replies = VecDeque::new();
                 let mut listeners: HashMap<String, ForwardListener> = HashMap::new();
+                let mut udp_listeners: HashMap<String, UdpForwardListener> = HashMap::new();
+                let mut udp_flows: HashMap<ForwardFlow, UdpForwardFlow> = HashMap::new();
                 let mut ingress_nats: HashMap<Ipv4Addr, Nat> = HashMap::new();
                 let mut flows: HashMap<ForwardFlow, ([u8; 6], Instant)> = HashMap::new();
                 let mut last_gc = Instant::now();
@@ -252,7 +317,39 @@ impl Lans {
                     while let Ok(command) = requests.try_recv() {
                         match command {
                             ForwardCommand::Upsert(rule, reply) => {
-                                let result = if listeners
+                                let result = if rule.protocol == "udp" {
+                                    if let Some(current) = udp_listeners.get_mut(&rule.name)
+                                        && current.rule.bind == rule.bind
+                                    {
+                                        current.rule = rule;
+                                        Ok(())
+                                    } else {
+                                        let old = udp_listeners.remove(&rule.name).map(|old| {
+                                            drop(old.socket);
+                                            old.rule
+                                        });
+                                        match UdpForwardListener::bind(rule.clone()) {
+                                            Ok(listener) => {
+                                                listeners.remove(&rule.name);
+                                                forward_stats.lock().unwrap().remove(&rule.name);
+                                                udp_listeners.insert(rule.name.clone(), listener);
+                                                Ok(())
+                                            }
+                                            Err(error) => {
+                                                if let Some(old) = old
+                                                    && let Ok(listener) =
+                                                        UdpForwardListener::bind(old)
+                                                {
+                                                    udp_listeners.insert(
+                                                        listener.rule.name.clone(),
+                                                        listener,
+                                                    );
+                                                }
+                                                Err(error.into())
+                                            }
+                                        }
+                                    }
+                                } else if listeners
                                     .get(&rule.name)
                                     .is_some_and(|current| current.rule.bind == rule.bind)
                                 {
@@ -297,6 +394,9 @@ impl Lans {
                             }
                             ForwardCommand::Delete(name, reply) => {
                                 listeners.remove(&name);
+                                udp_listeners.remove(&name);
+                                udp_flows
+                                    .retain(|_, flow| flow.rule.as_deref() != Some(name.as_str()));
                                 forward_stats.lock().unwrap().remove(&name);
                                 let _ = reply.send(Ok(()));
                             }
@@ -386,11 +486,75 @@ impl Lans {
                             .unwrap()
                             .accept_forward(stream, remote, target);
                     }
+                    let mut datagrams = Vec::new();
+                    let mut udp_buffer = [0u8; super::MAX - 42];
+                    for listener in udp_listeners.values() {
+                        let Some(&target) = listener.rule.targets.first() else {
+                            continue;
+                        };
+                        for _ in 0..8 {
+                            let Ok((size, std::net::SocketAddr::V4(remote))) =
+                                listener.socket.recv_from(&mut udp_buffer)
+                            else {
+                                break;
+                            };
+                            worked = true;
+                            if !remote.ip().is_loopback() {
+                                datagrams.push((
+                                    listener.rule.name.clone(),
+                                    remote,
+                                    target,
+                                    udp_buffer[..size].to_vec(),
+                                ));
+                            }
+                        }
+                    }
+                    for (name, remote, target, payload) in datagrams {
+                        if udp_flows.len() >= MAX_UDP_FORWARD_FLOWS
+                            && !udp_flows.contains_key(&ForwardFlow {
+                                guest: target,
+                                remote,
+                            })
+                        {
+                            continue;
+                        }
+                        udp_flows.insert(
+                            ForwardFlow {
+                                guest: target,
+                                remote,
+                            },
+                            UdpForwardFlow {
+                                ingress: local_ingress_mac,
+                                rule: Some(name),
+                                original_remote: remote,
+                                last: Instant::now(),
+                            },
+                        );
+                        let packet =
+                            udp_frame(SERVER_MAC, local_ingress_mac, remote, target, &payload);
+                        if owner {
+                            segment.route_udp_forward(
+                                &packet,
+                                local_ingress_mac,
+                                &mut udp_flows,
+                                &udp_listeners,
+                                &queue,
+                            );
+                        } else {
+                            enqueue(&queue, packet.into());
+                        }
+                    }
                     for _ in 0..64 {
                         let next = segment.gateway_in.lock().unwrap().pop_front();
                         let Some(next) = next else { break };
                         if owner {
-                            if !segment.route_forward(
+                            if !segment.route_udp_forward(
+                                &next,
+                                local_ingress_mac,
+                                &mut udp_flows,
+                                &udp_listeners,
+                                &queue,
+                            ) && !segment.route_forward(
                                 &next,
                                 local_ingress_mac,
                                 &mut flows,
@@ -407,7 +571,13 @@ impl Lans {
                         match tap.read(&mut frame) {
                             Ok(n) if (14..=super::MAX).contains(&n) => {
                                 let incoming = &frame[..n];
-                                if incoming.get(..6) == Some(&local_ingress_mac)
+                                if deliver_udp_response(
+                                    incoming,
+                                    local_ingress_mac,
+                                    &mut udp_flows,
+                                    &udp_listeners,
+                                ) {
+                                } else if incoming.get(..6) == Some(&local_ingress_mac)
                                     && let Some(packet) =
                                         super::virtual_tcp::TcpPacket::from_frame(incoming)
                                 {
@@ -415,7 +585,13 @@ impl Lans {
                                         nat.ingress(incoming, &mut forward_replies);
                                     }
                                 } else if !(owner
-                                    && (segment.route_forward(
+                                    && (segment.route_udp_forward(
+                                        incoming,
+                                        local_ingress_mac,
+                                        &mut udp_flows,
+                                        &udp_listeners,
+                                        &queue,
+                                    ) || segment.route_forward(
                                         incoming,
                                         local_ingress_mac,
                                         &mut flows,
@@ -488,6 +664,7 @@ impl Lans {
                     }
                     if last_gc.elapsed() >= Duration::from_secs(5) {
                         flows.retain(|_, (_, last)| last.elapsed() < Duration::from_secs(180));
+                        udp_flows.retain(|_, flow| flow.last.elapsed() < Duration::from_secs(60));
                         last_gc = Instant::now();
                     }
                     while let Some(reply) = replies.pop_front() {
@@ -635,6 +812,95 @@ struct Switch {
 }
 
 impl Segment {
+    fn route_udp_forward(
+        &self,
+        frame: &[u8],
+        local_ingress_mac: [u8; 6],
+        flows: &mut HashMap<ForwardFlow, UdpForwardFlow>,
+        listeners: &HashMap<String, UdpForwardListener>,
+        uplink: &Frames,
+    ) -> bool {
+        if frame.get(..6) != Some(&SERVER_MAC) {
+            return false;
+        }
+        let Some((source, dest, payload)) = udp_packet(frame) else {
+            return false;
+        };
+        let source_mac: [u8; 6] = frame[6..12].try_into().unwrap();
+        let guest_range = self.subnet.first()..self.subnet.end();
+        if source_mac[..2] == [0x02, 0xfd]
+            && guest_range.contains(&u32::from(*dest.ip()))
+            && !guest_range.contains(&u32::from(*source.ip()))
+        {
+            let translated = flows.iter().find_map(|(key, flow)| {
+                (key.guest == dest && flow.ingress == source_mac && flow.original_remote == source)
+                    .then_some(key.remote.port())
+            });
+            let translated = translated.or_else(|| {
+                if flows.len() >= MAX_UDP_FORWARD_FLOWS {
+                    return None;
+                }
+                std::iter::once(source.port())
+                    .chain(49152..=65535)
+                    .find(|port| {
+                        !flows.contains_key(&ForwardFlow {
+                            guest: dest,
+                            remote: SocketAddrV4::new(*source.ip(), *port),
+                        })
+                    })
+            });
+            let Some(translated_port) = translated else {
+                return true;
+            };
+            let flow = flows
+                .entry(ForwardFlow {
+                    guest: dest,
+                    remote: SocketAddrV4::new(*source.ip(), translated_port),
+                })
+                .or_insert_with(|| UdpForwardFlow {
+                    ingress: source_mac,
+                    rule: None,
+                    original_remote: source,
+                    last: Instant::now(),
+                });
+            flow.last = Instant::now();
+            let mut forwarded = frame.to_vec();
+            forwarded[..6].copy_from_slice(&mac(*dest.ip()));
+            forwarded[34..36].copy_from_slice(&translated_port.to_be_bytes());
+            forwarded[40..42].fill(0);
+            if !self.inject(&forwarded) {
+                forwarded[6] = 0x02;
+                forwarded[7] = 0xfe;
+                enqueue(uplink, forwarded.into());
+            }
+            return true;
+        }
+        if source_mac == mac(*source.ip())
+            && guest_range.contains(&u32::from(*source.ip()))
+            && let Some(flow) = flows.get_mut(&ForwardFlow {
+                guest: source,
+                remote: dest,
+            })
+        {
+            flow.last = Instant::now();
+            if flow.ingress == local_ingress_mac {
+                if let Some(socket) = flow.rule.as_ref().and_then(|name| listeners.get(name)) {
+                    let _ = socket.socket.send_to(payload, flow.original_remote);
+                }
+            } else {
+                let mut forwarded = frame.to_vec();
+                forwarded[..6].copy_from_slice(&flow.ingress);
+                forwarded[6] = 0x02;
+                forwarded[7] = 0xfe;
+                forwarded[36..38].copy_from_slice(&flow.original_remote.port().to_be_bytes());
+                forwarded[40..42].fill(0);
+                enqueue(uplink, forwarded.into());
+            }
+            return true;
+        }
+        false
+    }
+
     fn route_forward(
         &self,
         frame: &[u8],

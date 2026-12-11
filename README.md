@@ -56,7 +56,7 @@ target/release/remu vm list --node lab-a
 
 노드 등록 시 사설 `--underlay-ip`를 지정하면 기본망의 Linux 브리지와 VXLAN 장치, 피어별 전달 항목을 자동으로 설정합니다. 노드에는 `CAP_NET_ADMIN`, `ip`, `bridge`가 필요하며, 물리망에서는 피어 사이 UDP 4789가 통과해야 합니다. `remu network show default`에서 적용 세대와 오류를 확인할 수 있습니다. 적용에 실패하면 컨트롤러가 다시 시도합니다. underlay IP를 생략한 노드는 네트워크 없는 VM만 배치할 수 있습니다.
 
-현재 VXLAN 자동 구성에는 커널 장치, 피어 전달 항목, remud LAN과 브리지를 잇는 TAP, 전역 IP 예약과 LAN별 공용 송신 NAT가 포함됩니다. TCP 포워딩 규칙을 만들면 모든 노드가 같은 외부 포트를 열고, 고정 LAN IP 또는 서비스 그룹의 준비된 VM으로 연결합니다. VM에는 원본 클라이언트 IP가 보입니다. 노드별 수신 주소는 `remu node update NAME --ingress-bind-ip IP`로 바꿀 수 있습니다. 서비스 그룹은 연결 수·CPU·메모리 기준으로 확장하고, 유휴 멤버의 연결이 끝난 뒤 축소합니다. 현재 UDP 클러스터 포워딩, 클러스터 가상 라우터, 외부 브리지망과 RAM 포함 교차 노드 스냅샷 복원은 구현되지 않았습니다. [클러스터 설계](docs/cluster-design.md) · [네트워크 통합 설계](docs/cluster-network-design.md) · [클러스터 API 명세](docs/cluster-api.md)
+현재 VXLAN 자동 구성에는 커널 장치, 피어 전달 항목, remud LAN과 브리지를 잇는 TAP, 전역 IP 예약과 LAN별 공용 송신 NAT가 포함됩니다. TCP 포워딩 규칙을 만들면 모든 노드가 같은 외부 포트를 열고, 고정 LAN IP 또는 서비스 그룹의 준비된 VM으로 연결합니다. 고정 LAN IP 대상 UDP 포워딩도 지원합니다. VM에는 원본 클라이언트 IP가 보입니다. 노드별 수신 주소는 `remu node update NAME --ingress-bind-ip IP`로 바꿀 수 있습니다. 서비스 그룹은 연결 수·CPU·메모리 기준으로 확장하고, 유휴 멤버의 연결이 끝난 뒤 축소합니다. UDP 서비스 그룹, 클러스터 가상 라우터, 외부 브리지망과 RAM 포함 교차 노드 스냅샷 복원은 구현되지 않았습니다. [클러스터 설계](docs/cluster-design.md) · [네트워크 통합 설계](docs/cluster-network-design.md) · [클러스터 API 명세](docs/cluster-api.md)
 
 ```sh
 remu network create app --cidr 10.42.20.0/24 --nat-gateway-node lab-a

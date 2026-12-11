@@ -167,6 +167,65 @@ def main():
                     check_forward(["nsenter", "-t", str(peer.pid), "-n"], "10.230.0.1",
                         forward_port, "10.230.0.2")
                     check_forward([], "10.230.0.2", forward_port, "10.230.0.1")
+                    with socket.create_connection(("10.230.0.2", forward_port), timeout=5) as old_client:
+                        old_client.settimeout(5)
+                        old_client.sendall(b"BEFORE_UPDATE")
+                        assert old_client.recv(32) == b"BEFORE_UPDATE"
+                        cli("vm", "send", vm,
+                            "busybox nc -lk -p 8083 -e /bin/cat >/tmp/forward-new.log 2>&1 & echo FORWARD_NEW")
+                        wait(lambda: "FORWARD_NEW" in cli("vm", "console", "--log", vm).stdout,
+                            "new guest TCP service did not start", 20)
+                        json_cli("network", "forward", "update", "remote-web", "--lan", "egress",
+                            "--target", f"{guest_ip}:8083")
+                        wait(lambda: all(item["ready"] and item["targets"] == [f"{guest_ip}:8083"]
+                            for item in json_cli("network", "forward", "show", "remote-web")["nodes"]),
+                            "forward target update did not reach both nodes", 20)
+                        old_client.sendall(b"AFTER_UPDATE")
+                        assert old_client.recv(32) == b"AFTER_UPDATE"
+                        with socket.create_connection(("10.230.0.2", forward_port), timeout=5) as new_client:
+                            new_client.settimeout(5)
+                            new_client.sendall(b"NEW_TARGET")
+                            assert new_client.recv(32) == b"NEW_TARGET"
+                            cli("vm", "send", vm, "netstat -nt; echo UPDATED_TARGET")
+                            wait(lambda: re.search(rf"{re.escape(guest_ip)}:8083\s+",
+                                cli("vm", "console", "--log", vm).stdout),
+                                "new TCP connection did not use updated target", 5)
+                    cli("vm", "send", vm,
+                        "busybox nc -u -lk -p 8081 -e /bin/cat >/tmp/udp.log 2>&1 & echo UDP_STARTED")
+                    wait(lambda: "UDP_STARTED" in cli("vm", "console", "--log", vm).stdout,
+                        "guest UDP service did not start", 20)
+                    udp_port = port()
+                    json_cli("network", "forward", "create", "remote-udp", "--protocol", "udp",
+                        "--external-port", str(udp_port), "--lan", "egress",
+                        "--target", f"{guest_ip}:8081")
+                    wait(lambda: all(item["ready"] for item in
+                        json_cli("network", "forward", "show", "remote-udp")["nodes"]),
+                        "cluster UDP forward did not bind on both nodes", 20)
+                    assert cli("network", "forward", "create", "duplicate-udp", "--protocol",
+                        "udp", "--external-port", str(port()), "--lan", "egress",
+                        "--target", f"{guest_ip}:8081", check=False).returncode != 0
+                    udp_client = ("import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); "
+                        "s.settimeout(5); s.sendto(b'UDP_ECHO', ('%s', %d)); "
+                        "assert s.recv(32)==b'UDP_ECHO'")
+                    subprocess.run(["nsenter", "-t", str(peer.pid), "-n", "python3", "-c",
+                        udp_client % ("10.230.0.1", udp_port)], check=True, timeout=12)
+                    cli("vm", "send", vm,
+                        "busybox nc -u -lk -p 8082 -e /bin/cat >/tmp/udp-b.log 2>&1 & echo UDP_B_STARTED")
+                    wait(lambda: "UDP_B_STARTED" in cli("vm", "console", "--log", vm).stdout,
+                        "second guest UDP service did not start", 20)
+                    udp_port_b = port()
+                    json_cli("network", "forward", "create", "remote-udp-b", "--protocol", "udp",
+                        "--external-port", str(udp_port_b), "--lan", "egress",
+                        "--target", f"{guest_ip}:8082")
+                    wait(lambda: all(item["ready"] for item in
+                        json_cli("network", "forward", "show", "remote-udp-b")["nodes"]),
+                        "second UDP forward did not bind on both nodes", 20)
+                    subprocess.run(["python3", "-c", udp_client % ("10.230.0.2", udp_port_b)],
+                        check=True, timeout=12)
+                    cli("network", "forward", "delete", "remote-udp-b")
+                    cli("network", "forward", "delete", "remote-udp")
+                    wait(lambda: cli("network", "forward", "show", "remote-udp",
+                        check=False).returncode != 0, "cluster UDP forward did not delete", 20)
                     cli("network", "forward", "delete", "remote-web")
                     wait(lambda: cli("network", "forward", "show", "remote-web",
                         check=False).returncode != 0, "cluster forward did not delete", 20)
@@ -179,7 +238,7 @@ def main():
                         "copied snapshot did not cold boot on node B", 90)
                     cli("vm", "stop", cloned)
                 suffix = ", cross-node cold snapshot boot" if args.snapshot else ""
-                suffix += ", original-IP TCP forward" if args.forward_check else ""
+                suffix += ", original-IP TCP and UDP forward" if args.forward_check else ""
                 print(f"PASS {cluster}: node B Alpine VM → VXLAN → node A shared NAT → host TCP{suffix}")
             except Exception:
                 print((root / "a.log").read_text()[-3000:])
