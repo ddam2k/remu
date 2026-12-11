@@ -178,6 +178,22 @@ impl Controller {
         ).await?;
         tx.execute("UPDATE remu_cluster_network SET gateway_ip='10.42.0.1'::inet WHERE cluster=$1 AND name='default' AND gateway_ip IS NULL",
             &[&self.0.name]).await?;
+        let assigned = tx
+            .execute(
+                "UPDATE remu_cluster_network net
+            SET gateway_node=(SELECT name FROM remu_cluster_node n
+                WHERE n.cluster=net.cluster AND n.underlay_ip IS NOT NULL ORDER BY name LIMIT 1),
+                generation=generation+1
+            WHERE net.cluster=$1 AND net.name='default' AND net.gateway_node IS NULL
+                AND EXISTS(SELECT 1 FROM remu_cluster_node n
+                    WHERE n.cluster=net.cluster AND n.underlay_ip IS NOT NULL)",
+                &[&self.0.name],
+            )
+            .await?;
+        if assigned != 0 {
+            tx.execute("UPDATE remu_cluster_node_network SET ready=false WHERE cluster=$1 AND network='default'",
+                &[&self.0.name]).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -280,7 +296,7 @@ impl Controller {
             let client = slot.as_ref().unwrap();
             let rows = client.query(
                 "SELECT net.name,net.vni,net.mtu,net.generation,n.name,n.url,n.token,host(n.underlay_ip),
-                        nn.ready,nn.applied_generation,nn.instance,n.sample->>'instance',net.cidr,net.nat_enabled
+                        nn.ready,nn.applied_generation,nn.instance,n.sample->>'instance',net.cidr,net.nat_enabled,net.gateway_node
                  FROM remu_cluster_network net
                  JOIN remu_cluster_node_network nn ON nn.cluster=net.cluster AND nn.network=net.name
                  JOIN remu_cluster_node n ON n.cluster=nn.cluster AND n.name=nn.node
@@ -293,6 +309,8 @@ impl Controller {
                 let network: String = row.get(0);
                 let generation: i64 = row.get(3);
                 let name: String = row.get(4);
+                let gateway_owner =
+                    row.get::<_, Option<String>>(14).as_deref() == Some(name.as_str());
                 let local: std::net::Ipv4Addr = row.get::<_, String>(7).parse()?;
                 let instance: Option<String> = row.get(11);
                 if row.get::<_, bool>(8)
@@ -328,6 +346,7 @@ impl Controller {
                         peers,
                         cidr: row.get(12),
                         nat_enabled: row.get(13),
+                        gateway_owner,
                     },
                 });
             }
@@ -525,7 +544,15 @@ impl Controller {
         let mut networks = Vec::new();
         for entry in &requested_lans {
             let Some(row) = tx.query_opt(
-                "SELECT cidr,nat_enabled FROM remu_cluster_network WHERE cluster=$1 AND name=$2 AND kind='overlay'",
+                "SELECT net.cidr,net.nat_enabled,
+                    EXISTS(SELECT 1 FROM remu_cluster_node_network nn
+                        JOIN remu_cluster_node n ON n.cluster=nn.cluster AND n.name=nn.node
+                        WHERE nn.cluster=net.cluster AND nn.network=net.name
+                          AND nn.node=net.gateway_node AND nn.ready
+                          AND nn.applied_generation=net.generation
+                          AND nn.instance=n.sample->>'instance'
+                          AND n.observed_at>clock_timestamp()-interval '15 seconds')
+                 FROM remu_cluster_network net WHERE net.cluster=$1 AND net.name=$2 AND net.kind='overlay'",
                 &[&self.0.name,&entry.name],
             ).await? else {
                 return Ok(Reservation::InvalidNetwork(format!("LAN {} does not exist", entry.name)));
@@ -538,7 +565,7 @@ impl Controller {
                     entry.name
                 )));
             }
-            if nat {
+            if nat && !row.get::<_, bool>(2) {
                 return Ok(Reservation::NetworkUnavailable(format!(
                     "LAN {} requires the shared NAT gateway, which is not ready",
                     entry.name

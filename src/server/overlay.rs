@@ -50,8 +50,14 @@ pub(super) async fn apply(
                 &wanted.name,
                 &wanted.cidr,
                 wanted.nat_enabled,
+                wanted.gateway_owner,
                 tap,
             )?;
+        } else {
+            app_for_worker
+                .0
+                .lans
+                .set_gateway_owner(&wanted.name, wanted.gateway_owner)?;
         }
         state.insert(key, wanted);
         Ok::<_, anyhow::Error>(result)
@@ -70,6 +76,10 @@ fn validate(wanted: &NetworkApply) -> Result<()> {
     ensure!((1..=16_777_215).contains(&wanted.vni), "invalid VXLAN VNI");
     ensure!((576..=9000).contains(&wanted.mtu), "invalid network MTU");
     ensure!(wanted.generation > 0, "invalid network generation");
+    ensure!(
+        !wanted.gateway_owner || wanted.nat_enabled,
+        "gateway owner requires NAT on the LAN"
+    );
     crate::net::network_range(&wanted.cidr)?;
     ensure!(
         wanted.local.is_private(),
@@ -337,6 +347,7 @@ mod tests {
             peers: vec!["127.0.0.1".parse().unwrap()],
             cidr: "10.42.0.0/24".into(),
             nat_enabled: false,
+            gateway_owner: false,
         };
         assert!(validate(&config).is_err());
     }
@@ -375,6 +386,7 @@ mod tests {
             peers: vec!["10.230.0.2".parse().unwrap()],
             cidr: "10.42.0.0/24".into(),
             nat_enabled: false,
+            gateway_owner: false,
         };
         let mut invalid = config.clone();
         invalid.local = "10.230.0.3".parse().unwrap();

@@ -111,7 +111,7 @@ Content-Type: application/json
 
 ### POST /v1/networks
 
-이름 있는 사설 LAN을 생성하고 VNI를 할당한다. NAT를 사용하지 않으면 `nat`을 생략한다. 같은 이름은 `409`다. NAT 설정은 희망 상태로 저장되지만 공용 게이트웨이 데이터 경로가 준비되기 전까지 해당 LAN의 VM 시작은 `409`다.
+이름 있는 사설 LAN을 생성하고 VNI를 할당한다. NAT를 사용하지 않으면 `nat`을 생략한다. 같은 이름은 `409`다. NAT LAN은 지정한 게이트웨이 노드의 최신 설정 적용과 생존 확인이 끝나야 VM을 시작할 수 있다. 준비되지 않았으면 `409`다.
 
 ```http
 POST /v1/networks HTTP/1.1
@@ -125,7 +125,8 @@ Content-Type: application/json
 
 {"name":"app","vni":2,"mtu":1450,"desired_generation":1,
  "cidr":"10.42.20.0/24","kind":"overlay",
- "nat":{"enabled":false,"gateway_ip":null,"owner_node":null},"nodes":[]}
+ "nat":{"enabled":false,"gateway_ip":null,"owner_node":null},
+ "gateway_ready":false,"nodes":[]}
 ```
 
 NAT를 켜려면 `nat.enabled=true`와 등록된 `nat.owner_node`를 지정한다. 현재 사용자 지정 게이트웨이 IP는 지원하지 않으며 CIDR 첫 호스트 주소를 사용한다.
@@ -305,7 +306,7 @@ Content-Type: application/json
 }
 ```
 
-`boot.create_disk_gib`로 새 RAW 디스크를 만들 수 있다. 기존 디스크를 사용할 때는 대상 노드에서 해당 파일을 읽을 수 있어야 한다. 디스크는 노드의 스냅샷 디렉터리와 같은 파일시스템에 둔다. 이름 있는 NAT 비활성 LAN은 PostgreSQL이 VM IP를 예약해 노드에 전달한다. 기본 LAN은 NAT가 켜져 있으므로 공용 게이트웨이가 구현되기 전까지 기본 네트워크를 쓰는 클러스터 VM 시작은 `409`다. 기존 VM별 `hostfwd`와 VM별 NAT 옵션은 클러스터 요청에서 거절한다. 스냅샷에서 새 VM을 만드는 요청은 후속 범위다.
+`boot.create_disk_gib`로 새 RAW 디스크를 만들 수 있다. 기존 디스크를 사용할 때는 대상 노드에서 해당 파일을 읽을 수 있어야 한다. 디스크는 노드의 스냅샷 디렉터리와 같은 파일시스템에 둔다. PostgreSQL이 LAN별 VM IP를 예약해 노드에 전달한다. NAT LAN의 VM은 게이트웨이 노드가 준비된 뒤 시작할 수 있다. 기본 LAN은 최초 등록된 언더레이 노드를 게이트웨이로 지정한다. 기존 VM별 `hostfwd`와 VM별 NAT 옵션은 클러스터 요청에서 거절한다. 스냅샷에서 새 VM을 만드는 요청은 후속 범위다.
 
 ### GET /v1/vms/{vm}
 

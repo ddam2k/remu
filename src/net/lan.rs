@@ -3,7 +3,8 @@ mod router;
 use super::{
     QUEUE,
     dhcp::Dhcp,
-    ipv4::{arp_reply, arp_target, be16, udp_frame},
+    ipv4::{arp_reply, arp_target, be16, ip, udp_frame},
+    nat::Nat,
 };
 use crate::api::{LanAttachment, LanLease};
 use anyhow::{Context, Result, bail, ensure};
@@ -18,7 +19,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const DEFAULT_CIDR: &str = "10.42.0.0/24";
@@ -129,8 +130,10 @@ impl Lans {
         name: &str,
         cidr: &str,
         nat: bool,
+        gateway_owner: bool,
         mut tap: File,
     ) -> Result<()> {
+        ensure!(!gateway_owner || nat, "NAT owner requires NAT on the LAN");
         let subnet = Subnet::parse(cidr)?;
         let mut uplinks = self.uplinks.lock().unwrap();
         let mut segments = self.segments.lock().unwrap();
@@ -143,30 +146,75 @@ impl Lans {
             "LAN {name} configuration differs from cluster network"
         );
         if uplinks.contains_key(name) {
+            segment
+                .gateway_owner
+                .store(gateway_owner, Ordering::Release);
             return Ok(());
         }
         ensure!(
             segment.switch.lock().unwrap().ports.is_empty(),
             "LAN {name} already has local VM ports; cannot join it to a cluster"
         );
+        segment.shared_nat.store(true, Ordering::Release);
+        segment
+            .gateway_owner
+            .store(gateway_owner, Ordering::Release);
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         segment.switch.lock().unwrap().uplink = Some(queue.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let worker_name = name.to_owned();
         let worker = thread::Builder::new()
             .name(format!("remu-uplink-{name}"))
             .spawn(move || {
                 let mut frame = [0u8; super::MAX + 1];
+                let mut sessions: HashMap<Ipv4Addr, (Nat, Instant)> = HashMap::new();
+                let mut replies = VecDeque::new();
                 while !worker_stop.load(Ordering::Acquire) {
                     let mut worked = false;
+                    let owner = segment.gateway_owner.load(Ordering::Acquire);
+                    if !owner {
+                        sessions.clear();
+                    }
+                    for _ in 0..64 {
+                        let next = segment.gateway_in.lock().unwrap().pop_front();
+                        let Some(next) = next else { break };
+                        if owner {
+                            segment.nat_frame(&worker_name, &next, &mut sessions, &mut replies);
+                        }
+                        worked = true;
+                    }
                     for _ in 0..64 {
                         match tap.read(&mut frame) {
                             Ok(n) if (14..=super::MAX).contains(&n) => {
-                                segment.inject(&frame[..n]);
+                                if !(owner
+                                    && segment.nat_frame(
+                                        &worker_name,
+                                        &frame[..n],
+                                        &mut sessions,
+                                        &mut replies,
+                                    ))
+                                {
+                                    segment.inject(&frame[..n]);
+                                }
                                 worked = true;
                             }
                             _ => break,
                         }
+                    }
+                    if owner {
+                        for (nat, _) in sessions.values_mut() {
+                            nat.poll(&mut replies);
+                        }
+                        sessions.retain(|_, (nat, last)| {
+                            nat.active() || last.elapsed() < Duration::from_secs(60)
+                        });
+                    }
+                    while let Some(reply) = replies.pop_front() {
+                        if !segment.inject(&reply) {
+                            enqueue(&queue, reply.into());
+                        }
+                        worked = true;
                     }
                     for _ in 0..64 {
                         let next = queue.lock().unwrap().pop_front();
@@ -188,6 +236,14 @@ impl Lans {
                 worker: Some(worker),
             },
         );
+        Ok(())
+    }
+
+    pub(crate) fn set_gateway_owner(&self, name: &str, owner: bool) -> Result<()> {
+        let segments = self.segments.lock().unwrap();
+        let segment = segments.get(name).context("cluster LAN is not attached")?;
+        ensure!(!owner || segment.nat, "NAT owner requires NAT on the LAN");
+        segment.gateway_owner.store(owner, Ordering::Release);
         Ok(())
     }
 
@@ -252,6 +308,9 @@ impl Lans {
 struct Segment {
     subnet: Subnet,
     nat: bool,
+    shared_nat: AtomicBool,
+    gateway_owner: AtomicBool,
+    gateway_in: Frames,
     switch: Mutex<Switch>,
 }
 
@@ -262,7 +321,7 @@ struct Switch {
 }
 
 impl Segment {
-    fn inject(&self, frame: &[u8]) {
+    fn inject(&self, frame: &[u8]) -> bool {
         let dest: [u8; 6] = frame[..6].try_into().unwrap();
         let source: [u8; 6] = frame[6..12].try_into().unwrap();
         let switch = self.switch.lock().unwrap();
@@ -273,15 +332,67 @@ impl Segment {
                     enqueue(frames, frame.clone());
                 }
             }
+            true
         } else if let Some(frames) = switch.ports.get(&dest) {
             enqueue(frames, frame.into());
+            true
+        } else {
+            false
         }
+    }
+
+    fn nat_frame(
+        &self,
+        name: &str,
+        frame: &[u8],
+        sessions: &mut HashMap<Ipv4Addr, (Nat, Instant)>,
+        replies: &mut VecDeque<Vec<u8>>,
+    ) -> bool {
+        if frame.get(..6) != Some(&SERVER_MAC)
+            || frame.get(12..14) != Some(&[8, 0][..])
+            || frame.get(14).is_none_or(|byte| byte >> 4 != 4)
+        {
+            return false;
+        }
+        let Some(source) = frame.get(26..30).map(ip) else {
+            return true;
+        };
+        if !(self.subnet.first()..self.subnet.end()).contains(&u32::from(source))
+            || frame.get(6..12) != Some(&mac(source)[..])
+        {
+            return true;
+        }
+        if !sessions.contains_key(&source) {
+            match Nat::new(
+                mac(source),
+                SERVER_MAC,
+                self.subnet.server(),
+                source,
+                self.subnet.prefix as u8,
+                &[],
+            ) {
+                Ok(nat) => {
+                    sessions.insert(source, (nat, Instant::now()));
+                }
+                Err(error) => {
+                    eprintln!("LAN {name} NAT initialization failed: {error:#}");
+                    return true;
+                }
+            }
+        }
+        let (nat, last) = sessions.get_mut(&source).unwrap();
+        *last = Instant::now();
+        nat.ingress(frame, replies);
+        true
     }
 
     fn new(subnet: Subnet, nat: bool) -> Self {
         Self {
             subnet,
             nat,
+            shared_nat: AtomicBool::new(false),
+            gateway_owner: AtomicBool::new(false),
+            gateway_in: Mutex::new(VecDeque::new()),
             switch: Mutex::new(Switch {
                 next: subnet.first(),
                 ports: HashMap::new(),
@@ -352,6 +463,9 @@ pub(crate) struct Port {
 }
 
 impl Port {
+    pub(crate) fn shared_nat(&self) -> bool {
+        self.segment.shared_nat.load(Ordering::Acquire)
+    }
     pub(crate) fn mac(&self) -> [u8; 6] {
         mac(self.lease.address)
     }
@@ -447,6 +561,14 @@ impl Port {
         }
         if dest[..2] == router::GATEWAY_MAC_PREFIX {
             self.routers.read().unwrap().forward(&self.lease, frame);
+            return true;
+        }
+        if dest == SERVER_MAC
+            && frame[12..14] == [8, 0]
+            && self.segment.shared_nat.load(Ordering::Acquire)
+            && self.segment.gateway_owner.load(Ordering::Acquire)
+        {
+            enqueue(&self.segment.gateway_in, frame.into());
             return true;
         }
         let switch = self.segment.switch.lock().unwrap();
@@ -585,7 +707,7 @@ mod uplink_tests {
             0
         );
         let lans = Lans::default();
-        lans.connect_uplink("test", "10.99.0.0/24", false, tap)
+        lans.connect_uplink("test", "10.99.0.0/24", false, false, tap)
             .unwrap();
         let address = Ipv4Addr::new(10, 99, 0, 3);
         let port = lans

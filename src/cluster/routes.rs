@@ -317,11 +317,24 @@ async fn network_list(
     for row in rows {
         let name: String = row.get(0);
         let peers = slot.as_ref().unwrap().query(
-            "SELECT nn.node,host(n.underlay_ip),nn.applied_generation,nn.ready,nn.error
+            "SELECT nn.node,host(n.underlay_ip),nn.applied_generation,nn.ready,nn.error,
+                COALESCE(n.observed_at > clock_timestamp()-interval '15 seconds'
+                    AND nn.instance=n.sample->>'instance',false)
              FROM remu_cluster_node_network nn JOIN remu_cluster_node n ON n.cluster=nn.cluster AND n.name=nn.node
              WHERE nn.cluster=$1 AND nn.network=$2 ORDER BY nn.node",
             &[&controller.0.name, &name],
         ).await.map_err(internal)?;
+        let owner: Option<String> = row.get(8);
+        let generation: i64 = row.get(3);
+        let gateway_ready = row.get::<_, bool>(6)
+            && owner.as_ref().is_some_and(|owner| {
+                peers.iter().any(|peer| {
+                    peer.get::<_, String>(0) == *owner
+                        && peer.get::<_, i64>(2) == generation
+                        && peer.get::<_, bool>(3)
+                        && peer.get::<_, bool>(5)
+                })
+            });
         networks.push(NetworkStatus {
             name,
             vni: row.get::<_, i32>(1) as u32,
@@ -334,8 +347,9 @@ async fn network_list(
                 gateway_ip: row
                     .get::<_, Option<String>>(7)
                     .map(|ip| ip.parse().expect("validated gateway IP")),
-                owner_node: row.get(8),
+                owner_node: owner,
             },
+            gateway_ready,
             nodes: peers
                 .into_iter()
                 .map(|peer| NetworkNodeStatus {
@@ -538,6 +552,13 @@ async fn register(controller: &Controller, endpoint: Endpoint) -> Http<NodeStatu
     .map_err(internal)?;
     if endpoint.underlay_ip.is_some() {
         tx.execute(
+            "UPDATE remu_cluster_network SET gateway_node=$2
+            WHERE cluster=$1 AND name='default' AND nat_enabled AND gateway_node IS NULL",
+            &[&controller.0.name, &endpoint.name],
+        )
+        .await
+        .map_err(internal)?;
+        tx.execute(
             "UPDATE remu_cluster_network SET generation=generation+1 WHERE cluster=$1",
             &[&controller.0.name],
         )
@@ -693,6 +714,37 @@ async fn node_delete(
     }
     if node.status(&tracked).active_vms > 0 {
         return Err(conflict("stop the node's active VMs before removing it"));
+    }
+    let owns_gateway = tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_network
+        WHERE cluster=$1 AND gateway_node=$2 AND nat_enabled",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?
+        .is_some();
+    if owns_gateway
+        && tx
+            .query_opt(
+                "SELECT 1 FROM remu_cluster_node
+        WHERE cluster=$1 AND name<>$2 AND underlay_ip IS NOT NULL",
+                &[&controller.0.name, &name],
+            )
+            .await
+            .map_err(internal)?
+            .is_some()
+    {
+        return Err(conflict("move the node's NAT gateways before removing it"));
+    }
+    if owns_gateway {
+        tx.execute(
+            "UPDATE remu_cluster_network SET gateway_node=NULL,generation=generation+1
+            WHERE cluster=$1 AND gateway_node=$2",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?;
     }
     if tx
         .query_opt(

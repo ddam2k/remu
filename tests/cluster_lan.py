@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import uuid
@@ -64,8 +65,6 @@ def main():
                 "--name", "unreserved", "--mem", "512", "--cdrom", str(args.iso),
                 "--lan", "app"], text=True, capture_output=True, timeout=35)
             assert local_start.returncode != 0 and "managed by a cluster" in local_start.stderr
-            assert cli("vm", "start", "--name", "default-nat", "--mem", "512",
-                "--cdrom", str(args.iso), check=False).returncode != 0
             vm = cli("vm", "start", "--name", "lan-test", "--mem", "512",
                 "--cdrom", str(args.iso), "--lan", "app").stdout.strip()
             lease = json_cli("vm", "status", vm)["lan"]["address"]
@@ -82,6 +81,34 @@ def main():
                 "VM could not ping the host over TAP", 20)
             subprocess.run(["ping", "-c", "1", "-W", "2", lease], check=True,
                 stdout=subprocess.DEVNULL)
+            json_cli("network", "create", "egress", "--cidr", "10.42.30.0/24",
+                "--nat-gateway-node", "node-a")
+            wait(lambda: json_cli("network", "show", "egress")["gateway_ready"],
+                "shared NAT gateway was not applied", 20)
+            nat_vm = cli("vm", "start", "--name", "nat-test", "--mem", "512",
+                "--cdrom", str(args.iso), "--lan", "egress").stdout.strip()
+            wait(lambda: "login:" in cli("vm", "console", "--log", nat_vm).stdout,
+                "NAT guest login did not appear", 90)
+            cli("vm", "send", nat_vm, "root")
+            wait(lambda: ":~#" in cli("vm", "console", "--log", nat_vm).stdout,
+                "NAT guest root login failed", 20)
+            with socket.socket() as server:
+                server.bind(("10.230.0.1", 0))
+                server.listen(1)
+                server.settimeout(20)
+                host_port = server.getsockname()[1]
+                cli("vm", "send", nat_vm,
+                    "ip link set eth0 up && udhcpc -i eth0 -q -n >/dev/null 2>&1 && "
+                    f"echo NAT_REQUEST | busybox nc -w 5 10.230.0.1 {host_port}; "
+                    "printf '\\nNATRESULT:%s\\n' \"$?\"")
+                connection, peer = server.accept()
+                with connection:
+                    assert peer[0] == "10.230.0.1", peer
+                    assert b"NAT_REQUEST" in connection.recv(128)
+                    connection.sendall(b"NAT_OK\n")
+            wait(lambda: "NATRESULT:0" in cli("vm", "console", "--log", nat_vm).stdout
+                and "NAT_OK" in cli("vm", "console", "--log", nat_vm).stdout,
+                "shared NAT did not relay guest TCP", 20)
             boot = {
                 "disk": "", "disk_controller": "ide", "create_disk_gib": 0,
                 "cdrom": str(args.iso), "seed": "", "order": "cdrom", "firmware": "bios",
@@ -119,12 +146,14 @@ def main():
             wait(lambda: cli("service-group", "show", "web", check=False).returncode != 0,
                 "service group did not stop and delete its member", 40)
             assert json_cli("vm", "status", member["vm_id"])["state"] == "stopped"
-            print(f"PASS {cluster}: global IPAM, DHCP, VM↔TAP↔bridge, group TCP readiness and lifecycle")
+            print(f"PASS {cluster}: global IPAM, DHCP, VM↔TAP↔bridge, shared NAT TCP, group readiness and lifecycle")
         except Exception:
             print(log.read_text()[-3000:])
             print(cli("network", "show", "app", check=False).stdout[-3000:])
             if "member" in locals():
                 print(cli("vm", "console", "--log", member["vm_id"], check=False).stdout[-3000:])
+            if "nat_vm" in locals():
+                print(cli("vm", "console", "--log", nat_vm, check=False).stdout[-3000:])
             raise
         finally:
             daemon.terminate()

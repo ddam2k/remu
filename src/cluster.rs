@@ -90,6 +90,8 @@ pub struct NetworkApply {
     pub cidr: String,
     #[serde(default)]
     pub nat_enabled: bool,
+    #[serde(default)]
+    pub gateway_owner: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -151,6 +153,7 @@ pub struct NetworkStatus {
     pub cidr: String,
     pub kind: String,
     pub nat: NatConfig,
+    pub gateway_ready: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]

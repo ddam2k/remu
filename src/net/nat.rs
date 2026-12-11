@@ -76,6 +76,9 @@ pub struct Nat {
     resolver: Ipv4Addr,
 }
 impl Nat {
+    pub(super) fn active(&self) -> bool {
+        !self.tcp.is_empty() || !self.udp.is_empty() || !self.icmp.is_empty()
+    }
     pub fn new(
         mac: [u8; 6],
         router_mac: [u8; 6],

@@ -265,7 +265,7 @@ impl Network {
         }))
     }
     pub(crate) fn lan(port: Arc<LanPort>, hostfwd: &[String]) -> Result<Self> {
-        let nat = if port.lease.nat {
+        let nat = if port.lease.nat && !port.shared_nat() {
             let (router_mac, gateway) = port.nat_gateway().unwrap();
             let (_, prefix, _) = port.proxy_endpoint();
             Some(Box::new(nat::Nat::new(
