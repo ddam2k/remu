@@ -531,6 +531,106 @@ Content-Type: application/json
 }
 ```
 
+## 클러스터 가상 라우터 API
+
+가상 라우터는 NAT가 꺼진 기존 클러스터 LAN에 연결한다. `owner_node`는 필수이며 등록된 underlay 노드여야 한다. 컨트롤러는 라우터 설정을 PostgreSQL에 저장하고, 소유 노드에 상태 유지 라우터를 적용하며 다른 노드에는 게이트웨이 중계 설정을 적용한다. `gateway_owner`는 컨트롤러가 노드별로 결정한다. 노드별 적용은 비동기일 수 있으므로 `/nodes`에서 확인한다.
+
+### POST /v1/routers
+
+```http
+POST /v1/routers HTTP/1.1
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+
+{"name":"app-router","owner_node":"node-a",
+ "interfaces":[{"lan":"app-a"},{"lan":"app-b"}],
+ "rules":[{"from":"app-a","to":"app-b","protocol":"icmp","action":"allow"}]}
+
+HTTP/1.1 201 Created
+Content-Type: application/json
+
+{"name":"app-router","owner_node":"node-a","gateway_owner":true,
+ "interfaces":[
+   {"lan":"app-a","cidr":"10.42.71.0/24","advertise_routes":true},
+   {"lan":"app-b","cidr":"10.42.72.0/24","advertise_routes":true}],
+ "rules":[{"from":"app-a","to":"app-b","protocol":"icmp","action":"allow"}]}
+```
+
+이름 중복은 `409`, 존재하지 않거나 NAT가 켜진 LAN과 잘못된 소유 노드는 `400`이다.
+
+### GET /v1/routers 및 GET /v1/routers/{name}
+
+```http
+GET /v1/routers/app-router HTTP/1.1
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"name":"app-router","owner_node":"node-a","gateway_owner":true,
+ "interfaces":[
+   {"lan":"app-a","cidr":"10.42.71.0/24","advertise_routes":true},
+   {"lan":"app-b","cidr":"10.42.72.0/24","advertise_routes":true}],
+ "rules":[{"from":"app-a","to":"app-b","protocol":"icmp","action":"allow"}]}
+```
+
+목록 API는 같은 객체의 배열을 반환한다. 없는 이름은 `404`다.
+
+### GET /v1/routers/{name}/nodes
+
+```http
+GET /v1/routers/app-router/nodes HTTP/1.1
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+[
+  {"name":"node-a","applied_generation":1,"ready":true,"error":null},
+  {"name":"node-b","applied_generation":1,"ready":true,"error":null}
+]
+```
+
+`ready`는 저장된 세대가 노드의 현재 데몬 인스턴스에 적용됐고 노드 보고가 최신일 때만 `true`다. 적용 실패 원인은 `error`에 표시한다.
+
+### PUT /v1/routers/{name}
+
+```http
+PUT /v1/routers/app-router HTTP/1.1
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+
+{"name":"app-router","owner_node":"node-a",
+ "interfaces":[{"lan":"app-a"},{"lan":"app-b"}],
+ "rules":[
+   {"from":"app-a","to":"app-b","protocol":"icmp","action":"allow"},
+   {"from":"app-b","to":"app-a","protocol":"icmp","action":"allow"}]}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"name":"app-router","owner_node":"node-a","gateway_owner":true,
+ "interfaces":[
+   {"lan":"app-a","cidr":"10.42.71.0/24","advertise_routes":true},
+   {"lan":"app-b","cidr":"10.42.72.0/24","advertise_routes":true}],
+ "rules":[
+   {"from":"app-a","to":"app-b","protocol":"icmp","action":"allow"},
+   {"from":"app-b","to":"app-a","protocol":"icmp","action":"allow"}]}
+```
+
+수정은 적용 세대를 올린다. 이름이 URL과 다르면 `400`, 없는 라우터는 `404`다.
+
+### DELETE /v1/routers/{name}
+
+```http
+DELETE /v1/routers/app-router HTTP/1.1
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 202 Accepted
+```
+
+컨트롤러가 각 노드의 라우터를 제거한 뒤 DB 기록을 삭제한다. 없는 이름은 `404`다. CLI는 `remu router create --config router.json`, `remu router nodes app-router`, `remu router update --config router.json`, `remu router delete app-router`를 사용한다.
+
 ## 서비스 그룹 API
 
 그룹 조정기는 TCP 준비 확인 후 노드별 최근 연결·대기 연결·세션 수와 VM의 CPU·메모리 표본으로 목표 대수를 조정한다. 축소 후보는 `draining=true`로 표시해 새 연결을 막고 기존 연결이 끝나면 정지한다. `scale_in_delay_secs` 기본값은 120초다. 스냅샷 원본은 RAM 상태를 복원하지 않고 디스크 템플릿으로 펼친 뒤 새 IP를 가진 VM으로 부팅한다. 소스 노드와 실행 노드가 다르면 필요한 부팅 파일을 SHA-256으로 확인한 뒤 전송하며, 실행 중인 쓰기 가능 RAW 디스크는 `409`로 거절한다.

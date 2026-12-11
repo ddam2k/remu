@@ -2,6 +2,7 @@ mod artifacts;
 mod db;
 mod forwards;
 mod groups;
+mod routers;
 mod routes;
 
 use crate::api::{Boot, Guest};
@@ -157,6 +158,14 @@ pub struct NetworkStatus {
     pub kind: String,
     pub nat: NatConfig,
     pub gateway_ready: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RouterNodeStatus {
+    pub name: String,
+    pub applied_generation: i64,
+    pub ready: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -389,6 +398,12 @@ impl Controller {
                     }
                     request.send(body.as_ref())?
                 }
+                Method::PUT => agent
+                    .put(url)
+                    .header("Authorization", auth)
+                    .header("Content-Type", "application/json")
+                    .send(body.as_ref())?,
+                Method::DELETE => agent.delete(url).header("Authorization", auth).call()?,
                 _ => anyhow::bail!("unsupported node method"),
             };
             Ok(NodeReply {

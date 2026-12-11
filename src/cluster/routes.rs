@@ -64,6 +64,12 @@ pub(super) fn router(controller: Controller) -> Router {
         )
         .route("/v1/networks", get(network_list).post(network_create))
         .route("/v1/networks/{network}", get(network_show))
+        .route("/v1/routers", get(router_list).post(router_create))
+        .route(
+            "/v1/routers/{name}",
+            get(router_show).put(router_update).delete(router_delete),
+        )
+        .route("/v1/routers/{name}/nodes", get(router_nodes))
         .route(
             "/v1/network-forwards",
             get(forward_list).post(forward_create),
@@ -89,6 +95,255 @@ pub(super) fn router(controller: Controller) -> Router {
         .route("/v1/vms/{vm}/snapshots/{id}", get(proxy_snapshot))
         .layer(DefaultBodyLimit::max(64 << 10))
         .with_state(controller)
+}
+
+async fn validated_router(
+    controller: &Controller,
+    mut config: api::RouterConfig,
+) -> Http<api::RouterConfig> {
+    let owner = config
+        .owner_node
+        .as_deref()
+        .filter(|name| valid_name(name))
+        .ok_or_else(|| bad("cluster router requires a valid owner_node"))?;
+    if !valid_name(&config.name) || !(1..=16).contains(&config.interfaces.len()) {
+        return Err(bad("invalid router name or interface count"));
+    }
+    let client = controller.db().await.map_err(internal)?;
+    let client = client.as_ref().unwrap();
+    if client
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_node WHERE cluster=$1 AND name=$2 AND underlay_ip IS NOT NULL",
+            &[&controller.0.name, &owner],
+        )
+        .await
+        .map_err(internal)?
+        .is_none()
+    {
+        return Err(bad("router owner node is not registered with an underlay IP"));
+    }
+    let mut used = std::collections::HashSet::new();
+    for interface in &mut config.interfaces {
+        if !valid_name(&interface.lan) || !used.insert(interface.lan.clone()) {
+            return Err(bad("invalid or duplicate router LAN"));
+        }
+        let row = client
+            .query_opt(
+                "SELECT cidr,nat_enabled FROM remu_cluster_network WHERE cluster=$1 AND name=$2 AND kind='overlay'",
+                &[&controller.0.name, &interface.lan],
+            )
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| bad("router LAN does not exist"))?;
+        let cidr: String = row.get(0);
+        if row.get::<_, bool>(1) || (!interface.cidr.is_empty() && interface.cidr != cidr) {
+            return Err(bad("router LAN has NAT or a different CIDR"));
+        }
+        interface.cidr = cidr;
+    }
+    config.gateway_owner = true;
+    Ok(config)
+}
+
+async fn router_list(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+) -> Http<Json<Vec<api::RouterConfig>>> {
+    auth(&controller, &headers)?;
+    let slot = controller.db().await.map_err(internal)?;
+    let rows = slot
+        .as_ref()
+        .unwrap()
+        .query(
+            "SELECT config FROM remu_cluster_router WHERE cluster=$1 AND NOT deleting ORDER BY name",
+            &[&controller.0.name],
+        )
+        .await
+        .map_err(internal)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| serde_json::from_value(row.get(0)).map_err(internal))
+            .collect::<Http<Vec<_>>>()?,
+    ))
+}
+
+async fn router_show(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<Json<api::RouterConfig>> {
+    auth(&controller, &headers)?;
+    let slot = controller.db().await.map_err(internal)?;
+    let row = slot
+        .as_ref()
+        .unwrap()
+        .query_opt(
+            "SELECT config FROM remu_cluster_router WHERE cluster=$1 AND name=$2 AND NOT deleting",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| missing("router not found"))?;
+    Ok(Json(serde_json::from_value(row.get(0)).map_err(internal)?))
+}
+
+async fn router_nodes(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<Json<Vec<RouterNodeStatus>>> {
+    auth(&controller, &headers)?;
+    let slot = controller.db().await.map_err(internal)?;
+    let client = slot.as_ref().unwrap();
+    let generation: i64 = client
+        .query_opt(
+            "SELECT generation FROM remu_cluster_router WHERE cluster=$1 AND name=$2 AND NOT deleting",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| missing("router not found"))?
+        .get(0);
+    let rows = client
+        .query(
+            "SELECT nr.node,nr.applied_generation,nr.ready,nr.error,
+                COALESCE(n.observed_at>clock_timestamp()-interval '15 seconds'
+                    AND nr.instance=n.sample->>'instance',false)
+             FROM remu_cluster_node_router nr
+             JOIN remu_cluster_node n ON n.cluster=nr.cluster AND n.name=nr.node
+             WHERE nr.cluster=$1 AND nr.router=$2 ORDER BY nr.node",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| RouterNodeStatus {
+                name: row.get(0),
+                applied_generation: row.get(1),
+                ready: row.get::<_, bool>(2)
+                    && row.get::<_, i64>(1) == generation
+                    && row.get::<_, bool>(4),
+                error: row.get(3),
+            })
+            .collect(),
+    ))
+}
+
+async fn router_create(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Json(config): Json<api::RouterConfig>,
+) -> Http<(StatusCode, Json<api::RouterConfig>)> {
+    auth(&controller, &headers)?;
+    let config = validated_router(&controller, config).await?;
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    let inserted = tx
+        .execute(
+            "INSERT INTO remu_cluster_router(cluster,name,config) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+            &[&controller.0.name, &config.name, &serde_json::to_value(&config).map_err(internal)?],
+        )
+        .await
+        .map_err(internal)?;
+    if inserted == 0 {
+        return Err(conflict("router already exists"));
+    }
+    tx.execute(
+        "INSERT INTO remu_cluster_node_router(cluster,node,router)
+         SELECT cluster,name,$2 FROM remu_cluster_node WHERE cluster=$1 AND underlay_ip IS NOT NULL",
+        &[&controller.0.name, &config.name],
+    )
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    drop(slot);
+    controller.reconcile_routers().await.map_err(internal)?;
+    Ok((StatusCode::CREATED, Json(config)))
+}
+
+async fn router_update(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(config): Json<api::RouterConfig>,
+) -> Http<Json<api::RouterConfig>> {
+    auth(&controller, &headers)?;
+    if name != config.name {
+        return Err(bad("router name must match the request path"));
+    }
+    let config = validated_router(&controller, config).await?;
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    let changed = tx
+        .execute(
+            "UPDATE remu_cluster_router SET config=$3,generation=generation+1
+             WHERE cluster=$1 AND name=$2 AND NOT deleting",
+            &[
+                &controller.0.name,
+                &name,
+                &serde_json::to_value(&config).map_err(internal)?,
+            ],
+        )
+        .await
+        .map_err(internal)?;
+    if changed == 0 {
+        return Err(missing("router not found"));
+    }
+    tx.execute(
+        "UPDATE remu_cluster_node_router SET ready=false WHERE cluster=$1 AND router=$2",
+        &[&controller.0.name, &name],
+    )
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    drop(slot);
+    controller.reconcile_routers().await.map_err(internal)?;
+    Ok(Json(config))
+}
+
+async fn router_delete(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<StatusCode> {
+    auth(&controller, &headers)?;
+    let slot = controller.db().await.map_err(internal)?;
+    let changed = slot
+        .as_ref()
+        .unwrap()
+        .execute(
+            "UPDATE remu_cluster_router SET deleting=true WHERE cluster=$1 AND name=$2",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?;
+    if changed == 0 {
+        return Err(missing("router not found"));
+    }
+    slot.as_ref()
+        .unwrap()
+        .execute(
+            "UPDATE remu_cluster_node_router SET ready=false WHERE cluster=$1 AND router=$2",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?;
+    drop(slot);
+    controller.reconcile_routers().await.map_err(internal)?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn forward_list(
@@ -974,6 +1229,13 @@ async fn register(controller: &Controller, endpoint: Endpoint) -> Http<NodeStatu
     .map_err(internal)?;
     if endpoint.underlay_ip.is_some() {
         tx.execute(
+            "INSERT INTO remu_cluster_node_router(cluster,node,router)
+             SELECT cluster,$2,name FROM remu_cluster_router WHERE cluster=$1 AND NOT deleting",
+            &[&controller.0.name, &endpoint.name],
+        )
+        .await
+        .map_err(internal)?;
+        tx.execute(
             "UPDATE remu_cluster_network SET gateway_node=$2
             WHERE cluster=$1 AND name='default' AND nat_enabled AND gateway_node IS NULL",
             &[&controller.0.name, &endpoint.name],
@@ -1170,6 +1432,17 @@ async fn node_delete(
         )
         .await
         .map_err(internal)?;
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_router WHERE cluster=$1 AND config->>'owner_node'=$2 AND NOT deleting",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict("delete or move routers owned by this node first"));
     }
     if tx
         .query_opt(

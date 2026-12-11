@@ -6,7 +6,7 @@ pub(super) use service::SERVICE_MAC_PREFIX;
 use super::{Lans, Segment, Subnet, enqueue, mac, validate};
 use crate::{
     api::{LanLease, RouterConfig},
-    net::ipv4::{checksum, ether},
+    net::ipv4::{checksum, ether, ip},
 };
 use anyhow::{Context, Result, ensure};
 use firewall::{Firewall, Packet};
@@ -263,11 +263,16 @@ impl Routers {
         else {
             return;
         };
-        if router
-            .interfaces
-            .get(&lease.name)
-            .is_none_or(|ingress| frame[..6] != ingress.mac())
-        {
+        let Some(ingress) = router.interfaces.get(&lease.name) else {
+            return;
+        };
+        if frame[..6] != ingress.mac() {
+            return;
+        }
+        if !router.config.gateway_owner {
+            if let Some(uplink) = &ingress.segment.switch.lock().unwrap().uplink {
+                enqueue(uplink, frame.into());
+            }
             return;
         }
         let Some(packet) = Packet::parse(frame) else {
@@ -285,14 +290,14 @@ impl Routers {
         }) else {
             return;
         };
-        let frames = interface
-            .segment
-            .switch
-            .lock()
-            .unwrap()
-            .ports
-            .get(&destination_mac)
-            .cloned();
+        let frames = {
+            let switch = interface.segment.switch.lock().unwrap();
+            switch
+                .ports
+                .get(&destination_mac)
+                .cloned()
+                .or_else(|| switch.uplink.clone())
+        };
         let Some(frames) = frames else { return };
         if !router
             .firewall
@@ -310,5 +315,36 @@ impl Routers {
         let sum = checksum(&forwarded[offset..offset + 20]);
         forwarded[offset + 10..offset + 12].copy_from_slice(&sum.to_be_bytes());
         enqueue(&frames, forwarded.into());
+    }
+
+    pub(super) fn forward_remote(&self, lan: &str, frame: &[u8]) -> bool {
+        let Some(interface) = self.interface(lan) else {
+            return false;
+        };
+        let Some(router) = self.owners.get(lan).and_then(|name| self.by_name.get(name)) else {
+            return false;
+        };
+        if !router.config.gateway_owner || frame.get(..6) != Some(&interface.mac()[..]) {
+            return false;
+        }
+        let Some(source) = frame.get(26..30).map(ip) else {
+            return true;
+        };
+        if frame.get(12..14) != Some(&[8, 0][..])
+            || !(interface.segment.subnet.first()..interface.segment.subnet.end())
+                .contains(&source.to_bits())
+            || frame.get(6..12) != Some(&mac(source)[..])
+        {
+            return true;
+        }
+        let lease = LanLease {
+            name: lan.to_owned(),
+            cidr: interface.segment.subnet.cidr(),
+            address: source,
+            nat: false,
+            mtu: None,
+        };
+        self.forward(&lease, frame);
+        true
     }
 }

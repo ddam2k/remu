@@ -159,10 +159,10 @@ impl Controller {
         } else {
             0
         };
-        if version < 7 {
+        if version < 8 {
             tx.batch_execute(include_str!("schema.sql")).await?;
             tx.execute(
-                "INSERT INTO remu_schema_version(version) VALUES(7) ON CONFLICT DO NOTHING",
+                "INSERT INTO remu_schema_version(version) VALUES(8) ON CONFLICT DO NOTHING",
                 &[],
             )
             .await?;
@@ -279,6 +279,9 @@ impl Controller {
             }
             if let Err(error) = self.reconcile_networks().await {
                 eprintln!("cluster network reconciliation: {error:#}");
+            }
+            if let Err(error) = self.reconcile_routers().await {
+                eprintln!("cluster router reconciliation: {error:#}");
             }
         }
     }

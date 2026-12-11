@@ -1,6 +1,6 @@
 # remu 클러스터 네트워크 통합 설계
 
-> 목표 설계와 구현 상태를 함께 기록한다. 현재 PostgreSQL 전역 IP 임대, 노드별 브리지·VXLAN·TAP, LAN별 송신 NAT 게이트웨이, 모든 노드의 TCP 및 고정 IP 대상 UDP 포워딩, 서비스 그룹의 연결 수·CPU·메모리 기반 확장·축소, 원본 노드에서 배치 노드로 부팅 파일·콜드 부팅 스냅샷 디스크 복사를 구현했다. 한 호스트의 격리된 두 네트워크 네임스페이스에서 원격 Alpine VM의 송신 NAT·수신 TCP·UDP 포워딩을 검증했다. 두 물리 노드 검증, UDP 서비스 그룹, 외부 브리지망, 가상 라우터 게이트웨이, RAM 포함 스냅샷 복원은 남아 있다. 아래의 미구현 API·CLI와 데이터 경로는 목표 설계다.
+> 목표 설계와 구현 상태를 함께 기록한다. 현재 PostgreSQL 전역 IP 임대, 노드별 브리지·VXLAN·TAP, LAN별 송신 NAT 게이트웨이, 모든 노드의 TCP 및 고정 IP 대상 UDP 포워딩, 서비스 그룹의 연결 수·CPU·메모리 기반 확장·축소, 원본 노드에서 배치 노드로 부팅 파일·콜드 부팅 스냅샷 디스크 복사, 클러스터 가상 라우터를 구현했다. 두 물리 노드의 LAN·NAT·서비스 그룹·라우터 ICMP/TCP/UDP를 검증했다. UDP 서비스 그룹, 외부 브리지망, RAM 포함 스냅샷 복원은 남아 있다. 아래의 미구현 API·CLI와 데이터 경로는 목표 설계다.
 
 모든 노드에서 외부 포트를 받아 사설 LAN의 `IP:PORT` 또는 서비스 그룹으로 보내는 요구와 세부 정책은 [클러스터 수신 포워딩 계획](cluster-ingress-forwarding-plan.md)에 기록한다. 클러스터 포워딩에 관한 이전 N11은 N15·N18로 대체했다. 원본 클라이언트 IP 보존은 N19로 확정했으며, 연결별 응답 경로의 구현 방식은 검증이 필요하다.
 
@@ -114,7 +114,7 @@ remu vm start --network bridge --bridge-name public alpine-bridge.img
 
 ### 관리 API 초안
 
-아래 표에서 망 생성·목록·상세와 노드별 바인드 설정은 구현했다. 나머지는 **구현 전 API 초안**이다. 구현한 경로의 요청·응답은 [클러스터 API 명세](cluster-api.md)를 따른다. 예시의 MTU 1450과 지정 노드 `node-a`는 설명용 값이다. `gateway_ip`를 생략하면 N12에 따라 CIDR의 첫 호스트 주소를 사용한다.
+아래 표에서 망 생성·목록·상세, 노드별 바인드 설정, 외부 포워딩, 서비스 그룹, 가상 라우터는 구현했다. 나머지는 **구현 전 API 초안**이다. 구현한 경로의 요청·응답은 [클러스터 API 명세](cluster-api.md)를 따른다. 예시의 MTU 1450과 지정 노드 `node-a`는 설명용 값이다. `gateway_ip`를 생략하면 N12에 따라 CIDR의 첫 호스트 주소를 사용한다.
 
 | 작업 | 제안 API | CLI 형태 |
 | --- | --- | --- |
@@ -125,7 +125,8 @@ remu vm start --network bridge --bridge-name public alpine-bridge.img
 | 게이트웨이 지정 노드 변경 | `POST /v1/networks/{name}/gateway/move` | `remu network gateway move` |
 | 외부 포워딩 | `POST/GET /v1/network-forwards`, `GET/PUT/DELETE /v1/network-forwards/{name}` | `remu network forward create/list/show/delete` |
 | 서비스 그룹 | `POST/GET /v1/service-groups`, `GET/PUT/DELETE /v1/service-groups/{name}` | `remu service-group create/list/show/delete` |
-| 가상 라우터·서비스 | 기존 `/v1/routers`, `/v1/routers/{router}/services`의 클러스터 자원화 | 기존 `remu router` 명령 |
+| 가상 라우터 | `POST/GET /v1/routers`, `GET/PUT/DELETE /v1/routers/{name}`, `GET /v1/routers/{name}/nodes` | `remu router create/list/status/update/delete/nodes` |
+| 라우터 서비스 | 기존 `/v1/routers/{router}/services`의 클러스터 자원화 | 기존 `remu router service` 명령 |
 | 그룹 오토스케일 | 서비스 그룹의 `autoscale` 정책과 멤버 상태 조회 | `remu service-group show NAME` |
 
 사설 LAN 생성 요청 예시는 다음과 같다. VNI는 컨트롤러가 예약해 응답하며 NAT 게이트웨이 노드는 망별로 한 대만 활성화한다.

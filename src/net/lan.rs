@@ -291,6 +291,7 @@ impl Lans {
         let worker_stop = stop.clone();
         let worker_name = name.to_owned();
         let local_ingress_mac = ingress_mac(local);
+        let routers = self.routers.clone();
         let forward_stats = self.forward_stats.clone();
         let (commands, requests) = mpsc::channel();
         let worker = thread::Builder::new()
@@ -584,6 +585,11 @@ impl Lans {
                                     if let Some(nat) = ingress_nats.get_mut(packet.source.ip()) {
                                         nat.ingress(incoming, &mut forward_replies);
                                     }
+                                } else if routers
+                                    .read()
+                                    .unwrap()
+                                    .forward_remote(&worker_name, incoming)
+                                {
                                 } else if !(owner
                                     && (segment.route_udp_forward(
                                         incoming,

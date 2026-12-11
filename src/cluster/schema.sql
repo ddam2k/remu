@@ -46,6 +46,28 @@ END $$;
 ALTER TABLE remu_cluster_network ADD COLUMN IF NOT EXISTS gateway_ip inet;
 ALTER TABLE remu_cluster_network ADD COLUMN IF NOT EXISTS gateway_node text;
 
+CREATE TABLE IF NOT EXISTS remu_cluster_router (
+    cluster text NOT NULL REFERENCES remu_cluster(name),
+    name text NOT NULL,
+    config jsonb NOT NULL,
+    generation bigint NOT NULL DEFAULT 1,
+    deleting boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (cluster, name)
+);
+
+CREATE TABLE IF NOT EXISTS remu_cluster_node_router (
+    cluster text NOT NULL,
+    node text NOT NULL,
+    router text NOT NULL,
+    applied_generation bigint NOT NULL DEFAULT 0,
+    ready boolean NOT NULL DEFAULT false,
+    error text,
+    instance text,
+    PRIMARY KEY (cluster, node, router),
+    FOREIGN KEY (cluster, node) REFERENCES remu_cluster_node(cluster, name) ON DELETE CASCADE,
+    FOREIGN KEY (cluster, router) REFERENCES remu_cluster_router(cluster, name) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS remu_cluster_network_lease (
     cluster text NOT NULL,
     network text NOT NULL,

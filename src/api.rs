@@ -100,6 +100,14 @@ pub struct RouterConfig {
     pub interfaces: Vec<RouterInterface>,
     #[serde(default)]
     pub rules: Vec<RouterRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_node: Option<String>,
+    #[serde(default = "router_gateway_owner")]
+    pub gateway_owner: bool,
+}
+
+fn router_gateway_owner() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

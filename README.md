@@ -58,7 +58,7 @@ target/release/remu vm list --node lab-a
 
 새 클러스터의 기본 LAN MTU는 `--default-network-mtu`로 지정할 수 있습니다. 기본값은 1450이며 VXLAN MTU는 두 노드 underlay 인터페이스의 MTU에서 각각 50바이트를 뺀 값 이하여야 합니다. 클러스터 DHCP는 이 MTU를 옵션 26으로 전달합니다. 일부 게스트의 DHCP 스크립트는 옵션을 무시하므로 게스트에서 MTU가 실제 적용됐는지도 확인해야 합니다. `br_netfilter`와 호스트의 `FORWARD DROP` 정책을 함께 쓰면 브리지의 IPv4 패킷이 차단될 수 있습니다. 이 경우 [remu 인터페이스 전용 방화벽 규칙](docs/two-node-deployment.md)을 적용합니다.
 
-현재 VXLAN 자동 구성에는 커널 장치, 피어 전달 항목, remud LAN과 브리지를 잇는 TAP, 전역 IP 예약과 LAN별 공용 송신 NAT가 포함됩니다. TCP 포워딩 규칙을 만들면 모든 노드가 같은 외부 포트를 열고, 고정 LAN IP 또는 서비스 그룹의 준비된 VM으로 연결합니다. 고정 LAN IP 대상 UDP 포워딩도 지원합니다. VM에는 원본 클라이언트 IP가 보입니다. 노드별 수신 주소는 `remu node update NAME --ingress-bind-ip IP`로 바꿀 수 있습니다. 서비스 그룹은 연결 수·CPU·메모리 기준으로 확장하고, 유휴 멤버의 연결이 끝난 뒤 축소합니다. UDP 서비스 그룹, 클러스터 가상 라우터, 외부 브리지망과 RAM 포함 교차 노드 스냅샷 복원은 구현되지 않았습니다. [클러스터 설계](docs/cluster-design.md) · [네트워크 통합 설계](docs/cluster-network-design.md) · [클러스터 API 명세](docs/cluster-api.md) · [두 노드 설치 기록](docs/two-node-deployment.md)
+현재 VXLAN 자동 구성에는 커널 장치, 피어 전달 항목, remud LAN과 브리지를 잇는 TAP, 전역 IP 예약과 LAN별 공용 송신 NAT가 포함됩니다. TCP 포워딩 규칙을 만들면 모든 노드가 같은 외부 포트를 열고, 고정 LAN IP 또는 서비스 그룹의 준비된 VM으로 연결합니다. 고정 LAN IP 대상 UDP 포워딩도 지원합니다. VM에는 원본 클라이언트 IP가 보입니다. 노드별 수신 주소는 `remu node update NAME --ingress-bind-ip IP`로 바꿀 수 있습니다. 서비스 그룹은 연결 수·CPU·메모리 기준으로 확장하고, 유휴 멤버의 연결이 끝난 뒤 축소합니다. 클러스터 가상 라우터는 `owner_node`에 상태를 모으고 다른 노드에서 게이트웨이 프레임을 중계한다. `remu router create --config router.json`으로 만들고 `remu router nodes NAME`으로 노드별 적용 상태를 확인한다. UDP 서비스 그룹, 외부 브리지망과 RAM 포함 교차 노드 스냅샷 복원은 구현되지 않았습니다. [클러스터 설계](docs/cluster-design.md) · [네트워크 통합 설계](docs/cluster-network-design.md) · [클러스터 API 명세](docs/cluster-api.md) · [두 노드 설치 기록](docs/two-node-deployment.md)
 
 ```sh
 remu network create app --cidr 10.42.20.0/24 --nat-gateway-node lab-a

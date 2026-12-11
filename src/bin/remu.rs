@@ -190,6 +190,10 @@ enum RouterCommand {
     Status {
         name: String,
     },
+    /// Show application state on each cluster node.
+    Nodes {
+        name: String,
+    },
     Delete {
         name: String,
     },
@@ -1055,6 +1059,11 @@ impl Client {
             RouterCommand::Status { name } => {
                 let config: RouterConfig = self.get(&named_resource(collection, &name)?)?;
                 println!("{}", serde_json::to_string_pretty(&config)?);
+            }
+            RouterCommand::Nodes { name } => {
+                let path = format!("{}/nodes", named_resource(collection, &name)?);
+                let nodes: Vec<cluster::RouterNodeStatus> = self.get(&path)?;
+                println!("{}", serde_json::to_string_pretty(&nodes)?);
             }
             RouterCommand::Delete { name } => {
                 checked(
