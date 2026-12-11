@@ -51,6 +51,7 @@ pub(super) async fn apply(
                 &wanted.cidr,
                 wanted.nat_enabled,
                 wanted.gateway_owner,
+                wanted.local,
                 tap,
             )?;
         } else {

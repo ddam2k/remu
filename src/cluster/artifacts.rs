@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     api::Boot,
-    server::artifacts::{Artifact, CHUNK, Size, SnapshotTemplate},
+    server::artifacts::{Artifact, CHUNK, Size, Skip, SnapshotTemplate},
 };
 
 fn accepted(reply: &NodeReply, operation: &str) -> Result<()> {
@@ -15,6 +15,27 @@ fn accepted(reply: &NodeReply, operation: &str) -> Result<()> {
 }
 
 impl Controller {
+    pub(super) async fn copy_boot(
+        &self,
+        source: &Endpoint,
+        target: &Endpoint,
+        mut boot: Boot,
+    ) -> Result<Boot> {
+        for path in [
+            &mut boot.disk,
+            &mut boot.kernel,
+            &mut boot.initrd,
+            &mut boot.cdrom,
+            &mut boot.seed,
+            &mut boot.bios,
+        ] {
+            if !path.is_empty() {
+                *path = self.copy_artifact(source, target, path).await?.path;
+            }
+        }
+        Ok(boot)
+    }
+
     pub(super) async fn copy_artifact(
         &self,
         source: &Endpoint,
@@ -45,28 +66,45 @@ impl Controller {
         boot: Option<Boot>,
     ) -> Result<Boot> {
         let mut boot = if let Some(snapshot_id) = snapshot_id {
-            let reply = self
-                .node_request(
-                    source.clone(),
-                    Method::POST,
-                    "/v1/node/artifacts/snapshot-template".into(),
-                    Bytes::from(serde_json::to_vec(
-                        &serde_json::json!({"snapshot_id":snapshot_id}),
-                    )?),
-                    None,
-                )
-                .await?;
-            accepted(&reply, "snapshot template export")?;
-            let template: SnapshotTemplate = serde_json::from_slice(&reply.body)?;
-            let disk = self
-                .transfer_artifact(source, target, template.disk)
-                .await?;
-            let mut boot = template.boot;
-            boot.disk = disk.path;
-            boot
+            self.prepare_snapshot_boot(source, target, snapshot_id)
+                .await?
         } else {
-            boot.context("service group needs a snapshot or boot template")?
+            self.copy_boot(
+                source,
+                target,
+                boot.context("service group needs a snapshot or boot template")?,
+            )
+            .await?
         };
+        boot.create_disk_gib = 0;
+        boot.no_network = false;
+        Ok(boot)
+    }
+
+    pub(super) async fn prepare_snapshot_boot(
+        &self,
+        source: &Endpoint,
+        target: &Endpoint,
+        snapshot_id: &str,
+    ) -> Result<Boot> {
+        let reply = self
+            .node_request(
+                source.clone(),
+                Method::POST,
+                "/v1/node/artifacts/snapshot-template".into(),
+                Bytes::from(serde_json::to_vec(
+                    &serde_json::json!({"snapshot_id":snapshot_id}),
+                )?),
+                None,
+            )
+            .await?;
+        accepted(&reply, "snapshot template export")?;
+        let template: SnapshotTemplate = serde_json::from_slice(&reply.body)?;
+        let disk = self
+            .transfer_artifact(source, target, template.disk)
+            .await?;
+        let mut boot = template.boot;
+        boot.disk = disk.path;
         for path in [
             &mut boot.kernel,
             &mut boot.initrd,
@@ -78,11 +116,7 @@ impl Controller {
                 *path = self.copy_artifact(source, target, path).await?.path;
             }
         }
-        if snapshot_id.is_none() && !boot.disk.is_empty() {
-            boot.disk = self.copy_artifact(source, target, &boot.disk).await?.path;
-        }
         boot.create_disk_gib = 0;
-        boot.no_network = false;
         Ok(boot)
     }
 
@@ -118,33 +152,64 @@ impl Controller {
             reply.status
         );
 
-        for offset in (0..imported.size).step_by(CHUNK) {
-            let path = format!("/v1/node/artifacts/{}/chunks/{offset}", imported.sha256);
-            let chunk = self
-                .node_request(
-                    source.clone(),
-                    Method::GET,
-                    path.clone(),
-                    Bytes::new(),
-                    None,
-                )
-                .await?;
-            accepted(&chunk, "source chunk")?;
-            let expected = (imported.size - offset).min(CHUNK as u64) as usize;
+        let reply = self
+            .node_request(
+                source.clone(),
+                Method::GET,
+                format!("/v1/node/artifacts/{}/ranges", imported.sha256),
+                Bytes::new(),
+                None,
+            )
+            .await?;
+        accepted(&reply, "source sparse ranges")?;
+        let ranges: Vec<[u64; 2]> = serde_json::from_slice(&reply.body)?;
+        let mut next = 0;
+        for [start, end] in ranges {
             ensure!(
-                chunk.body.len() == expected,
-                "source artifact chunk is incomplete"
+                start >= next
+                    && start % CHUNK as u64 == 0
+                    && end > start
+                    && end <= imported.size
+                    && (end == imported.size || end % CHUNK as u64 == 0),
+                "source returned invalid sparse ranges"
             );
-            let uploaded = self
-                .node_request(
-                    target.clone(),
-                    Method::POST,
-                    path,
-                    Bytes::from(chunk.body),
-                    None,
-                )
+            if start > next {
+                self.skip_artifact(target, &imported.sha256, next, start)
+                    .await?;
+            }
+            for offset in (start..end).step_by(CHUNK) {
+                let path = format!("/v1/node/artifacts/{}/chunks/{offset}", imported.sha256);
+                let chunk = self
+                    .node_request(
+                        source.clone(),
+                        Method::GET,
+                        path.clone(),
+                        Bytes::new(),
+                        None,
+                    )
+                    .await?;
+                accepted(&chunk, "source chunk")?;
+                let expected = (imported.size - offset).min(CHUNK as u64) as usize;
+                ensure!(
+                    chunk.body.len() == expected,
+                    "source artifact chunk is incomplete"
+                );
+                let uploaded = self
+                    .node_request(
+                        target.clone(),
+                        Method::POST,
+                        path,
+                        Bytes::from(chunk.body),
+                        None,
+                    )
+                    .await?;
+                accepted(&uploaded, "target chunk")?;
+            }
+            next = end;
+        }
+        if next < imported.size {
+            self.skip_artifact(target, &imported.sha256, next, imported.size)
                 .await?;
-            accepted(&uploaded, "target chunk")?;
         }
         let path = format!("/v1/node/artifacts/{}/finalize", imported.sha256);
         let reply = self
@@ -165,5 +230,24 @@ impl Controller {
             "target artifact verification mismatch"
         );
         Ok(copied)
+    }
+
+    async fn skip_artifact(
+        &self,
+        target: &Endpoint,
+        hash: &str,
+        offset: u64,
+        size: u64,
+    ) -> Result<()> {
+        let reply = self
+            .node_request(
+                target.clone(),
+                Method::POST,
+                format!("/v1/node/artifacts/{hash}/skip"),
+                Bytes::from(serde_json::to_vec(&Skip { offset, size })?),
+                None,
+            )
+            .await?;
+        accepted(&reply, "target sparse range")
     }
 }

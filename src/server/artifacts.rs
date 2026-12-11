@@ -52,6 +52,12 @@ pub(crate) struct Size {
     pub size: u64,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Skip {
+    pub offset: u64,
+    pub size: u64,
+}
+
 #[derive(Serialize)]
 struct Progress {
     offset: u64,
@@ -65,6 +71,8 @@ pub(super) fn routes() -> Router<App> {
             post(snapshot_template),
         )
         .route("/v1/node/artifacts/{hash}/status", get(status))
+        .route("/v1/node/artifacts/{hash}/ranges", get(ranges))
+        .route("/v1/node/artifacts/{hash}/skip", post(skip))
         .route(
             "/v1/node/artifacts/{hash}/chunks/{offset}",
             get(chunk).post(upload),
@@ -98,6 +106,38 @@ fn describe(path: &Path, hash: &str) -> Result<Artifact> {
         size: metadata.len(),
         path: path.to_string_lossy().into_owned(),
     })
+}
+
+fn sparse_ranges(file: &File) -> Result<Vec<[u64; 2]>> {
+    let size = file.metadata()?.len();
+    let mut offset = 0;
+    let mut ranges: Vec<[u64; 2]> = Vec::new();
+    while offset < size {
+        let data = unsafe { libc::lseek(file.as_raw_fd(), offset as i64, libc::SEEK_DATA) };
+        if data < 0 {
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::ENXIO) => break,
+                Some(libc::EINVAL) => return Ok(vec![[0, size]]),
+                _ => return Err(error.into()),
+            }
+        }
+        let hole = unsafe { libc::lseek(file.as_raw_fd(), data, libc::SEEK_HOLE) };
+        if hole <= data {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let start = (data as u64 / CHUNK as u64) * CHUNK as u64;
+        let end = ((hole as u64).div_ceil(CHUNK as u64) * CHUNK as u64).min(size);
+        if let Some(last) = ranges.last_mut()
+            && last[1] >= start
+        {
+            last[1] = last[1].max(end);
+        } else {
+            ranges.push([start, end]);
+        }
+        offset = hole as u64;
+    }
+    Ok(ranges)
 }
 
 fn hex_digest(digest: impl AsRef<[u8]>) -> String {
@@ -222,6 +262,74 @@ async fn status(
         return Err(missing("artifact not found"));
     }
     Ok(Json(describe(&path, &hash).map_err(internal)?))
+}
+
+async fn ranges(
+    State(app): State<App>,
+    headers: HeaderMap,
+    UrlPath(hash): UrlPath<String>,
+) -> Http<Json<Vec<[u64; 2]>>> {
+    app.auth(&headers)?;
+    let directory = root(&app).map_err(internal)?;
+    let path = artifact(&directory, &hash).map_err(bad)?;
+    let data = tokio::task::spawn_blocking(move || -> Result<Vec<[u64; 2]>> {
+        let file = File::open(path)?;
+        ensure!(
+            file.metadata()?.len() <= MAX_DISK,
+            "artifact exceeds maximum disk size"
+        );
+        sparse_ranges(&file)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    Ok(Json(data))
+}
+
+async fn skip(
+    State(app): State<App>,
+    headers: HeaderMap,
+    UrlPath(hash): UrlPath<String>,
+    Json(request): Json<Skip>,
+) -> Http<Json<Progress>> {
+    app.auth(&headers)?;
+    if request.offset >= request.size
+        || request.offset % CHUNK as u64 != 0
+        || request.size > MAX_DISK
+    {
+        return Err(bad("invalid sparse artifact range"));
+    }
+    let directory = root(&app).map_err(internal)?;
+    let path = artifact(&directory, &hash).map_err(bad)?;
+    let size = tokio::task::spawn_blocking(move || -> Result<u64> {
+        if path.exists() {
+            return Ok(request.size);
+        }
+        let stage = directory.join(format!("{hash}.part"));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(stage)?;
+        lock(&file, libc::LOCK_EX)?;
+        let current = file.metadata()?.len();
+        if current == request.offset {
+            file.set_len(request.size)?;
+            file.sync_data()?;
+        } else {
+            ensure!(
+                current >= request.size,
+                "sparse range does not follow staged data"
+            );
+        }
+        Ok(request.size)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| conflict(&error.to_string()))?;
+    Ok(Json(Progress { offset: size }))
 }
 
 async fn chunk(

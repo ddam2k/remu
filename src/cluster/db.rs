@@ -159,10 +159,10 @@ impl Controller {
         } else {
             0
         };
-        if version < 4 {
+        if version < 6 {
             tx.batch_execute(include_str!("schema.sql")).await?;
             tx.execute(
-                "INSERT INTO remu_schema_version(version) VALUES(4) ON CONFLICT DO NOTHING",
+                "INSERT INTO remu_schema_version(version) VALUES(6) ON CONFLICT DO NOTHING",
                 &[],
             )
             .await?;
@@ -459,11 +459,7 @@ impl Controller {
                     &[&self.0.name, &endpoint.name, &guest.id, &serde_json::to_value(guest)?, &sample.instance],
                 ).await?;
                 if updated_vm != 0 && guest.state.finished() {
-                    tx.execute(
-                        "DELETE FROM remu_cluster_network_lease WHERE cluster=$1 AND vm_id=$2",
-                        &[&self.0.name, &guest.id],
-                    )
-                    .await?;
+                    self.release_leases(&tx, &guest.id).await?;
                 }
             }
             let old = tx.query(
@@ -486,14 +482,42 @@ impl Controller {
                     &[&self.0.name, &id, &serde_json::to_value(guest)?],
                 )
                 .await?;
-                tx.execute(
-                    "DELETE FROM remu_cluster_network_lease WHERE cluster=$1 AND vm_id=$2",
-                    &[&self.0.name, &id],
-                )
-                .await?;
+                self.release_leases(&tx, &id).await?;
             }
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    async fn release_leases(
+        &self,
+        client: &impl tokio_postgres::GenericClient,
+        id: &str,
+    ) -> Result<()> {
+        client
+            .execute(
+                "UPDATE remu_cluster_network_lease l SET state='held'
+             WHERE l.cluster=$1 AND l.vm_id=$2 AND EXISTS (
+                SELECT 1 FROM remu_cluster_forward f
+                WHERE f.cluster=l.cluster AND NOT f.deleting
+                  AND f.config->'target'->>'type'='lan_ip'
+                  AND f.config->'target'->>'lan'=l.network
+                  AND f.config->'target'->>'ip'=host(l.address))",
+                &[&self.0.name, &id],
+            )
+            .await?;
+        client
+            .execute(
+                "DELETE FROM remu_cluster_network_lease l
+             WHERE l.cluster=$1 AND l.vm_id=$2 AND NOT EXISTS (
+                SELECT 1 FROM remu_cluster_forward f
+                WHERE f.cluster=l.cluster AND NOT f.deleting
+                  AND f.config->'target'->>'type'='lan_ip'
+                  AND f.config->'target'->>'lan'=l.network
+                  AND f.config->'target'->>'ip'=host(l.address))",
+                &[&self.0.name, &id],
+            )
+            .await?;
         Ok(())
     }
 
@@ -504,9 +528,10 @@ impl Controller {
         request_key: Option<&str>,
         target: Option<&str>,
         group: Option<(&str, i64)>,
+        original: Option<&Request>,
     ) -> Result<Reservation> {
         let boot = request.boot.as_ref().context("missing boot settings")?;
-        let payload = serde_json::to_value(&request)?;
+        let payload = serde_json::to_value(original.unwrap_or(&request))?;
         let requested_lans = if boot.no_network {
             Vec::new()
         } else {
@@ -634,6 +659,8 @@ impl Controller {
             cpus: Some(boot.cpus),
             memory_mib: Some(boot.memory_mib),
             disk_bytes: (disk.bytes != 0).then_some(disk.bytes),
+            cpu_percent: None,
+            memory_percent: None,
             lan: None,
             lans: vec![],
             network_stats: Default::default(),
@@ -646,6 +673,7 @@ impl Controller {
         dispatch_request.lan_cidr.clear();
         dispatch_request.lan_nat = false;
         dispatch_request.lans.clear();
+        dispatch_request.source_node.clear();
         for (index, (name, cidr, nat)) in networks.iter().enumerate() {
             let (_, first, end) = crate::net::network_range(cidr)?;
             let rows = tx.query(
@@ -809,13 +837,7 @@ impl Controller {
             &[&self.0.name, &id, &serde_json::to_value(&guest)?],
         ).await?;
         if guest.state.finished() {
-            slot.as_ref()
-                .unwrap()
-                .execute(
-                    "DELETE FROM remu_cluster_network_lease WHERE cluster=$1 AND vm_id=$2",
-                    &[&self.0.name, &id],
-                )
-                .await?;
+            self.release_leases(slot.as_ref().unwrap(), &id).await?;
         }
         Ok(())
     }
@@ -859,6 +881,7 @@ mod tests {
                 memory_available_mib: 4096,
                 disk_free_bytes: 1 << 30,
                 guests: Vec::new(),
+                forwards: Vec::new(),
             };
             client.execute("INSERT INTO remu_cluster_node(cluster,name,url,token,sample,observed_at,underlay_ip)
                 VALUES($1,'node','http://127.0.0.1:1','test',$2,clock_timestamp(),'10.1.0.1')",
@@ -882,14 +905,28 @@ mod tests {
         };
         let candidates = vec![("node".into(), "instance".into(), DiskDemand::default())];
         let first = match controller
-            .reserve(request.clone(), &candidates, Some("retry"), None, None)
+            .reserve(
+                request.clone(),
+                &candidates,
+                Some("retry"),
+                None,
+                None,
+                None,
+            )
             .await?
         {
             Reservation::Guest(guest) => guest,
             _ => anyhow::bail!("first VM was not reserved"),
         };
         let retried = match controller
-            .reserve(request.clone(), &candidates, Some("retry"), None, None)
+            .reserve(
+                request.clone(),
+                &candidates,
+                Some("retry"),
+                None,
+                None,
+                None,
+            )
             .await?
         {
             Reservation::Guest(guest) => guest,
@@ -903,6 +940,7 @@ mod tests {
                     ..request
                 },
                 &candidates,
+                None,
                 None,
                 None,
                 None,

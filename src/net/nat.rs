@@ -79,6 +79,48 @@ impl Nat {
     pub(super) fn active(&self) -> bool {
         !self.tcp.is_empty() || !self.udp.is_empty() || !self.icmp.is_empty()
     }
+    pub(super) fn tcp_sessions(&self) -> usize {
+        self.tcp.len()
+    }
+    pub(super) fn accept_forward(
+        &mut self,
+        stream: TcpStream,
+        remote: SocketAddrV4,
+        guest: SocketAddrV4,
+    ) -> bool {
+        if guest.ip() != &self.guest || self.tcp.len() >= MAX_SESSIONS {
+            return false;
+        }
+        if stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let _ = stream.set_nodelay(true);
+        let flow = Flow { guest, remote };
+        if self.tcp.contains_key(&flow) {
+            return false;
+        }
+        let mut socket = tcp_socket();
+        if socket
+            .connect(self.iface.context(), endpoint(guest), endpoint(remote))
+            .is_err()
+        {
+            return false;
+        }
+        let handle = self.sockets.add(socket);
+        self.tcp.insert(
+            flow,
+            TcpFlow {
+                handle,
+                stream: ProxyStream::Tcp(stream),
+                connecting: false,
+                host_eof: false,
+                guest_eof: false,
+                since: Instant::now(),
+                claim: None,
+            },
+        );
+        true
+    }
     pub fn new(
         mac: [u8; 6],
         router_mac: [u8; 6],

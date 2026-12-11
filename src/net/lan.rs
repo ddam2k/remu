@@ -13,10 +13,11 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     io::{Read, Write},
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddrV4, TcpListener},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -108,11 +109,72 @@ pub(crate) struct Lans {
     segments: Mutex<HashMap<String, Arc<Segment>>>,
     routers: Arc<RwLock<Routers>>,
     uplinks: Mutex<HashMap<String, Uplink>>,
+    forward_stats: Arc<Mutex<HashMap<String, ForwardLoad>>>,
 }
 
 struct Uplink {
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
+    commands: mpsc::Sender<ForwardCommand>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ForwardRule {
+    pub name: String,
+    pub bind: SocketAddrV4,
+    pub targets: Vec<SocketAddrV4>,
+    pub request_timeout_secs: u32,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+pub(crate) struct ForwardLoad {
+    pub name: String,
+    pub recent_connections: u32,
+    pub pending_connections: u32,
+    pub sessions: Vec<ForwardBackendLoad>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub(crate) struct ForwardBackendLoad {
+    pub ip: Ipv4Addr,
+    pub connections: u32,
+}
+
+enum ForwardCommand {
+    Upsert(ForwardRule, mpsc::Sender<Result<()>>),
+    Delete(String, mpsc::Sender<Result<()>>),
+}
+
+struct ForwardListener {
+    rule: ForwardRule,
+    listener: TcpListener,
+    recent: VecDeque<Instant>,
+    pending: VecDeque<PendingForward>,
+}
+
+struct PendingForward {
+    stream: std::net::TcpStream,
+    remote: SocketAddrV4,
+    since: Instant,
+}
+
+impl ForwardListener {
+    fn bind(rule: ForwardRule) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(rule.bind)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            rule,
+            listener,
+            recent: VecDeque::new(),
+            pending: VecDeque::new(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+struct ForwardFlow {
+    guest: SocketAddrV4,
+    remote: SocketAddrV4,
 }
 
 impl Drop for Uplink {
@@ -131,6 +193,7 @@ impl Lans {
         cidr: &str,
         nat: bool,
         gateway_owner: bool,
+        local: Ipv4Addr,
         mut tap: File,
     ) -> Result<()> {
         ensure!(!gateway_owner || nat, "NAT owner requires NAT on the LAN");
@@ -164,36 +227,207 @@ impl Lans {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker_name = name.to_owned();
+        let local_ingress_mac = ingress_mac(local);
+        let forward_stats = self.forward_stats.clone();
+        let (commands, requests) = mpsc::channel();
         let worker = thread::Builder::new()
             .name(format!("remu-uplink-{name}"))
             .spawn(move || {
                 let mut frame = [0u8; super::MAX + 1];
                 let mut sessions: HashMap<Ipv4Addr, (Nat, Instant)> = HashMap::new();
                 let mut replies = VecDeque::new();
+                let mut forward_replies = VecDeque::new();
+                let mut listeners: HashMap<String, ForwardListener> = HashMap::new();
+                let mut ingress_nats: HashMap<Ipv4Addr, Nat> = HashMap::new();
+                let mut flows: HashMap<ForwardFlow, ([u8; 6], Instant)> = HashMap::new();
+                let mut last_gc = Instant::now();
+                let mut last_stats = Instant::now();
                 while !worker_stop.load(Ordering::Acquire) {
                     let mut worked = false;
                     let owner = segment.gateway_owner.load(Ordering::Acquire);
                     if !owner {
                         sessions.clear();
+                        flows.clear();
+                    }
+                    while let Ok(command) = requests.try_recv() {
+                        match command {
+                            ForwardCommand::Upsert(rule, reply) => {
+                                let result = if listeners
+                                    .get(&rule.name)
+                                    .is_some_and(|current| current.rule.bind == rule.bind)
+                                {
+                                    let name = rule.name.clone();
+                                    listeners.get_mut(&name).unwrap().rule = rule;
+                                    Ok(())
+                                } else {
+                                    let old = listeners.remove(&rule.name).map(|current| {
+                                        let ForwardListener {
+                                            rule,
+                                            listener,
+                                            recent,
+                                            pending,
+                                        } = current;
+                                        drop(listener);
+                                        (rule, recent, pending)
+                                    });
+                                    match ForwardListener::bind(rule.clone()) {
+                                        Ok(mut listener) => {
+                                            if let Some((_, recent, pending)) = old {
+                                                listener.recent = recent;
+                                                listener.pending = pending;
+                                            }
+                                            listeners.insert(rule.name.clone(), listener);
+                                            Ok(())
+                                        }
+                                        Err(error) => {
+                                            if let Some((old_rule, recent, pending)) = old {
+                                                if let Ok(mut listener) =
+                                                    ForwardListener::bind(old_rule.clone())
+                                                {
+                                                    listener.recent = recent;
+                                                    listener.pending = pending;
+                                                    listeners.insert(old_rule.name, listener);
+                                                }
+                                            }
+                                            Err(error.into())
+                                        }
+                                    }
+                                };
+                                let _ = reply.send(result);
+                            }
+                            ForwardCommand::Delete(name, reply) => {
+                                listeners.remove(&name);
+                                forward_stats.lock().unwrap().remove(&name);
+                                let _ = reply.send(Ok(()));
+                            }
+                        }
+                        worked = true;
+                    }
+                    let mut accepted = Vec::new();
+                    for listener in listeners.values_mut() {
+                        let timeout = Duration::from_secs(u64::from(
+                            listener.rule.request_timeout_secs.max(1),
+                        ));
+                        while listener
+                            .pending
+                            .front()
+                            .is_some_and(|pending| pending.since.elapsed() >= timeout)
+                        {
+                            listener.pending.pop_front();
+                        }
+                        if !listener.rule.targets.is_empty() {
+                            for _ in 0..8 {
+                                let Some(pending) = listener.pending.pop_front() else {
+                                    break;
+                                };
+                                accepted.push((
+                                    pending.stream,
+                                    pending.remote,
+                                    listener.rule.targets.clone(),
+                                ));
+                            }
+                        }
+                        for _ in 0..8 {
+                            let Ok((stream, std::net::SocketAddr::V4(remote))) =
+                                listener.listener.accept()
+                            else {
+                                break;
+                            };
+                            worked = true;
+                            if remote.ip().is_loopback() {
+                                continue;
+                            }
+                            listener.recent.push_back(Instant::now());
+                            if listener.rule.targets.is_empty() {
+                                if listener.pending.len() < 256 {
+                                    listener.pending.push_back(PendingForward {
+                                        stream,
+                                        remote,
+                                        since: Instant::now(),
+                                    });
+                                }
+                            } else {
+                                accepted.push((stream, remote, listener.rule.targets.clone()));
+                            }
+                        }
+                        while listener
+                            .recent
+                            .front()
+                            .is_some_and(|time| time.elapsed() >= Duration::from_secs(10))
+                        {
+                            listener.recent.pop_front();
+                        }
+                    }
+                    for (stream, remote, targets) in accepted {
+                        let target = targets.iter().min_by_key(|target| {
+                            ingress_nats.get(target.ip()).map_or(0, Nat::tcp_sessions)
+                        });
+                        let Some(&target) = target else { continue };
+                        if !ingress_nats.contains_key(target.ip()) {
+                            match Nat::new(
+                                mac(*target.ip()),
+                                local_ingress_mac,
+                                segment.subnet.server(),
+                                *target.ip(),
+                                segment.subnet.prefix as u8,
+                                &[],
+                            ) {
+                                Ok(nat) => {
+                                    ingress_nats.insert(*target.ip(), nat);
+                                }
+                                Err(error) => {
+                                    eprintln!("LAN {worker_name} forward NAT init: {error:#}");
+                                    continue;
+                                }
+                            }
+                        }
+                        ingress_nats
+                            .get_mut(target.ip())
+                            .unwrap()
+                            .accept_forward(stream, remote, target);
                     }
                     for _ in 0..64 {
                         let next = segment.gateway_in.lock().unwrap().pop_front();
                         let Some(next) = next else { break };
                         if owner {
-                            segment.nat_frame(&worker_name, &next, &mut sessions, &mut replies);
+                            if !segment.route_forward(
+                                &next,
+                                local_ingress_mac,
+                                &mut flows,
+                                &mut ingress_nats,
+                                &mut forward_replies,
+                                &queue,
+                            ) {
+                                segment.nat_frame(&worker_name, &next, &mut sessions, &mut replies);
+                            }
                         }
                         worked = true;
                     }
                     for _ in 0..64 {
                         match tap.read(&mut frame) {
                             Ok(n) if (14..=super::MAX).contains(&n) => {
-                                if !(owner
-                                    && segment.nat_frame(
+                                let incoming = &frame[..n];
+                                if incoming.get(..6) == Some(&local_ingress_mac)
+                                    && let Some(packet) =
+                                        super::virtual_tcp::TcpPacket::from_frame(incoming)
+                                {
+                                    if let Some(nat) = ingress_nats.get_mut(packet.source.ip()) {
+                                        nat.ingress(incoming, &mut forward_replies);
+                                    }
+                                } else if !(owner
+                                    && (segment.route_forward(
+                                        incoming,
+                                        local_ingress_mac,
+                                        &mut flows,
+                                        &mut ingress_nats,
+                                        &mut forward_replies,
+                                        &queue,
+                                    ) || segment.nat_frame(
                                         &worker_name,
-                                        &frame[..n],
+                                        incoming,
                                         &mut sessions,
                                         &mut replies,
-                                    ))
+                                    )))
                                 {
                                     segment.inject(&frame[..n]);
                                 }
@@ -210,6 +444,52 @@ impl Lans {
                             nat.active() || last.elapsed() < Duration::from_secs(60)
                         });
                     }
+                    for nat in ingress_nats.values_mut() {
+                        nat.poll(&mut forward_replies);
+                    }
+                    while let Some(mut reply) = forward_replies.pop_front() {
+                        reply[..6].copy_from_slice(&SERVER_MAC);
+                        if owner {
+                            segment.route_forward(
+                                &reply,
+                                local_ingress_mac,
+                                &mut flows,
+                                &mut ingress_nats,
+                                &mut forward_replies,
+                                &queue,
+                            );
+                        } else {
+                            enqueue(&queue, reply.into());
+                        }
+                        worked = true;
+                    }
+                    ingress_nats.retain(|_, nat| nat.active());
+                    if last_stats.elapsed() >= Duration::from_secs(1) {
+                        let sessions: Vec<_> = ingress_nats
+                            .iter()
+                            .map(|(ip, nat)| ForwardBackendLoad {
+                                ip: *ip,
+                                connections: nat.tcp_sessions() as u32,
+                            })
+                            .collect();
+                        let mut stats = forward_stats.lock().unwrap();
+                        for listener in listeners.values() {
+                            stats.insert(
+                                listener.rule.name.clone(),
+                                ForwardLoad {
+                                    name: listener.rule.name.clone(),
+                                    recent_connections: listener.recent.len() as u32,
+                                    pending_connections: listener.pending.len() as u32,
+                                    sessions: sessions.clone(),
+                                },
+                            );
+                        }
+                        last_stats = Instant::now();
+                    }
+                    if last_gc.elapsed() >= Duration::from_secs(5) {
+                        flows.retain(|_, (_, last)| last.elapsed() < Duration::from_secs(180));
+                        last_gc = Instant::now();
+                    }
                     while let Some(reply) = replies.pop_front() {
                         if !segment.inject(&reply) {
                             enqueue(&queue, reply.into());
@@ -219,7 +499,8 @@ impl Lans {
                     for _ in 0..64 {
                         let next = queue.lock().unwrap().pop_front();
                         let Some(next) = next else { break };
-                        if tap.write_all(&next).is_err() {
+                        if let Err(error) = tap.write_all(&next) {
+                            eprintln!("LAN {worker_name} TAP write: {error}");
                             break;
                         }
                         worked = true;
@@ -234,6 +515,7 @@ impl Lans {
             Uplink {
                 stop,
                 worker: Some(worker),
+                commands,
             },
         );
         Ok(())
@@ -245,6 +527,38 @@ impl Lans {
         ensure!(!owner || segment.nat, "NAT owner requires NAT on the LAN");
         segment.gateway_owner.store(owner, Ordering::Release);
         Ok(())
+    }
+
+    pub(crate) fn upsert_forward(&self, lan: &str, rule: ForwardRule) -> Result<()> {
+        let uplinks = self.uplinks.lock().unwrap();
+        let uplink = uplinks.get(lan).context("forward LAN is not attached")?;
+        let (reply, result) = mpsc::channel();
+        uplink.commands.send(ForwardCommand::Upsert(rule, reply))?;
+        result.recv_timeout(Duration::from_secs(5))??;
+        Ok(())
+    }
+
+    pub(crate) fn delete_forward(&self, lan: &str, name: &str) -> Result<()> {
+        let uplinks = self.uplinks.lock().unwrap();
+        let uplink = uplinks.get(lan).context("forward LAN is not attached")?;
+        let (reply, result) = mpsc::channel();
+        uplink
+            .commands
+            .send(ForwardCommand::Delete(name.to_owned(), reply))?;
+        result.recv_timeout(Duration::from_secs(5))??;
+        Ok(())
+    }
+
+    pub(crate) fn forward_loads(&self) -> Vec<ForwardLoad> {
+        let mut loads: Vec<_> = self
+            .forward_stats
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        loads.sort_by(|a, b| a.name.cmp(&b.name));
+        loads
     }
 
     pub(crate) fn attach(
@@ -321,6 +635,67 @@ struct Switch {
 }
 
 impl Segment {
+    fn route_forward(
+        &self,
+        frame: &[u8],
+        local_ingress_mac: [u8; 6],
+        flows: &mut HashMap<ForwardFlow, ([u8; 6], Instant)>,
+        ingress_nats: &mut HashMap<Ipv4Addr, Nat>,
+        replies: &mut VecDeque<Vec<u8>>,
+        uplink: &Frames,
+    ) -> bool {
+        if frame.get(..6) != Some(&SERVER_MAC) {
+            return false;
+        }
+        let Some(packet) = super::virtual_tcp::TcpPacket::from_frame(frame) else {
+            return false;
+        };
+        let source: [u8; 6] = frame[6..12].try_into().unwrap();
+        let guest_range = self.subnet.first()..self.subnet.end();
+        if source[..2] == [0x02, 0xfd]
+            && guest_range.contains(&u32::from(*packet.destination.ip()))
+            && !guest_range.contains(&u32::from(*packet.source.ip()))
+        {
+            flows.insert(
+                ForwardFlow {
+                    guest: packet.destination,
+                    remote: packet.source,
+                },
+                (source, Instant::now()),
+            );
+            let mut forwarded = frame.to_vec();
+            forwarded[..6].copy_from_slice(&mac(*packet.destination.ip()));
+            if !self.inject(&forwarded) {
+                forwarded[6] = 0x02;
+                forwarded[7] = 0xfe;
+                enqueue(uplink, forwarded.into());
+            }
+            return true;
+        }
+        if source == mac(*packet.source.ip())
+            && guest_range.contains(&u32::from(*packet.source.ip()))
+            && let Some((ingress, last)) = flows.get_mut(&ForwardFlow {
+                guest: packet.source,
+                remote: packet.destination,
+            })
+        {
+            *last = Instant::now();
+            if *ingress == local_ingress_mac {
+                if let Some(nat) = ingress_nats.get_mut(packet.source.ip()) {
+                    nat.ingress(frame, replies);
+                }
+            } else {
+                let mut forwarded = frame.to_vec();
+                forwarded[..6].copy_from_slice(ingress);
+                forwarded[6] = 0x02;
+                forwarded[7] = 0xfe;
+                enqueue(uplink, forwarded.into());
+            }
+            return true;
+        }
+        false
+    }
+
     fn inject(&self, frame: &[u8]) -> bool {
         let dest: [u8; 6] = frame[..6].try_into().unwrap();
         let source: [u8; 6] = frame[6..12].try_into().unwrap();
@@ -618,6 +993,11 @@ pub(crate) fn mac(address: Ipv4Addr) -> [u8; 6] {
     [0x02, 0, a, b, c, d]
 }
 
+fn ingress_mac(address: Ipv4Addr) -> [u8; 6] {
+    let [a, b, c, d] = address.octets();
+    [0x02, 0xfd, a, b, c, d]
+}
+
 fn enqueue(queue: &Frames, frame: Arc<[u8]>) {
     let mut queue = queue.lock().unwrap();
     if queue.len() < QUEUE {
@@ -707,8 +1087,15 @@ mod uplink_tests {
             0
         );
         let lans = Lans::default();
-        lans.connect_uplink("test", "10.99.0.0/24", false, false, tap)
-            .unwrap();
+        lans.connect_uplink(
+            "test",
+            "10.99.0.0/24",
+            false,
+            false,
+            Ipv4Addr::LOCALHOST,
+            tap,
+        )
+        .unwrap();
         let address = Ipv4Addr::new(10, 99, 0, 3);
         let port = lans
             .attach(

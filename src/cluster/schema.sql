@@ -106,6 +106,37 @@ CREATE TABLE IF NOT EXISTS remu_cluster_service_group (
 );
 ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS next_attempt timestamptz NOT NULL DEFAULT clock_timestamp();
 ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS deleting boolean NOT NULL DEFAULT false;
+ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS low_since timestamptz;
+ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS last_scale_at timestamptz;
+
+CREATE TABLE IF NOT EXISTS remu_cluster_forward (
+    cluster text NOT NULL REFERENCES remu_cluster(name),
+    name text NOT NULL,
+    protocol text NOT NULL CHECK (protocol IN ('tcp')),
+    external_port integer NOT NULL CHECK (external_port BETWEEN 1 AND 65535),
+    config jsonb NOT NULL,
+    generation bigint NOT NULL DEFAULT 1,
+    deleting boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (cluster, name)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS remu_cluster_forward_port
+    ON remu_cluster_forward(cluster, protocol, external_port) WHERE NOT deleting;
+
+CREATE TABLE IF NOT EXISTS remu_cluster_node_forward (
+    cluster text NOT NULL,
+    node text NOT NULL,
+    forward text NOT NULL,
+    applied_generation bigint NOT NULL DEFAULT 0,
+    ready boolean NOT NULL DEFAULT false,
+    targets jsonb NOT NULL DEFAULT '[]'::jsonb,
+    bind_ip inet,
+    error text,
+    instance text,
+    updated_at timestamptz,
+    PRIMARY KEY (cluster, node, forward),
+    FOREIGN KEY (cluster, node) REFERENCES remu_cluster_node(cluster, name) ON DELETE CASCADE,
+    FOREIGN KEY (cluster, forward) REFERENCES remu_cluster_forward(cluster, name) ON DELETE CASCADE
+);
 
 CREATE TABLE IF NOT EXISTS remu_cluster_service_member (
     cluster text NOT NULL,
@@ -119,6 +150,7 @@ CREATE TABLE IF NOT EXISTS remu_cluster_service_member (
     FOREIGN KEY (cluster, group_name) REFERENCES remu_cluster_service_group(cluster, name),
     FOREIGN KEY (cluster, vm_id) REFERENCES remu_cluster_vm(cluster, id)
 );
+ALTER TABLE remu_cluster_service_member ADD COLUMN IF NOT EXISTS drain_started_at timestamptz;
 
 ALTER TABLE remu_cluster_vm ADD COLUMN IF NOT EXISTS request_key text;
 ALTER TABLE remu_cluster_vm ADD COLUMN IF NOT EXISTS requested_node text;

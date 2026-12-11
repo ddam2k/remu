@@ -50,13 +50,22 @@ target/release/remu vm start --name alpine --cdrom /path/to/alpine.iso --mem 512
 target/release/remu vm list --node lab-a
 ```
 
-컨트롤러는 요청한 부팅 파일이 있고 CPU·메모리·스토리지 조건을 충족하는 노드 중 남은 vCPU, RAM, 디스크 순으로 가용량이 많은 곳을 선택합니다. `vm start --node NAME`으로 노드를 고정할 수 있습니다. 시작 요청의 응답이 끊겼다면 동일한 `--request-id ID`와 옵션으로 재시도해 기존 VM ID를 받을 수 있습니다. 부팅 파일은 대상 노드의 로컬 경로를 사용하며, 스케줄링 대상 디스크는 해당 노드의 `--snapshots`와 같은 파일시스템에 둡니다.
+컨트롤러는 CPU·메모리·스토리지 조건을 충족하는 노드 중 남은 vCPU, RAM, 디스크 순으로 가용량이 많은 곳을 선택합니다. `vm start --node NAME`으로 노드를 고정할 수 있습니다. 시작 요청의 응답이 끊겼다면 동일한 `--request-id ID`와 옵션으로 재시도해 기존 VM ID를 받을 수 있습니다. `--source-node NAME`을 지정하면 부팅 파일을 원본 노드에서 실행 노드로 자동 복사하고 SHA-256으로 확인합니다. `--snapshot-template ID`와 함께 사용하면 스냅샷 디스크를 복사해 새 VM으로 콜드 부팅합니다. RAM 실행 상태는 복원하지 않습니다. 디스크는 노드의 `--snapshots`와 같은 파일시스템에 둡니다.
 
 `--role controller`와 `--role node`로 역할을 따로 실행할 수도 있습니다. 컨트롤러 CLI에서 `remu node add NAME --url URL --node-token-file PATH --underlay-ip 192.168.10.22`로 등록하고 `remu node delete NAME`으로 제거합니다. URL은 로컬호스트 HTTP 또는 HTTPS를 사용합니다. 서로 다른 호스트의 경우 노드의 루프백 API 앞에 HTTPS 프록시를 두고, `combined` 노드는 `--node-url`로 모든 컨트롤러에서 접근 가능한 주소를 지정합니다. 등록 해제는 노드에 실행 중인 VM이 없을 때만 허용하며 VM 디스크 파일은 삭제하지 않습니다.
 
 노드 등록 시 사설 `--underlay-ip`를 지정하면 기본망의 Linux 브리지와 VXLAN 장치, 피어별 전달 항목을 자동으로 설정합니다. 노드에는 `CAP_NET_ADMIN`, `ip`, `bridge`가 필요하며, 물리망에서는 피어 사이 UDP 4789가 통과해야 합니다. `remu network show default`에서 적용 세대와 오류를 확인할 수 있습니다. 적용에 실패하면 컨트롤러가 다시 시도합니다. underlay IP를 생략한 노드는 네트워크 없는 VM만 배치할 수 있습니다.
 
-현재 VXLAN 자동 구성은 커널 장치와 피어 전달 항목까지입니다. remud LAN과 브리지를 잇는 TAP, 전역 IP 예약, 공용 NAT·라우터 및 교차 노드 VM 통신은 이어지는 구현 범위입니다. [클러스터 설계](docs/cluster-design.md) · [네트워크 통합 설계](docs/cluster-network-design.md) · [클러스터 API 명세](docs/cluster-api.md)
+현재 VXLAN 자동 구성에는 커널 장치, 피어 전달 항목, remud LAN과 브리지를 잇는 TAP, 전역 IP 예약과 LAN별 공용 송신 NAT가 포함됩니다. TCP 포워딩 규칙을 만들면 모든 노드가 같은 외부 포트를 열고, 고정 LAN IP 또는 서비스 그룹의 준비된 VM으로 연결합니다. VM에는 원본 클라이언트 IP가 보입니다. 노드별 수신 주소는 `remu node update NAME --ingress-bind-ip IP`로 바꿀 수 있습니다. 서비스 그룹은 연결 수·CPU·메모리 기준으로 확장하고, 유휴 멤버의 연결이 끝난 뒤 축소합니다. 현재 UDP 클러스터 포워딩, 클러스터 가상 라우터, 외부 브리지망과 RAM 포함 교차 노드 스냅샷 복원은 구현되지 않았습니다. [클러스터 설계](docs/cluster-design.md) · [네트워크 통합 설계](docs/cluster-network-design.md) · [클러스터 API 명세](docs/cluster-api.md)
+
+```sh
+remu network create app --cidr 10.42.20.0/24 --nat-gateway-node lab-a
+remu service-group create web --lan app --source-node lab-a --guest-port 80 \
+  --snapshot snap-0123456789abcdef0123456789abcdef --min 0 --max 4 \
+  --connections-per-second 20 --scale-in-delay-secs 120
+remu network forward create web-port --external-port 8080 --service-group web
+remu network forward show web-port
+```
 
 PostgreSQL과 KVM 통합 동작은 `python3 tests/cluster.py --bin target/release --iso /path/to/alpine.iso`로 확인할 수 있습니다. 두 컨트롤러와 두 노드 프로세스를 현재 호스트의 루프백에서 실행합니다.
 

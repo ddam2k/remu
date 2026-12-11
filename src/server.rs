@@ -1,5 +1,6 @@
 pub(crate) mod artifacts;
 mod autoscale;
+mod forwards;
 mod node;
 mod overlay;
 mod routers;
@@ -62,6 +63,7 @@ struct Inner {
     router_services: Mutex<HashMap<(String, String), Arc<routers::ManagedService>>>,
     lans: net::Lans,
     overlays: Mutex<HashMap<(String, String), crate::cluster::NetworkApply>>,
+    forward_generations: Mutex<HashMap<(String, String), i64>>,
     shutdown: AtomicBool,
     boot_slots: Arc<Semaphore>,
     boot_vcpu_limit: usize,
@@ -137,6 +139,14 @@ impl Entry {
 impl EntryState {
     fn guest(&self) -> Guest {
         let mut info = self.info.clone();
+        info.cpu_percent = self
+            .cpu
+            .filter(|sample| sample.at.elapsed() < Duration::from_secs(10))
+            .map(|sample| sample.percent);
+        info.memory_percent = self
+            .memory
+            .filter(|sample| sample.at.elapsed() < Duration::from_secs(10))
+            .map(|sample| sample.percent);
         info.network_stats = NetworkStats::from_interfaces(
             self.network_monitors
                 .iter()
@@ -184,6 +194,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         router_services: Mutex::new(HashMap::new()),
         lans: net::Lans::default(),
         overlays: Mutex::new(HashMap::new()),
+        forward_generations: Mutex::new(HashMap::new()),
         shutdown: AtomicBool::new(false),
         boot_slots: Arc::new(Semaphore::new(boot_vcpu_limit)),
         boot_vcpu_limit,
@@ -196,6 +207,8 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         .route("/v1/node/inspect", post(node::inspect))
         .route("/v1/node/vms/{vm}/tcp-probe", post(node::tcp_probe))
         .route("/v1/node/networks/apply", post(overlay::apply))
+        .route("/v1/node/network-forwards/apply", post(forwards::apply))
+        .route("/v1/node/network-forwards/delete", post(forwards::delete))
         .route("/v1/vms", get(list).post(create))
         .route("/v1/vms/{vm}", get(status))
         .route("/v1/vms/{vm}/pause", post(pause))
@@ -558,6 +571,8 @@ fn start_guest(
         cpus: config.map(|boot| boot.cpus),
         memory_mib: config.map(|boot| boot.memory_mib),
         disk_bytes: None,
+        cpu_percent: None,
+        memory_percent: None,
         lan: lans.first().map(|port| port.lease.clone()),
         lans: lans.iter().map(|port| port.lease.clone()).collect(),
         network_stats: NetworkStats::default(),

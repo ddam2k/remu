@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import tempfile
@@ -24,6 +25,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--iso", type=lambda path: Path(path).resolve(), required=True)
+    parser.add_argument("--snapshot", type=lambda path: Path(path).resolve())
+    parser.add_argument("--forward-check", action="store_true")
     args = parser.parse_args()
     if not os.environ.get("REMU_DATABASE_URL"):
         parser.error("set REMU_DATABASE_URL")
@@ -42,15 +45,19 @@ def main():
         with tempfile.TemporaryDirectory(prefix="remu-cluster-nat-") as directory:
             root = Path(directory)
             state_a, state_b = root / "a", root / "b"
+            if args.snapshot:
+                assert (args.snapshot / "manifest.json").is_file()
+                state_a.mkdir()
+                (state_a / args.snapshot.name).symlink_to(args.snapshot, target_is_directory=True)
             api_a = f"http://127.0.0.1:{port()}"
             api_b = f"http://127.0.0.1:{port()}"
             local_a, local_b = port(), port()
             public_b = port()
 
-            def cli(*command, check=True):
+            def cli(*command, check=True, timeout=35):
                 result = subprocess.run([str(args.bin / "remu"), "--api-url", api_a,
                     "--token-file", str(state_a / "api.token"), *command],
-                    text=True, errors="replace", capture_output=True, timeout=35)
+                    text=True, errors="replace", capture_output=True, timeout=timeout)
                 if check and result.returncode:
                     raise AssertionError(f"{command}: {result.stderr.strip()}")
                 return result
@@ -117,10 +124,71 @@ def main():
                 wait(lambda: "REMOTE_RESULT:0" in cli("vm", "console", "--log", vm).stdout
                     and "REMOTE_OK" in cli("vm", "console", "--log", vm).stdout,
                     "remote VM NAT TCP response was lost", 20)
-                print(f"PASS {cluster}: node B Alpine VM → VXLAN → node A shared NAT → host TCP")
+                if args.forward_check:
+                    cli("vm", "send", vm,
+                        "busybox nc -lk -p 8080 -e /bin/cat >/tmp/forward.log 2>&1 & echo FORWARD_STARTED")
+                    wait(lambda: "FORWARD_STARTED" in cli("vm", "console", "--log", vm).stdout,
+                        "guest forward service did not start", 20)
+                    guest_ip = json_cli("vm", "status", vm)["lan"]["address"]
+
+                    forward_port = port()
+                    json_cli("network", "forward", "create", "remote-web", "--external-port",
+                        str(forward_port), "--lan", "egress", "--target", f"{guest_ip}:8080")
+                    wait(lambda: len(json_cli("network", "forward", "show", "remote-web")["nodes"]) == 2
+                        and all(item["ready"] for item in
+                            json_cli("network", "forward", "show", "remote-web")["nodes"]),
+                        "cluster forward did not bind on both nodes", 20)
+                    json_cli("node", "update", "node-b", "--ingress-bind-ip", "10.230.0.2")
+                    wait(lambda: next(item for item in
+                        json_cli("network", "forward", "show", "remote-web")["nodes"]
+                        if item["name"] == "node-b")["bind_ip"] == "10.230.0.2",
+                        "node B forward did not rebind", 20)
+
+                    def check_forward(command, destination, external_port, expected_peer):
+                        script = ("import socket,sys,time; "
+                            f"s=socket.create_connection(('{destination}',{external_port}),timeout=10); "
+                            "s.sendall(b'FORWARD_ECHO'); "
+                            "sys.stdout.write(s.recv(12).decode()+'\\n'); sys.stdout.flush(); time.sleep(5)")
+                        client = subprocess.Popen([*command, "python3", "-c", script],
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                        try:
+                            reply = client.stdout.readline().strip()
+                            if reply != "FORWARD_ECHO":
+                                raise AssertionError(f"forward TCP reply {reply!r}, stderr={client.stderr.read()!r}")
+                            cli("vm", "send", vm, "netstat -nt; echo FORWARD_PEERS")
+                            pattern = (rf"(?:::ffff:)?{re.escape(guest_ip)}:8080\s+"
+                                rf"(?:::ffff:)?{re.escape(expected_peer)}:\d+")
+                            wait(lambda: re.search(pattern, cli("vm", "console", "--log", vm).stdout),
+                                f"guest did not see original client IP {expected_peer}", 4)
+                        finally:
+                            client.terminate()
+                            client.wait(timeout=10)
+
+                    check_forward(["nsenter", "-t", str(peer.pid), "-n"], "10.230.0.1",
+                        forward_port, "10.230.0.2")
+                    check_forward([], "10.230.0.2", forward_port, "10.230.0.1")
+                    cli("network", "forward", "delete", "remote-web")
+                    wait(lambda: cli("network", "forward", "show", "remote-web",
+                        check=False).returncode != 0, "cluster forward did not delete", 20)
+                if args.snapshot:
+                    cloned = cli("vm", "start", "--node", "node-b", "--source-node", "node-a",
+                        "--snapshot-template", args.snapshot.name, "--name", "cold-clone",
+                        "--lan", "egress", timeout=600).stdout.strip()
+                    assert json_cli("vm", "status", cloned)["node"] == "node-b"
+                    wait(lambda: "login:" in cli("vm", "console", "--log", cloned).stdout,
+                        "copied snapshot did not cold boot on node B", 90)
+                    cli("vm", "stop", cloned)
+                suffix = ", cross-node cold snapshot boot" if args.snapshot else ""
+                suffix += ", original-IP TCP forward" if args.forward_check else ""
+                print(f"PASS {cluster}: node B Alpine VM → VXLAN → node A shared NAT → host TCP{suffix}")
             except Exception:
                 print((root / "a.log").read_text()[-3000:])
                 print((root / "b.log").read_text()[-3000:])
+                for label, command in [("a", ["bridge", "fdb", "show"]),
+                    ("b", ["nsenter", "-t", str(peer.pid), "-n", "bridge", "fdb", "show"])]:
+                    output = subprocess.check_output(command, text=True)
+                    print(label, "FDB:", "\n".join(line for line in output.splitlines()
+                        if "02:fd:" in line or "02:ff:" in line or "02:00:0a:2a:1e:02" in line))
                 if "vm" in locals():
                     print(cli("vm", "console", "--log", vm, check=False).stdout[-3000:])
                 raise

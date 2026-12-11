@@ -63,6 +63,10 @@ pub struct Request {
     pub name: String,
     pub boot: Option<Boot>,
     pub snapshot_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub snapshot_template_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source_node: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore_clock: Option<RestoreClock>,
     pub network: String,
@@ -374,6 +378,10 @@ pub struct Guest {
     pub memory_mib: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan: Option<LanLease>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

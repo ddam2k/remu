@@ -94,8 +94,10 @@ def main():
             wait(lambda: status(controller).get("ready_nodes") == 2, "second controller not ready", 20)
             assert status()["available"]["cpus"] >= 3
 
-            changed = json.loads(run("node", "update", "primary", "--ingress-bind-ip", "127.0.0.1").stdout)
-            assert changed["ingress_bind_ip"] == "127.0.0.1"
+            assert run("node", "update", "primary", "--ingress-bind-ip", "127.0.0.1",
+                check=False).returncode != 0
+            changed = json.loads(run("node", "update", "primary", "--ingress-bind-ip", "192.0.2.10").stdout)
+            assert changed["ingress_bind_ip"] == "192.0.2.10"
             network = json.loads(run("network", "create", "app", "--cidr", "10.42.20.0/24").stdout)
             assert network["cidr"] == "10.42.20.0/24" and not network["nat"]["enabled"]
             assert network["vni"] > 1
@@ -128,6 +130,10 @@ def main():
                 print(run("vm", "console", "--log", first, check=False).stdout[-2500:])
                 raise
             run("vm", "stop", second, address=controller)
+            copied = boot("copied-boot", "--node", "secondary", "--source-node", "primary")
+            assert guest(copied)["node"] == "secondary"
+            assert list((directory / "secondary" / "artifacts").glob("*")), "boot ISO was not copied"
+            run("vm", "stop", copied)
             run("vm", "stop", first)
             assert guest(first)["state"] == "stopped"
             secondary_process.send_signal(signal.SIGSTOP)

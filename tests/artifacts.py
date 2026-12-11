@@ -64,12 +64,23 @@ def main():
             imported = json.loads(result)
             assert imported["sha256"] == digest and imported["size"] == source.stat().st_size
             assert call(1, "GET", f"/v1/node/artifacts/{digest}/status")[0] == 404
-            for offset in range(0, imported["size"], 1 << 20):
-                path = f"/v1/node/artifacts/{digest}/chunks/{offset}"
-                status, chunk = call(0, "GET", path)
-                assert status == 200, (status, offset)
-                status, _ = call(1, "POST", path, chunk)
-                assert status == 200, (status, offset)
+            status, result = call(0, "GET", f"/v1/node/artifacts/{digest}/ranges")
+            assert status == 200
+            ranges = json.loads(result)
+            assert ranges == [[0, 1 << 20], [2 << 20, imported["size"]]], ranges
+            next_offset = 0
+            for start, end in ranges:
+                if start > next_offset:
+                    status, _ = call(1, "POST", f"/v1/node/artifacts/{digest}/skip",
+                        {"offset": next_offset, "size": start})
+                    assert status == 200, (status, next_offset, start)
+                for offset in range(start, end, 1 << 20):
+                    path = f"/v1/node/artifacts/{digest}/chunks/{offset}"
+                    status, chunk = call(0, "GET", path)
+                    assert status == 200, (status, offset)
+                    status, _ = call(1, "POST", path, chunk)
+                    assert status == 200, (status, offset)
+                next_offset = end
             status, result = call(1, "POST", f"/v1/node/artifacts/{digest}/finalize",
                                   {"size": imported["size"]})
             assert status == 200, (status, result)

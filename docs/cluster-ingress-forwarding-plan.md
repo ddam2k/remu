@@ -1,6 +1,6 @@
 # 모든 노드에서 수신하는 클러스터 포트 포워딩 계획
 
-> 상태: 구현 계획. 모든 노드 수신, 고정 LAN IP 및 서비스 그룹 대상, 서비스 그룹의 TCP 오토스케일 정책, 기본 `0.0.0.0` 바인드, 원본 클라이언트 IP 보존, 게이트웨이 없는 LAN 거절은 사용자 확정 사항이다. 서비스 그룹 최소 대수·아티팩트 복사와 공유 송신 NAT를 구현했다. 응답 경로 구현 방식은 검증이 필요하다. 외부 포워딩은 현재 동작하지 않는다.
+> 상태: 설계와 구현 기록. 모든 노드의 TCP 수신, 고정 LAN IP·서비스 그룹 대상, TCP 수요 기반 확장·축소, 기본 `0.0.0.0` 바인드, TCP 원본 클라이언트 IP 보존, NAT 게이트웨이 없는 LAN 거절, 교차 노드 부팅 파일 복사를 구현했다. 격리된 두 네트워크 네임스페이스에서 원격 VM 경로를 검증했다. UDP 포워딩, 가상 라우터 게이트웨이, 두 물리 노드 검증은 남아 있다.
 
 ## 목적과 현재 상태
 
@@ -12,7 +12,7 @@
 사용자 ← 노드 1의 수신기 ← app LAN/VXLAN ← VM의 응답
 ```
 
-단일 노드의 `hostfwd`는 여전히 VM 요청의 일부이며 VM이 실행되는 노드에서만 포트를 연다. 클러스터 VM 요청에서는 이 경로를 거절한다. 클러스터에는 전역 IP 예약, 브리지·VXLAN·TAP 연결과 공유 송신 NAT가 추가됐다. 두 물리 노드 간 VM 전달과 모든 노드의 수신기, 원본 IP 보존 경로는 아직 검증·구현되지 않았다. 따라서 지금은 위 경로로 서비스할 수 없다.
+단일 노드의 `hostfwd`는 여전히 VM 요청의 일부이며 VM이 실행되는 노드에서만 포트를 연다. 클러스터 VM 요청에서는 이 경로를 거절한다. 클러스터에는 전역 IP 예약, 브리지·VXLAN·TAP 연결, 공유 송신 NAT와 노드별 TCP 수신기가 추가됐다. 두 물리 노드의 실제 통신은 아직 검증하지 않았다.
 
 ## 요구와 이전 설계와의 관계
 
@@ -41,7 +41,7 @@ remu network forward show scalable-web
 remu network forward delete fixed-web
 ```
 
-제안 API는 `POST/GET /v1/network-forwards`, `GET/PUT/DELETE /v1/network-forwards/{name}`이다. 생성 요청은 `target`의 종류로 고정 IP와 서비스 그룹을 구분한다. 이 경로와 필드 이름은 미확정 API 초안이다.
+구현 API는 `POST/GET /v1/network-forwards`, `GET/DELETE /v1/network-forwards/{name}`이다. `PUT` 갱신은 아직 구현하지 않았다. 생성 요청은 `target`의 종류로 고정 IP와 서비스 그룹을 구분한다.
 
 ```json
 {
@@ -61,7 +61,7 @@ remu network forward delete fixed-web
 }
 ```
 
-포워딩 규칙을 생성하면 각 노드는 기본적으로 `0.0.0.0:외부포트`를 연다. 따라서 해당 노드의 모든 IPv4 인터페이스에서 그 포트로 접속할 수 있다. 노드 설정의 `ingress_bind_ip`를 `203.0.113.11`처럼 실제 로컬 IPv4 주소로 바꾸면 그 노드의 해당 주소에서만 수신한다. `127.0.0.1`로 바꾸면 그 노드의 로컬 접속만 받는다. 같은 외부 포트에 다른 프로세스가 이미 바인드되어 있으면 해당 노드의 적용은 실패로 보고한다. 노드 설정 변경과 적용 세대는 클러스터에서 관리한다.
+포워딩 규칙을 생성하면 각 노드는 기본적으로 `0.0.0.0:외부포트`를 연다. 따라서 해당 노드의 모든 IPv4 인터페이스에서 그 포트로 접속할 수 있다. 노드 설정의 `ingress_bind_ip`를 `203.0.113.11`처럼 실제 로컬 IPv4 주소로 바꾸면 그 노드의 해당 주소에서만 수신한다. 원본 IP 보존을 위해 루프백 바인드는 거절하고, `0.0.0.0` 바인드에서도 루프백 클라이언트 연결은 수락하지 않는다. 같은 외부 포트에 다른 프로세스가 이미 바인드되어 있으면 해당 노드의 적용은 실패로 보고한다. 노드 설정 변경과 적용 세대는 클러스터에서 관리한다.
 
 노드 설정 CLI 초안은 `remu node update node-a --ingress-bind-ip 203.0.113.11`이다. 설정하지 않으면 `0.0.0.0`을 사용한다. 외부의 단일 주소로 여러 노드를 묶는 로드밸런서나 VIP는 별도 구성이다.
 
@@ -69,11 +69,11 @@ remu network forward delete fixed-web
 
 서비스 그룹은 하나의 LAN과 서비스 포트를 지정하고, VM 템플릿 또는 스냅샷, 준비 확인 방법, `min`·`max`, 연결 수·CPU·메모리 기준을 가진다. 첫 그룹 구현은 TCP 서비스 포트 하나를 사용한다. `min=max`로 고정 대수를 표현할 수 있다. 외부 포워딩은 그룹 이름을 참조하며, 그룹 멤버 각각은 전역 IPAM에서 고유한 LAN IP를 받는다. 외부 포워딩에는 서비스 VIP가 필요하지 않다. 내부 LAN VM도 그룹에 고정 IP로 접속해야 한다면 별도의 서비스 IP 자원을 추가한다.
 
-제안 API는 `POST/GET /v1/service-groups`, `GET/PUT/DELETE /v1/service-groups/{name}`이며, CLI는 `remu service-group create/list/show/delete`다. 아래 JSON은 필드 형식의 초안이다.
+구현 API는 `POST/GET /v1/service-groups`, `GET/DELETE /v1/service-groups/{name}`이며, CLI는 `remu service-group create/list/show/delete`다. `PUT` 갱신은 아직 구현하지 않았다.
 
 ```sh
 remu service-group create web --lan app --guest-port 443 \
-  --snapshot '<snapshot-id>' --min 0 --max 8 \
+  --source-node node-a --snapshot '<snapshot-id>' --min 0 --max 8 \
   --connections-per-second 20 --cpu-target-percent 65 \
   --memory-target-percent 75
 remu service-group show web
@@ -83,6 +83,7 @@ remu service-group show web
 {
   "name": "web",
   "lan": "app",
+  "source_node": "node-a",
   "protocol": "tcp",
   "guest_port": 443,
   "snapshot_id": "<snapshot-id>",
@@ -93,7 +94,8 @@ remu service-group show web
     "connections_per_second": 20,
     "cpu_target_percent": 65,
     "memory_target_percent": 75,
-    "request_timeout_secs": 120
+    "request_timeout_secs": 120,
+    "scale_in_delay_secs": 120
   }
 }
 ```
@@ -118,9 +120,9 @@ UDP 고정 IP 포워딩은 별도 지원 대상이다. UDP 서비스 그룹의 �
 
 노드별 수신기를 일반 TCP 중계로 구현하고 백엔드 연결의 출발지를 노드 LAN IP로 바꾸면 이 요구를 만족할 수 없다. 유력 구현안은 수신 노드에서 대상 IP·포트만 변환하고 원본 클라이언트 IP를 보존하는 투명 전달이다. 수신 노드는 외부 원래 목적지·클라이언트·백엔드·수신 노드를 연결별로 기억한다. 백엔드 노드는 VM의 응답이 단일 송신 NAT 게이트웨이로 바로 나가지 않도록 해당 연결의 응답을 수신 노드로 되돌리고, 수신 노드는 외부 주소·포트를 복원해 클라이언트에게 보낸다. 연결별 상태는 노드의 메모리에 두며 PostgreSQL에는 포워딩 규칙·설정 세대·집계 상태만 저장한다.
 
-백엔드 노드가 응답 소유 노드를 알 수 있도록 첫 패킷 전에 수신 노드와 연결 상태를 동기화하는 방식, 노드 재시작 시 정리, TCP 재전송과 UDP 시간 초과를 설계·검증해야 한다. `min=0`에서 백엔드가 준비될 때까지 TCP 요청을 대기시키는 기능도 원본 IP 보존과 함께 시험해야 한다. 이 두 시험을 통과하기 전에는 포워딩을 준비 완료로 표시하지 않는다. 구현 후보인 [Linux 투명 프록시](https://docs.kernel.org/networking/tproxy.html)와 [nftables 연결 추적·NAT](https://netfilter.org/projects/nftables/manpage.html)는 실제 두 노드 경로에서 비교한 뒤 선택한다. 이 구현 방식 자체는 사용자 확정 결정이 아니다.
+현재 TCP 구현은 수신 노드의 사용자 공간 TCP 상태에서 원본 IP를 게스트 쪽 연결의 출발지로 사용하고, 게이트웨이 노드가 연결별 수신 노드 MAC을 기억해 응답을 VXLAN으로 돌려준다. `min=0`의 첫 요청은 최대 `request_timeout_secs` 동안 대기한다. 격리된 두 네트워크 네임스페이스에서 원본 IP 보존과 대기 연결의 정상 전달을 확인했다. 실제 두 물리 노드, 노드 장애 중 연결 복구, UDP 응답 경로 검증은 남아 있다.
 
-첫 생성은 모든 수신 대상 노드의 포트 바인드 준비를 확인한 뒤 활성화 완료를 보고한다. 여러 노드의 활성화는 동시에 원자적으로 일어날 수 없으므로 전환 중 노드별 적용 세대를 조회할 수 있어야 한다. 설정에 실패한 노드를 수신 준비 완료로 표시하지 않는다. 고정 IP 대상 VM이 정지하면 포워딩 규칙과 IP 예약은 유지하고 신규 연결 실패를 상태와 계수에 표시한다. 서비스 그룹 대상은 준비된 다른 멤버를 선택하고, 멤버가 없으면 위의 TCP 대기 정책을 따른다.
+현재 생성 API는 규칙 저장 후 `201 Created`와 노드별 적용 상태를 반환한다. 이후 조정기가 각 노드의 포트를 열기 때문에 실제 수신 준비는 `remu network forward show`에서 모든 노드의 `ready=true`를 확인해야 한다. 여러 노드의 활성화는 동시에 원자적으로 일어나지 않는다. 설정에 실패한 노드는 `error`를 보고한다. 고정 IP 대상 VM이 정지하면 규칙과 IP 예약은 유지하고 연결은 실패한다. 서비스 그룹 대상은 준비된 다른 멤버를 선택하고, 멤버가 없으면 TCP 대기 정책을 따른다.
 
 ## 구현 순서와 검증
 
@@ -141,4 +143,4 @@ UDP 고정 IP 포워딩은 별도 지원 대상이다. UDP 서비스 그룹의 �
 | 규칙 갱신 중 세션 | 기존 TCP 연결은 기존 대상에 유지하고 새 연결에 새 설정을 적용한다. UDP 세션은 설정된 시간 초과 후 갱신한다. | 즉시 종료하면 구현은 단순하지만 진행 중인 요청이 끊긴다. |
 | NAT를 끈 LAN의 응답 경로 | **확정:** 외부 포워딩 대상 LAN에는 활성 NAT 게이트웨이 또는 가상 라우터 게이트웨이가 필수다. 둘 다 없으면 규칙 생성·대상 변경을 거절한다. | NAT 없는 LAN에도 포워딩용 기본 경로를 자동 배포하면 게이트웨이 없는 LAN을 대상으로 쓸 수 있지만, NAT 비활성 LAN에는 기본 경로를 주지 않는 정책이 바뀐다. |
 
-위 표에서 게이트웨이 조건을 제외한 정책은 아직 미확정이다. 기본 바인드 주소와 원본 IP 보존을 포함한 확정 사항은 [클러스터 네트워크 설계](cluster-network-design.md#결정-기록)의 N15–N21에 기록했다. 이 문서의 포워딩 API 필드 이름은 구현 전 초안이다.
+구현 범위에서는 고정 IP 임대 유지와 TCP 기존 연결 유지 정책을 적용했다. 기본 바인드 주소와 원본 IP 보존을 포함한 확정 사항은 [클러스터 네트워크 설계](cluster-network-design.md#결정-기록)의 N15–N21에 기록했다. 나머지 행의 UDP·가상 라우터·규칙 갱신 정책은 후속 구현 대상이다.

@@ -65,6 +65,14 @@ pub(super) fn router(controller: Controller) -> Router {
         .route("/v1/networks", get(network_list).post(network_create))
         .route("/v1/networks/{network}", get(network_show))
         .route(
+            "/v1/network-forwards",
+            get(forward_list).post(forward_create),
+        )
+        .route(
+            "/v1/network-forwards/{name}",
+            get(forward_show).delete(forward_delete),
+        )
+        .route(
             "/v1/service-groups",
             get(service_group_list).post(service_group_create),
         )
@@ -81,6 +89,232 @@ pub(super) fn router(controller: Controller) -> Router {
         .route("/v1/vms/{vm}/snapshots/{id}", get(proxy_snapshot))
         .layer(DefaultBodyLimit::max(64 << 10))
         .with_state(controller)
+}
+
+async fn forward_list(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+) -> Http<Json<Vec<NetworkForwardStatus>>> {
+    auth(&controller, &headers)?;
+    let slot = controller.db().await.map_err(internal)?;
+    let client = slot.as_ref().unwrap();
+    let rows = client
+        .query(
+            "SELECT config,generation,deleting FROM remu_cluster_forward
+             WHERE cluster=$1 ORDER BY name",
+            &[&controller.0.name],
+        )
+        .await
+        .map_err(internal)?;
+    let mut forwards = Vec::with_capacity(rows.len());
+    for row in rows {
+        let config: NetworkForwardConfig = serde_json::from_value(row.get(0)).map_err(internal)?;
+        let generation: i64 = row.get(1);
+        let peers = client
+            .query(
+                "SELECT nf.node,nf.applied_generation,nf.ready,
+                    host(nf.bind_ip),nf.targets,nf.error,
+                    COALESCE(n.observed_at>clock_timestamp()-interval '15 seconds'
+                        AND nf.instance=n.sample->>'instance',false)
+                 FROM remu_cluster_node_forward nf
+                 JOIN remu_cluster_node n ON n.cluster=nf.cluster AND n.name=nf.node
+                 WHERE nf.cluster=$1 AND nf.forward=$2 ORDER BY nf.node",
+                &[&controller.0.name, &config.name],
+            )
+            .await
+            .map_err(internal)?;
+        let mut nodes = Vec::with_capacity(peers.len());
+        for peer in peers {
+            nodes.push(NetworkForwardNodeStatus {
+                name: peer.get(0),
+                applied_generation: peer.get(1),
+                ready: peer.get::<_, bool>(2)
+                    && peer.get::<_, i64>(1) == generation
+                    && peer.get::<_, bool>(6),
+                bind_ip: peer
+                    .get::<_, Option<String>>(3)
+                    .map(|ip| ip.parse())
+                    .transpose()
+                    .map_err(internal)?,
+                targets: serde_json::from_value(peer.get(4)).map_err(internal)?,
+                error: peer.get(5),
+            });
+        }
+        forwards.push(NetworkForwardStatus {
+            config,
+            generation,
+            deleting: row.get(2),
+            nodes,
+        });
+    }
+    Ok(Json(forwards))
+}
+
+async fn forward_show(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<Json<NetworkForwardStatus>> {
+    let Json(forwards) = forward_list(State(controller), headers).await?;
+    forwards
+        .into_iter()
+        .find(|forward| forward.config.name == name)
+        .map(Json)
+        .ok_or_else(|| missing("network forward not found"))
+}
+
+async fn forward_create(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Json(config): Json<NetworkForwardConfig>,
+) -> Http<(StatusCode, Json<NetworkForwardStatus>)> {
+    auth(&controller, &headers)?;
+    if !valid_name(&config.name) || config.protocol != "tcp" || config.external_port == 0 {
+        return Err(bad("invalid network forward"));
+    }
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_forward WHERE cluster=$1 AND name=$2",
+            &[&controller.0.name, &config.name],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict("network forward name already exists"));
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_forward WHERE cluster=$1 AND protocol=$2
+             AND external_port=$3 AND NOT deleting",
+            &[
+                &controller.0.name,
+                &config.protocol,
+                &(config.external_port as i32),
+            ],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict("external port is already reserved"));
+    }
+    let lan = match &config.target {
+        ForwardTarget::LanIp { lan, ip, port } => {
+            if !valid_name(lan) || *port == 0 {
+                return Err(bad("invalid fixed LAN target"));
+            }
+            let lease = tx
+                .query_opt(
+                    "SELECT 1 FROM remu_cluster_network_lease
+                     WHERE cluster=$1 AND network=$2 AND address=$3::text::inet",
+                    &[&controller.0.name, lan, &ip.to_string()],
+                )
+                .await
+                .map_err(internal)?;
+            if lease.is_none() {
+                return Err(bad("fixed target IP must be reserved in its LAN"));
+            }
+            lan.clone()
+        }
+        ForwardTarget::ServiceGroup { name } => {
+            if !valid_name(name) {
+                return Err(bad("invalid service group target"));
+            }
+            let row = tx
+                .query_opt(
+                    "SELECT config->>'lan' FROM remu_cluster_service_group
+                     WHERE cluster=$1 AND name=$2 AND NOT deleting",
+                    &[&controller.0.name, name],
+                )
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| bad("service group target does not exist"))?;
+            row.get(0)
+        }
+    };
+    let gateway = tx
+        .query_opt(
+            "SELECT net.nat_enabled,
+                EXISTS(SELECT 1 FROM remu_cluster_node_network nn
+                    JOIN remu_cluster_node n ON n.cluster=nn.cluster AND n.name=nn.node
+                    WHERE nn.cluster=net.cluster AND nn.network=net.name
+                      AND nn.node=net.gateway_node AND nn.ready
+                      AND nn.applied_generation=net.generation
+                      AND nn.instance=n.sample->>'instance'
+                      AND n.observed_at>clock_timestamp()-interval '15 seconds')
+             FROM remu_cluster_network net WHERE net.cluster=$1 AND net.name=$2",
+            &[&controller.0.name, &lan],
+        )
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| bad("forward LAN does not exist"))?;
+    if !gateway.get::<_, bool>(0) || !gateway.get::<_, bool>(1) {
+        return Err(conflict("forward LAN requires a ready NAT gateway"));
+    }
+    tx.execute(
+        "INSERT INTO remu_cluster_forward(cluster,name,protocol,external_port,config)
+         VALUES($1,$2,$3,$4,$5)",
+        &[
+            &controller.0.name,
+            &config.name,
+            &config.protocol,
+            &(config.external_port as i32),
+            &serde_json::to_value(&config).map_err(internal)?,
+        ],
+    )
+    .await
+    .map_err(internal)?;
+    tx.execute(
+        "INSERT INTO remu_cluster_node_forward(cluster,node,forward)
+         SELECT cluster,name,$2 FROM remu_cluster_node WHERE cluster=$1",
+        &[&controller.0.name, &config.name],
+    )
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    drop(slot);
+    let status = forward_show(State(controller), headers, Path(config.name))
+        .await?
+        .0;
+    Ok((StatusCode::CREATED, Json(status)))
+}
+
+async fn forward_delete(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<StatusCode> {
+    auth(&controller, &headers)?;
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    let updated = tx
+        .execute(
+            "UPDATE remu_cluster_forward SET deleting=true,generation=generation+1
+             WHERE cluster=$1 AND name=$2 AND NOT deleting",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?;
+    if updated == 0 {
+        return Err(missing("network forward not found"));
+    }
+    tx.commit().await.map_err(internal)?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn service_group_list(
@@ -161,6 +395,7 @@ async fn service_group_create(
         || config.autoscale.max > 128
         || config.autoscale.min > config.autoscale.max
         || config.autoscale.request_timeout_secs == 0
+        || config.autoscale.scale_in_delay_secs == 0
         || config.autoscale.cpu_target_percent > 100
         || config.autoscale.memory_target_percent > 100
     {
@@ -172,7 +407,8 @@ async fn service_group_create(
     if !config.snapshot_id.is_empty() && !api::valid_snapshot_id(&config.snapshot_id) {
         return Err(bad("invalid snapshot ID"));
     }
-    if let Some(boot) = &config.boot {
+    if let Some(boot) = &mut config.boot {
+        boot.memory_stats |= config.autoscale.memory_target_percent != 0;
         boot::validate(boot).map_err(|error| bad(error.to_string()))?;
     }
     let readiness = config.readiness.get_or_insert(GroupReadiness {
@@ -271,6 +507,21 @@ async fn service_group_delete(
         .map_err(internal)?;
     if row.is_none() {
         return Err(missing("service group not found"));
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_forward WHERE cluster=$1
+             AND config->'target'->>'type'='service_group'
+             AND config->'target'->>'name'=$2",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict(
+            "remove service group forwards before deleting the group",
+        ));
     }
     let count: i64 = tx
         .query_one(
@@ -668,8 +919,11 @@ async fn node_update(
     if !valid_name(&name)
         || settings.ingress_bind_ip.is_multicast()
         || settings.ingress_bind_ip.is_broadcast()
+        || settings.ingress_bind_ip.is_loopback()
     {
-        return Err(bad("invalid node bind address"));
+        return Err(bad(
+            "invalid node bind address; loopback clients cannot be preserved as guest source IPs",
+        ));
     }
     let slot = controller.db().await.map_err(internal)?;
     let address = settings.ingress_bind_ip.to_string();
@@ -758,6 +1012,21 @@ async fn node_delete(
     {
         return Err(conflict(
             "remove service groups using this source node before removing it",
+        ));
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_network_lease l
+             JOIN remu_cluster_vm vm ON vm.cluster=l.cluster AND vm.id=l.vm_id
+             WHERE vm.cluster=$1 AND vm.node=$2 AND l.state='held'",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict(
+            "remove fixed-IP forwards before removing this node",
         ));
     }
     tx.execute(
@@ -886,11 +1155,24 @@ async fn vm_start(
     Json(request): Json<Request>,
 ) -> Http<(StatusCode, Json<Guest>)> {
     auth(&controller, &headers)?;
-    let boot = request.boot.as_ref().ok_or_else(|| {
-        bad("cluster snapshot restore is outside this phase; provide boot settings")
-    })?;
+    let template = !request.snapshot_template_id.is_empty();
+    if template {
+        if request.boot.is_some()
+            || !api::valid_snapshot_id(&request.snapshot_template_id)
+            || request.source_node.is_empty()
+        {
+            return Err(bad(
+                "snapshot template requires a valid ID, source_node and no boot settings",
+            ));
+        }
+    } else if request.boot.is_none() {
+        return Err(bad(
+            "cluster snapshot restore is outside this phase; provide boot settings",
+        ));
+    }
     if !request.snapshot_id.is_empty()
         || request.restore_clock.is_some()
+        || (!request.source_node.is_empty() && !valid_name(&request.source_node))
         || request.name.len() > 128
         || request.name.chars().any(char::is_control)
     {
@@ -907,8 +1189,10 @@ async fn vm_start(
             "cluster LAN policy is inherited; VM-specific NAT, bridge, lease and host forwarding are unsupported",
         ));
     }
-    boot::validate(boot).map_err(|error| bad(error.to_string()))?;
-    crate::net::validate(&request, boot.no_network).map_err(|error| bad(error.to_string()))?;
+    if let Some(boot) = &request.boot {
+        boot::validate(boot).map_err(|error| bad(error.to_string()))?;
+        crate::net::validate(&request, boot.no_network).map_err(|error| bad(error.to_string()))?;
+    }
     let target = headers
         .get("x-remu-target-node")
         .map(|value| value.to_str().map_err(|_| bad("invalid node name")))
@@ -924,6 +1208,112 @@ async fn vm_start(
         return Err(bad("invalid request ID"));
     }
     let (nodes, _) = controller.inventory().await.map_err(internal)?;
+    if !request.source_node.is_empty() {
+        let source = nodes
+            .iter()
+            .find(|node| node.endpoint.name == request.source_node && node.fresh)
+            .ok_or_else(|| conflict("boot source node is unavailable"))?
+            .endpoint
+            .clone();
+        let mut targets: Vec<_> = nodes
+            .iter()
+            .filter(|node| node.fresh && target.is_none_or(|name| name == node.endpoint.name))
+            .collect();
+        targets.sort_by_key(|node| {
+            let available = node.status(&[]).available;
+            std::cmp::Reverse((available.cpus, available.memory_mib, available.disk_bytes))
+        });
+        let mut last_error = None;
+        for node in targets {
+            let copied = if template {
+                controller
+                    .prepare_snapshot_boot(&source, &node.endpoint, &request.snapshot_template_id)
+                    .await
+            } else {
+                controller
+                    .copy_boot(
+                        &source,
+                        &node.endpoint,
+                        request.boot.as_ref().unwrap().clone(),
+                    )
+                    .await
+            };
+            let copied = match copied {
+                Ok(boot) => boot,
+                Err(error) => {
+                    last_error = Some(format!("boot copy to {}: {error:#}", node.endpoint.name));
+                    continue;
+                }
+            };
+            let inspected = controller
+                .node_request(
+                    node.endpoint.clone(),
+                    Method::POST,
+                    "/v1/node/inspect".into(),
+                    Bytes::from(serde_json::to_vec(&copied).map_err(internal)?),
+                    None,
+                )
+                .await;
+            let demand: DiskDemand = match inspected {
+                Ok(reply) if reply.status.is_success() => {
+                    serde_json::from_slice(&reply.body).map_err(internal)?
+                }
+                Ok(reply) => {
+                    last_error = Some(format!(
+                        "{} rejected boot files: {}",
+                        node.endpoint.name, reply.status
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    last_error = Some(format!("{} inspect failed: {error:#}", node.endpoint.name));
+                    continue;
+                }
+            };
+            let mut prepared = request.clone();
+            prepared.boot = Some(copied);
+            prepared.snapshot_template_id.clear();
+            let boot = prepared.boot.as_ref().unwrap();
+            if let Err(error) =
+                boot::validate(boot).and_then(|_| crate::net::validate(&prepared, boot.no_network))
+            {
+                last_error = Some(format!("{} boot validation: {error:#}", node.endpoint.name));
+                continue;
+            }
+            let instance = node
+                .sample
+                .as_ref()
+                .map(|sample| sample.instance.clone())
+                .unwrap_or_default();
+            let candidates = vec![(node.endpoint.name.clone(), instance, demand)];
+            match controller
+                .reserve(
+                    prepared,
+                    &candidates,
+                    request_key,
+                    target,
+                    None,
+                    Some(&request),
+                )
+                .await
+                .map_err(internal)?
+            {
+                Reservation::Guest(guest) => return Ok((StatusCode::ACCEPTED, Json(guest))),
+                Reservation::Unavailable => continue,
+                Reservation::KeyConflict => {
+                    return Err(conflict(
+                        "request ID is already used by a different VM request",
+                    ));
+                }
+                Reservation::InvalidNetwork(message) => return Err(bad(message)),
+                Reservation::NetworkUnavailable(message) => return Err(conflict(message)),
+            }
+        }
+        return Err(conflict(last_error.unwrap_or_else(|| {
+            "no ready node has the required boot files and available CPU, memory and storage".into()
+        })));
+    }
+    let boot = request.boot.as_ref().unwrap();
     let body = Bytes::from(serde_json::to_vec(boot).map_err(internal)?);
     let mut tasks = tokio::task::JoinSet::new();
     for node in nodes
@@ -966,7 +1356,7 @@ async fn vm_start(
         }
     }
     let guest = match controller
-        .reserve(request, &candidates, request_key, target, None)
+        .reserve(request, &candidates, request_key, target, None, None)
         .await
         .map_err(internal)?
     {

@@ -12,7 +12,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs,
     io::{self, IsTerminal, Read, Write},
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -74,6 +74,32 @@ enum NetworkCommand {
     Show {
         name: String,
     },
+    #[command(subcommand)]
+    Forward(NetworkForwardCommand),
+}
+
+#[derive(Subcommand)]
+enum NetworkForwardCommand {
+    Create {
+        name: String,
+        #[arg(long, default_value = "tcp")]
+        protocol: String,
+        #[arg(long)]
+        external_port: u16,
+        #[arg(long)]
+        lan: Option<String>,
+        #[arg(long)]
+        target: Option<SocketAddrV4>,
+        #[arg(long)]
+        service_group: Option<String>,
+    },
+    List,
+    Show {
+        name: String,
+    },
+    Delete {
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -102,6 +128,8 @@ enum ServiceGroupCommand {
         memory_target_percent: u8,
         #[arg(long, default_value_t = 120)]
         request_timeout_secs: u32,
+        #[arg(long, default_value_t = 120)]
+        scale_in_delay_secs: u32,
     },
     List,
     Show {
@@ -378,6 +406,12 @@ impl Network {
 struct Start {
     #[arg(long)]
     node: Option<String>,
+    /// Registered node that owns the boot files; copy them to the selected node.
+    #[arg(long)]
+    source_node: Option<String>,
+    /// Start a new VM from a snapshot's disk as a cold boot.
+    #[arg(long, requires = "source_node", conflicts_with_all = ["disk", "cdrom", "seed", "kernel", "initrd", "bios", "create_disk"])]
+    snapshot_template: Option<String>,
     /// Reuse this ID when retrying the same cluster start request.
     #[arg(long)]
     request_id: Option<String>,
@@ -492,6 +526,7 @@ impl Client {
                 cpu_target_percent,
                 memory_target_percent,
                 request_timeout_secs,
+                scale_in_delay_secs,
             } => {
                 ensure!(
                     snapshot.is_some() != boot_json.is_some(),
@@ -518,6 +553,7 @@ impl Client {
                         cpu_target_percent,
                         memory_target_percent,
                         request_timeout_secs,
+                        scale_in_delay_secs,
                     },
                 };
                 let group: cluster::ServiceGroupStatus = self.post(PATH, &config)?;
@@ -581,6 +617,61 @@ impl Client {
                 let network: cluster::NetworkStatus =
                     self.get(&named_resource("/v1/networks", &name)?)?;
                 println!("{}", serde_json::to_string_pretty(&network)?);
+            }
+            NetworkCommand::Forward(command) => self.network_forwards(command)?,
+        }
+        Ok(())
+    }
+
+    fn network_forwards(&self, command: NetworkForwardCommand) -> Result<()> {
+        match command {
+            NetworkForwardCommand::Create {
+                name,
+                protocol,
+                external_port,
+                lan,
+                target,
+                service_group,
+            } => {
+                let target = match (lan, target, service_group) {
+                    (Some(lan), Some(target), None) => cluster::ForwardTarget::LanIp {
+                        lan,
+                        ip: *target.ip(),
+                        port: target.port(),
+                    },
+                    (None, None, Some(name)) => cluster::ForwardTarget::ServiceGroup { name },
+                    _ => bail!("choose --lan and --target, or --service-group"),
+                };
+                let forward: cluster::NetworkForwardStatus = self.post(
+                    "/v1/network-forwards",
+                    &cluster::NetworkForwardConfig {
+                        name,
+                        protocol,
+                        external_port,
+                        target,
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&forward)?);
+            }
+            NetworkForwardCommand::List => {
+                let forwards: Vec<cluster::NetworkForwardStatus> =
+                    self.get("/v1/network-forwards")?;
+                println!("{}", serde_json::to_string_pretty(&forwards)?);
+            }
+            NetworkForwardCommand::Show { name } => {
+                let forward: cluster::NetworkForwardStatus =
+                    self.get(&named_resource("/v1/network-forwards", &name)?)?;
+                println!("{}", serde_json::to_string_pretty(&forward)?);
+            }
+            NetworkForwardCommand::Delete { name } => {
+                let path = named_resource("/v1/network-forwards", &name)?;
+                checked(
+                    self.agent
+                        .delete(format!("{}{}", self.url, path))
+                        .header("Authorization", format!("Bearer {}", self.token))
+                        .call()?,
+                )?;
+                println!("{name} deletion requested");
             }
         }
         Ok(())
@@ -734,6 +825,15 @@ impl Client {
                     memory_stats: start.memory_stats,
                     debug_firmware: start.debug_firmware,
                 });
+                request.source_node = start.source_node.unwrap_or_default();
+                if let Some(snapshot) = start.snapshot_template {
+                    ensure!(
+                        !request.name.is_empty(),
+                        "--snapshot-template requires --name"
+                    );
+                    request.boot = None;
+                    request.snapshot_template_id = snapshot;
+                }
                 self.start(
                     request,
                     no_wait,
@@ -1022,8 +1122,19 @@ impl Client {
         node: Option<&str>,
         request_id: Option<&str>,
     ) -> Result<()> {
-        let mut call = self
-            .agent
+        let staging_agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(600)))
+            .proxy(None)
+            .build()
+            .new_agent();
+        let agent = if request.source_node.is_empty() {
+            &self.agent
+        } else {
+            &staging_agent
+        };
+        let mut call = agent
             .post(format!("{}/v1/vms", self.url))
             .header("Authorization", format!("Bearer {}", self.token));
         if let Some(node) = node {

@@ -1,7 +1,8 @@
 use super::{db::Reservation, *};
-use crate::api::Request;
+use crate::api::{Request, State};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
 impl Controller {
     pub(super) async fn reconcile_groups_loop(self) {
@@ -141,15 +142,15 @@ impl Controller {
         index: i64,
     ) -> Result<bool> {
         self.refresh_group_readiness(config).await?;
-        let (active, ready_nodes) = {
+        let (members, ready_nodes, forward_names, low_elapsed, scale_elapsed) = {
             let slot = self.db().await?;
             let client = slot.as_ref().unwrap();
-            let row = client
-                .query_one(
-                    "SELECT COUNT(*) FROM remu_cluster_service_member m
+            let members = client.query(
+                    "SELECT m.vm_id,m.ready,m.draining,
+                        COALESCE(m.drain_started_at<clock_timestamp()-interval '5 seconds',false),vm.guest
+                FROM remu_cluster_service_member m
                 JOIN remu_cluster_vm vm ON vm.cluster=m.cluster AND vm.id=m.vm_id
-                WHERE m.cluster=$1 AND m.group_name=$2 AND NOT m.draining
-                  AND vm.guest->>'state' NOT IN ('stopped','failed')",
+                WHERE m.cluster=$1 AND m.group_name=$2 ORDER BY m.member_index DESC",
                     &[&self.0.name, &config.name],
                 )
                 .await?;
@@ -162,18 +163,202 @@ impl Controller {
                     &[&self.0.name, &config.lan],
                 )
                 .await?;
+            let forwards = client
+                .query(
+                    "SELECT name FROM remu_cluster_forward WHERE cluster=$1 AND NOT deleting
+                   AND config->'target'->>'type'='service_group'
+                   AND config->'target'->>'name'=$2",
+                    &[&self.0.name, &config.name],
+                )
+                .await?;
+            let timers = client
+                .query_one(
+                    "SELECT COALESCE(extract(epoch FROM clock_timestamp()-low_since),0)::bigint,
+                        COALESCE(extract(epoch FROM clock_timestamp()-last_scale_at),999999)::bigint
+                 FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2",
+                    &[&self.0.name, &config.name],
+                )
+                .await?;
             (
-                row.get::<_, i64>(0) as usize,
+                members,
                 ready
                     .into_iter()
                     .map(|row| row.get::<_, String>(0))
                     .collect::<Vec<_>>(),
+                forwards
+                    .into_iter()
+                    .map(|row| row.get::<_, String>(0))
+                    .collect::<HashSet<_>>(),
+                timers.get::<_, i64>(0),
+                timers.get::<_, i64>(1),
             )
         };
-        if active >= usize::from(config.autoscale.min) {
+        let (nodes, tracked) = self.inventory().await?;
+        let mut backend_sessions: HashMap<Ipv4Addr, u32> = HashMap::new();
+        let mut recent = 0u64;
+        let mut pending = 0u64;
+        for node in nodes.iter().filter(|node| node.fresh) {
+            let Some(sample) = &node.sample else { continue };
+            let mut node_sessions: HashMap<Ipv4Addr, u32> = HashMap::new();
+            for load in sample
+                .forwards
+                .iter()
+                .filter(|load| forward_names.contains(&load.name))
+            {
+                recent += u64::from(load.recent_connections);
+                pending += u64::from(load.pending_connections);
+                for backend in &load.sessions {
+                    node_sessions
+                        .entry(backend.ip)
+                        .and_modify(|count| *count = (*count).max(backend.connections))
+                        .or_insert(backend.connections);
+                }
+            }
+            for (ip, count) in node_sessions {
+                *backend_sessions.entry(ip).or_default() += count;
+            }
+        }
+        let mut active = 0usize;
+        let mut cpu = Vec::new();
+        let mut memory = Vec::new();
+        let mut candidates = Vec::new();
+        for row in &members {
+            let id: String = row.get(0);
+            let ready: bool = row.get(1);
+            let draining: bool = row.get(2);
+            let guest: Guest = serde_json::from_value(row.get(4))?;
+            let sessions = guest.lan.as_ref().map_or(0, |lan| {
+                backend_sessions.get(&lan.address).copied().unwrap_or(0)
+            });
+            if draining {
+                let old_enough: bool = row.get(3);
+                if old_enough && sessions == 0 && !guest.state.finished() {
+                    let slot = self.db().await?;
+                    let target = guest
+                        .lan
+                        .as_ref()
+                        .map(|lan| format!("{}:{}", lan.address, config.guest_port))
+                        .unwrap_or_default();
+                    let unapplied: i64 = slot
+                        .as_ref()
+                        .unwrap()
+                        .query_one(
+                            "SELECT count(*) FROM remu_cluster_node_forward nf
+                         JOIN remu_cluster_forward f ON f.cluster=nf.cluster AND f.name=nf.forward
+                         JOIN remu_cluster_node n ON n.cluster=nf.cluster AND n.name=nf.node
+                         WHERE nf.cluster=$1 AND f.config->'target'->>'type'='service_group'
+                           AND f.config->'target'->>'name'=$2 AND NOT f.deleting
+                           AND n.observed_at>clock_timestamp()-interval '15 seconds'
+                           AND (NOT nf.ready OR nf.applied_generation<>f.generation
+                                OR nf.instance<>n.sample->>'instance' OR nf.targets ? $3)",
+                            &[&self.0.name, &config.name, &target],
+                        )
+                        .await?
+                        .get(0);
+                    if unapplied == 0 {
+                        slot.as_ref().unwrap().execute(
+                            "UPDATE remu_cluster_vm SET desired='stopped',next_attempt=clock_timestamp()
+                             WHERE cluster=$1 AND id=$2",
+                            &[&self.0.name,&id],
+                        ).await?;
+                    }
+                }
+                continue;
+            }
+            if guest.state.finished() {
+                continue;
+            }
+            active += 1;
+            if ready && guest.state == State::Running {
+                if let Some(percent) = guest.cpu_percent {
+                    cpu.push(percent);
+                }
+                if let Some(percent) = guest.memory_percent {
+                    memory.push(percent);
+                }
+                candidates.push((id, sessions));
+            }
+        }
+        let policy = &config.autoscale;
+        let mut desired = usize::from(policy.min);
+        if pending != 0 {
+            desired = desired.max(1);
+        }
+        if policy.connections_per_second != 0 {
+            let sessions: u64 = candidates.iter().map(|(_, count)| u64::from(*count)).sum();
+            let units = recent.div_ceil(10) + sessions;
+            desired =
+                desired.max(units.div_ceil(u64::from(policy.connections_per_second)) as usize);
+        }
+        for (samples, threshold) in [
+            (&cpu, policy.cpu_target_percent),
+            (&memory, policy.memory_target_percent),
+        ] {
+            if threshold != 0 && !samples.is_empty() {
+                let average = samples.iter().sum::<f64>() / samples.len() as f64;
+                if average >= f64::from(threshold) {
+                    desired = desired.max(active + 1);
+                } else if average >= f64::from(threshold) * 0.6 {
+                    desired = desired.max(active);
+                }
+            } else if threshold != 0 && active != 0 {
+                desired = desired.max(active);
+            }
+        }
+        desired = desired.min(usize::from(policy.max));
+        if active > desired {
+            if candidates.len() < active {
+                let slot = self.db().await?;
+                slot.as_ref()
+                    .unwrap()
+                    .execute(
+                        "UPDATE remu_cluster_service_group SET low_since=NULL
+                     WHERE cluster=$1 AND name=$2",
+                        &[&self.0.name, &config.name],
+                    )
+                    .await?;
+                return Ok(false);
+            }
+            let slot = self.db().await?;
+            slot.as_ref().unwrap().execute(
+                "UPDATE remu_cluster_service_group SET low_since=COALESCE(low_since,clock_timestamp())
+                 WHERE cluster=$1 AND name=$2",
+                &[&self.0.name,&config.name],
+            ).await?;
+            if low_elapsed >= i64::from(policy.scale_in_delay_secs)
+                && scale_elapsed >= 10
+                && let Some((id, _)) = candidates
+                    .into_iter()
+                    .filter(|(_, count)| *count == 0)
+                    .next()
+            {
+                slot.as_ref()
+                    .unwrap()
+                    .execute(
+                        "UPDATE remu_cluster_service_member SET draining=true,ready=false,
+                         drain_started_at=clock_timestamp()
+                     WHERE cluster=$1 AND group_name=$2 AND vm_id=$3 AND NOT draining",
+                        &[&self.0.name, &config.name, &id],
+                    )
+                    .await?;
+                slot.as_ref().unwrap().execute(
+                    "UPDATE remu_cluster_service_group SET low_since=NULL,last_scale_at=clock_timestamp()
+                     WHERE cluster=$1 AND name=$2",
+                    &[&self.0.name,&config.name],
+                ).await?;
+            }
             return Ok(false);
         }
-        let (nodes, tracked) = self.inventory().await?;
+        {
+            let slot = self.db().await?;
+            slot.as_ref().unwrap().execute(
+                "UPDATE remu_cluster_service_group SET low_since=NULL WHERE cluster=$1 AND name=$2",
+                &[&self.0.name,&config.name],
+            ).await?;
+        }
+        if active >= desired || (active >= usize::from(policy.min) && scale_elapsed < 10) {
+            return Ok(false);
+        }
         let source = nodes
             .iter()
             .find(|node| node.endpoint.name == config.source_node && node.fresh)
@@ -192,7 +377,18 @@ impl Controller {
                 .launch_group_member(config, index, &source.endpoint, &target.endpoint)
                 .await
             {
-                Ok(()) => return Ok(true),
+                Ok(()) => {
+                    let slot = self.db().await?;
+                    slot.as_ref()
+                        .unwrap()
+                        .execute(
+                            "UPDATE remu_cluster_service_group SET last_scale_at=clock_timestamp()
+                         WHERE cluster=$1 AND name=$2",
+                            &[&self.0.name, &config.name],
+                        )
+                        .await?;
+                    return Ok(true);
+                }
                 Err(error) => last_error = Some(error),
             }
         }
@@ -206,7 +402,7 @@ impl Controller {
             slot.as_ref()
                 .unwrap()
                 .query(
-                    "SELECT m.vm_id,vm.node,vm.guest->>'state',m.ready
+                    "SELECT m.vm_id,vm.node,vm.guest->>'state',m.ready,m.draining
                 FROM remu_cluster_service_member m
                 JOIN remu_cluster_vm vm ON vm.cluster=m.cluster AND vm.id=m.vm_id
                 WHERE m.cluster=$1 AND m.group_name=$2",
@@ -236,7 +432,7 @@ impl Controller {
                     .await?;
                 continue;
             }
-            let ready = if state == "running" {
+            let ready = if state == "running" && !row.get::<_, bool>(4) {
                 if let Some(endpoint) = nodes
                     .iter()
                     .find(|entry| entry.fresh && entry.endpoint.name == node)
@@ -287,6 +483,10 @@ impl Controller {
                 config.boot.clone(),
             )
             .await?;
+        ensure!(
+            config.autoscale.memory_target_percent == 0 || boot.memory_stats,
+            "memory autoscaling requires a snapshot with memory_stats enabled"
+        );
         let inspected = self
             .node_request(
                 target.clone(),
@@ -329,6 +529,7 @@ impl Controller {
                 Some(&key),
                 Some(&target.name),
                 Some((&config.name, index)),
+                None,
             )
             .await?
         {

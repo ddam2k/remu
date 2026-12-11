@@ -14,7 +14,7 @@ JSON 요청에는 `Content-Type: application/json`을 사용한다. 관리 API �
 
 `NodeStatus`의 `total`, `allocated`, `available`은 각각 `cpus`, `memory_mib`, `disk_bytes`를 담는다. `disk_bytes`는 바이트, `memory_mib`는 MiB다. `ready` 노드만 `available`에 배치 가능 자원을 표시한다. `network_ready`는 등록된 망의 VXLAN·TAP 적용 여부다. VM 배치는 요청한 LAN 각각의 노드별 적용 상태를 검사한다. NAT 게이트웨이와 외부 포워딩은 이 값에 포함되지 않는다. `ingress_bind_ip`는 외부 포워딩에서 사용할 노드별 희망 바인드 주소이며 기본값은 `0.0.0.0`이다. 마지막 보고가 15초 이상 지난 노드는 `unreachable`이 되며 배치 가능 자원은 0이다. `last_seen_unix_ms`는 마지막 관측의 Unix 밀리초다.
 
-`Guest`의 `id`는 `vm-` 뒤에 32자리 16진수가 붙는다. `node`는 소유 노드 이름이며, 연결이 끊긴 노드의 VM에는 `unreachable: true`가 붙는다. `cpus`, `memory_mib`, `disk_bytes`는 할당량이다. 디스크가 없는 VM에서는 `disk_bytes`가 생략될 수 있다. `network_stats`는 VM별 누적 네트워크 카운터다. 아래 VM 응답에는 이 필드를 포함한 대표 형태를 사용한다.
+`Guest`의 `id`는 `vm-` 뒤에 32자리 16진수가 붙는다. `node`는 소유 노드 이름이며, 연결이 끊긴 노드의 VM에는 `unreachable: true`가 붙는다. `cpus`, `memory_mib`, `disk_bytes`는 할당량이다. 디스크가 없는 VM에서는 `disk_bytes`가 생략될 수 있다. `network_stats`는 VM별 누적 네트워크 카운터이며 `cpu_percent`, `memory_percent`는 수집 가능한 경우의 최근 표본이다. 아래 VM 응답에는 대표 형태를 사용한다.
 
 ## 컨트롤러 관리 API
 
@@ -98,7 +98,8 @@ Content-Type: application/json
   "mtu": 1450,
   "cidr": "10.42.0.0/24",
   "kind": "overlay",
-  "nat": {"enabled":true,"gateway_ip":"10.42.0.1","owner_node":null},
+  "nat": {"enabled":true,"gateway_ip":"10.42.0.1","owner_node":"node-a"},
+  "gateway_ready": true,
   "desired_generation": 3,
   "nodes": [
     {"name":"node-a","underlay_ip":"192.168.10.21","applied_generation":3,"ready":true,"error":null},
@@ -133,20 +134,20 @@ NAT를 켜려면 `nat.enabled=true`와 등록된 `nat.owner_node`를 지정한�
 
 ### PUT /v1/nodes/{node}
 
-향후 모든 노드 수신 포워딩에 사용할 IPv4 바인드 주소를 저장한다. 리스너는 아직 구현되지 않아 이 설정만으로 포트가 열리지 않는다.
+모든 노드 수신 TCP 포워딩에 사용할 IPv4 바인드 주소를 저장한다. 이미 만든 포워딩 규칙은 조정기가 노드별 리스너에 새 주소를 적용한다. `GET /v1/network-forwards/{name}`의 노드별 `ready`와 `error`로 결과를 확인한다.
 
 ```http
 PUT /v1/nodes/node-a HTTP/1.1
 Authorization: Bearer <cluster-token>
 Content-Type: application/json
 
-{"ingress_bind_ip":"127.0.0.1"}
+{"ingress_bind_ip":"192.168.10.21"}
 
 HTTP/1.1 200 OK
 Content-Type: application/json
 
 {"name":"node-a","url":"http://127.0.0.1:8081","underlay_ip":null,
- "ingress_bind_ip":"127.0.0.1","network_ready":false,"state":"ready",
+ "ingress_bind_ip":"192.168.10.21","network_ready":false,"state":"ready",
  "total":{"cpus":8,"memory_mib":16384,"disk_bytes":107374182400},
  "allocated":{"cpus":0,"memory_mib":0,"disk_bytes":0},
  "available":{"cpus":8,"memory_mib":16384,"disk_bytes":53687091200},
@@ -306,7 +307,27 @@ Content-Type: application/json
 }
 ```
 
-`boot.create_disk_gib`로 새 RAW 디스크를 만들 수 있다. 기존 디스크를 사용할 때는 대상 노드에서 해당 파일을 읽을 수 있어야 한다. 디스크는 노드의 스냅샷 디렉터리와 같은 파일시스템에 둔다. PostgreSQL이 LAN별 VM IP를 예약해 노드에 전달한다. NAT LAN의 VM은 게이트웨이 노드가 준비된 뒤 시작할 수 있다. 기본 LAN은 최초 등록된 언더레이 노드를 게이트웨이로 지정한다. 기존 VM별 `hostfwd`와 VM별 NAT 옵션은 클러스터 요청에서 거절한다. 스냅샷에서 새 VM을 만드는 요청은 후속 범위다.
+`boot.create_disk_gib`로 새 RAW 디스크를 만들 수 있다. 기존 디스크를 사용할 때 `source_node`를 생략하면 대상 노드에서 해당 파일을 읽을 수 있어야 한다. `source_node`를 지정하면 원본 노드의 디스크·ISO·커널·initrd·seed·BIOS 파일을 콘텐츠 해시로 검증하며 배치 노드에 자동 복사한다. 여러 노드를 후보로 탐색할 때 복사 실패나 자원 부족이 있으면 다음 노드를 시도한다. `Idempotency-Key`는 복사 전 원본 요청과 비교한다. 큰 원본을 복사할 때 클라이언트의 요청 제한 시간을 충분히 늘려야 한다. 디스크는 노드의 스냅샷 디렉터리와 같은 파일시스템에 둔다. PostgreSQL이 LAN별 VM IP를 예약해 노드에 전달한다. NAT LAN의 VM은 게이트웨이 노드가 준비된 뒤 시작할 수 있다. 기본 LAN은 최초 등록된 언더레이 노드를 게이트웨이로 지정한다. 기존 VM별 `hostfwd`와 VM별 NAT 옵션은 클러스터 요청에서 거절한다.
+
+`snapshot_template_id`와 `source_node`를 함께 지정하면 원본 노드의 스냅샷 디스크를 새 VM의 부팅 원본으로 복사한다. 이 방식은 **콜드 부팅**이며 스냅샷의 RAM·CPU 실행 상태를 복원하지 않는다. 새 VM에는 대상 LAN의 새 IP를 예약한다. `boot`와 `snapshot_template_id`는 함께 지정할 수 없다. CLI에서는 `remu vm start --name clone --source-node node-a --snapshot-template snap-... --lan app`을 사용한다. 메모리 상태를 포함하는 클러스터 스냅샷 복원은 아직 지원하지 않는다.
+
+```http
+POST /v1/vms HTTP/1.1
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+X-Remu-Target-Node: node-b
+
+{"name":"clone","source_node":"node-a",
+ "snapshot_template_id":"snap-0123456789abcdef0123456789abcdef","lan":"app"}
+
+HTTP/1.1 202 Accepted
+Content-Type: application/json
+
+{"id":"vm-0123456789abcdef0123456789abcdef","name":"clone",
+ "state":"starting","can_snapshot":false,"node":"node-b",
+ "cpus":2,"memory_mib":1024,"disk_bytes":4294967296,
+ "network_stats":{"rx_bytes":0,"rx_packets":0,"tx_bytes":0,"tx_packets":0,"interfaces":[]}}
+```
 
 ### GET /v1/vms/{vm}
 
@@ -512,7 +533,7 @@ Content-Type: application/json
 
 ## 서비스 그룹 API
 
-현재 그룹 조정기는 `min` 대수를 만들고 TCP 포트 연결로 준비 상태를 확인한다. `max`, 연결 수·CPU·메모리 목표는 저장되지만 수요에 따른 확장·축소와 외부 포워딩은 아직 적용하지 않는다. 스냅샷 원본은 RAM 상태를 복원하지 않고 디스크 템플릿으로 펼친 뒤 새 IP를 가진 VM으로 부팅한다. 소스 노드와 실행 노드가 다르면 필요한 부팅 파일을 SHA-256으로 확인한 뒤 전송하며, 실행 중인 쓰기 가능 RAW 디스크는 `409`로 거절한다.
+그룹 조정기는 TCP 준비 확인 후 노드별 최근 연결·대기 연결·세션 수와 VM의 CPU·메모리 표본으로 목표 대수를 조정한다. 축소 후보는 `draining=true`로 표시해 새 연결을 막고 기존 연결이 끝나면 정지한다. `scale_in_delay_secs` 기본값은 120초다. 스냅샷 원본은 RAM 상태를 복원하지 않고 디스크 템플릿으로 펼친 뒤 새 IP를 가진 VM으로 부팅한다. 소스 노드와 실행 노드가 다르면 필요한 부팅 파일을 SHA-256으로 확인한 뒤 전송하며, 실행 중인 쓰기 가능 RAW 디스크는 `409`로 거절한다.
 
 ### POST /v1/service-groups
 
@@ -525,7 +546,7 @@ Content-Type: application/json
  "guest_port":80,"snapshot_id":"snap-0123456789abcdef0123456789abcdef",
  "autoscale":{"min":1,"max":2,"connections_per_second":20,
               "cpu_target_percent":65,"memory_target_percent":75,
-              "request_timeout_secs":120}}
+              "request_timeout_secs":120,"scale_in_delay_secs":120}}
 
 HTTP/1.1 201 Created
 Content-Type: application/json
@@ -535,7 +556,8 @@ Content-Type: application/json
  "boot":null,"readiness":{"type":"tcp_connect","port":80},
  "autoscale":{"min":1,"max":2,"connections_per_second":20,
               "cpu_target_percent":65,"memory_target_percent":75,
-              "request_timeout_secs":120},"members":[],"error":null,"deleting":false}
+              "request_timeout_secs":120,"scale_in_delay_secs":120},
+ "members":[],"error":null,"deleting":false}
 ```
 
 `snapshot_id` 대신 완전한 `boot` 객체를 지정할 수 있다. 이름, LAN, 소스 노드, 부팅 원본과 정책을 검증한다. 원본 파일 복사 또는 VM 기동 오류는 이후 `error`에 기록된다.
@@ -554,7 +576,7 @@ Content-Type: application/json
  "boot":null,"readiness":{"type":"tcp_connect","port":80},
  "autoscale":{"min":1,"max":2,"connections_per_second":20,
               "cpu_target_percent":65,"memory_target_percent":75,
-              "request_timeout_secs":120},
+              "request_timeout_secs":120,"scale_in_delay_secs":120},
  "members":[{"vm_id":"vm-0123456789abcdef0123456789abcdef","node":"node-b",
              "state":"running","ready":true,"draining":false,"address":"10.42.20.2"}],
  "error":null,"deleting":false}
@@ -572,6 +594,59 @@ HTTP/1.1 202 Accepted
 ```
 
 멤버가 있으면 `deleting=true`로 바꾸고 멤버 VM 정지와 자원 정리 후 그룹을 삭제한다. 멤버가 없으면 즉시 `204 No Content`를 반환한다. 삭제 완료 후 조회는 `404`다.
+
+### POST /v1/network-forwards
+
+TCP 외부 포트를 클러스터 전체에서 예약한다. 대상은 NAT 게이트웨이가 준비된 LAN의 임대 IP 또는 서비스 그룹이다. 생성 직후 노드 리스너는 `ready=false`일 수 있으므로 상태를 조회해야 한다. 게이트웨이가 없으면 `409`다.
+
+```http
+POST /v1/network-forwards HTTP/1.1
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+
+{"name":"web","protocol":"tcp","external_port":8443,
+ "target":{"type":"service_group","name":"web"}}
+
+HTTP/1.1 201 Created
+Content-Type: application/json
+
+{"name":"web","protocol":"tcp","external_port":8443,
+ "target":{"type":"service_group","name":"web"},
+ "generation":1,"deleting":false,
+ "nodes":[{"name":"node-a","applied_generation":0,"ready":false,
+           "bind_ip":null,"targets":[],"error":null}]}
+```
+
+고정 IP 대상은 `"target":{"type":"lan_ip","lan":"app","ip":"10.42.20.2","port":80}`으로 지정한다. 외부 포트는 모든 노드에 동일하게 적용되며 기본 바인드 주소는 `0.0.0.0`이다.
+
+### GET /v1/network-forwards 및 GET /v1/network-forwards/{name}
+
+```http
+GET /v1/network-forwards/web HTTP/1.1
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"name":"web","protocol":"tcp","external_port":8443,
+ "target":{"type":"service_group","name":"web"},
+ "generation":1,"deleting":false,
+ "nodes":[{"name":"node-a","applied_generation":1,"ready":true,
+           "bind_ip":"0.0.0.0","targets":["10.42.20.2:80"],"error":null}]}
+```
+
+목록 경로는 이 객체들의 JSON 배열이다. `ready`는 해당 노드가 최신 세대의 포트 바인드를 완료했고 최근 상태 보고가 있는 경우에만 `true`다. 대상 VM이 정지해도 고정 IP 임대와 규칙은 유지된다.
+
+### DELETE /v1/network-forwards/{name}
+
+```http
+DELETE /v1/network-forwards/web HTTP/1.1
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 202 Accepted
+```
+
+각 노드의 리스너를 제거한 뒤 규칙을 삭제한다. 삭제 완료 뒤 조회는 `404`다. 현재 규칙 갱신 `PUT`과 UDP 포워딩은 지원하지 않는다.
 
 ## 노드 내부 API
 

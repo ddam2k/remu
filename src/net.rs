@@ -7,6 +7,7 @@ mod stats;
 mod virtual_tcp;
 
 pub(crate) use lan::network_range;
+pub(crate) use lan::{ForwardLoad, ForwardRule};
 pub(crate) use lan::{Lans, Port as LanPort, mac as lan_mac};
 
 pub(crate) use routed::{Delivery, ProxyStream, Receipt, RoutedTcp};

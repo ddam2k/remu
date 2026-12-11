@@ -1,5 +1,6 @@
 mod artifacts;
 mod db;
+mod forwards;
 mod groups;
 mod routes;
 
@@ -64,6 +65,8 @@ pub(crate) struct NodeSample {
     pub memory_available_mib: u64,
     pub disk_free_bytes: u64,
     pub guests: Vec<Guest>,
+    #[serde(default)]
+    pub forwards: Vec<crate::net::ForwardLoad>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -156,6 +159,76 @@ pub struct NetworkStatus {
     pub gateway_ready: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardApply {
+    pub cluster: String,
+    pub name: String,
+    pub lan: String,
+    pub generation: i64,
+    pub bind_ip: Ipv4Addr,
+    pub external_port: u16,
+    pub targets: Vec<std::net::SocketAddrV4>,
+    #[serde(default)]
+    pub request_timeout_secs: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardDelete {
+    pub cluster: String,
+    pub name: String,
+    pub lan: String,
+    pub generation: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ForwardApplied {
+    pub generation: i64,
+    pub ready: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ForwardTarget {
+    LanIp {
+        lan: String,
+        ip: Ipv4Addr,
+        port: u16,
+    },
+    ServiceGroup {
+        name: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkForwardConfig {
+    pub name: String,
+    pub protocol: String,
+    pub external_port: u16,
+    pub target: ForwardTarget,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NetworkForwardNodeStatus {
+    pub name: String,
+    pub applied_generation: i64,
+    pub ready: bool,
+    pub bind_ip: Option<Ipv4Addr>,
+    pub targets: Vec<std::net::SocketAddrV4>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NetworkForwardStatus {
+    #[serde(flatten)]
+    pub config: NetworkForwardConfig,
+    pub generation: i64,
+    pub deleting: bool,
+    pub nodes: Vec<NetworkForwardNodeStatus>,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct NodeStatus {
     pub name: String,
@@ -190,6 +263,8 @@ pub struct GroupAutoscale {
     pub memory_target_percent: u8,
     #[serde(default = "default_group_timeout")]
     pub request_timeout_secs: u32,
+    #[serde(default = "default_group_timeout")]
+    pub scale_in_delay_secs: u32,
 }
 
 fn default_group_timeout() -> u32 {
@@ -374,6 +449,7 @@ pub async fn serve(
     let monitor = tokio::spawn(controller.clone().monitor());
     let dispatch = tokio::spawn(controller.clone().dispatch());
     let groups = tokio::spawn(controller.clone().reconcile_groups_loop());
+    let forwards = tokio::spawn(controller.clone().reconcile_forwards_loop());
     eprintln!(
         "remud cluster listening at http://{}",
         listener.local_addr()?
@@ -389,6 +465,7 @@ pub async fn serve(
     monitor.abort();
     dispatch.abort();
     groups.abort();
+    forwards.abort();
     result?;
     Ok(())
 }

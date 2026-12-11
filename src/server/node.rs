@@ -104,6 +104,7 @@ pub(super) async fn resources(
         memory_available_mib: memory_mib("MemAvailable:").map_err(internal)?,
         disk_free_bytes,
         guests,
+        forwards: app.0.lans.forward_loads(),
     }))
 }
 
