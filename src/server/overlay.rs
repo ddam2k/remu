@@ -3,7 +3,14 @@ use crate::cluster::{NetworkApplied, NetworkApply, valid_name};
 use anyhow::{Context, Result, bail, ensure};
 use axum::{Json, extract::State, http::HeaderMap};
 use serde_json::Value;
-use std::{collections::HashSet, net::Ipv4Addr, process::Command};
+use std::{
+    collections::HashSet,
+    fs::{File, OpenOptions},
+    net::Ipv4Addr,
+    os::fd::AsRawFd,
+    os::unix::fs::OpenOptionsExt,
+    process::Command,
+};
 
 pub(super) async fn apply(
     State(app): State<App>,
@@ -19,18 +26,39 @@ pub(super) async fn apply(
         let mut state = app_for_worker.0.overlays.lock().unwrap();
         let key = (wanted.cluster.clone(), wanted.name.clone());
         if state
+            .keys()
+            .any(|(cluster, name)| name == &wanted.name && cluster != &wanted.cluster)
+        {
+            bail!("LAN name is already managed by another cluster");
+        }
+        if state
             .get(&key)
             .is_some_and(|old| old.generation > wanted.generation)
         {
             bail!("stale network generation");
         }
+        if let Some(old) = state.get(&key) {
+            ensure!(
+                old.cidr == wanted.cidr && old.nat_enabled == wanted.nat_enabled,
+                "LAN CIDR or NAT policy cannot change while its TAP is attached"
+            );
+        }
         let result = configure(&wanted)?;
+        if !state.contains_key(&key) {
+            let tap = open_tap(&result.tap)?;
+            app_for_worker.0.lans.connect_uplink(
+                &wanted.name,
+                &wanted.cidr,
+                wanted.nat_enabled,
+                tap,
+            )?;
+        }
         state.insert(key, wanted);
         Ok::<_, anyhow::Error>(result)
     })
     .await
     .map_err(internal)?
-    .map_err(|error| conflict(&error.to_string()))?;
+    .map_err(|error| conflict(&format!("{error:#}")))?;
     Ok(Json(applied))
 }
 
@@ -42,6 +70,7 @@ fn validate(wanted: &NetworkApply) -> Result<()> {
     ensure!((1..=16_777_215).contains(&wanted.vni), "invalid VXLAN VNI");
     ensure!((576..=9000).contains(&wanted.mtu), "invalid network MTU");
     ensure!(wanted.generation > 0, "invalid network generation");
+    crate::net::network_range(&wanted.cidr)?;
     ensure!(
         wanted.local.is_private(),
         "underlay must be a private IPv4 address"
@@ -97,12 +126,31 @@ fn link_kind(device: &str) -> Result<Option<String>> {
                 Some("vxlan")
             } else if line.starts_with("bridge forward_delay ") {
                 Some("bridge")
+            } else if line.starts_with("tun type tap ") {
+                Some("tap")
             } else {
                 None
             }
         })
         .unwrap_or("unknown");
     Ok(Some(kind.to_owned()))
+}
+
+fn open_tap(name: &str) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open("/dev/net/tun")?;
+    let mut request = unsafe { std::mem::zeroed::<libc::ifreq>() };
+    for (dest, src) in request.ifr_name.iter_mut().zip(name.bytes()) {
+        *dest = src as libc::c_char;
+    }
+    request.ifr_ifru.ifru_flags = (libc::IFF_TAP | libc::IFF_NO_PI) as libc::c_short;
+    if unsafe { libc::ioctl(file.as_raw_fd(), 0x400454ca, &request) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("attach TAP {name}"));
+    }
+    Ok(file)
 }
 
 fn ensure_link(device: &str, kind: &str, alias: &str, add: &[&str]) -> Result<()> {
@@ -151,8 +199,10 @@ fn configure(wanted: &NetworkApply) -> Result<NetworkApplied> {
     );
     let bridge = name(&wanted.cluster, wanted.vni, 'b');
     let vxlan = name(&wanted.cluster, wanted.vni, 'v');
+    let tap = name(&wanted.cluster, wanted.vni, 't');
     let bridge_alias = format!("remu:{}:{}:bridge", wanted.cluster, wanted.vni);
     let vxlan_alias = format!("remu:{}:{}:vxlan", wanted.cluster, wanted.vni);
+    let tap_alias = format!("remu:{}:{}:tap", wanted.cluster, wanted.vni);
     let vni = wanted.vni.to_string();
     let local = wanted.local.to_string();
     let mtu = wanted.mtu.to_string();
@@ -182,6 +232,12 @@ fn configure(wanted: &NetworkApply) -> Result<NetworkApplied> {
             "nolearning",
         ],
     )?;
+    ensure_link(
+        &tap,
+        "tap",
+        &tap_alias,
+        &["tuntap", "add", "dev", &tap, "mode", "tap"],
+    )?;
     // An existing owned device may have survived a daemon restart. Verify the
     // parameters that cannot safely be changed in place.
     let details = command("ip", &["-d", "link", "show", "dev", &vxlan])?;
@@ -195,9 +251,12 @@ fn configure(wanted: &NetworkApply) -> Result<NetworkApplied> {
     );
     command("ip", &["link", "set", "dev", &bridge, "mtu", &mtu])?;
     command("ip", &["link", "set", "dev", &vxlan, "mtu", &mtu])?;
+    command("ip", &["link", "set", "dev", &tap, "mtu", &mtu])?;
     command("ip", &["link", "set", "dev", &vxlan, "master", &bridge])?;
+    command("ip", &["link", "set", "dev", &tap, "master", &bridge])?;
     command("ip", &["link", "set", "dev", &bridge, "up"])?;
     command("ip", &["link", "set", "dev", &vxlan, "up"])?;
+    command("ip", &["link", "set", "dev", &tap, "up"])?;
 
     let entries: Vec<Value> =
         serde_json::from_str(&command("bridge", &["-j", "fdb", "show", "dev", &vxlan])?)?;
@@ -252,6 +311,7 @@ fn configure(wanted: &NetworkApply) -> Result<NetworkApplied> {
         peer_count: desired.len(),
         bridge,
         vxlan,
+        tap,
     })
 }
 
@@ -275,6 +335,8 @@ mod tests {
             generation: 1,
             local: "10.1.0.1".parse().unwrap(),
             peers: vec!["127.0.0.1".parse().unwrap()],
+            cidr: "10.42.0.0/24".into(),
+            nat_enabled: false,
         };
         assert!(validate(&config).is_err());
     }
@@ -311,6 +373,8 @@ mod tests {
             generation: 1,
             local: "10.230.0.1".parse().unwrap(),
             peers: vec!["10.230.0.2".parse().unwrap()],
+            cidr: "10.42.0.0/24".into(),
+            nat_enabled: false,
         };
         let mut invalid = config.clone();
         invalid.local = "10.230.0.3".parse().unwrap();

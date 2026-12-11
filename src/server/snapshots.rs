@@ -80,8 +80,13 @@ impl Store {
         ensure!(manifest.version == 1, "unsupported remu snapshot format");
         manifest.devices.validate()?;
         let leases = manifest.lan_leases();
-        let first_lan_nic = usize::from(manifest.network == "bridge" && !manifest.boot.no_network);
-        let nic_count = manifest.devices.network_macs().count();
+        let first_lan_nic = usize::from(manifest.network != "lan" && !manifest.boot.no_network);
+        // The saved device state keeps a primary MAC slot even without a NIC.
+        let nic_count = if manifest.boot.no_network {
+            0
+        } else {
+            manifest.devices.network_macs().count()
+        };
         let lan_enabled = !manifest.boot.no_network && manifest.network == "lan";
         ensure!(
             (lan_enabled || leases.is_empty())

@@ -79,6 +79,10 @@ pub struct Request {
     pub bridge_key: String,
     pub bridge_helper: String,
     pub hostfwd: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cluster_leases: Vec<LanLease>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub template_disk: bool,
     pub exit_on_reboot: bool,
 }
 

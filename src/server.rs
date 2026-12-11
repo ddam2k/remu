@@ -1,3 +1,4 @@
+pub(crate) mod artifacts;
 mod autoscale;
 mod node;
 mod overlay;
@@ -188,10 +189,12 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         boot_vcpu_limit,
     }));
     let router = Router::new()
+        .merge(artifacts::routes())
         .merge(autoscale::routes())
         .merge(routers::routes())
         .route("/v1/node/resources", get(node::resources))
         .route("/v1/node/inspect", post(node::inspect))
+        .route("/v1/node/vms/{vm}/tcp-probe", post(node::tcp_probe))
         .route("/v1/node/networks/apply", post(overlay::apply))
         .route("/v1/vms", get(list).post(create))
         .route("/v1/vms/{vm}", get(status))
@@ -201,7 +204,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         .route("/v1/vms/{vm}/console", get(console).post(send))
         .route("/v1/vms/{vm}/snapshots", post(snapshot))
         .route("/v1/vms/{vm}/snapshots/{id}", get(snapshot_status))
-        .layer(DefaultBodyLimit::max(64 << 10))
+        .layer(DefaultBodyLimit::max(artifacts::CHUNK + (64 << 10)))
         .with_state(app.clone());
     eprintln!("remud listening at http://{}", listener.local_addr()?);
     let on_shutdown = app.clone();
@@ -415,7 +418,34 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
                 .into_response());
         }
     }
+    let overlays = app.0.overlays.lock().unwrap();
+    if requested_id.is_none() && request.boot.as_ref().is_some_and(|boot| !boot.no_network) {
+        let requested = net::lan_requests(&request).map_err(bad)?;
+        if requested
+            .iter()
+            .any(|lan| overlays.keys().any(|(_, name)| name == &lan.name))
+        {
+            return Err(conflict(
+                "LAN is managed by a cluster; start this VM through the controller",
+            ));
+        }
+    }
+    if requested_id.is_some()
+        && request.cluster_leases.iter().any(|lease| {
+            !overlays.values().any(|network| {
+                network.name == lease.name
+                    && network.cidr == lease.cidr
+                    && network.nat_enabled == lease.nat
+            })
+        })
+    {
+        return Err(conflict("cluster LAN is not applied on this node"));
+    }
+    if !request.cluster_leases.is_empty() && requested_id.is_none() {
+        return Err(bad("cluster leases require a controller VM identity"));
+    }
     let (guest, _) = start_guest(&app, request, restored, false, None, requested_id)?;
+    drop(overlays);
     Ok((
         StatusCode::ACCEPTED,
         [(header::LOCATION, format!("/v1/vms/{}", guest.id))],
@@ -491,7 +521,20 @@ fn start_guest(
     let lans = if requested.is_empty() {
         Vec::new()
     } else {
-        let saved = restored.as_ref().map_or(&[][..], Manifest::lan_leases);
+        let saved = restored
+            .as_ref()
+            .map_or(request.cluster_leases.as_slice(), Manifest::lan_leases);
+        if !request.cluster_leases.is_empty() {
+            if saved.len() != requested.len()
+                || saved.iter().zip(&requested).any(|(lease, entry)| {
+                    lease.name != entry.name || lease.cidr != entry.cidr || lease.nat != entry.nat
+                })
+            {
+                return Err(bad(
+                    "cluster lease does not match requested LAN attachments",
+                ));
+            }
+        }
         app.0
             .lans
             .attach(&requested, saved, reservation)
@@ -894,7 +937,9 @@ fn work(
             let disk = match disk.take() {
                 Some(disk) => Some(disk),
                 None if active.disk.is_empty() => None,
-                None if entry.managed => Some(Disk::open_private(Path::new(&active.disk))?),
+                None if entry.managed || request.template_disk => {
+                    Some(Disk::open_private(Path::new(&active.disk))?)
+                }
                 None => Some(Disk::open(Path::new(&active.disk), active.create_disk_gib)?),
             };
             let mut ports = lans.iter();

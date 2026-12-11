@@ -42,6 +42,8 @@ enum Command {
     #[command(subcommand)]
     Network(NetworkCommand),
     #[command(subcommand)]
+    ServiceGroup(ServiceGroupCommand),
+    #[command(subcommand)]
     Cluster(ClusterCommand),
     #[command(subcommand)]
     Autoscale(AutoscaleCommand),
@@ -59,8 +61,55 @@ enum ClusterCommand {
 
 #[derive(Subcommand)]
 enum NetworkCommand {
+    Create {
+        name: String,
+        #[arg(long)]
+        cidr: String,
+        #[arg(long, default_value_t = 1450)]
+        mtu: u32,
+        #[arg(long)]
+        nat_gateway_node: Option<String>,
+    },
     List,
-    Show { name: String },
+    Show {
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceGroupCommand {
+    Create {
+        name: String,
+        #[arg(long)]
+        lan: String,
+        #[arg(long)]
+        source_node: String,
+        #[arg(long)]
+        guest_port: u16,
+        #[arg(long)]
+        snapshot: Option<String>,
+        #[arg(long)]
+        boot_json: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        min: u16,
+        #[arg(long)]
+        max: u16,
+        #[arg(long, default_value_t = 0)]
+        connections_per_second: u32,
+        #[arg(long, default_value_t = 0)]
+        cpu_target_percent: u8,
+        #[arg(long, default_value_t = 0)]
+        memory_target_percent: u8,
+        #[arg(long, default_value_t = 120)]
+        request_timeout_secs: u32,
+    },
+    List,
+    Show {
+        name: String,
+    },
+    Delete {
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -78,6 +127,11 @@ enum NodeCommand {
     List,
     Show {
         name: String,
+    },
+    Update {
+        name: String,
+        #[arg(long)]
+        ingress_bind_ip: Ipv4Addr,
     },
     Delete {
         name: String,
@@ -397,6 +451,9 @@ fn main() -> Result<()> {
         Command::Network(command) => {
             Client::new(options.api_url, &options.token_file)?.networks(command)
         }
+        Command::ServiceGroup(command) => {
+            Client::new(options.api_url, &options.token_file)?.service_groups(command)
+        }
         Command::Cluster(ClusterCommand::Status) => {
             let client = Client::new(options.api_url, &options.token_file)?;
             let status: cluster::ClusterStatus = client.get("/v1/cluster/status")?;
@@ -419,8 +476,103 @@ struct Client {
 }
 
 impl Client {
+    fn service_groups(&self, command: ServiceGroupCommand) -> Result<()> {
+        const PATH: &str = "/v1/service-groups";
+        match command {
+            ServiceGroupCommand::Create {
+                name,
+                lan,
+                source_node,
+                guest_port,
+                snapshot,
+                boot_json,
+                min,
+                max,
+                connections_per_second,
+                cpu_target_percent,
+                memory_target_percent,
+                request_timeout_secs,
+            } => {
+                ensure!(
+                    snapshot.is_some() != boot_json.is_some(),
+                    "provide exactly one --snapshot or --boot-json"
+                );
+                let boot = boot_json
+                    .map(|path| -> Result<Boot> {
+                        Ok(serde_json::from_reader(fs::File::open(path)?)?)
+                    })
+                    .transpose()?;
+                let config = cluster::ServiceGroupConfig {
+                    name,
+                    lan,
+                    source_node,
+                    protocol: "tcp".into(),
+                    guest_port,
+                    snapshot_id: snapshot.unwrap_or_default(),
+                    boot,
+                    readiness: None,
+                    autoscale: cluster::GroupAutoscale {
+                        min,
+                        max,
+                        connections_per_second,
+                        cpu_target_percent,
+                        memory_target_percent,
+                        request_timeout_secs,
+                    },
+                };
+                let group: cluster::ServiceGroupStatus = self.post(PATH, &config)?;
+                println!("{}", serde_json::to_string_pretty(&group)?);
+            }
+            ServiceGroupCommand::List => {
+                let groups: Vec<cluster::ServiceGroupStatus> = self.get(PATH)?;
+                println!("{}", serde_json::to_string_pretty(&groups)?);
+            }
+            ServiceGroupCommand::Show { name } => {
+                let group: cluster::ServiceGroupStatus = self.get(&named_resource(PATH, &name)?)?;
+                println!("{}", serde_json::to_string_pretty(&group)?);
+            }
+            ServiceGroupCommand::Delete { name } => {
+                let response = checked(
+                    self.agent
+                        .delete(format!("{}{}", self.url, named_resource(PATH, &name)?))
+                        .header("Authorization", format!("Bearer {}", self.token))
+                        .call()?,
+                )?;
+                if response.status() == ureq::http::StatusCode::ACCEPTED {
+                    println!("{name} deletion requested");
+                } else {
+                    println!("{name} deleted");
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn networks(&self, command: NetworkCommand) -> Result<()> {
         match command {
+            NetworkCommand::Create {
+                name,
+                cidr,
+                mtu,
+                nat_gateway_node,
+            } => {
+                let nat = nat_gateway_node.map(|owner_node| cluster::NatConfig {
+                    enabled: true,
+                    gateway_ip: None,
+                    owner_node: Some(owner_node),
+                });
+                let network: cluster::NetworkStatus = self.post(
+                    "/v1/networks",
+                    &cluster::CreateNetwork {
+                        name,
+                        kind: "overlay".into(),
+                        cidr,
+                        mtu,
+                        nat,
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&network)?);
+            }
             NetworkCommand::List => {
                 let networks: Vec<cluster::NetworkStatus> = self.get("/v1/networks")?;
                 println!("{}", serde_json::to_string_pretty(&networks)?);
@@ -474,6 +626,21 @@ impl Client {
             }
             NodeCommand::Show { name } => {
                 let node: cluster::NodeStatus = self.get(&named_resource("/v1/nodes", &name)?)?;
+                println!("{}", serde_json::to_string_pretty(&node)?);
+            }
+            NodeCommand::Update {
+                name,
+                ingress_bind_ip,
+            } => {
+                let path = named_resource("/v1/nodes", &name)?;
+                let node: cluster::NodeStatus = checked(
+                    self.agent
+                        .put(format!("{}{}", self.url, path))
+                        .header("Authorization", format!("Bearer {}", self.token))
+                        .send_json(&cluster::UpdateNode { ingress_bind_ip })?,
+                )?
+                .body_mut()
+                .read_json()?;
                 println!("{}", serde_json::to_string_pretty(&node)?);
             }
             NodeCommand::Delete { name } => {

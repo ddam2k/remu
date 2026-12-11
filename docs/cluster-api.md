@@ -1,18 +1,18 @@
 # remu 클러스터 API 명세
 
-이 문서는 현재 구현된 클러스터 API와 VXLAN 자동 구성 상태 조회를 설명한다. 예시의 ID, 주소, 용량, 시각은 형식을 보여주는 값이다. 실제 응답의 자원 수치와 VM 상태는 실행 환경에 따라 달라진다. 추가 네트워크 API의 목표와 결정 사항은 [클러스터 네트워크 통합 설계](cluster-network-design.md)에 있다. 클러스터 설계와 실행 방법은 [클러스터 설계](cluster-design.md)와 [README](../README.md#클러스터-관리)를 참고한다.
+이 문서는 현재 구현된 클러스터 API와 LAN 제어 경로를 설명한다. 예시의 ID, 주소, 용량, 시각은 형식을 보여주는 값이다. 실제 응답의 자원 수치와 VM 상태는 실행 환경에 따라 달라진다. 나머지 네트워크 목표는 [클러스터 네트워크 통합 설계](cluster-network-design.md)에 있다. 클러스터 설계와 실행 방법은 [클러스터 설계](cluster-design.md)와 [README](../README.md#클러스터-관리)를 참고한다.
 
 ## 연결과 공통 규칙
 
 `combined`와 `controller` 역할의 관리 API는 기본적으로 `http://127.0.0.1:8080`에서 수신한다. `combined`의 로컬 노드 API는 기본적으로 `http://127.0.0.1:8081`에서 수신한다. 모든 요청은 해당 API의 토큰을 `Authorization: Bearer <token>`으로 전달한다. 두 API의 토큰은 서로 다르다. 노드 API는 컨트롤러가 노드 자원과 VM 실행 상태를 확인할 때 사용한다.
 
-JSON 요청에는 `Content-Type: application/json`을 사용한다. 크기 제한은 요청 본문 64 KiB다. 오류 응답은 `{"error":"설명"}` 형태다. `401`은 토큰 오류, `400`은 요청 형식·값 오류, `404`는 리소스 부재, `409`는 상태·자원 충돌, `503`은 컨트롤러가 노드나 PostgreSQL 작업을 완료할 수 없는 상태를 나타낸다. JSON으로 반환하는 VM 상태는 `starting`, `running`, `pausing`, `paused`, `resuming`, `stopping`, `stopped`, `failed` 중 하나다.
+JSON 요청에는 `Content-Type: application/json`을 사용한다. 관리 API 요청 본문 한도는 64 KiB이며, 노드 API 요청 본문 한도는 1 MiB + 64 KiB다. 오류 응답은 `{"error":"설명"}` 형태다. `401`은 토큰 오류, `400`은 요청 형식·값 오류, `404`는 리소스 부재, `409`는 상태·자원 충돌, `503`은 컨트롤러가 노드나 PostgreSQL 작업을 완료할 수 없는 상태를 나타낸다. JSON으로 반환하는 VM 상태는 `starting`, `running`, `pausing`, `paused`, `resuming`, `stopping`, `stopped`, `failed` 중 하나다.
 
 아래 HTTP 예시에는 `Authorization`을 모두 표시했다. `<cluster-token>`과 `<node-token>`을 실제 토큰으로 바꿔야 한다. 노드 이름은 영숫자, `-`, `_`로 이루어진 1~48자다.
 
 ### 공통 응답 객체
 
-`NodeStatus`의 `total`, `allocated`, `available`은 각각 `cpus`, `memory_mib`, `disk_bytes`를 담는다. `disk_bytes`는 바이트, `memory_mib`는 MiB다. `ready` 노드만 `available`에 배치 가능 자원을 표시한다. `network_ready`는 해당 노드의 VXLAN 설정 적용 여부이며, 네트워크를 쓰는 VM 배치에는 이 값도 필요하다. 마지막 보고가 15초 이상 지난 노드는 `unreachable`이 되며 배치 가능 자원은 0이다. `last_seen_unix_ms`는 마지막 관측의 Unix 밀리초다.
+`NodeStatus`의 `total`, `allocated`, `available`은 각각 `cpus`, `memory_mib`, `disk_bytes`를 담는다. `disk_bytes`는 바이트, `memory_mib`는 MiB다. `ready` 노드만 `available`에 배치 가능 자원을 표시한다. `network_ready`는 등록된 망의 VXLAN·TAP 적용 여부다. VM 배치는 요청한 LAN 각각의 노드별 적용 상태를 검사한다. NAT 게이트웨이와 외부 포워딩은 이 값에 포함되지 않는다. `ingress_bind_ip`는 외부 포워딩에서 사용할 노드별 희망 바인드 주소이며 기본값은 `0.0.0.0`이다. 마지막 보고가 15초 이상 지난 노드는 `unreachable`이 되며 배치 가능 자원은 0이다. `last_seen_unix_ms`는 마지막 관측의 Unix 밀리초다.
 
 `Guest`의 `id`는 `vm-` 뒤에 32자리 16진수가 붙는다. `node`는 소유 노드 이름이며, 연결이 끊긴 노드의 VM에는 `unreachable: true`가 붙는다. `cpus`, `memory_mib`, `disk_bytes`는 할당량이다. 디스크가 없는 VM에서는 `disk_bytes`가 생략될 수 있다. `network_stats`는 VM별 누적 네트워크 카운터다. 아래 VM 응답에는 이 필드를 포함한 대표 형태를 사용한다.
 
@@ -82,7 +82,7 @@ Content-Type: application/json
 
 ### GET /v1/networks, GET /v1/networks/{network}
 
-망별 VXLAN VNI, MTU, 원하는 세대와 노드별 적용 세대·오류를 조회한다. 현재 `default` 망만 자동 생성된다. `ready`는 Linux 브리지·VXLAN·피어 전달 항목을 적용했다는 뜻이며, 교차 노드 VM 데이터 경로의 검증 결과는 아니다.
+망별 CIDR, NAT 정책, VXLAN VNI, MTU, 원하는 세대와 노드별 적용 세대·오류를 조회한다. `default` 망은 자동 생성되고 이름 있는 사설 LAN은 생성 API로 추가한다. `ready`는 Linux 브리지·VXLAN·TAP 업링크 적용 완료를 뜻한다. 두 물리 노드의 VM 통신과 NAT 기능의 검증 결과는 아니다.
 
 ```http
 GET /v1/networks/default HTTP/1.1
@@ -96,12 +96,60 @@ Content-Type: application/json
   "name": "default",
   "vni": 1,
   "mtu": 1450,
+  "cidr": "10.42.0.0/24",
+  "kind": "overlay",
+  "nat": {"enabled":true,"gateway_ip":"10.42.0.1","owner_node":null},
   "desired_generation": 3,
   "nodes": [
     {"name":"node-a","underlay_ip":"192.168.10.21","applied_generation":3,"ready":true,"error":null},
     {"name":"node-b","underlay_ip":"192.168.10.22","applied_generation":3,"ready":true,"error":null}
   ]
 }
+```
+
+### GET /v1/nodes
+
+### POST /v1/networks
+
+이름 있는 사설 LAN을 생성하고 VNI를 할당한다. NAT를 사용하지 않으면 `nat`을 생략한다. 같은 이름은 `409`다. NAT 설정은 희망 상태로 저장되지만 공용 게이트웨이 데이터 경로가 준비되기 전까지 해당 LAN의 VM 시작은 `409`다.
+
+```http
+POST /v1/networks HTTP/1.1
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+
+{"name":"app","cidr":"10.42.20.0/24","mtu":1450}
+
+HTTP/1.1 201 Created
+Content-Type: application/json
+
+{"name":"app","vni":2,"mtu":1450,"desired_generation":1,
+ "cidr":"10.42.20.0/24","kind":"overlay",
+ "nat":{"enabled":false,"gateway_ip":null,"owner_node":null},"nodes":[]}
+```
+
+NAT를 켜려면 `nat.enabled=true`와 등록된 `nat.owner_node`를 지정한다. 현재 사용자 지정 게이트웨이 IP는 지원하지 않으며 CIDR 첫 호스트 주소를 사용한다.
+
+### PUT /v1/nodes/{node}
+
+향후 모든 노드 수신 포워딩에 사용할 IPv4 바인드 주소를 저장한다. 리스너는 아직 구현되지 않아 이 설정만으로 포트가 열리지 않는다.
+
+```http
+PUT /v1/nodes/node-a HTTP/1.1
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+
+{"ingress_bind_ip":"127.0.0.1"}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"name":"node-a","url":"http://127.0.0.1:8081","underlay_ip":null,
+ "ingress_bind_ip":"127.0.0.1","network_ready":false,"state":"ready",
+ "total":{"cpus":8,"memory_mib":16384,"disk_bytes":107374182400},
+ "allocated":{"cpus":0,"memory_mib":0,"disk_bytes":0},
+ "available":{"cpus":8,"memory_mib":16384,"disk_bytes":53687091200},
+ "active_vms":0,"last_seen_unix_ms":1796947200000}
 ```
 
 ### GET /v1/nodes
@@ -257,7 +305,7 @@ Content-Type: application/json
 }
 ```
 
-`boot.create_disk_gib`로 새 RAW 디스크를 만들 수 있다. 기존 디스크를 사용할 때는 대상 노드에서 해당 파일을 읽을 수 있어야 한다. 디스크는 노드의 스냅샷 디렉터리와 같은 파일시스템에 둔다. 1차 클러스터 API는 `network: ""` 또는 `network: "lan"`으로 해당 노드의 기본 LAN NAT를 사용한다. 이름을 지정한 LAN과 노드 간 공용 사설망은 후속 범위다. 스냅샷에서 새 VM을 만드는 요청도 후속 범위다.
+`boot.create_disk_gib`로 새 RAW 디스크를 만들 수 있다. 기존 디스크를 사용할 때는 대상 노드에서 해당 파일을 읽을 수 있어야 한다. 디스크는 노드의 스냅샷 디렉터리와 같은 파일시스템에 둔다. 이름 있는 NAT 비활성 LAN은 PostgreSQL이 VM IP를 예약해 노드에 전달한다. 기본 LAN은 NAT가 켜져 있으므로 공용 게이트웨이가 구현되기 전까지 기본 네트워크를 쓰는 클러스터 VM 시작은 `409`다. 기존 VM별 `hostfwd`와 VM별 NAT 옵션은 클러스터 요청에서 거절한다. 스냅샷에서 새 VM을 만드는 요청은 후속 범위다.
 
 ### GET /v1/vms/{vm}
 
@@ -461,6 +509,69 @@ Content-Type: application/json
 }
 ```
 
+## 서비스 그룹 API
+
+현재 그룹 조정기는 `min` 대수를 만들고 TCP 포트 연결로 준비 상태를 확인한다. `max`, 연결 수·CPU·메모리 목표는 저장되지만 수요에 따른 확장·축소와 외부 포워딩은 아직 적용하지 않는다. 스냅샷 원본은 RAM 상태를 복원하지 않고 디스크 템플릿으로 펼친 뒤 새 IP를 가진 VM으로 부팅한다. 소스 노드와 실행 노드가 다르면 필요한 부팅 파일을 SHA-256으로 확인한 뒤 전송하며, 실행 중인 쓰기 가능 RAW 디스크는 `409`로 거절한다.
+
+### POST /v1/service-groups
+
+```http
+POST /v1/service-groups HTTP/1.1
+Authorization: Bearer <cluster-token>
+Content-Type: application/json
+
+{"name":"web","lan":"app","source_node":"node-a","protocol":"tcp",
+ "guest_port":80,"snapshot_id":"snap-0123456789abcdef0123456789abcdef",
+ "autoscale":{"min":1,"max":2,"connections_per_second":20,
+              "cpu_target_percent":65,"memory_target_percent":75,
+              "request_timeout_secs":120}}
+
+HTTP/1.1 201 Created
+Content-Type: application/json
+
+{"name":"web","lan":"app","source_node":"node-a","protocol":"tcp",
+ "guest_port":80,"snapshot_id":"snap-0123456789abcdef0123456789abcdef",
+ "boot":null,"readiness":{"type":"tcp_connect","port":80},
+ "autoscale":{"min":1,"max":2,"connections_per_second":20,
+              "cpu_target_percent":65,"memory_target_percent":75,
+              "request_timeout_secs":120},"members":[],"error":null,"deleting":false}
+```
+
+`snapshot_id` 대신 완전한 `boot` 객체를 지정할 수 있다. 이름, LAN, 소스 노드, 부팅 원본과 정책을 검증한다. 원본 파일 복사 또는 VM 기동 오류는 이후 `error`에 기록된다.
+
+### GET /v1/service-groups 및 GET /v1/service-groups/{name}
+
+```http
+GET /v1/service-groups/web HTTP/1.1
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"name":"web","lan":"app","source_node":"node-a","protocol":"tcp",
+ "guest_port":80,"snapshot_id":"snap-0123456789abcdef0123456789abcdef",
+ "boot":null,"readiness":{"type":"tcp_connect","port":80},
+ "autoscale":{"min":1,"max":2,"connections_per_second":20,
+              "cpu_target_percent":65,"memory_target_percent":75,
+              "request_timeout_secs":120},
+ "members":[{"vm_id":"vm-0123456789abcdef0123456789abcdef","node":"node-b",
+             "state":"running","ready":true,"draining":false,"address":"10.42.20.2"}],
+ "error":null,"deleting":false}
+```
+
+목록 경로는 이 객체들의 JSON 배열을 반환한다. `ready`는 노드의 게스트 TCP 연결 확인 결과다.
+
+### DELETE /v1/service-groups/{name}
+
+```http
+DELETE /v1/service-groups/web HTTP/1.1
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 202 Accepted
+```
+
+멤버가 있으면 `deleting=true`로 바꾸고 멤버 VM 정지와 자원 정리 후 그룹을 삭제한다. 멤버가 없으면 즉시 `204 No Content`를 반환한다. 삭제 완료 후 조회는 `404`다.
+
 ## 노드 내부 API
 
 노드 API에는 별도의 `<node-token>`을 사용한다. 이 엔드포인트는 컨트롤러의 노드 상태 수집과 배치 가능성 확인에 쓰인다.
@@ -497,12 +608,13 @@ Authorization: Bearer <node-token>
 Content-Type: application/json
 
 {"cluster":"lab","name":"default","vni":1,"mtu":1450,"generation":3,
+ "cidr":"10.42.0.0/24","nat_enabled":true,
  "local":"192.168.10.21","peers":["192.168.10.22"]}
 
 HTTP/1.1 200 OK
 Content-Type: application/json
 
-{"generation":3,"peer_count":1,"bridge":"rm92f4b000001","vxlan":"rm92f4v000001"}
+{"generation":3,"peer_count":1,"bridge":"rm92f4b000001","vxlan":"rm92f4v000001","tap":"rm92f4t000001"}
 ```
 
 장치 이름의 해시 부분은 클러스터 이름에 따라 달라진다. `remu network show default` 또는 `GET /v1/networks/default`에서 노드별 적용 오류를 확인한다.
@@ -533,5 +645,111 @@ Content-Type: application/json
 ```
 
 새 디스크는 `create_disk_gib`을 지정하고 해당 경로가 아직 없을 때 검사한다. 디스크가 없는 부팅에서는 `{"bytes":0,"reserve_bytes":0}`을 반환한다. 부팅 파일이 없거나 디스크 경로를 사용할 수 없으면 `409`를 반환한다. 컨트롤러는 이 API의 결과와 노드 자원을 확인하고 VM을 배치한다.
+
+### POST /v1/node/vms/{vm}/tcp-probe
+
+그룹 조정기가 실행 중인 VM의 게스트 TCP 포트에 연결해 준비 상태를 확인한다.
+
+```http
+POST /v1/node/vms/vm-0123456789abcdef0123456789abcdef/tcp-probe HTTP/1.1
+Authorization: Bearer <node-token>
+Content-Type: application/json
+
+{"port":80}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"ready":true}
+```
+
+VM이 실행 중이지 않거나 연결에 실패하면 `409`다.
+
+### POST /v1/node/artifacts/import 및 POST /v1/node/artifacts/snapshot-template
+
+소스 노드의 파일을 불변 아티팩트로 가져온다. remu가 쓰기 잠금을 보유한 RAW 원본은 `409`다. 스냅샷 경로는 부모 델타를 펼쳐 디스크 템플릿을 만들고 새 VM 부팅 설정을 함께 반환한다.
+
+```http
+POST /v1/node/artifacts/import HTTP/1.1
+Authorization: Bearer <node-token>
+Content-Type: application/json
+
+{"path":"/srv/remu/alpine.raw"}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"sha256":"<64자리 SHA-256>","size":4294967296,
+ "path":"/var/lib/remu/artifacts/<64자리 SHA-256>"}
+```
+
+```http
+POST /v1/node/artifacts/snapshot-template HTTP/1.1
+Authorization: Bearer <node-token>
+Content-Type: application/json
+
+{"snapshot_id":"snap-0123456789abcdef0123456789abcdef"}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"boot":{"disk":"/var/lib/remu/artifacts/<64자리 SHA-256>",
+         "disk_controller":"virtio-blk","create_disk_gib":0,"cdrom":"",
+         "seed":"","order":"disk","firmware":"bios","bios":"",
+         "kernel":"","initrd":"","append":"","fast_boot":true,
+         "memory_mib":512,"cpus":1,"nic":"virtio-net","no_network":false,
+         "free_page_reporting":false,"debug_firmware":false},
+ "disk":{"sha256":"<64자리 SHA-256>","size":4294967296,
+         "path":"/var/lib/remu/artifacts/<64자리 SHA-256>"}}
+```
+
+### GET /v1/node/artifacts/{hash}/status 및 GET /v1/node/artifacts/{hash}/chunks/{offset}
+
+```http
+GET /v1/node/artifacts/<64자리 SHA-256>/status HTTP/1.1
+Authorization: Bearer <node-token>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"sha256":"<64자리 SHA-256>","size":4294967296,
+ "path":"/var/lib/remu/artifacts/<64자리 SHA-256>"}
+```
+
+완성된 아티팩트가 없으면 `404`다. `GET /v1/node/artifacts/{hash}/chunks/0`은 처음 최대 1 MiB를 `application/octet-stream`으로 반환한다. 다음 오프셋은 `1048576`이다. 범위를 벗어난 오프셋은 `400`이다.
+
+### POST /v1/node/artifacts/{hash}/chunks/{offset} 및 POST /v1/node/artifacts/{hash}/finalize
+
+대상 노드에 1 MiB 이하의 바이너리 청크를 순서대로 올리고 전체 크기와 SHA-256을 확인한 뒤 게시한다.
+
+```http
+POST /v1/node/artifacts/<64자리 SHA-256>/chunks/0 HTTP/1.1
+Authorization: Bearer <node-token>
+Content-Type: application/octet-stream
+Content-Length: 1048576
+
+<1048576바이트 청크>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"offset":1048576}
+```
+
+```http
+POST /v1/node/artifacts/<64자리 SHA-256>/finalize HTTP/1.1
+Authorization: Bearer <node-token>
+Content-Type: application/json
+
+{"size":4294967296}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"sha256":"<64자리 SHA-256>","size":4294967296,
+ "path":"/var/lib/remu/artifacts/<64자리 SHA-256>"}
+```
+
+크기 또는 해시가 다르면 게시하지 않고 `409`를 반환한다.
 
 노드의 로컬 `/v1/vms` 계열 API는 컨트롤러가 VM 실행과 콘솔·스냅샷 작업을 전달하는 데 사용한다. 클러스터 사용자는 위의 컨트롤러 주소로 같은 경로를 호출한다. 노드에 직접 요청하면 클러스터의 배치와 자원 예약 절차를 거치지 않는다.

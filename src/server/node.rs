@@ -1,20 +1,73 @@
 use super::{App, Http, bad, conflict, internal};
 use crate::{
-    api::Boot,
+    api::{Boot, State as VmState},
     boot,
     cluster::{DiskDemand, NodeSample, Resources},
     disk::MAX_DISK,
+    net::{Delivery, ProxyStream, RoutedTcp},
 };
 use anyhow::{Context, Result};
-use axum::{Json, extract::State, http::HeaderMap};
+use axum::{
+    Json,
+    extract::{Path as UrlPath, State},
+    http::HeaderMap,
+};
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::CString,
     fs,
     mem::MaybeUninit,
+    os::unix::net::UnixStream,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
     thread,
+    time::{Duration, Instant},
 };
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TcpProbe {
+    port: u16,
+}
+
+#[derive(Serialize)]
+pub(super) struct ProbeStatus {
+    ready: bool,
+}
+
+pub(super) async fn tcp_probe(
+    State(app): State<App>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    Json(probe): Json<TcpProbe>,
+) -> Http<Json<ProbeStatus>> {
+    if probe.port == 0 {
+        return Err(bad("invalid readiness port"));
+    }
+    let entry = app.guest(&headers, &id)?;
+    let (server, _client) = UnixStream::pair().map_err(internal)?;
+    let (route, receipt) = RoutedTcp::new(ProxyStream::Local(server), probe.port);
+    {
+        let mut state = entry.state.lock().unwrap();
+        if state.info.state != VmState::Running {
+            return Err(conflict("VM is not running"));
+        }
+        state.routed.push_back(route);
+    }
+    entry.notify();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match receipt.state() {
+            Delivery::Connected | Delivery::Closed => return Ok(Json(ProbeStatus { ready: true })),
+            Delivery::Retry | Delivery::Cancelled => {
+                return Err(conflict("guest TCP service is unavailable"));
+            }
+            Delivery::Connecting => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    receipt.cancel_pending();
+    Err(conflict("guest TCP readiness timed out"))
+}
 
 pub(super) async fn resources(
     State(app): State<App>,

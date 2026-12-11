@@ -1,0 +1,353 @@
+use super::{App, Http, bad, conflict, internal, missing};
+use crate::{api::Boot, disk::MAX_DISK};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path as UrlPath, State},
+    http::HeaderMap,
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
+};
+
+pub(crate) const CHUNK: usize = 1 << 20;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Artifact {
+    pub sha256: String,
+    pub size: u64,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct SnapshotTemplate {
+    pub boot: Boot,
+    pub disk: Artifact,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotSource {
+    snapshot_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Import {
+    path: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Size {
+    pub size: u64,
+}
+
+#[derive(Serialize)]
+struct Progress {
+    offset: u64,
+}
+
+pub(super) fn routes() -> Router<App> {
+    Router::new()
+        .route("/v1/node/artifacts/import", post(import))
+        .route(
+            "/v1/node/artifacts/snapshot-template",
+            post(snapshot_template),
+        )
+        .route("/v1/node/artifacts/{hash}/status", get(status))
+        .route(
+            "/v1/node/artifacts/{hash}/chunks/{offset}",
+            get(chunk).post(upload),
+        )
+        .route("/v1/node/artifacts/{hash}/finalize", post(finalize))
+}
+
+fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn root(app: &App) -> Result<PathBuf> {
+    let root = app.0.store.root.join("artifacts");
+    fs::create_dir_all(&root)?;
+    Ok(root)
+}
+
+fn artifact(root: &Path, hash: &str) -> Result<PathBuf> {
+    ensure!(valid_hash(hash), "invalid artifact digest");
+    Ok(root.join(hash))
+}
+
+fn describe(path: &Path, hash: &str) -> Result<Artifact> {
+    let metadata = fs::metadata(path)?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= MAX_DISK,
+        "invalid artifact file"
+    );
+    Ok(Artifact {
+        sha256: hash.to_owned(),
+        size: metadata.len(),
+        path: path.to_string_lossy().into_owned(),
+    })
+}
+
+fn hex_digest(digest: impl AsRef<[u8]>) -> String {
+    let mut result = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        use std::fmt::Write;
+        write!(result, "{byte:02x}").unwrap();
+    }
+    result
+}
+
+fn lock(file: &File, mode: i32) -> Result<()> {
+    if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock artifact source or stage");
+    }
+    Ok(())
+}
+
+fn import_file(root: &Path, source: &str) -> Result<Artifact> {
+    let source = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(source)?;
+    import_open_file(root, source)
+}
+
+fn import_open_file(root: &Path, source: File) -> Result<Artifact> {
+    let original = source.metadata()?;
+    ensure!(
+        original.is_file() && original.len() <= MAX_DISK,
+        "invalid artifact source"
+    );
+    lock(&source, libc::LOCK_SH)?;
+    let temp = tempfile::NamedTempFile::new_in(root)?;
+    let reader = source;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; CHUNK];
+    let mut offset = 0u64;
+    loop {
+        let len = reader.read_at(&mut buffer, offset)?;
+        if len == 0 {
+            break;
+        }
+        let bytes = &buffer[..len];
+        hasher.update(bytes);
+        if bytes.iter().any(|byte| *byte != 0) {
+            temp.as_file().write_all_at(bytes, offset)?;
+        }
+        offset += len as u64;
+        ensure!(offset <= MAX_DISK, "artifact exceeds maximum disk size");
+    }
+    ensure!(
+        offset == original.len() && reader.metadata()?.len() == offset,
+        "artifact source changed during import"
+    );
+    temp.as_file().set_len(offset)?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o400))?;
+    temp.as_file().sync_all()?;
+    let hash = hex_digest(hasher.finalize());
+    let path = artifact(root, &hash)?;
+    if path.exists() {
+        return describe(&path, &hash);
+    }
+    if let Err(error) = temp.persist_noclobber(&path)
+        && error.error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error.error).context("publish artifact");
+    }
+    File::open(root)?.sync_all()?;
+    describe(&path, &hash)
+}
+
+async fn snapshot_template(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(source): Json<SnapshotSource>,
+) -> Http<Json<SnapshotTemplate>> {
+    app.auth(&headers)?;
+    let directory = root(&app).map_err(internal)?;
+    let result = tokio::task::spawn_blocking(move || -> Result<SnapshotTemplate> {
+        let manifest = app.0.store.manifest(&source.snapshot_id)?;
+        let images = app.0.store.images(&source.snapshot_id, &manifest)?;
+        let disk = import_open_file(&directory, images.disk.try_clone()?)?;
+        let mut boot = manifest.boot;
+        boot.disk = disk.path.clone();
+        boot.create_disk_gib = 0;
+        Ok(SnapshotTemplate { boot, disk })
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| conflict(&format!("{error:#}")))?;
+    Ok(Json(result))
+}
+
+async fn import(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(request): Json<Import>,
+) -> Http<Json<Artifact>> {
+    app.auth(&headers)?;
+    if request.path.is_empty() {
+        return Err(bad("artifact source path is empty"));
+    }
+    let directory = root(&app).map_err(internal)?;
+    let result = tokio::task::spawn_blocking(move || import_file(&directory, &request.path))
+        .await
+        .map_err(internal)?
+        .map_err(|error| conflict(&format!("{error:#}")))?;
+    Ok(Json(result))
+}
+
+async fn status(
+    State(app): State<App>,
+    headers: HeaderMap,
+    UrlPath(hash): UrlPath<String>,
+) -> Http<Json<Artifact>> {
+    app.auth(&headers)?;
+    let directory = root(&app).map_err(internal)?;
+    let path = artifact(&directory, &hash).map_err(bad)?;
+    if !path.is_file() {
+        return Err(missing("artifact not found"));
+    }
+    Ok(Json(describe(&path, &hash).map_err(internal)?))
+}
+
+async fn chunk(
+    State(app): State<App>,
+    headers: HeaderMap,
+    UrlPath((hash, offset)): UrlPath<(String, u64)>,
+) -> Http<Bytes> {
+    app.auth(&headers)?;
+    let directory = root(&app).map_err(internal)?;
+    let path = artifact(&directory, &hash).map_err(bad)?;
+    let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let mut file = File::open(path)?;
+        let size = file.metadata()?.len();
+        ensure!(
+            offset < size && offset % CHUNK as u64 == 0,
+            "invalid chunk offset"
+        );
+        file.seek(SeekFrom::Start(offset))?;
+        let mut data = vec![0u8; (size - offset).min(CHUNK as u64) as usize];
+        file.read_exact(&mut data)?;
+        Ok(data)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| bad(error.to_string()))?;
+    Ok(Bytes::from(data))
+}
+
+async fn upload(
+    State(app): State<App>,
+    headers: HeaderMap,
+    UrlPath((hash, offset)): UrlPath<(String, u64)>,
+    body: Bytes,
+) -> Http<Json<Progress>> {
+    app.auth(&headers)?;
+    if body.is_empty() || body.len() > CHUNK || offset % CHUNK as u64 != 0 {
+        return Err(bad("invalid artifact chunk"));
+    }
+    let directory = root(&app).map_err(internal)?;
+    let path = artifact(&directory, &hash).map_err(bad)?;
+    let next = tokio::task::spawn_blocking(move || -> Result<u64> {
+        let next = offset
+            .checked_add(body.len() as u64)
+            .context("chunk offset overflow")?;
+        ensure!(next <= MAX_DISK, "artifact exceeds maximum disk size");
+        if path.exists() {
+            return Ok(next);
+        }
+        let stage = directory.join(format!("{hash}.part"));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(stage)?;
+        lock(&file, libc::LOCK_EX)?;
+        let size = file.metadata()?.len();
+        if size == offset {
+            if body.iter().any(|byte| *byte != 0) {
+                file.write_all_at(&body, offset)?;
+            }
+            file.set_len(next)?;
+            file.sync_data()?;
+        } else if size >= next {
+            let mut old = vec![0u8; body.len()];
+            file.read_exact_at(&mut old, offset)?;
+            ensure!(old == body, "artifact retry chunk differs");
+        } else {
+            anyhow::bail!("artifact chunk offset does not follow staged data");
+        }
+        Ok(next)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| conflict(&error.to_string()))?;
+    Ok(Json(Progress { offset: next }))
+}
+
+async fn finalize(
+    State(app): State<App>,
+    headers: HeaderMap,
+    UrlPath(hash): UrlPath<String>,
+    Json(expected): Json<Size>,
+) -> Http<Json<Artifact>> {
+    app.auth(&headers)?;
+    let directory = root(&app).map_err(internal)?;
+    let path = artifact(&directory, &hash).map_err(bad)?;
+    let result = tokio::task::spawn_blocking(move || -> Result<Artifact> {
+        if path.exists() {
+            return describe(&path, &hash);
+        }
+        let stage = directory.join(format!("{hash}.part"));
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(expected.size == 0)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&stage)?;
+        lock(&file, libc::LOCK_EX)?;
+        ensure!(
+            file.metadata()?.len() == expected.size,
+            "artifact size mismatch"
+        );
+        file.seek(SeekFrom::Start(0))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; CHUNK];
+        loop {
+            let len = file.read(&mut buffer)?;
+            if len == 0 {
+                break;
+            }
+            hasher.update(&buffer[..len]);
+        }
+        ensure!(
+            hex_digest(hasher.finalize()) == hash,
+            "artifact digest mismatch"
+        );
+        file.set_permissions(fs::Permissions::from_mode(0o400))?;
+        file.sync_all()?;
+        fs::rename(&stage, &path)?;
+        File::open(&directory)?.sync_all()?;
+        describe(&path, &hash)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| conflict(&format!("{error:#}")))?;
+    Ok(Json(result))
+}

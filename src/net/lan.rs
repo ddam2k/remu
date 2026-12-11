@@ -10,8 +10,15 @@ use anyhow::{Context, Result, bail, ensure};
 use router::Routers;
 use std::{
     collections::{HashMap, VecDeque},
+    fs::File,
+    io::{Read, Write},
     net::{Ipv4Addr, SocketAddrV4},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 
 const DEFAULT_CIDR: &str = "10.42.0.0/24";
@@ -72,6 +79,15 @@ impl Subnet {
     }
 }
 
+pub(crate) fn network_range(cidr: &str) -> Result<(Ipv4Addr, Ipv4Addr, Ipv4Addr)> {
+    let subnet = Subnet::parse(cidr)?;
+    Ok((
+        subnet.server(),
+        Ipv4Addr::from(subnet.first()),
+        Ipv4Addr::from(subnet.end()),
+    ))
+}
+
 pub(super) fn validate(name: &str, cidr: &str) -> Result<()> {
     ensure!(
         (1..=48).contains(&name.len())
@@ -90,9 +106,91 @@ pub(super) fn validate(name: &str, cidr: &str) -> Result<()> {
 pub(crate) struct Lans {
     segments: Mutex<HashMap<String, Arc<Segment>>>,
     routers: Arc<RwLock<Routers>>,
+    uplinks: Mutex<HashMap<String, Uplink>>,
+}
+
+struct Uplink {
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Uplink {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 impl Lans {
+    pub(crate) fn connect_uplink(
+        &self,
+        name: &str,
+        cidr: &str,
+        nat: bool,
+        mut tap: File,
+    ) -> Result<()> {
+        let subnet = Subnet::parse(cidr)?;
+        let mut uplinks = self.uplinks.lock().unwrap();
+        let mut segments = self.segments.lock().unwrap();
+        let segment = segments
+            .entry(name.to_owned())
+            .or_insert_with(|| Arc::new(Segment::new(subnet, nat)))
+            .clone();
+        ensure!(
+            segment.subnet == subnet && segment.nat == nat,
+            "LAN {name} configuration differs from cluster network"
+        );
+        if uplinks.contains_key(name) {
+            return Ok(());
+        }
+        ensure!(
+            segment.switch.lock().unwrap().ports.is_empty(),
+            "LAN {name} already has local VM ports; cannot join it to a cluster"
+        );
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        segment.switch.lock().unwrap().uplink = Some(queue.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker = thread::Builder::new()
+            .name(format!("remu-uplink-{name}"))
+            .spawn(move || {
+                let mut frame = [0u8; super::MAX + 1];
+                while !worker_stop.load(Ordering::Acquire) {
+                    let mut worked = false;
+                    for _ in 0..64 {
+                        match tap.read(&mut frame) {
+                            Ok(n) if (14..=super::MAX).contains(&n) => {
+                                segment.inject(&frame[..n]);
+                                worked = true;
+                            }
+                            _ => break,
+                        }
+                    }
+                    for _ in 0..64 {
+                        let next = queue.lock().unwrap().pop_front();
+                        let Some(next) = next else { break };
+                        if tap.write_all(&next).is_err() {
+                            break;
+                        }
+                        worked = true;
+                    }
+                    if !worked {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })?;
+        uplinks.insert(
+            name.to_owned(),
+            Uplink {
+                stop,
+                worker: Some(worker),
+            },
+        );
+        Ok(())
+    }
+
     pub(crate) fn attach(
         &self,
         requested: &[LanAttachment],
@@ -160,9 +258,26 @@ struct Segment {
 struct Switch {
     next: u32,
     ports: HashMap<[u8; 6], Arc<Frames>>,
+    uplink: Option<Arc<Frames>>,
 }
 
 impl Segment {
+    fn inject(&self, frame: &[u8]) {
+        let dest: [u8; 6] = frame[..6].try_into().unwrap();
+        let source: [u8; 6] = frame[6..12].try_into().unwrap();
+        let switch = self.switch.lock().unwrap();
+        if dest[0] & 1 != 0 {
+            let frame: Arc<[u8]> = frame.into();
+            for (&peer, frames) in &switch.ports {
+                if peer != source {
+                    enqueue(frames, frame.clone());
+                }
+            }
+        } else if let Some(frames) = switch.ports.get(&dest) {
+            enqueue(frames, frame.into());
+        }
+    }
+
     fn new(subnet: Subnet, nat: bool) -> Self {
         Self {
             subnet,
@@ -170,6 +285,7 @@ impl Segment {
             switch: Mutex::new(Switch {
                 next: subnet.first(),
                 ports: HashMap::new(),
+                uplink: None,
             }),
         }
     }
@@ -341,10 +457,17 @@ impl Port {
                     enqueue(frames, frame.clone());
                 }
             }
+            if let Some(uplink) = &switch.uplink {
+                enqueue(uplink, frame);
+            }
         } else if dest != source
             && let Some(frames) = switch.ports.get(&dest)
         {
             enqueue(frames, frame.into());
+        } else if dest != source
+            && let Some(uplink) = &switch.uplink
+        {
+            enqueue(uplink, frame.into());
         }
         true
     }
@@ -400,4 +523,107 @@ fn dhcp_payload(frame: &[u8]) -> Option<&[u8]> {
         return None;
     }
     udp.get(8..usize::from(be16(udp, 4)))
+}
+
+#[cfg(test)]
+mod uplink_tests {
+    use super::*;
+    use std::{
+        fs::OpenOptions, os::fd::AsRawFd, os::unix::fs::OpenOptionsExt, process::Command,
+        time::Instant,
+    };
+
+    fn ip(args: &[&str]) {
+        let output = Command::new("ip").args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn tap_uplink_reaches_kernel_bridge() {
+        if std::env::var_os("REMU_LAN_UPLINK_TEST_CHILD").is_none() {
+            let output = Command::new("unshare")
+                .args(["-Urn"])
+                .env("REMU_LAN_UPLINK_TEST_CHILD", "1")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "net::lan::uplink_tests::tap_uplink_reaches_kernel_bridge",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        ip(&["link", "add", "brtest", "type", "bridge"]);
+        ip(&["tuntap", "add", "dev", "taptest", "mode", "tap"]);
+        ip(&["link", "set", "dev", "taptest", "master", "brtest"]);
+        ip(&["addr", "add", "10.99.0.2/24", "dev", "brtest"]);
+        ip(&["link", "set", "dev", "brtest", "up"]);
+        ip(&["link", "set", "dev", "taptest", "up"]);
+        let tap = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/net/tun")
+            .unwrap();
+        let mut request = unsafe { std::mem::zeroed::<libc::ifreq>() };
+        for (dest, src) in request.ifr_name.iter_mut().zip(b"taptest") {
+            *dest = *src as libc::c_char;
+        }
+        request.ifr_ifru.ifru_flags = (libc::IFF_TAP | libc::IFF_NO_PI) as libc::c_short;
+        assert_eq!(
+            unsafe { libc::ioctl(tap.as_raw_fd(), 0x400454ca, &request) },
+            0
+        );
+        let lans = Lans::default();
+        lans.connect_uplink("test", "10.99.0.0/24", false, tap)
+            .unwrap();
+        let address = Ipv4Addr::new(10, 99, 0, 3);
+        let port = lans
+            .attach(
+                &[LanAttachment {
+                    name: "test".into(),
+                    cidr: "10.99.0.0/24".into(),
+                    nat: false,
+                }],
+                &[LanLease {
+                    name: "test".into(),
+                    cidr: "10.99.0.0/24".into(),
+                    address,
+                    nat: false,
+                }],
+                None,
+            )
+            .unwrap()
+            .remove(0);
+        let mut arp = vec![0xff; 6];
+        arp.extend(port.mac());
+        arp.extend([0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 1]);
+        arp.extend(port.mac());
+        arp.extend(address.octets());
+        arp.extend([0; 6]);
+        arp.extend([10, 99, 0, 2]);
+        assert!(port.send(&arp));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut reply = [0u8; 1518];
+        while Instant::now() < deadline {
+            if let Some(n) = port.receive(&mut reply) {
+                if n >= 42 && reply[12..14] == [0x08, 0x06] && reply[20..22] == [0, 2] {
+                    assert_eq!(&reply[28..32], &[10, 99, 0, 2]);
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("kernel bridge did not answer VM ARP over TAP");
+    }
 }

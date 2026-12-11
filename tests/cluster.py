@@ -94,6 +94,14 @@ def main():
             wait(lambda: status(controller).get("ready_nodes") == 2, "second controller not ready", 20)
             assert status()["available"]["cpus"] >= 3
 
+            changed = json.loads(run("node", "update", "primary", "--ingress-bind-ip", "127.0.0.1").stdout)
+            assert changed["ingress_bind_ip"] == "127.0.0.1"
+            network = json.loads(run("network", "create", "app", "--cidr", "10.42.20.0/24").stdout)
+            assert network["cidr"] == "10.42.20.0/24" and not network["nat"]["enabled"]
+            assert network["vni"] > 1
+            assert run("network", "create", "app", "--cidr", "10.42.20.0/24", check=False).returncode != 0
+            assert json.loads(run("network", "show", "app").stdout)["vni"] == network["vni"]
+
             boot_args = ("--request-id", "retryable", "--create-disk", "1", str(directory / "guest.img"))
             first = boot("automatic", *boot_args)
             assert boot("automatic", *boot_args, address=controller) == first
@@ -135,7 +143,7 @@ def main():
             assert status()["nodes"] == 1
             run("node", "delete", "primary")
             assert status()["nodes"] == status()["vms"] == 0
-            print(f"PASS {cluster}: combined, two controllers, local node CRUD, resource aggregation, placement, contention, VM monitoring, console, and shutdown")
+            print(f"PASS {cluster}: node settings, network create, combined, two controllers, resource aggregation, placement, contention, VM monitoring, console, and shutdown")
         except Exception:
             for log in directory.glob("*.log"):
                 print(f"{log.name}:\n{log.read_text()[-3000:]}")

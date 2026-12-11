@@ -1,7 +1,9 @@
+mod artifacts;
 mod db;
+mod groups;
 mod routes;
 
-use crate::api::Guest;
+use crate::api::{Boot, Guest};
 use anyhow::{Context, Result, ensure};
 use axum::{
     body::Bytes,
@@ -84,6 +86,41 @@ pub struct NetworkApply {
     pub generation: i64,
     pub local: Ipv4Addr,
     pub peers: Vec<Ipv4Addr>,
+    #[serde(default)]
+    pub cidr: String,
+    #[serde(default)]
+    pub nat_enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NatConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub gateway_ip: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub owner_node: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateNetwork {
+    pub name: String,
+    #[serde(default = "overlay_kind")]
+    pub kind: String,
+    pub cidr: String,
+    #[serde(default = "default_network_mtu")]
+    pub mtu: u32,
+    #[serde(default)]
+    pub nat: Option<NatConfig>,
+}
+
+fn default_network_mtu() -> u32 {
+    1450
+}
+
+fn overlay_kind() -> String {
+    "overlay".into()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -92,6 +129,7 @@ pub struct NetworkApplied {
     pub peer_count: usize,
     pub bridge: String,
     pub vxlan: String,
+    pub tap: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -110,6 +148,9 @@ pub struct NetworkStatus {
     pub mtu: u32,
     pub desired_generation: i64,
     pub nodes: Vec<NetworkNodeStatus>,
+    pub cidr: String,
+    pub kind: String,
+    pub nat: NatConfig,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -117,6 +158,7 @@ pub struct NodeStatus {
     pub name: String,
     pub url: String,
     pub underlay_ip: Option<Ipv4Addr>,
+    pub ingress_bind_ip: Ipv4Addr,
     pub network_ready: bool,
     pub state: String,
     pub total: Resources,
@@ -124,6 +166,80 @@ pub struct NodeStatus {
     pub available: Resources,
     pub active_vms: usize,
     pub last_seen_unix_ms: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateNode {
+    pub ingress_bind_ip: Ipv4Addr,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupAutoscale {
+    pub min: u16,
+    pub max: u16,
+    #[serde(default)]
+    pub connections_per_second: u32,
+    #[serde(default)]
+    pub cpu_target_percent: u8,
+    #[serde(default)]
+    pub memory_target_percent: u8,
+    #[serde(default = "default_group_timeout")]
+    pub request_timeout_secs: u32,
+}
+
+fn default_group_timeout() -> u32 {
+    120
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceGroupConfig {
+    pub name: String,
+    pub lan: String,
+    pub source_node: String,
+    #[serde(default = "tcp_protocol")]
+    pub protocol: String,
+    pub guest_port: u16,
+    #[serde(default)]
+    pub snapshot_id: String,
+    #[serde(default)]
+    pub boot: Option<Boot>,
+    #[serde(default)]
+    pub readiness: Option<GroupReadiness>,
+    pub autoscale: GroupAutoscale,
+}
+
+fn tcp_protocol() -> String {
+    "tcp".into()
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupReadiness {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ServiceGroupMember {
+    pub vm_id: String,
+    pub node: String,
+    pub state: String,
+    pub ready: bool,
+    pub draining: bool,
+    pub address: Option<Ipv4Addr>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ServiceGroupStatus {
+    #[serde(flatten)]
+    pub config: ServiceGroupConfig,
+    pub members: Vec<ServiceGroupMember>,
+    pub error: Option<String>,
+    pub deleting: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -153,6 +269,7 @@ struct Inner {
     database: Config,
     client: Mutex<Option<Client>>,
     agent: ureq::Agent,
+    artifact_agent: ureq::Agent,
 }
 
 struct NodeReply {
@@ -170,7 +287,11 @@ impl Controller {
         body: Bytes,
         identity: Option<(String, String)>,
     ) -> Result<NodeReply> {
-        let agent = self.0.agent.clone();
+        let agent = if path.starts_with("/v1/node/artifacts/") {
+            self.0.artifact_agent.clone()
+        } else {
+            self.0.agent.clone()
+        };
         tokio::task::spawn_blocking(move || {
             let url = format!("{}{path}", node.url);
             let auth = format!("Bearer {}", node.token);
@@ -231,6 +352,13 @@ pub async fn serve(
             .proxy(None)
             .build()
             .new_agent(),
+        artifact_agent: ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(600)))
+            .max_redirects(0)
+            .proxy(None)
+            .build()
+            .new_agent(),
     }));
     controller
         .init()
@@ -242,6 +370,7 @@ pub async fn serve(
     }
     let monitor = tokio::spawn(controller.clone().monitor());
     let dispatch = tokio::spawn(controller.clone().dispatch());
+    let groups = tokio::spawn(controller.clone().reconcile_groups_loop());
     eprintln!(
         "remud cluster listening at http://{}",
         listener.local_addr()?
@@ -256,6 +385,7 @@ pub async fn serve(
         .await;
     monitor.abort();
     dispatch.abort();
+    groups.abort();
     result?;
     Ok(())
 }

@@ -60,7 +60,12 @@ impl Disk {
         if unsafe { libc::flock(base.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error()).context("lock disk template");
         }
-        Self::private(base)
+        let directory = path
+            .parent()
+            .context("disk template has no parent directory")?;
+        let overlay = tempfile::tempfile_in(directory)?;
+        overlay.set_len(base.metadata()?.len())?;
+        Self::new(base, Some(overlay))
     }
 
     pub fn private(base: File) -> Result<Self> {
@@ -221,6 +226,36 @@ impl Disk {
         write_delta(out, self.len, &self.dirty, |offset, data| {
             Ok(self.read(offset, data)?)
         })
+    }
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn private_disk_uses_template_filesystem_without_modifying_base() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("template.raw");
+        let base = File::create(&path)?;
+        base.set_len(BLOCK as u64)?;
+        base.write_all_at(b"BASE", 0)?;
+        base.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+        drop(base);
+
+        let mut disk = Disk::open_private(&path)?;
+        assert_eq!(
+            disk.overlay.as_ref().unwrap().metadata()?.dev(),
+            std::fs::metadata(&path)?.dev()
+        );
+        disk.write(0, b"EDIT")?;
+        let mut result = [0; 4];
+        disk.read(0, &mut result)?;
+        assert_eq!(&result, b"EDIT");
+        File::open(&path)?.read_exact_at(&mut result, 0)?;
+        assert_eq!(&result, b"BASE");
+        Ok(())
     }
 }
 

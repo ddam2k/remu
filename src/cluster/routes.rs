@@ -58,9 +58,20 @@ pub(super) fn router(controller: Controller) -> Router {
     Router::new()
         .route("/v1/cluster/status", get(cluster_status))
         .route("/v1/nodes", get(node_list).post(node_add))
-        .route("/v1/nodes/{node}", get(node_show).delete(node_delete))
-        .route("/v1/networks", get(network_list))
+        .route(
+            "/v1/nodes/{node}",
+            get(node_show).put(node_update).delete(node_delete),
+        )
+        .route("/v1/networks", get(network_list).post(network_create))
         .route("/v1/networks/{network}", get(network_show))
+        .route(
+            "/v1/service-groups",
+            get(service_group_list).post(service_group_create),
+        )
+        .route(
+            "/v1/service-groups/{group}",
+            get(service_group_show).delete(service_group_delete),
+        )
         .route("/v1/vms", get(vm_list).post(vm_start))
         .route("/v1/vms/{vm}", get(vm_status))
         .route(
@@ -72,6 +83,226 @@ pub(super) fn router(controller: Controller) -> Router {
         .with_state(controller)
 }
 
+async fn service_group_list(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+) -> Http<Json<Vec<ServiceGroupStatus>>> {
+    auth(&controller, &headers)?;
+    let slot = controller.db().await.map_err(internal)?;
+    let client = slot.as_ref().unwrap();
+    let rows = client
+        .query(
+            "SELECT config,error,deleting FROM remu_cluster_service_group
+        WHERE cluster=$1 ORDER BY name",
+            &[&controller.0.name],
+        )
+        .await
+        .map_err(internal)?;
+    let mut groups = Vec::with_capacity(rows.len());
+    for row in rows {
+        let config: ServiceGroupConfig = serde_json::from_value(row.get(0)).map_err(internal)?;
+        let members = client
+            .query(
+                "SELECT m.vm_id,vm.node,vm.guest->>'state',m.ready,m.draining,
+            vm.guest->'lan'->>'address' FROM remu_cluster_service_member m
+            JOIN remu_cluster_vm vm ON vm.cluster=m.cluster AND vm.id=m.vm_id
+            WHERE m.cluster=$1 AND m.group_name=$2 ORDER BY m.member_index",
+                &[&controller.0.name, &config.name],
+            )
+            .await
+            .map_err(internal)?;
+        groups.push(ServiceGroupStatus {
+            config,
+            members: members
+                .into_iter()
+                .map(|member| ServiceGroupMember {
+                    vm_id: member.get(0),
+                    node: member.get(1),
+                    state: member.get(2),
+                    ready: member.get(3),
+                    draining: member.get(4),
+                    address: member
+                        .get::<_, Option<String>>(5)
+                        .and_then(|ip| ip.parse().ok()),
+                })
+                .collect(),
+            error: row.get(1),
+            deleting: row.get(2),
+        });
+    }
+    Ok(Json(groups))
+}
+
+async fn service_group_show(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<Json<ServiceGroupStatus>> {
+    let Json(groups) = service_group_list(State(controller), headers).await?;
+    groups
+        .into_iter()
+        .find(|group| group.config.name == name)
+        .map(Json)
+        .ok_or_else(|| missing("service group not found"))
+}
+
+async fn service_group_create(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Json(mut config): Json<ServiceGroupConfig>,
+) -> Http<(StatusCode, Json<ServiceGroupStatus>)> {
+    auth(&controller, &headers)?;
+    if !valid_name(&config.name)
+        || !valid_name(&config.lan)
+        || !valid_name(&config.source_node)
+        || config.protocol != "tcp"
+        || config.guest_port == 0
+        || config.autoscale.max == 0
+        || config.autoscale.max > 128
+        || config.autoscale.min > config.autoscale.max
+        || config.autoscale.request_timeout_secs == 0
+        || config.autoscale.cpu_target_percent > 100
+        || config.autoscale.memory_target_percent > 100
+    {
+        return Err(bad("invalid service group configuration"));
+    }
+    if config.snapshot_id.is_empty() == config.boot.is_none() {
+        return Err(bad("provide exactly one snapshot_id or boot template"));
+    }
+    if !config.snapshot_id.is_empty() && !api::valid_snapshot_id(&config.snapshot_id) {
+        return Err(bad("invalid snapshot ID"));
+    }
+    if let Some(boot) = &config.boot {
+        boot::validate(boot).map_err(|error| bad(error.to_string()))?;
+    }
+    let readiness = config.readiness.get_or_insert(GroupReadiness {
+        kind: "tcp_connect".into(),
+        port: config.guest_port,
+    });
+    if readiness.kind != "tcp_connect" || readiness.port == 0 {
+        return Err(bad("only TCP connect readiness is supported"));
+    }
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2",
+            &[&controller.0.name, &config.name],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict("service group name already exists"));
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_network WHERE cluster=$1 AND name=$2 AND kind='overlay'",
+            &[&controller.0.name, &config.lan],
+        )
+        .await
+        .map_err(internal)?
+        .is_none()
+    {
+        return Err(bad("service group LAN does not exist"));
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_node WHERE cluster=$1 AND name=$2",
+            &[&controller.0.name, &config.source_node],
+        )
+        .await
+        .map_err(internal)?
+        .is_none()
+    {
+        return Err(bad("source node is not registered"));
+    }
+    tx.execute(
+        "INSERT INTO remu_cluster_service_group(cluster,name,config,source_node)
+        VALUES($1,$2,$3,$4)",
+        &[
+            &controller.0.name,
+            &config.name,
+            &serde_json::to_value(&config).map_err(internal)?,
+            &config.source_node,
+        ],
+    )
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ServiceGroupStatus {
+            config,
+            members: Vec::new(),
+            error: None,
+            deleting: false,
+        }),
+    ))
+}
+
+async fn service_group_delete(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<StatusCode> {
+    auth(&controller, &headers)?;
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    let row = tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_service_group
+        WHERE cluster=$1 AND name=$2 FOR UPDATE",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?;
+    if row.is_none() {
+        return Err(missing("service group not found"));
+    }
+    let count: i64 = tx
+        .query_one(
+            "SELECT count(*) FROM remu_cluster_service_member
+        WHERE cluster=$1 AND group_name=$2",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?
+        .get(0);
+    if count == 0 {
+        tx.execute(
+            "DELETE FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    tx.execute(
+        "UPDATE remu_cluster_service_group SET deleting=true,
+        next_attempt=clock_timestamp(),updated_at=clock_timestamp()
+        WHERE cluster=$1 AND name=$2",
+        &[&controller.0.name, &name],
+    )
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
 async fn network_list(
     State(controller): State<Controller>,
     headers: HeaderMap,
@@ -79,7 +310,7 @@ async fn network_list(
     auth(&controller, &headers)?;
     let slot = controller.db().await.map_err(internal)?;
     let rows = slot.as_ref().unwrap().query(
-        "SELECT name,vni,mtu,generation FROM remu_cluster_network WHERE cluster=$1 ORDER BY name",
+        "SELECT name,vni,mtu,generation,cidr,kind,nat_enabled,host(gateway_ip),gateway_node FROM remu_cluster_network WHERE cluster=$1 ORDER BY name",
         &[&controller.0.name],
     ).await.map_err(internal)?;
     let mut networks = Vec::with_capacity(rows.len());
@@ -96,6 +327,15 @@ async fn network_list(
             vni: row.get::<_, i32>(1) as u32,
             mtu: row.get::<_, i32>(2) as u32,
             desired_generation: row.get(3),
+            cidr: row.get(4),
+            kind: row.get(5),
+            nat: NatConfig {
+                enabled: row.get(6),
+                gateway_ip: row
+                    .get::<_, Option<String>>(7)
+                    .map(|ip| ip.parse().expect("validated gateway IP")),
+                owner_node: row.get(8),
+            },
             nodes: peers
                 .into_iter()
                 .map(|peer| NetworkNodeStatus {
@@ -112,6 +352,90 @@ async fn network_list(
         });
     }
     Ok(Json(networks))
+}
+
+async fn network_create(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Json(body): Json<CreateNetwork>,
+) -> Http<(StatusCode, Json<NetworkStatus>)> {
+    auth(&controller, &headers)?;
+    if !valid_name(&body.name) || !(576..=9000).contains(&body.mtu) || body.kind != "overlay" {
+        return Err(bad("invalid network name, kind or MTU"));
+    }
+    let (first, _, _) =
+        crate::net::network_range(&body.cidr).map_err(|error| bad(error.to_string()))?;
+    let nat = body.nat.unwrap_or(NatConfig {
+        enabled: false,
+        gateway_ip: None,
+        owner_node: None,
+    });
+    if !nat.enabled && (nat.gateway_ip.is_some() || nat.owner_node.is_some()) {
+        return Err(bad("disabled NAT cannot have a gateway address or owner"));
+    }
+    let gateway = if nat.enabled {
+        Some(nat.gateway_ip.unwrap_or(first))
+    } else {
+        None
+    };
+    if nat.enabled && nat.owner_node.as_ref().is_none_or(|name| !valid_name(name)) {
+        return Err(bad("NAT requires an owner node"));
+    }
+    if gateway.is_some_and(|ip| ip != first) {
+        return Err(bad("custom NAT gateway IP is not supported yet"));
+    }
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_network WHERE cluster=$1 AND name=$2",
+            &[&controller.0.name, &body.name],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict("network name already exists"));
+    }
+    if let Some(owner) = nat.owner_node.as_ref()
+        && tx.query_opt("SELECT 1 FROM remu_cluster_node WHERE cluster=$1 AND name=$2 AND underlay_ip IS NOT NULL", &[&controller.0.name,owner]).await.map_err(internal)?.is_none()
+    {
+        return Err(bad("NAT owner node is not registered with an underlay IP"));
+    }
+    let vni: i32 = tx
+        .query_one(
+            "SELECT COALESCE(MAX(vni),0)+1 FROM remu_cluster_network WHERE cluster=$1",
+            &[&controller.0.name],
+        )
+        .await
+        .map_err(internal)?
+        .get(0);
+    if vni > 16_777_215 {
+        return Err(conflict("no VXLAN VNI available"));
+    }
+    let gateway_text = gateway.map(|ip| ip.to_string());
+    tx.execute("INSERT INTO remu_cluster_network(cluster,name,vni,mtu,cidr,nat_enabled,gateway_ip,gateway_node)
+                VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,'')::inet,$8)",
+        &[&controller.0.name,&body.name,&vni,&(body.mtu as i32),&body.cidr,&nat.enabled,&gateway_text,&nat.owner_node])
+        .await.map_err(internal)?;
+    tx.execute("INSERT INTO remu_cluster_node_network(cluster,node,network)
+                SELECT cluster,name,$2 FROM remu_cluster_node WHERE cluster=$1 AND underlay_ip IS NOT NULL",
+        &[&controller.0.name,&body.name]).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    drop(slot);
+    controller.reconcile_networks().await.map_err(internal)?;
+    let Json(networks) = network_list(State(controller), headers).await?;
+    let network = networks
+        .into_iter()
+        .find(|network| network.name == body.name)
+        .ok_or_else(|| unavailable("created network unavailable"))?;
+    Ok((StatusCode::CREATED, Json(network)))
 }
 
 async fn network_show(
@@ -240,6 +564,7 @@ async fn register(controller: &Controller, endpoint: Endpoint) -> Http<NodeStatu
         fresh: false,
         seen: None,
         network_ready: false,
+        ingress_bind_ip: Ipv4Addr::UNSPECIFIED,
     }
     .status(&[]))
 }
@@ -312,6 +637,37 @@ async fn node_show(
         .ok_or_else(|| missing("node not found"))
 }
 
+async fn node_update(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(settings): Json<UpdateNode>,
+) -> Http<Json<NodeStatus>> {
+    auth(&controller, &headers)?;
+    if !valid_name(&name)
+        || settings.ingress_bind_ip.is_multicast()
+        || settings.ingress_bind_ip.is_broadcast()
+    {
+        return Err(bad("invalid node bind address"));
+    }
+    let slot = controller.db().await.map_err(internal)?;
+    let address = settings.ingress_bind_ip.to_string();
+    let changed = slot.as_ref().unwrap().execute(
+        "UPDATE remu_cluster_node SET ingress_bind_ip=NULLIF($3,'')::inet WHERE cluster=$1 AND name=$2",
+        &[&controller.0.name, &name, &address],
+    ).await.map_err(internal)?;
+    if changed == 0 {
+        return Err(missing("node not found"));
+    }
+    drop(slot);
+    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+    let node = nodes
+        .iter()
+        .find(|node| node.endpoint.name == name)
+        .ok_or_else(|| missing("node not found"))?;
+    Ok(Json(node.status(&tracked)))
+}
+
 async fn node_delete(
     State(controller): State<Controller>,
     headers: HeaderMap,
@@ -337,6 +693,20 @@ async fn node_delete(
     }
     if node.status(&tracked).active_vms > 0 {
         return Err(conflict("stop the node's active VMs before removing it"));
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_service_group
+        WHERE cluster=$1 AND source_node=$2",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict(
+            "remove service groups using this source node before removing it",
+        ));
     }
     tx.execute(
         "DELETE FROM remu_cluster_vm WHERE cluster=$1 AND node=$2",
@@ -475,12 +845,14 @@ async fn vm_start(
         return Err(bad("invalid cluster VM request"));
     }
     if !matches!(request.network.as_str(), "" | "lan")
-        || !request.lans.is_empty()
-        || !request.lan.is_empty()
         || request.lan_nat
+        || request.lans.iter().any(|lan| lan.nat)
+        || !request.hostfwd.is_empty()
+        || !request.cluster_leases.is_empty()
+        || request.template_disk
     {
         return Err(bad(
-            "cluster LAN and bridge networking are outside this phase",
+            "cluster LAN policy is inherited; VM-specific NAT, bridge, lease and host forwarding are unsupported",
         ));
     }
     boot::validate(boot).map_err(|error| bad(error.to_string()))?;
@@ -542,7 +914,7 @@ async fn vm_start(
         }
     }
     let guest = match controller
-        .reserve(request, &candidates, request_key, target)
+        .reserve(request, &candidates, request_key, target, None)
         .await
         .map_err(internal)?
     {
@@ -557,6 +929,8 @@ async fn vm_start(
                 "request ID is already used by a different VM request",
             ));
         }
+        Reservation::InvalidNetwork(message) => return Err(bad(message)),
+        Reservation::NetworkUnavailable(message) => return Err(conflict(message)),
     };
     Ok((StatusCode::ACCEPTED, Json(guest)))
 }
