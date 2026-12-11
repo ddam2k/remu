@@ -1,5 +1,6 @@
 mod autoscale;
 mod node;
+mod overlay;
 mod routers;
 mod snapshots;
 
@@ -59,6 +60,7 @@ struct Inner {
     autoscale: Mutex<HashMap<String, Arc<autoscale::Group>>>,
     router_services: Mutex<HashMap<(String, String), Arc<routers::ManagedService>>>,
     lans: net::Lans,
+    overlays: Mutex<HashMap<(String, String), crate::cluster::NetworkApply>>,
     shutdown: AtomicBool,
     boot_slots: Arc<Semaphore>,
     boot_vcpu_limit: usize,
@@ -180,6 +182,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         autoscale: Mutex::new(HashMap::new()),
         router_services: Mutex::new(HashMap::new()),
         lans: net::Lans::default(),
+        overlays: Mutex::new(HashMap::new()),
         shutdown: AtomicBool::new(false),
         boot_slots: Arc::new(Semaphore::new(boot_vcpu_limit)),
         boot_vcpu_limit,
@@ -189,6 +192,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         .merge(routers::routes())
         .route("/v1/node/resources", get(node::resources))
         .route("/v1/node/inspect", post(node::inspect))
+        .route("/v1/node/networks/apply", post(overlay::apply))
         .route("/v1/vms", get(list).post(create))
         .route("/v1/vms/{vm}", get(status))
         .route("/v1/vms/{vm}/pause", post(pause))

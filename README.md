@@ -39,21 +39,24 @@ remu vm send alpine 'poweroff'
 
 ```sh
 # REMU_DATABASE_URL은 서비스를 실행하는 환경에서 설정
-target/release/remud --cluster lab --node-name lab-a --snapshots remu-snapshots
+target/release/remud --cluster lab --node-name lab-a --underlay-ip 192.168.10.21 --snapshots remu-snapshots
 
 # 다른 터미널
 target/release/remu cluster status
 target/release/remu node list
 target/release/remu node show lab-a
+target/release/remu network show default
 target/release/remu vm start --name alpine --cdrom /path/to/alpine.iso --mem 512
 target/release/remu vm list --node lab-a
 ```
 
 컨트롤러는 요청한 부팅 파일이 있고 CPU·메모리·스토리지 조건을 충족하는 노드 중 남은 vCPU, RAM, 디스크 순으로 가용량이 많은 곳을 선택합니다. `vm start --node NAME`으로 노드를 고정할 수 있습니다. 시작 요청의 응답이 끊겼다면 동일한 `--request-id ID`와 옵션으로 재시도해 기존 VM ID를 받을 수 있습니다. 부팅 파일은 대상 노드의 로컬 경로를 사용하며, 스케줄링 대상 디스크는 해당 노드의 `--snapshots`와 같은 파일시스템에 둡니다.
 
-`--role controller`와 `--role node`로 역할을 따로 실행할 수도 있습니다. 컨트롤러 CLI에서 `remu node add NAME --url URL --node-token-file PATH`로 등록하고 `remu node delete NAME`으로 제거합니다. URL은 로컬호스트 HTTP 또는 HTTPS를 사용합니다. 서로 다른 호스트의 경우 노드의 루프백 API 앞에 HTTPS 프록시를 두고, `combined` 노드는 `--node-url`로 모든 컨트롤러에서 접근 가능한 주소를 지정합니다. 등록 해제는 노드에 실행 중인 VM이 없을 때만 허용하며 VM 디스크 파일은 삭제하지 않습니다.
+`--role controller`와 `--role node`로 역할을 따로 실행할 수도 있습니다. 컨트롤러 CLI에서 `remu node add NAME --url URL --node-token-file PATH --underlay-ip 192.168.10.22`로 등록하고 `remu node delete NAME`으로 제거합니다. URL은 로컬호스트 HTTP 또는 HTTPS를 사용합니다. 서로 다른 호스트의 경우 노드의 루프백 API 앞에 HTTPS 프록시를 두고, `combined` 노드는 `--node-url`로 모든 컨트롤러에서 접근 가능한 주소를 지정합니다. 등록 해제는 노드에 실행 중인 VM이 없을 때만 허용하며 VM 디스크 파일은 삭제하지 않습니다.
 
-1차 구현은 노드 관리, VM 배치, 상태·가용 자원 조회를 제공합니다. 노드 간 VXLAN, 공용 NAT와 교차 노드 스냅샷 복원은 후속 범위입니다. [클러스터 설계](docs/cluster-design.md) · [네트워크 통합 설계](docs/cluster-network-design.md) · [클러스터 API 명세](docs/cluster-api.md)
+노드 등록 시 사설 `--underlay-ip`를 지정하면 기본망의 Linux 브리지와 VXLAN 장치, 피어별 전달 항목을 자동으로 설정합니다. 노드에는 `CAP_NET_ADMIN`, `ip`, `bridge`가 필요하며, 물리망에서는 피어 사이 UDP 4789가 통과해야 합니다. `remu network show default`에서 적용 세대와 오류를 확인할 수 있습니다. 적용에 실패하면 컨트롤러가 다시 시도합니다. underlay IP를 생략한 노드는 네트워크 없는 VM만 배치할 수 있습니다.
+
+현재 VXLAN 자동 구성은 커널 장치와 피어 전달 항목까지입니다. remud LAN과 브리지를 잇는 TAP, 전역 IP 예약, 공용 NAT·라우터 및 교차 노드 VM 통신은 이어지는 구현 범위입니다. [클러스터 설계](docs/cluster-design.md) · [네트워크 통합 설계](docs/cluster-network-design.md) · [클러스터 API 명세](docs/cluster-api.md)
 
 PostgreSQL과 KVM 통합 동작은 `python3 tests/cluster.py --bin target/release --iso /path/to/alpine.iso`로 확인할 수 있습니다. 두 컨트롤러와 두 노드 프로세스를 현재 호스트의 루프백에서 실행합니다.
 

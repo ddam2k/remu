@@ -1,6 +1,6 @@
 # remu 클러스터 API 명세
 
-이 문서는 현재 구현된 **1차 클러스터 API**를 설명한다. 예시의 ID, 주소, 용량, 시각은 형식을 보여주는 값이다. 실제 응답의 자원 수치와 VM 상태는 실행 환경에 따라 달라진다. 후속 네트워크 API의 목표와 결정 사항은 [클러스터 네트워크 통합 설계](cluster-network-design.md)에 있으며 아직 구현된 API가 아니다. 클러스터 설계와 실행 방법은 [클러스터 설계](cluster-design.md)와 [README](../README.md#클러스터-관리)를 참고한다.
+이 문서는 현재 구현된 클러스터 API와 VXLAN 자동 구성 상태 조회를 설명한다. 예시의 ID, 주소, 용량, 시각은 형식을 보여주는 값이다. 실제 응답의 자원 수치와 VM 상태는 실행 환경에 따라 달라진다. 추가 네트워크 API의 목표와 결정 사항은 [클러스터 네트워크 통합 설계](cluster-network-design.md)에 있다. 클러스터 설계와 실행 방법은 [클러스터 설계](cluster-design.md)와 [README](../README.md#클러스터-관리)를 참고한다.
 
 ## 연결과 공통 규칙
 
@@ -12,7 +12,7 @@ JSON 요청에는 `Content-Type: application/json`을 사용한다. 크기 제�
 
 ### 공통 응답 객체
 
-`NodeStatus`의 `total`, `allocated`, `available`은 각각 `cpus`, `memory_mib`, `disk_bytes`를 담는다. `disk_bytes`는 바이트, `memory_mib`는 MiB다. `ready` 노드만 `available`에 배치 가능 자원을 표시한다. 마지막 보고가 15초 이상 지난 노드는 `unreachable`이 되며 배치 가능 자원은 0이다. `last_seen_unix_ms`는 마지막 관측의 Unix 밀리초다.
+`NodeStatus`의 `total`, `allocated`, `available`은 각각 `cpus`, `memory_mib`, `disk_bytes`를 담는다. `disk_bytes`는 바이트, `memory_mib`는 MiB다. `ready` 노드만 `available`에 배치 가능 자원을 표시한다. `network_ready`는 해당 노드의 VXLAN 설정 적용 여부이며, 네트워크를 쓰는 VM 배치에는 이 값도 필요하다. 마지막 보고가 15초 이상 지난 노드는 `unreachable`이 되며 배치 가능 자원은 0이다. `last_seen_unix_ms`는 마지막 관측의 Unix 밀리초다.
 
 `Guest`의 `id`는 `vm-` 뒤에 32자리 16진수가 붙는다. `node`는 소유 노드 이름이며, 연결이 끊긴 노드의 VM에는 `unreachable: true`가 붙는다. `cpus`, `memory_mib`, `disk_bytes`는 할당량이다. 디스크가 없는 VM에서는 `disk_bytes`가 생략될 수 있다. `network_stats`는 VM별 누적 네트워크 카운터다. 아래 VM 응답에는 이 필드를 포함한 대표 형태를 사용한다.
 
@@ -46,7 +46,7 @@ Content-Type: application/json
 
 ### POST /v1/nodes
 
-접속 가능한 노드 API의 주소와 노드 토큰을 등록한다. 컨트롤러는 등록 전에 해당 노드의 `GET /v1/node/resources`를 호출한다. 같은 이름·주소·토큰의 재등록은 기존 노드를 반환한다. 다른 값과 이름 또는 주소가 겹치면 `409`를 반환한다. URL은 HTTPS origin 또는 루프백 HTTP origin을 사용한다.
+접속 가능한 노드 API의 주소와 노드 토큰을 등록한다. 컨트롤러는 등록 전에 해당 노드의 `GET /v1/node/resources`를 호출한다. 같은 이름·주소·토큰·underlay IP의 재등록은 기존 노드를 반환한다. 다른 값과 이름·주소·underlay IP가 겹치면 `409`를 반환한다. URL은 HTTPS origin 또는 루프백 HTTP origin을 사용한다. 사설 `underlay_ip`를 지정하면 노드와 기존 피어에 기본망의 VXLAN 설정을 자동 적용한다. 생략한 노드는 네트워크 없는 VM만 배치할 수 있다.
 
 ```http
 POST /v1/nodes HTTP/1.1
@@ -57,7 +57,8 @@ Content-Type: application/json
 {
   "name": "node-b",
   "url": "http://127.0.0.1:8082",
-  "token": "<node-token>"
+  "token": "<node-token>",
+  "underlay_ip": "192.168.10.22"
 }
 
 HTTP/1.1 201 Created
@@ -66,6 +67,8 @@ Content-Type: application/json
 {
   "name": "node-b",
   "url": "http://127.0.0.1:8082",
+  "underlay_ip": "192.168.10.22",
+  "network_ready": true,
   "state": "pending",
   "total": {"cpus": 0, "memory_mib": 0, "disk_bytes": 0},
   "allocated": {"cpus": 0, "memory_mib": 0, "disk_bytes": 0},
@@ -76,6 +79,30 @@ Content-Type: application/json
 ```
 
 등록 응답 직후에는 `pending`일 수 있다. 주기적인 노드 자원 보고가 반영되면 `ready`가 된다. `combined` 역할의 로컬 노드는 데몬 시작 시 자동 등록된다.
+
+### GET /v1/networks, GET /v1/networks/{network}
+
+망별 VXLAN VNI, MTU, 원하는 세대와 노드별 적용 세대·오류를 조회한다. 현재 `default` 망만 자동 생성된다. `ready`는 Linux 브리지·VXLAN·피어 전달 항목을 적용했다는 뜻이며, 교차 노드 VM 데이터 경로의 검증 결과는 아니다.
+
+```http
+GET /v1/networks/default HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{
+  "name": "default",
+  "vni": 1,
+  "mtu": 1450,
+  "desired_generation": 3,
+  "nodes": [
+    {"name":"node-a","underlay_ip":"192.168.10.21","applied_generation":3,"ready":true,"error":null},
+    {"name":"node-b","underlay_ip":"192.168.10.22","applied_generation":3,"ready":true,"error":null}
+  ]
+}
+```
 
 ### GET /v1/nodes
 
@@ -458,6 +485,27 @@ Content-Type: application/json
   "guests": []
 }
 ```
+
+### POST /v1/node/networks/apply
+
+컨트롤러가 노드 가입과 피어 변경 때 호출한다. 노드는 동일 세대를 반복 적용할 수 있으며 오래된 세대는 `409`로 거절한다. `local`은 노드에 실제 할당된 사설 IPv4 주소여야 한다. MTU는 물리 인터페이스 MTU에서 IPv4 VXLAN 오버헤드 50바이트를 뺀 값 이하여야 한다.
+
+```http
+POST /v1/node/networks/apply HTTP/1.1
+Host: 127.0.0.1:8081
+Authorization: Bearer <node-token>
+Content-Type: application/json
+
+{"cluster":"lab","name":"default","vni":1,"mtu":1450,"generation":3,
+ "local":"192.168.10.21","peers":["192.168.10.22"]}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"generation":3,"peer_count":1,"bridge":"rm92f4b000001","vxlan":"rm92f4v000001"}
+```
+
+장치 이름의 해시 부분은 클러스터 이름에 따라 달라진다. `remu network show default` 또는 `GET /v1/networks/default`에서 노드별 적용 오류를 확인한다.
 
 ### POST /v1/node/inspect
 

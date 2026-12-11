@@ -8,7 +8,12 @@ use axum::{
     http::{HeaderMap, Method, StatusCode},
 };
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, Config};
 
@@ -65,12 +70,54 @@ pub struct RegisterNode {
     pub name: String,
     pub url: String,
     pub token: String,
+    #[serde(default)]
+    pub underlay_ip: Option<Ipv4Addr>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkApply {
+    pub cluster: String,
+    pub name: String,
+    pub vni: u32,
+    pub mtu: u32,
+    pub generation: i64,
+    pub local: Ipv4Addr,
+    pub peers: Vec<Ipv4Addr>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NetworkApplied {
+    pub generation: i64,
+    pub peer_count: usize,
+    pub bridge: String,
+    pub vxlan: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NetworkNodeStatus {
+    pub name: String,
+    pub underlay_ip: Ipv4Addr,
+    pub applied_generation: i64,
+    pub ready: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NetworkStatus {
+    pub name: String,
+    pub vni: u32,
+    pub mtu: u32,
+    pub desired_generation: i64,
+    pub nodes: Vec<NetworkNodeStatus>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct NodeStatus {
     pub name: String,
     pub url: String,
+    pub underlay_ip: Option<Ipv4Addr>,
+    pub network_ready: bool,
     pub state: String,
     pub total: Resources,
     pub allocated: Resources,
@@ -94,6 +141,7 @@ struct Endpoint {
     name: String,
     url: String,
     token: String,
+    underlay_ip: Option<Ipv4Addr>,
 }
 
 #[derive(Clone)]

@@ -59,6 +59,8 @@ pub(super) fn router(controller: Controller) -> Router {
         .route("/v1/cluster/status", get(cluster_status))
         .route("/v1/nodes", get(node_list).post(node_add))
         .route("/v1/nodes/{node}", get(node_show).delete(node_delete))
+        .route("/v1/networks", get(network_list))
+        .route("/v1/networks/{network}", get(network_show))
         .route("/v1/vms", get(vm_list).post(vm_start))
         .route("/v1/vms/{vm}", get(vm_status))
         .route(
@@ -68,6 +70,61 @@ pub(super) fn router(controller: Controller) -> Router {
         .route("/v1/vms/{vm}/snapshots/{id}", get(proxy_snapshot))
         .layer(DefaultBodyLimit::max(64 << 10))
         .with_state(controller)
+}
+
+async fn network_list(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+) -> Http<Json<Vec<NetworkStatus>>> {
+    auth(&controller, &headers)?;
+    let slot = controller.db().await.map_err(internal)?;
+    let rows = slot.as_ref().unwrap().query(
+        "SELECT name,vni,mtu,generation FROM remu_cluster_network WHERE cluster=$1 ORDER BY name",
+        &[&controller.0.name],
+    ).await.map_err(internal)?;
+    let mut networks = Vec::with_capacity(rows.len());
+    for row in rows {
+        let name: String = row.get(0);
+        let peers = slot.as_ref().unwrap().query(
+            "SELECT nn.node,host(n.underlay_ip),nn.applied_generation,nn.ready,nn.error
+             FROM remu_cluster_node_network nn JOIN remu_cluster_node n ON n.cluster=nn.cluster AND n.name=nn.node
+             WHERE nn.cluster=$1 AND nn.network=$2 ORDER BY nn.node",
+            &[&controller.0.name, &name],
+        ).await.map_err(internal)?;
+        networks.push(NetworkStatus {
+            name,
+            vni: row.get::<_, i32>(1) as u32,
+            mtu: row.get::<_, i32>(2) as u32,
+            desired_generation: row.get(3),
+            nodes: peers
+                .into_iter()
+                .map(|peer| NetworkNodeStatus {
+                    name: peer.get(0),
+                    underlay_ip: peer
+                        .get::<_, String>(1)
+                        .parse()
+                        .expect("validated underlay IP"),
+                    applied_generation: peer.get(2),
+                    ready: peer.get(3),
+                    error: peer.get(4),
+                })
+                .collect(),
+        });
+    }
+    Ok(Json(networks))
+}
+
+async fn network_show(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<Json<NetworkStatus>> {
+    let Json(networks) = network_list(State(controller), headers).await?;
+    networks
+        .into_iter()
+        .find(|network| network.name == name)
+        .map(Json)
+        .ok_or_else(|| missing("network not found"))
 }
 
 fn endpoint(body: RegisterNode) -> Http<Endpoint> {
@@ -87,6 +144,9 @@ fn endpoint(body: RegisterNode) -> Http<Endpoint> {
     {
         return Err(bad("invalid node name or token"));
     }
+    if body.underlay_ip.is_some_and(|ip| !ip.is_private()) {
+        return Err(bad("underlay IP must be a private IPv4 address"));
+    }
     if !matches!(url.scheme_str(), Some("https")) && !(url.scheme_str() == Some("http") && loopback)
         || url
             .authority()
@@ -102,6 +162,7 @@ fn endpoint(body: RegisterNode) -> Http<Endpoint> {
         name: body.name,
         url: body.url.trim_end_matches('/').to_owned(),
         token: body.token,
+        underlay_ip: body.underlay_ip,
     })
 }
 
@@ -121,6 +182,7 @@ async fn register(controller: &Controller, endpoint: Endpoint) -> Http<NodeStatu
     {
         if existing.endpoint.name == endpoint.name
             && existing.endpoint.url == endpoint.url
+            && existing.endpoint.underlay_ip == endpoint.underlay_ip
             && bool::from(
                 existing
                     .endpoint
@@ -134,23 +196,50 @@ async fn register(controller: &Controller, endpoint: Endpoint) -> Http<NodeStatu
         }
         return Err(conflict("node name or URL already registered"));
     }
+    let underlay = endpoint
+        .underlay_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_default();
     tx.execute(
-        "INSERT INTO remu_cluster_node(cluster,name,url,token) VALUES($1,$2,$3,$4)",
+        "INSERT INTO remu_cluster_node(cluster,name,url,token,underlay_ip) VALUES($1,$2,$3,$4,NULLIF($5,'')::inet)",
         &[
             &controller.0.name,
             &endpoint.name,
             &endpoint.url,
             &endpoint.token,
+            &underlay,
         ],
     )
     .await
     .map_err(internal)?;
+    if endpoint.underlay_ip.is_some() {
+        tx.execute(
+            "UPDATE remu_cluster_network SET generation=generation+1 WHERE cluster=$1",
+            &[&controller.0.name],
+        )
+        .await
+        .map_err(internal)?;
+        tx.execute(
+            "UPDATE remu_cluster_node_network SET ready=false WHERE cluster=$1",
+            &[&controller.0.name],
+        )
+        .await
+        .map_err(internal)?;
+        tx.execute(
+            "INSERT INTO remu_cluster_node_network(cluster,node,network)
+                    SELECT cluster,$2,name FROM remu_cluster_network WHERE cluster=$1",
+            &[&controller.0.name, &endpoint.name],
+        )
+        .await
+        .map_err(internal)?;
+    }
     tx.commit().await.map_err(internal)?;
     Ok(StoredNode {
         endpoint,
         sample: None,
         fresh: false,
         seen: None,
+        network_ready: false,
     }
     .status(&[]))
 }
@@ -160,6 +249,7 @@ pub(super) async fn register_local(controller: &Controller, body: RegisterNode) 
     register(controller, endpoint)
         .await
         .map_err(|error| anyhow::anyhow!(error.1))?;
+    controller.reconcile_networks().await?;
     Ok(())
 }
 
@@ -187,10 +277,15 @@ async fn node_add(
             "node rejected the credential or does not support the cluster resource API",
         ));
     }
-    Ok((
-        StatusCode::CREATED,
-        Json(register(&controller, endpoint).await?),
-    ))
+    let registered = register(&controller, endpoint).await?;
+    controller.reconcile_networks().await.map_err(internal)?;
+    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+    let status = nodes
+        .iter()
+        .find(|node| node.endpoint.name == registered.name)
+        .map(|node| node.status(&tracked))
+        .ok_or_else(|| unavailable("registered node unavailable"))?;
+    Ok((StatusCode::CREATED, Json(status)))
 }
 
 async fn node_list(
@@ -255,7 +350,23 @@ async fn node_delete(
     )
     .await
     .map_err(internal)?;
+    if node.endpoint.underlay_ip.is_some() {
+        tx.execute(
+            "UPDATE remu_cluster_network SET generation=generation+1 WHERE cluster=$1",
+            &[&controller.0.name],
+        )
+        .await
+        .map_err(internal)?;
+        tx.execute(
+            "UPDATE remu_cluster_node_network SET ready=false WHERE cluster=$1",
+            &[&controller.0.name],
+        )
+        .await
+        .map_err(internal)?;
+    }
     tx.commit().await.map_err(internal)?;
+    drop(slot);
+    controller.reconcile_networks().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

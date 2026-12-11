@@ -11,6 +11,7 @@ pub(super) struct StoredNode {
     pub sample: Option<NodeSample>,
     pub fresh: bool,
     pub seen: Option<i64>,
+    pub network_ready: bool,
 }
 
 pub(super) struct TrackedVm {
@@ -33,6 +34,10 @@ impl StoredNode {
                 name: row.get(0),
                 url: row.get(1),
                 token: row.get(2),
+                underlay_ip: row
+                    .get::<_, Option<String>>(6)
+                    .map(|ip| ip.parse())
+                    .transpose()?,
             },
             sample: row
                 .get::<_, Option<Value>>(3)
@@ -40,6 +45,7 @@ impl StoredNode {
                 .transpose()?,
             fresh: row.get::<_, Option<bool>>(4).unwrap_or(false),
             seen: row.get(5),
+            network_ready: row.get(7),
         })
     }
 
@@ -82,6 +88,8 @@ impl StoredNode {
         NodeStatus {
             name: self.endpoint.name.clone(),
             url: self.endpoint.url.clone(),
+            underlay_ip: self.endpoint.underlay_ip,
+            network_ready: self.network_ready,
             state: if self.fresh {
                 "ready"
             } else if self.seen.is_some() {
@@ -137,6 +145,10 @@ impl Controller {
             &[&self.0.name],
         )
         .await?;
+        tx.execute(
+            "INSERT INTO remu_cluster_network(cluster,name,vni,mtu) VALUES($1,'default',1,1450) ON CONFLICT DO NOTHING",
+            &[&self.0.name],
+        ).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -155,7 +167,11 @@ impl Controller {
         client: &impl tokio_postgres::GenericClient,
     ) -> Result<Vec<StoredNode>> {
         let sql = format!(
-            "SELECT name,url,token,sample,{FRESH},(extract(epoch FROM observed_at)*1000)::bigint FROM remu_cluster_node WHERE cluster=$1 ORDER BY name"
+            "SELECT name,url,token,sample,{FRESH},(extract(epoch FROM observed_at)*1000)::bigint,host(underlay_ip),
+               NOT EXISTS (SELECT 1 FROM remu_cluster_node_network nn JOIN remu_cluster_network net ON net.cluster=nn.cluster AND net.name=nn.network
+                           WHERE nn.cluster=n.cluster AND nn.node=n.name AND (NOT nn.ready OR nn.applied_generation < net.generation))
+               AND underlay_ip IS NOT NULL
+             FROM remu_cluster_node n WHERE cluster=$1 ORDER BY name"
         );
         client
             .query(&sql, &[&self.0.name])
@@ -215,7 +231,131 @@ impl Controller {
             if let Err(error) = self.poll_nodes().await {
                 eprintln!("cluster node monitoring: {error:#}");
             }
+            if let Err(error) = self.reconcile_networks().await {
+                eprintln!("cluster network reconciliation: {error:#}");
+            }
         }
+    }
+
+    pub(super) async fn reconcile_networks(&self) -> Result<()> {
+        struct Target {
+            endpoint: Endpoint,
+            network: String,
+            generation: i64,
+            instance: Option<String>,
+            apply: NetworkApply,
+        }
+        let targets = {
+            let slot = self.db().await?;
+            let client = slot.as_ref().unwrap();
+            let rows = client.query(
+                "SELECT net.name,net.vni,net.mtu,net.generation,n.name,n.url,n.token,host(n.underlay_ip),
+                        nn.ready,nn.applied_generation,nn.instance,n.sample->>'instance'
+                 FROM remu_cluster_network net
+                 JOIN remu_cluster_node_network nn ON nn.cluster=net.cluster AND nn.network=net.name
+                 JOIN remu_cluster_node n ON n.cluster=nn.cluster AND n.name=nn.node
+                 WHERE net.cluster=$1 AND n.underlay_ip IS NOT NULL
+                 ORDER BY net.name,n.name",
+                &[&self.0.name],
+            ).await?;
+            let mut targets = Vec::new();
+            for row in &rows {
+                let network: String = row.get(0);
+                let generation: i64 = row.get(3);
+                let name: String = row.get(4);
+                let local: std::net::Ipv4Addr = row.get::<_, String>(7).parse()?;
+                let instance: Option<String> = row.get(11);
+                if row.get::<_, bool>(8)
+                    && row.get::<_, i64>(9) == generation
+                    && row.get::<_, Option<String>>(10) == instance
+                {
+                    continue;
+                }
+                let peers = rows
+                    .iter()
+                    .filter(|peer| {
+                        peer.get::<_, String>(0) == network && peer.get::<_, String>(4) != name
+                    })
+                    .map(|peer| peer.get::<_, String>(7).parse())
+                    .collect::<Result<Vec<std::net::Ipv4Addr>, _>>()?;
+                targets.push(Target {
+                    endpoint: Endpoint {
+                        name,
+                        url: row.get(5),
+                        token: row.get(6),
+                        underlay_ip: Some(local),
+                    },
+                    network: network.clone(),
+                    generation,
+                    instance,
+                    apply: NetworkApply {
+                        cluster: self.0.name.clone(),
+                        name: network,
+                        vni: row.get::<_, i32>(1) as u32,
+                        mtu: row.get::<_, i32>(2) as u32,
+                        generation,
+                        local,
+                        peers,
+                    },
+                });
+            }
+            targets
+        };
+        let mut tasks = tokio::task::JoinSet::new();
+        for target in targets {
+            let controller = self.clone();
+            tasks.spawn(async move {
+                let reply = controller
+                    .node_request(
+                        target.endpoint.clone(),
+                        Method::POST,
+                        "/v1/node/networks/apply".into(),
+                        Bytes::from(serde_json::to_vec(&target.apply)?),
+                        None,
+                    )
+                    .await;
+                let result = match reply {
+                    Ok(reply) if reply.status.is_success() => {
+                        match serde_json::from_slice::<NetworkApplied>(&reply.body) {
+                            Ok(applied)
+                                if applied.generation == target.generation
+                                    && applied.peer_count == target.apply.peers.len() =>
+                            {
+                                Ok(())
+                            }
+                            _ => Err("invalid network apply response".to_owned()),
+                        }
+                    }
+                    Ok(reply) => Err(serde_json::from_slice::<Value>(&reply.body)
+                        .ok()
+                        .and_then(|value| value["error"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| format!("node returned {}", reply.status))),
+                    Err(error) => Err(error.to_string()),
+                };
+                Ok::<_, anyhow::Error>((target, result))
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            let (target, result) = result??;
+            let slot = self.db().await?;
+            if result.is_ok() {
+                slot.as_ref().unwrap().execute(
+                    "UPDATE remu_cluster_node_network nn SET ready=true,applied_generation=$4,error=NULL,updated_at=clock_timestamp(),instance=$5
+                     FROM remu_cluster_network net WHERE nn.cluster=$1 AND nn.node=$2 AND nn.network=$3
+                       AND net.cluster=nn.cluster AND net.name=nn.network AND net.generation=$4",
+                    &[&self.0.name,&target.endpoint.name,&target.network,&target.generation,&target.instance],
+                ).await?;
+            } else {
+                let error = result.err().unwrap();
+                slot.as_ref().unwrap().execute(
+                    "UPDATE remu_cluster_node_network nn SET ready=false,error=$5,updated_at=clock_timestamp()
+                     FROM remu_cluster_network net WHERE nn.cluster=$1 AND nn.node=$2 AND nn.network=$3
+                       AND net.cluster=nn.cluster AND net.name=nn.network AND net.generation=$4",
+                    &[&self.0.name,&target.endpoint.name,&target.network,&target.generation,&error],
+                ).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn poll_nodes(&self) -> Result<()> {
@@ -330,6 +470,7 @@ impl Controller {
                 })?;
                 let available = node.status(&tracked).available;
                 if !node.fresh
+                    || (!boot.no_network && !node.network_ready)
                     || available.cpus < u64::from(boot.cpus)
                     || available.memory_mib < u64::from(boot.memory_mib)
                     || available.disk_bytes < disk.reserve_bytes
@@ -428,6 +569,7 @@ impl Controller {
             name: row.get(4),
             url: row.get(5),
             token: row.get(6),
+            underlay_ip: None,
         };
         let id: String = row.get(0);
         if row.get::<_, String>(7) == "stopped" {

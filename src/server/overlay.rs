@@ -1,0 +1,329 @@
+use super::{App, Http, bad, conflict, internal};
+use crate::cluster::{NetworkApplied, NetworkApply, valid_name};
+use anyhow::{Context, Result, bail, ensure};
+use axum::{Json, extract::State, http::HeaderMap};
+use serde_json::Value;
+use std::{collections::HashSet, net::Ipv4Addr, process::Command};
+
+pub(super) async fn apply(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(wanted): Json<NetworkApply>,
+) -> Http<Json<NetworkApplied>> {
+    app.auth(&headers)?;
+    validate(&wanted).map_err(bad)?;
+    let app_for_worker = app.clone();
+    let applied = tokio::task::spawn_blocking(move || {
+        // Keep the lock through device changes so concurrent controllers cannot apply
+        // different generations to the same local VXLAN in reverse order.
+        let mut state = app_for_worker.0.overlays.lock().unwrap();
+        let key = (wanted.cluster.clone(), wanted.name.clone());
+        if state
+            .get(&key)
+            .is_some_and(|old| old.generation > wanted.generation)
+        {
+            bail!("stale network generation");
+        }
+        let result = configure(&wanted)?;
+        state.insert(key, wanted);
+        Ok::<_, anyhow::Error>(result)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| conflict(&error.to_string()))?;
+    Ok(Json(applied))
+}
+
+fn validate(wanted: &NetworkApply) -> Result<()> {
+    ensure!(
+        valid_name(&wanted.cluster) && valid_name(&wanted.name),
+        "invalid network identity"
+    );
+    ensure!((1..=16_777_215).contains(&wanted.vni), "invalid VXLAN VNI");
+    ensure!((576..=9000).contains(&wanted.mtu), "invalid network MTU");
+    ensure!(wanted.generation > 0, "invalid network generation");
+    ensure!(
+        wanted.local.is_private(),
+        "underlay must be a private IPv4 address"
+    );
+    ensure!(wanted.peers.len() <= 1024, "too many VXLAN peers");
+    let mut unique = HashSet::new();
+    for peer in &wanted.peers {
+        ensure!(
+            peer.is_private() && *peer != wanted.local && unique.insert(*peer),
+            "invalid VXLAN peer"
+        );
+    }
+    Ok(())
+}
+
+fn command(binary: &str, args: &[&str]) -> Result<String> {
+    let output = Command::new(binary)
+        .args(args)
+        .output()
+        .with_context(|| format!("run {binary}"))?;
+    if !output.status.success() {
+        bail!(
+            "{} {}: {}",
+            binary,
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+fn name(cluster: &str, vni: u32, kind: char) -> String {
+    let hash = cluster.bytes().fold(2166136261u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(16777619)
+    });
+    format!("rm{:04x}{kind}{vni:06x}", hash & 0xffff)
+}
+
+fn link_kind(device: &str) -> Result<Option<String>> {
+    let output = Command::new("ip")
+        .args(["-d", "link", "show", "dev", device])
+        .output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let details = String::from_utf8(output.stdout)?;
+    let kind = details
+        .lines()
+        .skip(1)
+        .map(str::trim_start)
+        .find_map(|line| {
+            if line.starts_with("vxlan id ") {
+                Some("vxlan")
+            } else if line.starts_with("bridge forward_delay ") {
+                Some("bridge")
+            } else {
+                None
+            }
+        })
+        .unwrap_or("unknown");
+    Ok(Some(kind.to_owned()))
+}
+
+fn ensure_link(device: &str, kind: &str, alias: &str, add: &[&str]) -> Result<()> {
+    if let Some(actual) = link_kind(device)? {
+        ensure!(actual == kind, "{device} is not a {kind} device");
+        let links: Vec<Value> =
+            serde_json::from_str(&command("ip", &["-j", "link", "show", "dev", device])?)?;
+        ensure!(
+            links.first().and_then(|link| link["ifalias"].as_str()) == Some(alias),
+            "{device} belongs to another network"
+        );
+    } else {
+        command("ip", add)?;
+        if let Err(error) = command("ip", &["link", "set", "dev", device, "alias", alias]) {
+            let _ = command("ip", &["link", "delete", "dev", device]);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn underlay_mtu(local: Ipv4Addr) -> Result<u32> {
+    let addresses: Vec<Value> =
+        serde_json::from_str(&command("ip", &["-j", "-4", "addr", "show"])?)?;
+    for interface in addresses {
+        let found = interface["addr_info"].as_array().is_some_and(|addresses| {
+            addresses
+                .iter()
+                .any(|addr| addr["local"] == local.to_string())
+        });
+        if found {
+            return interface["mtu"]
+                .as_u64()
+                .and_then(|mtu| u32::try_from(mtu).ok())
+                .context("underlay MTU unavailable");
+        }
+    }
+    bail!("underlay IP {local} is not assigned to this host")
+}
+
+fn configure(wanted: &NetworkApply) -> Result<NetworkApplied> {
+    let physical_mtu = underlay_mtu(wanted.local)?;
+    ensure!(
+        wanted.mtu.saturating_add(50) <= physical_mtu,
+        "network MTU exceeds underlay MTU minus VXLAN overhead"
+    );
+    let bridge = name(&wanted.cluster, wanted.vni, 'b');
+    let vxlan = name(&wanted.cluster, wanted.vni, 'v');
+    let bridge_alias = format!("remu:{}:{}:bridge", wanted.cluster, wanted.vni);
+    let vxlan_alias = format!("remu:{}:{}:vxlan", wanted.cluster, wanted.vni);
+    let vni = wanted.vni.to_string();
+    let local = wanted.local.to_string();
+    let mtu = wanted.mtu.to_string();
+    ensure_link(
+        &bridge,
+        "bridge",
+        &bridge_alias,
+        &["link", "add", "name", &bridge, "type", "bridge"],
+    )?;
+    ensure_link(
+        &vxlan,
+        "vxlan",
+        &vxlan_alias,
+        &[
+            "link",
+            "add",
+            "name",
+            &vxlan,
+            "type",
+            "vxlan",
+            "id",
+            &vni,
+            "local",
+            &local,
+            "dstport",
+            "4789",
+            "nolearning",
+        ],
+    )?;
+    // An existing owned device may have survived a daemon restart. Verify the
+    // parameters that cannot safely be changed in place.
+    let details = command("ip", &["-d", "link", "show", "dev", &vxlan])?;
+    ensure!(
+        details.contains(&format!("vxlan id {vni} ")),
+        "VXLAN VNI mismatch"
+    );
+    ensure!(
+        details.contains(&format!("local {local} ")),
+        "VXLAN local address mismatch"
+    );
+    command("ip", &["link", "set", "dev", &bridge, "mtu", &mtu])?;
+    command("ip", &["link", "set", "dev", &vxlan, "mtu", &mtu])?;
+    command("ip", &["link", "set", "dev", &vxlan, "master", &bridge])?;
+    command("ip", &["link", "set", "dev", &bridge, "up"])?;
+    command("ip", &["link", "set", "dev", &vxlan, "up"])?;
+
+    let entries: Vec<Value> =
+        serde_json::from_str(&command("bridge", &["-j", "fdb", "show", "dev", &vxlan])?)?;
+    let desired: HashSet<String> = wanted.peers.iter().map(ToString::to_string).collect();
+    let mut actual = HashSet::new();
+    for entry in entries {
+        if entry["mac"] != "00:00:00:00:00:00" {
+            continue;
+        }
+        let Some(peer) = entry["dst"].as_str() else {
+            continue;
+        };
+        if !desired.contains(peer) {
+            command(
+                "bridge",
+                &[
+                    "fdb",
+                    "del",
+                    "00:00:00:00:00:00",
+                    "dev",
+                    &vxlan,
+                    "dst",
+                    peer,
+                    "self",
+                ],
+            )?;
+        } else {
+            actual.insert(peer.to_owned());
+        }
+    }
+    for peer in &wanted.peers {
+        let peer = peer.to_string();
+        if !actual.contains(&peer) {
+            command(
+                "bridge",
+                &[
+                    "fdb",
+                    "append",
+                    "00:00:00:00:00:00",
+                    "dev",
+                    &vxlan,
+                    "dst",
+                    &peer,
+                    "self",
+                    "permanent",
+                ],
+            )?;
+        }
+    }
+    Ok(NetworkApplied {
+        generation: wanted.generation,
+        peer_count: desired.len(),
+        bridge,
+        vxlan,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_fit_linux_interface_limit() {
+        assert!(name("cluster-xyz", 16_777_215, 'v').len() <= 15);
+        assert_ne!(name("a", 1, 'v'), name("a", 2, 'v'));
+    }
+
+    #[test]
+    fn rejects_untrusted_endpoints() {
+        let config = NetworkApply {
+            cluster: "lab".into(),
+            name: "default".into(),
+            vni: 1,
+            mtu: 1450,
+            generation: 1,
+            local: "10.1.0.1".parse().unwrap(),
+            peers: vec!["127.0.0.1".parse().unwrap()],
+        };
+        assert!(validate(&config).is_err());
+    }
+
+    #[test]
+    fn kernel_vxlan_join_and_peer_update() {
+        if std::env::var_os("REMU_OVERLAY_TEST_CHILD").is_none() {
+            let result = Command::new("unshare")
+                .args(["-Urn"])
+                .env("REMU_OVERLAY_TEST_CHILD", "1")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "server::overlay::tests::kernel_vxlan_join_and_peer_update",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        command("ip", &["link", "add", "underlay0", "type", "dummy"]).unwrap();
+        command("ip", &["addr", "add", "10.230.0.1/24", "dev", "underlay0"]).unwrap();
+        command("ip", &["link", "set", "underlay0", "up"]).unwrap();
+        let mut config = NetworkApply {
+            cluster: "lab".into(),
+            name: "default".into(),
+            vni: 123,
+            mtu: 1450,
+            generation: 1,
+            local: "10.230.0.1".parse().unwrap(),
+            peers: vec!["10.230.0.2".parse().unwrap()],
+        };
+        let mut invalid = config.clone();
+        invalid.local = "10.230.0.3".parse().unwrap();
+        assert!(configure(&invalid).is_err());
+        let applied = configure(&config).unwrap();
+        assert_eq!(applied.peer_count, 1);
+        configure(&config).unwrap();
+        let entries = command("bridge", &["-j", "fdb", "show", "dev", &applied.vxlan]).unwrap();
+        assert!(entries.contains("10.230.0.2"));
+        config.generation = 2;
+        config.peers.clear();
+        configure(&config).unwrap();
+        let entries = command("bridge", &["-j", "fdb", "show", "dev", &applied.vxlan]).unwrap();
+        assert!(!entries.contains("10.230.0.2"));
+    }
+}

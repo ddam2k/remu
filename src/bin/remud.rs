@@ -1,7 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use remu::{api, cluster, server};
-use std::{fs, net::SocketAddr, os::unix::fs::DirBuilderExt, path::PathBuf};
+use std::{
+    fs,
+    net::{Ipv4Addr, SocketAddr},
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Role {
@@ -32,6 +37,8 @@ struct Options {
     node_name: Option<String>,
     #[arg(long)]
     node_url: Option<String>,
+    #[arg(long)]
+    underlay_ip: Option<Ipv4Addr>,
 }
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -77,6 +84,7 @@ async fn main() -> Result<()> {
             .node_url
             .unwrap_or_else(|| format!("http://{}", options.node_listen)),
         token: server::token_at(&node_token)?,
+        underlay_ip: options.underlay_ip,
     };
     tokio::try_join!(
         server::serve(options.node_listen, options.snapshots, Some(node_token)),

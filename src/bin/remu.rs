@@ -12,7 +12,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs,
     io::{self, IsTerminal, Read, Write},
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -40,6 +40,8 @@ enum Command {
     #[command(subcommand)]
     Node(NodeCommand),
     #[command(subcommand)]
+    Network(NetworkCommand),
+    #[command(subcommand)]
     Cluster(ClusterCommand),
     #[command(subcommand)]
     Autoscale(AutoscaleCommand),
@@ -56,6 +58,12 @@ enum ClusterCommand {
 }
 
 #[derive(Subcommand)]
+enum NetworkCommand {
+    List,
+    Show { name: String },
+}
+
+#[derive(Subcommand)]
 enum NodeCommand {
     #[command(visible_alias = "join")]
     Add {
@@ -64,6 +72,8 @@ enum NodeCommand {
         url: String,
         #[arg(long)]
         node_token_file: PathBuf,
+        #[arg(long)]
+        underlay_ip: Option<Ipv4Addr>,
     },
     List,
     Show {
@@ -384,6 +394,9 @@ fn main() -> Result<()> {
         }
         Command::Vm(command) => Client::new(options.api_url, &options.token_file)?.execute(command),
         Command::Node(command) => Client::new(options.api_url, &options.token_file)?.nodes(command),
+        Command::Network(command) => {
+            Client::new(options.api_url, &options.token_file)?.networks(command)
+        }
         Command::Cluster(ClusterCommand::Status) => {
             let client = Client::new(options.api_url, &options.token_file)?;
             let status: cluster::ClusterStatus = client.get("/v1/cluster/status")?;
@@ -406,29 +419,52 @@ struct Client {
 }
 
 impl Client {
+    fn networks(&self, command: NetworkCommand) -> Result<()> {
+        match command {
+            NetworkCommand::List => {
+                let networks: Vec<cluster::NetworkStatus> = self.get("/v1/networks")?;
+                println!("{}", serde_json::to_string_pretty(&networks)?);
+            }
+            NetworkCommand::Show { name } => {
+                let network: cluster::NetworkStatus =
+                    self.get(&named_resource("/v1/networks", &name)?)?;
+                println!("{}", serde_json::to_string_pretty(&network)?);
+            }
+        }
+        Ok(())
+    }
     fn nodes(&self, command: NodeCommand) -> Result<()> {
         match command {
             NodeCommand::Add {
                 name,
                 url,
                 node_token_file,
+                underlay_ip,
             } => {
                 let token = fs::read_to_string(node_token_file)?.trim().to_owned();
-                let node: cluster::NodeStatus =
-                    self.post("/v1/nodes", &cluster::RegisterNode { name, url, token })?;
+                let node: cluster::NodeStatus = self.post(
+                    "/v1/nodes",
+                    &cluster::RegisterNode {
+                        name,
+                        url,
+                        token,
+                        underlay_ip,
+                    },
+                )?;
                 println!("{}", serde_json::to_string_pretty(&node)?);
             }
             NodeCommand::List => {
                 let nodes: Vec<cluster::NodeStatus> = self.get("/v1/nodes")?;
                 println!(
-                    "{:<18} {:<13} {:>5} {:>10} {:>14} {:>5}",
-                    "NODE", "STATE", "VCPU", "MEM(MiB)", "DISK FREE", "VMS"
+                    "{:<18} {:<13} {:<4} {:>5} {:>10} {:>14} {:>5}",
+                    "NODE", "STATE", "NET", "VCPU", "MEM(MiB)", "DISK FREE", "VMS"
                 );
                 for node in nodes {
                     println!(
-                        "{:<18} {:<13} {:>5} {:>10} {:>14} {:>5}",
+                        "{:<18} {:<13} {:<4} {:>5} {:>10} {:>14} {:>5}",
                         node.name,
                         node.state,
+                        if node.network_ready { "yes" } else { "no" },
                         node.available.cpus,
                         node.available.memory_mib,
                         disk_capacity(node.available.disk_bytes),
