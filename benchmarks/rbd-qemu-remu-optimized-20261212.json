@@ -1,0 +1,488 @@
+{
+  "date": "2026-12-12",
+  "baseline_commit": "c7b02ac",
+  "method": "same 8 MiB O_DIRECT guest benchmark as rbd-qemu-remu-20261212.json; isolated RBD boot and data images; three rounds; checksum verified after round-one sequential read",
+  "guest_checksum_sha256": "8a59ca981c41365a2b101906cdcf3a0fa4e1c6a78932551721425bceb7f50e54",
+  "results": [
+    {
+      "node": "node-a",
+      "backend": "qemu",
+      "test": "seqwrite",
+      "round": 1,
+      "guest_ms": 121.345,
+      "host_ms": 182.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-a",
+      "backend": "qemu",
+      "test": "seqread",
+      "round": 1,
+      "guest_ms": 40.369,
+      "host_ms": 92.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-a",
+      "backend": "qemu",
+      "test": "randread",
+      "round": 1,
+      "guest_ms": 94.574,
+      "host_ms": 112.0,
+      "ops": 128,
+      "bytes": 524288
+    },
+    {
+      "node": "node-a",
+      "backend": "qemu",
+      "test": "syncwrite",
+      "round": 1,
+      "guest_ms": 229.441,
+      "host_ms": 280.0,
+      "ops": 32,
+      "bytes": 131072
+    },
+    {
+      "node": "node-a",
+      "backend": "remu",
+      "test": "seqwrite",
+      "round": 1,
+      "guest_ms": 224.077,
+      "host_ms": 397.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-a",
+      "backend": "remu",
+      "test": "seqread",
+      "round": 1,
+      "guest_ms": 62.687,
+      "host_ms": 281.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-a",
+      "backend": "remu",
+      "test": "randread",
+      "round": 1,
+      "guest_ms": 110.785,
+      "host_ms": 220.0,
+      "ops": 128,
+      "bytes": 524288
+    },
+    {
+      "node": "node-a",
+      "backend": "remu",
+      "test": "syncwrite",
+      "round": 1,
+      "guest_ms": 191.186,
+      "host_ms": 319.0,
+      "ops": 32,
+      "bytes": 131072
+    },
+    {
+      "node": "node-a",
+      "backend": "remu",
+      "test": "seqwrite",
+      "round": 2,
+      "guest_ms": 47.093,
+      "host_ms": 209.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-a",
+      "backend": "remu",
+      "test": "seqread",
+      "round": 2,
+      "guest_ms": 61.547,
+      "host_ms": 221.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-a",
+      "backend": "remu",
+      "test": "randread",
+      "round": 2,
+      "guest_ms": 104.187,
+      "host_ms": 216.0,
+      "ops": 128,
+      "bytes": 524288
+    },
+    {
+      "node": "node-a",
+      "backend": "remu",
+      "test": "syncwrite",
+      "round": 2,
+      "guest_ms": 220.229,
+      "host_ms": 454.0,
+      "ops": 32,
+      "bytes": 131072
+    },
+    {
+      "node": "node-a",
+      "backend": "qemu",
+      "test": "seqwrite",
+      "round": 2,
+      "guest_ms": 97.708,
+      "host_ms": 147.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-a",
+      "backend": "qemu",
+      "test": "seqread",
+      "round": 2,
+      "guest_ms": 39.601,
+      "host_ms": 93.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-a",
+      "backend": "qemu",
+      "test": "randread",
+      "round": 2,
+      "guest_ms": 101.554,
+      "host_ms": 152.0,
+      "ops": 128,
+      "bytes": 524288
+    },
+    {
+      "node": "node-a",
+      "backend": "qemu",
+      "test": "syncwrite",
+      "round": 2,
+      "guest_ms": 219.937,
+      "host_ms": 270.0,
+      "ops": 32,
+      "bytes": 131072
+    },
+    {
+      "node": "node-a",
+      "backend": "qemu",
+      "test": "seqwrite",
+      "round": 3,
+      "guest_ms": 120.509,
+      "host_ms": 172.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-a",
+      "backend": "qemu",
+      "test": "seqread",
+      "round": 3,
+      "guest_ms": 38.749,
+      "host_ms": 89.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-a",
+      "backend": "qemu",
+      "test": "randread",
+      "round": 3,
+      "guest_ms": 105.508,
+      "host_ms": 157.0,
+      "ops": 128,
+      "bytes": 524288
+    },
+    {
+      "node": "node-a",
+      "backend": "qemu",
+      "test": "syncwrite",
+      "round": 3,
+      "guest_ms": 224.886,
+      "host_ms": 275.0,
+      "ops": 32,
+      "bytes": 131072
+    },
+    {
+      "node": "node-a",
+      "backend": "remu",
+      "test": "seqwrite",
+      "round": 3,
+      "guest_ms": 94.735,
+      "host_ms": 212.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-a",
+      "backend": "remu",
+      "test": "seqread",
+      "round": 3,
+      "guest_ms": 59.995,
+      "host_ms": 186.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-a",
+      "backend": "remu",
+      "test": "randread",
+      "round": 3,
+      "guest_ms": 105.815,
+      "host_ms": 444.0,
+      "ops": 128,
+      "bytes": 524288
+    },
+    {
+      "node": "node-a",
+      "backend": "remu",
+      "test": "syncwrite",
+      "round": 3,
+      "guest_ms": 212.734,
+      "host_ms": 333.0,
+      "ops": 32,
+      "bytes": 131072
+    },
+    {
+      "node": "node-b",
+      "backend": "qemu",
+      "test": "seqwrite",
+      "round": 1,
+      "guest_ms": 3290.1,
+      "host_ms": 3508.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-b",
+      "backend": "qemu",
+      "test": "seqread",
+      "round": 1,
+      "guest_ms": 1626.781,
+      "host_ms": 1665.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-b",
+      "backend": "qemu",
+      "test": "randread",
+      "round": 1,
+      "guest_ms": 2291.405,
+      "host_ms": 2330.0,
+      "ops": 128,
+      "bytes": 524288
+    },
+    {
+      "node": "node-b",
+      "backend": "qemu",
+      "test": "syncwrite",
+      "round": 1,
+      "guest_ms": 768.843,
+      "host_ms": 808.0,
+      "ops": 32,
+      "bytes": 131072
+    },
+    {
+      "node": "node-b",
+      "backend": "remu",
+      "test": "seqwrite",
+      "round": 1,
+      "guest_ms": 1487.86,
+      "host_ms": 2080.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-b",
+      "backend": "remu",
+      "test": "seqread",
+      "round": 1,
+      "guest_ms": 1285.385,
+      "host_ms": 2016.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-b",
+      "backend": "remu",
+      "test": "randread",
+      "round": 1,
+      "guest_ms": 2246.537,
+      "host_ms": 2450.0,
+      "ops": 128,
+      "bytes": 524288
+    },
+    {
+      "node": "node-b",
+      "backend": "remu",
+      "test": "syncwrite",
+      "round": 1,
+      "guest_ms": 746.254,
+      "host_ms": 1029.0,
+      "ops": 32,
+      "bytes": 131072
+    },
+    {
+      "node": "node-b",
+      "backend": "remu",
+      "test": "seqwrite",
+      "round": 2,
+      "guest_ms": 1063.7,
+      "host_ms": 1475.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-b",
+      "backend": "remu",
+      "test": "seqread",
+      "round": 2,
+      "guest_ms": 1281.9,
+      "host_ms": 1713.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-b",
+      "backend": "remu",
+      "test": "randread",
+      "round": 2,
+      "guest_ms": 2238.958,
+      "host_ms": 2459.0,
+      "ops": 128,
+      "bytes": 524288
+    },
+    {
+      "node": "node-b",
+      "backend": "remu",
+      "test": "syncwrite",
+      "round": 2,
+      "guest_ms": 770.603,
+      "host_ms": 906.0,
+      "ops": 32,
+      "bytes": 131072
+    },
+    {
+      "node": "node-b",
+      "backend": "qemu",
+      "test": "seqwrite",
+      "round": 2,
+      "guest_ms": 2054.43,
+      "host_ms": 2092.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-b",
+      "backend": "qemu",
+      "test": "seqread",
+      "round": 2,
+      "guest_ms": 895.453,
+      "host_ms": 933.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-b",
+      "backend": "qemu",
+      "test": "randread",
+      "round": 2,
+      "guest_ms": 2224.201,
+      "host_ms": 2263.0,
+      "ops": 128,
+      "bytes": 524288
+    },
+    {
+      "node": "node-b",
+      "backend": "qemu",
+      "test": "syncwrite",
+      "round": 2,
+      "guest_ms": 753.931,
+      "host_ms": 793.0,
+      "ops": 32,
+      "bytes": 131072
+    },
+    {
+      "node": "node-b",
+      "backend": "qemu",
+      "test": "seqwrite",
+      "round": 3,
+      "guest_ms": 1529.954,
+      "host_ms": 1567.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-b",
+      "backend": "qemu",
+      "test": "seqread",
+      "round": 3,
+      "guest_ms": 862.99,
+      "host_ms": 901.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-b",
+      "backend": "qemu",
+      "test": "randread",
+      "round": 3,
+      "guest_ms": 2195.798,
+      "host_ms": 2235.0,
+      "ops": 128,
+      "bytes": 524288
+    },
+    {
+      "node": "node-b",
+      "backend": "qemu",
+      "test": "syncwrite",
+      "round": 3,
+      "guest_ms": 747.761,
+      "host_ms": 786.0,
+      "ops": 32,
+      "bytes": 131072
+    },
+    {
+      "node": "node-b",
+      "backend": "remu",
+      "test": "seqwrite",
+      "round": 3,
+      "guest_ms": 782.26,
+      "host_ms": 1380.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-b",
+      "backend": "remu",
+      "test": "seqread",
+      "round": 3,
+      "guest_ms": 1226.862,
+      "host_ms": 1702.0,
+      "ops": 8,
+      "bytes": 8388608
+    },
+    {
+      "node": "node-b",
+      "backend": "remu",
+      "test": "randread",
+      "round": 3,
+      "guest_ms": 2190.4,
+      "host_ms": 3298.0,
+      "ops": 128,
+      "bytes": 524288
+    },
+    {
+      "node": "node-b",
+      "backend": "remu",
+      "test": "syncwrite",
+      "round": 3,
+      "guest_ms": 756.029,
+      "host_ms": 1330.0,
+      "ops": 32,
+      "bytes": 131072
+    }
+  ]
+}

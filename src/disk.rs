@@ -209,6 +209,38 @@ impl Disk {
             return memory.file_io(self.base.as_ref().unwrap(), offset, ranges, read);
         }
 
+        if self.rbd.is_some() {
+            // A virtio request commonly spans many guest pages. One librbd
+            // operation per descriptor serializes those pages over the network.
+            if !ranges
+                .clone()
+                .all(|(address, count)| memory.offset(address, count).is_some())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "disk buffer outside guest RAM",
+                ));
+            }
+            scratch.resize(len, 0);
+            if read {
+                self.read(offset, &mut scratch[..len])?;
+                let mut position = 0;
+                for (address, count) in ranges {
+                    // All ranges were checked above while holding the device lock.
+                    memory.write(address, &scratch[position..position + count]);
+                    position += count;
+                }
+            } else {
+                let mut position = 0;
+                for (address, count) in ranges {
+                    memory.read(address, &mut scratch[position..position + count]);
+                    position += count;
+                }
+                self.write(offset, &scratch[..len])?;
+            }
+            return Ok(len);
+        }
+
         let mut transferred = 0;
         for (address, count) in ranges {
             scratch.resize(count, 0);
