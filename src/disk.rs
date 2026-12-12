@@ -1,4 +1,4 @@
-use crate::memory::Memory;
+use crate::{memory::Memory, virtio::BLOCK_SEGMENTS};
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
@@ -210,8 +210,22 @@ impl Disk {
         }
 
         if self.rbd.is_some() {
-            // A virtio request commonly spans many guest pages. One librbd
-            // operation per descriptor serializes those pages over the network.
+            if read {
+                // librbd writes directly into the checked guest pages. Keep
+                // this device lock until the asynchronous read has completed.
+                let mut vectors = [libc::iovec {
+                    iov_base: std::ptr::null_mut(),
+                    iov_len: 0,
+                }; BLOCK_SEGMENTS];
+                let count = memory.io_vectors(ranges, true, &mut vectors)?;
+                self.rbd
+                    .as_ref()
+                    .unwrap()
+                    .readv(offset, &vectors[..count])?;
+                return Ok(len);
+            }
+            // Collect write descriptors into one librbd request instead of
+            // serializing a separate remote write for each guest page.
             if !ranges
                 .clone()
                 .all(|(address, count)| memory.offset(address, count).is_some())
@@ -222,22 +236,12 @@ impl Disk {
                 ));
             }
             scratch.resize(len, 0);
-            if read {
-                self.read(offset, &mut scratch[..len])?;
-                let mut position = 0;
-                for (address, count) in ranges {
-                    // All ranges were checked above while holding the device lock.
-                    memory.write(address, &scratch[position..position + count]);
-                    position += count;
-                }
-            } else {
-                let mut position = 0;
-                for (address, count) in ranges {
-                    memory.read(address, &mut scratch[position..position + count]);
-                    position += count;
-                }
-                self.write(offset, &scratch[..len])?;
+            let mut position = 0;
+            for (address, count) in ranges {
+                memory.read(address, &mut scratch[position..position + count]);
+                position += count;
             }
+            self.write(offset, &scratch[..len])?;
             return Ok(len);
         }
 

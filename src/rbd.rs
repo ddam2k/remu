@@ -58,6 +58,21 @@ unsafe extern "C" {
     fn rbd_lock_release(image: Handle) -> c_int;
     fn rbd_read(image: Handle, offset: u64, len: usize, data: *mut c_char) -> isize;
     fn rbd_write(image: Handle, offset: u64, len: usize, data: *const c_char) -> isize;
+    fn rbd_aio_create_completion(
+        arg: *mut c_void,
+        callback: Option<unsafe extern "C" fn(Handle, *mut c_void)>,
+        completion: *mut Handle,
+    ) -> c_int;
+    fn rbd_aio_readv(
+        image: Handle,
+        vectors: *const libc::iovec,
+        count: c_int,
+        offset: u64,
+        completion: Handle,
+    ) -> c_int;
+    fn rbd_aio_wait_for_complete(completion: Handle) -> c_int;
+    fn rbd_aio_get_return_value(completion: Handle) -> isize;
+    fn rbd_aio_release(completion: Handle);
     fn rbd_flush(image: Handle) -> c_int;
     fn rbd_create2(
         io: Handle,
@@ -235,6 +250,20 @@ impl Drop for ImageRef {
 }
 unsafe impl Send for ImageRef {}
 
+struct Completion(Handle);
+impl Completion {
+    fn new() -> io::Result<Self> {
+        let mut completion = ptr::null_mut();
+        check(unsafe { rbd_aio_create_completion(ptr::null_mut(), None, &mut completion) })?;
+        Ok(Self(completion))
+    }
+}
+impl Drop for Completion {
+    fn drop(&mut self) {
+        unsafe { rbd_aio_release(self.0) };
+    }
+}
+
 pub struct Image {
     // Drop order matters: close the image before its pool.
     image: ImageRef,
@@ -268,6 +297,25 @@ impl Image {
             return Err(io::Error::from_raw_os_error(-count as i32));
         }
         if count as usize != data.len() {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        Ok(())
+    }
+    pub fn readv(&self, offset: u64, vectors: &[libc::iovec]) -> io::Result<()> {
+        let expected: usize = vectors.iter().map(|vector| vector.iov_len).sum();
+        let count = c_int::try_from(vectors.len())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let completion = Completion::new()?;
+        check(unsafe {
+            rbd_aio_readv(self.image.0, vectors.as_ptr(), count, offset, completion.0)
+        })?;
+        // Guest RAM and its vectors must remain mapped until librbd completes.
+        check(unsafe { rbd_aio_wait_for_complete(completion.0) })?;
+        let result = unsafe { rbd_aio_get_return_value(completion.0) };
+        if result < 0 {
+            return Err(io::Error::from_raw_os_error(-result as i32));
+        }
+        if result as usize != expected {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
         Ok(())
@@ -345,6 +393,27 @@ mod tests {
         let mut data = vec![0; marker.len()];
         image.read(0, &mut data)?;
         ensure!(&data == marker, "RBD read did not match the write");
+        let mut first = [0; 7];
+        let mut second = vec![0; marker.len() - first.len()];
+        let vectors = [
+            libc::iovec {
+                iov_base: first.as_mut_ptr().cast(),
+                iov_len: first.len(),
+            },
+            libc::iovec {
+                iov_base: second.as_mut_ptr().cast(),
+                iov_len: second.len(),
+            },
+        ];
+        image.readv(0, &vectors)?;
+        ensure!(
+            first
+                .iter()
+                .chain(&second)
+                .copied()
+                .eq(marker.iter().copied()),
+            "RBD vectored read did not match the write"
+        );
         Ok(())
     }
 }

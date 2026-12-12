@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{Ordering, fence};
 
 const SIZE: u16 = 256;
+pub(crate) const BLOCK_SEGMENTS: usize = SIZE as usize - 2;
 const AVAIL: u64 = 4096;
 const USED: u64 = 8192;
 const USED_EVENT: u64 = AVAIL + 4 + 2 * SIZE as u64;
@@ -186,7 +187,7 @@ impl Virtio {
                         p64(&mut config, 0, disk.len / 512);
                     }
                     p32(&mut config, 8, 128 << 10);
-                    p32(&mut config, 12, 126);
+                    p32(&mut config, 12, BLOCK_SEGMENTS as u32);
                     &mut config[..]
                 }
                 Kind::Network => &mut mac[..],
@@ -338,21 +339,22 @@ impl Virtio {
             let n = queue.available(memory).min(remaining);
             for _ in 0..n {
                 let head = queue.head(memory);
-                let length = if queue.read_descriptors(memory, head, 128, &mut self.block_chain) {
-                    let Some(length) = block_request(
-                        memory,
-                        disk,
-                        self.features,
-                        &self.block_chain,
-                        &mut self.block_scratch,
-                        try_single_read,
-                    ) else {
-                        return true;
+                let length =
+                    if queue.read_descriptors(memory, head, SIZE as usize, &mut self.block_chain) {
+                        let Some(length) = block_request(
+                            memory,
+                            disk,
+                            self.features,
+                            &self.block_chain,
+                            &mut self.block_scratch,
+                            try_single_read,
+                        ) else {
+                            return true;
+                        };
+                        length
+                    } else {
+                        0
                     };
-                    length
-                } else {
-                    0
-                };
                 queue.write_used(memory, head, length);
             }
             if n != 0 {

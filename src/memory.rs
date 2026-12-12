@@ -1,3 +1,4 @@
+use crate::virtio::BLOCK_SEGMENTS;
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -209,34 +210,12 @@ impl Memory {
         ranges: impl ExactSizeIterator<Item = (u64, usize)>,
         read: bool,
     ) -> io::Result<usize> {
-        // VirtIO block supports up to 126 data descriptors in a chain.
+        // The VirtIO block queue reserves two descriptors for header and status.
         let mut vectors = [libc::iovec {
             iov_base: std::ptr::null_mut(),
             iov_len: 0,
-        }; 126];
-        if ranges.len() > vectors.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "too many disk I/O segments",
-            ));
-        }
-        let mut count = 0;
-        for (address, len) in ranges {
-            if len == 0 {
-                continue;
-            }
-            let guest_offset = self.offset(address, len).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "disk buffer outside guest RAM")
-            })?;
-            if read {
-                self.mark(guest_offset, len);
-            }
-            vectors[count] = libc::iovec {
-                iov_base: self.host(guest_offset) as *mut _,
-                iov_len: len,
-            };
-            count += 1;
-        }
+        }; BLOCK_SEGMENTS];
+        let count = self.io_vectors(ranges, read, &mut vectors)?;
 
         let mut pending = &mut vectors[..count];
         let mut transferred = 0;
@@ -289,6 +268,38 @@ impl Memory {
             }
         }
         Ok(transferred)
+    }
+
+    pub(crate) fn io_vectors(
+        &mut self,
+        ranges: impl ExactSizeIterator<Item = (u64, usize)>,
+        read: bool,
+        vectors: &mut [libc::iovec],
+    ) -> io::Result<usize> {
+        if ranges.len() > vectors.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many disk I/O segments",
+            ));
+        }
+        let mut count = 0;
+        for (address, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let guest_offset = self.offset(address, len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "disk buffer outside guest RAM")
+            })?;
+            if read {
+                self.mark(guest_offset, len);
+            }
+            vectors[count] = libc::iovec {
+                iov_base: self.host(guest_offset) as *mut _,
+                iov_len: len,
+            };
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub fn load_ring(&self, addr: u64) -> Option<u32> {
