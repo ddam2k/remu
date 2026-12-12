@@ -218,10 +218,14 @@ impl Disk {
                     iov_len: 0,
                 }; BLOCK_SEGMENTS];
                 let count = memory.io_vectors(ranges, true, &mut vectors)?;
-                self.rbd
-                    .as_ref()
-                    .unwrap()
-                    .readv(offset, &vectors[..count])?;
+                // io_vectors checked every guest range; the device lock keeps
+                // the RAM mapping and the stack vectors alive until completion.
+                unsafe {
+                    self.rbd
+                        .as_ref()
+                        .unwrap()
+                        .readv(offset, &vectors[..count])?
+                };
                 return Ok(len);
             }
             // Collect write descriptors into one librbd request instead of

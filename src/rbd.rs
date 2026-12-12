@@ -301,7 +301,10 @@ impl Image {
         }
         Ok(())
     }
-    pub fn readv(&self, offset: u64, vectors: &[libc::iovec]) -> io::Result<()> {
+    /// # Safety
+    /// Every iovec must point to writable memory that remains mapped and
+    /// reserved for this request until the completion wait returns.
+    pub(crate) unsafe fn readv(&self, offset: u64, vectors: &[libc::iovec]) -> io::Result<()> {
         let expected: usize = vectors.iter().map(|vector| vector.iov_len).sum();
         let count = c_int::try_from(vectors.len())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -405,7 +408,8 @@ mod tests {
                 iov_len: second.len(),
             },
         ];
-        image.readv(0, &vectors)?;
+        // Both local buffers remain writable and alive until readv completes.
+        unsafe { image.readv(0, &vectors)? };
         ensure!(
             first
                 .iter()
