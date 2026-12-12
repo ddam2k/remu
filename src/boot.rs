@@ -1,6 +1,6 @@
 use crate::{
     api::Boot,
-    machine::{FIRST_EXTRA_NIC, NIC_IRQ},
+    machine::{FIRST_DATA_DISK, FIRST_EXTRA_NIC, NIC_IRQ},
     memory::{HIGH_RAM, LOW_LIMIT, Memory},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -20,6 +20,29 @@ const PARAMS: usize = 0x90000;
 const CMDLINE: usize = 0x20000;
 
 pub fn validate(b: &Boot) -> Result<()> {
+    ensure!(
+        b.data_disks.len() <= 7,
+        "a VM supports at most seven data disks"
+    );
+    if !b.data_disks.is_empty() {
+        ensure!(
+            crate::rbd::is_uri(&b.disk),
+            "data disks require an RBD boot disk"
+        );
+    }
+    let mut disk_names = std::collections::HashSet::new();
+    for uri in std::iter::once(&b.disk).chain(&b.data_disks) {
+        if crate::rbd::is_uri(uri) {
+            crate::rbd::parse(uri)?;
+            ensure!(disk_names.insert(uri), "a disk is attached more than once");
+        } else if uri != &b.disk {
+            bail!("data disks must be RBD images");
+        }
+    }
+    ensure!(
+        b.create_disk_gib == 0 || !crate::rbd::is_uri(&b.disk),
+        "create RBD images with remu disk create before starting the VM"
+    );
     ensure!((1..=16).contains(&b.cpus), "cpus must be 1–16");
     ensure!(
         (256..=65536).contains(&b.memory_mib),
@@ -42,6 +65,10 @@ pub fn validate(b: &Boot) -> Result<()> {
         "invalid disk controller"
     );
     ensure!(
+        !crate::rbd::is_uri(&b.disk) || b.disk_controller == "virtio-blk",
+        "RBD disks require virtio-blk"
+    );
+    ensure!(
         matches!(b.nic.as_str(), "rtl8139" | "virtio-net"),
         "invalid NIC"
     );
@@ -54,6 +81,10 @@ pub fn validate(b: &Boot) -> Result<()> {
         "seed requires cdrom"
     );
     if b.fast_boot {
+        ensure!(
+            !crate::rbd::is_uri(&b.disk),
+            "RBD fast boot profiles are not supported"
+        );
         ensure!(
             !b.disk.is_empty()
                 && b.create_disk_gib == 0
@@ -88,6 +119,8 @@ pub fn validate(b: &Boot) -> Result<()> {
 
 pub fn can_snapshot(b: &Boot) -> bool {
     !b.kernel.is_empty()
+        && !crate::rbd::is_uri(&b.disk)
+        && b.data_disks.is_empty()
         && !b.disk.is_empty()
         && b.cdrom.is_empty()
         && b.disk_controller == "virtio-blk"
@@ -499,7 +532,9 @@ fn devices(b: &Boot, extra_nics: usize) -> Vec<u8> {
             u32::from(FIRST_EXTRA_NIC) + i as u32,
             u32::from(NIC_IRQ),
         )
-    })) {
+    }))
+    .chain((0..b.data_disks.len()).map(|i| (true, u32::from(FIRST_DATA_DISK) + i as u32, 10)))
+    {
         if enabled {
             routes[0] += 1;
             routes.extend(package(
@@ -658,10 +693,17 @@ pub fn fast_boot_failure(data: &str) -> bool {
 }
 
 pub fn vars_path(b: &Boot) -> Option<PathBuf> {
-    (!b.disk.is_empty()).then(|| PathBuf::from(format!("{}.uefi-vars.fd", b.disk)))
+    (!b.disk.is_empty() && !crate::rbd::is_uri(&b.disk))
+        .then(|| PathBuf::from(format!("{}.uefi-vars.fd", b.disk)))
 }
 
 pub fn read_vars(b: &Boot) -> Result<Vec<u8>> {
+    if crate::rbd::is_uri(&b.disk) {
+        let (pool, _) = crate::rbd::parse(&b.disk)?;
+        return Ok(crate::rbd::Pool::open(pool)?
+            .read_object(&rbd_vars_key(&b.disk), VARS.len())?
+            .unwrap_or_else(|| VARS.to_vec()));
+    }
     if let Some(path) = vars_path(b) {
         match fs::read(path) {
             Ok(bytes) if bytes.len() == VARS.len() => return Ok(bytes),
@@ -671,4 +713,43 @@ pub fn read_vars(b: &Boot) -> Result<Vec<u8>> {
         }
     }
     Ok(VARS.to_vec())
+}
+
+fn rbd_vars_key(uri: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(uri.as_bytes());
+    format!(
+        "remu.uefi-vars.{}",
+        digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    )
+}
+
+pub fn write_rbd_vars(b: &Boot, vars: &[u8]) -> Result<()> {
+    let (pool, _) = crate::rbd::parse(&b.disk)?;
+    crate::rbd::Pool::open(pool)?.write_object(&rbd_vars_key(&b.disk), vars)
+}
+
+#[cfg(test)]
+mod rbd_tests {
+    use super::*;
+
+    #[test]
+    fn multi_disk_boot_requires_distinct_rbd_images_and_virtio() {
+        let mut boot = Boot {
+            disk: "rbd:remu-vm/root".into(),
+            data_disks: vec!["rbd:remu-vm/data1".into(), "rbd:remu-vm/data2".into()],
+            disk_controller: "virtio-blk".into(),
+            ..Boot::default()
+        };
+        validate(&boot).unwrap();
+        assert!(!can_snapshot(&boot));
+        boot.data_disks.push(boot.disk.clone());
+        assert!(validate(&boot).is_err());
+        boot.data_disks.pop();
+        boot.disk_controller = "ide".into();
+        assert!(validate(&boot).is_err());
+    }
 }

@@ -111,6 +111,15 @@ CREATE TABLE IF NOT EXISTS remu_cluster_vm (
     FOREIGN KEY (cluster, node) REFERENCES remu_cluster_node(cluster, name)
 );
 
+CREATE TABLE IF NOT EXISTS remu_cluster_disk_lease (
+    cluster text NOT NULL REFERENCES remu_cluster(name),
+    uri text NOT NULL,
+    vm_id text NOT NULL,
+    PRIMARY KEY (cluster, uri)
+);
+CREATE INDEX IF NOT EXISTS remu_cluster_disk_lease_vm
+    ON remu_cluster_disk_lease(cluster, vm_id);
+
 CREATE INDEX IF NOT EXISTS remu_cluster_vm_node
     ON remu_cluster_vm(cluster, node);
 

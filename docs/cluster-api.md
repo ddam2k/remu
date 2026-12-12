@@ -309,6 +309,8 @@ Content-Type: application/json
 
 `boot.create_disk_gib`로 새 RAW 디스크를 만들 수 있다. 기존 디스크를 사용할 때 `source_node`를 생략하면 대상 노드에서 해당 파일을 읽을 수 있어야 한다. `source_node`를 지정하면 원본 노드의 디스크·ISO·커널·initrd·seed·BIOS 파일을 콘텐츠 해시로 검증하며 배치 노드에 자동 복사한다. 여러 노드를 후보로 탐색할 때 복사 실패나 자원 부족이 있으면 다음 노드를 시도한다. `Idempotency-Key`는 복사 전 원본 요청과 비교한다. 큰 원본을 복사할 때 클라이언트의 요청 제한 시간을 충분히 늘려야 한다. 디스크는 노드의 스냅샷 디렉터리와 같은 파일시스템에 둔다. PostgreSQL이 LAN별 VM IP를 예약해 노드에 전달한다. NAT LAN의 VM은 게이트웨이 노드가 준비된 뒤 시작할 수 있다. 기본 LAN은 최초 등록된 언더레이 노드를 게이트웨이로 지정한다. 기존 VM별 `hostfwd`와 VM별 NAT 옵션은 클러스터 요청에서 거절한다.
 
+Ceph RBD VM은 `boot.disk`에 `rbd:remu-vm/boot-image`, `boot.data_disks`에 데이터 이미지 URI 배열을 지정한다. `disk_controller`는 `virtio-blk`로 지정하며 데이터 디스크는 최대 7개다. RBD 이미지는 노드 로컬 디스크 복사나 파일시스템 검사를 거치지 않고 각 후보 노드에서 Ceph 연결과 이미지 크기를 확인한다. 같은 RBD 이미지가 활성 VM에 이미 할당돼 있으면 `409`를 반환한다. RBD VM은 스냅샷을 지원하지 않는다. 자세한 준비 절차는 [remu–Ceph 연결 문서](ceph-rbd-remu.md)에 있다.
+
 `snapshot_template_id`와 `source_node`를 함께 지정하면 원본 노드의 스냅샷 디스크를 새 VM의 부팅 원본으로 복사한다. 이 방식은 **콜드 부팅**이며 스냅샷의 RAM·CPU 실행 상태를 복원하지 않는다. 새 VM에는 대상 LAN의 새 IP를 예약한다. `boot`와 `snapshot_template_id`는 함께 지정할 수 없다. CLI에서는 `remu vm start --name clone --source-node node-a --snapshot-template snap-... --lan app`을 사용한다. 메모리 상태를 포함하는 클러스터 스냅샷 복원은 아직 지원하지 않는다.
 
 ```http

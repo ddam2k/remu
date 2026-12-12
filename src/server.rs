@@ -952,6 +952,7 @@ fn work(
             let disk = match disk.take() {
                 Some(disk) => Some(disk),
                 None if active.disk.is_empty() => None,
+                None if crate::rbd::is_uri(&active.disk) => Some(Disk::open_rbd(&active.disk)?),
                 None if entry.managed || request.template_disk => {
                     Some(Disk::open_private(Path::new(&active.disk))?)
                 }
@@ -1003,7 +1004,12 @@ fn work(
             }
             state.info.state = State::Running;
             state.info.can_snapshot = boot::can_snapshot(&active);
-            state.info.disk_bytes = board.disk.as_ref().map(|disk| disk.len);
+            state.info.disk_bytes = board.disk.as_ref().map(|disk| {
+                board
+                    .extra_disks
+                    .iter()
+                    .fold(disk.len, |total, disk| total.saturating_add(disk.len))
+            });
             state.cpu = None;
             state.memory = None;
             if reboot_clear_base {

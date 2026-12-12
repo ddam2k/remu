@@ -6,7 +6,7 @@ use remu::{
         RouterConfig, RouterServiceConfig, RouterServiceStatus, Snapshot, SnapshotKind,
         SnapshotState, State,
     },
-    boot, cluster, disk,
+    boot, cluster, disk, rbd,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -283,7 +283,7 @@ struct AutoscaleCreate {
 
 #[derive(Subcommand)]
 enum DiskCommand {
-    /// Create a sparse RAW disk.
+    /// Create a sparse RAW disk or Ceph RBD image.
     Create {
         #[arg(long)]
         size: u16,
@@ -423,7 +423,7 @@ struct Start {
     #[arg(long)]
     source_node: Option<String>,
     /// Start a new VM from a snapshot's disk as a cold boot.
-    #[arg(long, requires = "source_node", conflicts_with_all = ["disk", "cdrom", "seed", "kernel", "initrd", "bios", "create_disk"])]
+    #[arg(long, requires = "source_node", conflicts_with_all = ["disk", "boot_disk", "data_disk", "cdrom", "seed", "kernel", "initrd", "bios", "create_disk"])]
     snapshot_template: Option<String>,
     /// Reuse this ID when retrying the same cluster start request.
     #[arg(long)]
@@ -431,6 +431,12 @@ struct Start {
     #[command(flatten)]
     network: Network,
     disk: Option<String>,
+    /// RBD boot image (alternative to the positional RAW disk).
+    #[arg(long, conflicts_with = "disk")]
+    boot_disk: Option<String>,
+    /// Attach an RBD data image; repeat up to seven times.
+    #[arg(long = "data-disk")]
+    data_disk: Vec<String>,
     #[arg(long, default_value = "")]
     cdrom: String,
     #[arg(long, default_value = "")]
@@ -485,7 +491,15 @@ fn main() -> Result<()> {
     let options = Options::parse();
     match options.command {
         Command::Disk(DiskCommand::Create { size, path }) => {
-            disk::create(&path, size)?;
+            if rbd::is_uri(&path.to_string_lossy()) {
+                ensure!(
+                    (1..=128).contains(&size),
+                    "RBD disk capacity must be 1–128 GiB"
+                );
+                rbd::create(&path.to_string_lossy(), u64::from(size) << 30)?;
+            } else {
+                disk::create(&path, size)?;
+            }
             println!("{}", path.display());
             Ok(())
         }
@@ -825,11 +839,12 @@ impl Client {
                         "cdrom".into()
                     }
                 });
-                let disk = start.disk.unwrap_or_default();
+                let disk = start.boot_disk.or(start.disk).unwrap_or_default();
                 let fast = start.fast_boot
                     || !start.no_fast_boot
                         && order == "disk"
                         && !disk.is_empty()
+                        && !rbd::is_uri(&disk)
                         && start.create_disk == 0
                         && start.kernel.is_empty();
                 let mut request = start.network.request()?;
@@ -850,6 +865,7 @@ impl Client {
                 }
                 request.boot = Some(Boot {
                     disk,
+                    data_disks: start.data_disk,
                     order,
                     fast_boot: fast,
                     disk_controller: start.disk_controller,

@@ -30,7 +30,8 @@ pub fn create(path: &Path, gib: u16) -> Result<()> {
 }
 
 pub struct Disk {
-    base: File,
+    base: Option<File>,
+    rbd: Option<crate::rbd::Image>,
     overlay: Option<File>,
     allocated: BTreeSet<u64>,
     tracking: bool,
@@ -39,6 +40,27 @@ pub struct Disk {
 }
 
 impl Disk {
+    pub fn open_rbd(uri: &str) -> Result<Self> {
+        let image = crate::rbd::Image::open(uri)?;
+        ensure!(
+            image.len <= MAX_DISK,
+            "RBD disk exceeds maximum supported size"
+        );
+        Ok(Self {
+            len: image.len,
+            base: None,
+            rbd: Some(image),
+            overlay: None,
+            allocated: BTreeSet::new(),
+            tracking: false,
+            dirty: BTreeSet::new(),
+        })
+    }
+
+    pub fn is_rbd(&self) -> bool {
+        self.rbd.is_some()
+    }
+
     pub fn open(path: &Path, create_gib: u16) -> Result<Self> {
         if create_gib != 0 {
             create(path, create_gib)?;
@@ -82,7 +104,8 @@ impl Disk {
             "invalid RAW disk size"
         );
         Ok(Self {
-            base,
+            base: Some(base),
+            rbd: None,
             overlay,
             len,
             allocated: BTreeSet::new(),
@@ -93,8 +116,12 @@ impl Disk {
 
     pub fn read(&self, offset: u64, data: &mut [u8]) -> io::Result<()> {
         self.check(offset, data.len())?;
+        if let Some(image) = &self.rbd {
+            return image.read(offset, data);
+        }
+        let base = self.base.as_ref().expect("RAW disk has a file");
         if self.overlay.is_none() {
-            return self.base.read_exact_at(data, offset);
+            return base.read_exact_at(data, offset);
         }
         let mut position = offset;
         let mut rest = data;
@@ -105,7 +132,7 @@ impl Disk {
                 .overlay
                 .as_ref()
                 .filter(|_| self.allocated.contains(&page))
-                .unwrap_or(&self.base);
+                .unwrap_or(base);
             file.read_exact_at(&mut rest[..size], position)?;
             position += size as u64;
             rest = &mut rest[size..];
@@ -118,6 +145,11 @@ impl Disk {
         if data.is_empty() {
             return Ok(());
         }
+        self.mark_dirty(offset, data.len());
+        if let Some(image) = &self.rbd {
+            return image.write(offset, data);
+        }
+        let base = self.base.as_ref().expect("RAW disk has a file");
         if let Some(overlay) = &self.overlay {
             let mut position = offset;
             let mut rest = data;
@@ -132,7 +164,7 @@ impl Disk {
                 let size = (BLOCK - start).min(rest.len());
                 if !self.allocated.contains(&page) {
                     let count = ((self.len - page_start) as usize).min(BLOCK);
-                    self.base.read_exact_at(&mut buffer[..count], page_start)?;
+                    base.read_exact_at(&mut buffer[..count], page_start)?;
                     buffer[start..start + size].copy_from_slice(&rest[..size]);
                     overlay.write_all_at(&buffer[..count], page_start)?;
                     self.allocated.insert(page);
@@ -144,8 +176,7 @@ impl Disk {
             }
             return Ok(());
         }
-        self.mark_dirty(offset, data.len());
-        self.base.write_all_at(data, offset)
+        base.write_all_at(data, offset)
     }
 
     pub(crate) fn set_tracking(&mut self, tracking: bool) {
@@ -170,12 +201,12 @@ impl Disk {
     ) -> io::Result<usize> {
         let len: usize = ranges.clone().map(|(_, len)| len).sum();
         self.check(offset, len)?;
-        if self.overlay.is_none() {
+        if self.overlay.is_none() && self.rbd.is_none() {
             if !read {
                 // A short write can leave changes before returning an error.
                 self.mark_dirty(offset, len);
             }
-            return memory.file_io(&self.base, offset, ranges, read);
+            return memory.file_io(self.base.as_ref().unwrap(), offset, ranges, read);
         }
 
         let mut transferred = 0;
@@ -196,7 +227,14 @@ impl Disk {
     }
 
     pub fn flush(&self) -> io::Result<()> {
-        self.overlay.as_ref().unwrap_or(&self.base).sync_data()
+        if let Some(image) = &self.rbd {
+            return image.flush();
+        }
+        self.overlay
+            .as_ref()
+            .or(self.base.as_ref())
+            .unwrap()
+            .sync_data()
     }
 
     fn check(&self, offset: u64, len: usize) -> io::Result<()> {
@@ -210,7 +248,8 @@ impl Disk {
     }
 
     pub fn full_image(&self, out: &File) -> Result<()> {
-        sparse_copy(&self.base, out)?;
+        ensure!(self.rbd.is_none(), "RBD snapshots are not supported");
+        sparse_copy(self.base.as_ref().unwrap(), out)?;
         let mut data = [0; BLOCK];
         for &page in &self.allocated {
             let offset = page * BLOCK as u64;

@@ -538,7 +538,9 @@ impl Controller {
                 bail!("target has insufficient resources or LAN is not ready")
             }
             Reservation::KeyConflict => bail!("service member reservation key conflicts"),
-            Reservation::InvalidNetwork(error) | Reservation::NetworkUnavailable(error) => {
+            Reservation::InvalidNetwork(error)
+            | Reservation::NetworkUnavailable(error)
+            | Reservation::DiskInUse(error) => {
                 bail!("{error}")
             }
         }

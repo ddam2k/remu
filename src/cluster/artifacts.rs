@@ -29,7 +29,7 @@ impl Controller {
             &mut boot.seed,
             &mut boot.bios,
         ] {
-            if !path.is_empty() {
+            if !path.is_empty() && !crate::rbd::is_uri(path) {
                 *path = self.copy_artifact(source, target, path).await?.path;
             }
         }

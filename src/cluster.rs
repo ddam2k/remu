@@ -338,6 +338,14 @@ pub struct ClusterStatus {
     pub vms: usize,
     pub active_vms: usize,
     pub available: Resources,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ceph: Option<CephSpace>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct CephSpace {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
 }
 
 #[derive(Clone)]

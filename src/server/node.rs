@@ -129,6 +129,24 @@ pub(super) async fn inspect(
     if boot.disk.is_empty() {
         return Ok(Json(DiskDemand::default()));
     }
+    if crate::rbd::is_uri(&boot.disk) {
+        let mut bytes = 0u64;
+        for uri in std::iter::once(&boot.disk).chain(&boot.data_disks) {
+            let size = crate::rbd::inspect(uri).map_err(|error| {
+                conflict(&format!("RBD image unavailable on this node: {error:#}"))
+            })?;
+            if size > MAX_DISK {
+                return Err(bad("RBD image exceeds maximum disk size"));
+            }
+            bytes = bytes
+                .checked_add(size)
+                .ok_or_else(|| bad("total disk size overflow"))?;
+        }
+        return Ok(Json(DiskDemand {
+            bytes,
+            reserve_bytes: 0,
+        }));
+    }
     let path = Path::new(&boot.disk);
     let disk = if boot.create_disk_gib == 0 {
         let metadata =

@@ -29,6 +29,7 @@ pub(super) enum Reservation {
     KeyConflict,
     InvalidNetwork(String),
     NetworkUnavailable(String),
+    DiskInUse(String),
 }
 
 impl StoredNode {
@@ -159,10 +160,10 @@ impl Controller {
         } else {
             0
         };
-        if version < 8 {
+        if version < 9 {
             tx.batch_execute(include_str!("schema.sql")).await?;
             tx.execute(
-                "INSERT INTO remu_schema_version(version) VALUES(8) ON CONFLICT DO NOTHING",
+                "INSERT INTO remu_schema_version(version) VALUES(9) ON CONFLICT DO NOTHING",
                 &[],
             )
             .await?;
@@ -499,6 +500,12 @@ impl Controller {
     ) -> Result<()> {
         client
             .execute(
+                "DELETE FROM remu_cluster_disk_lease WHERE cluster=$1 AND vm_id=$2",
+                &[&self.0.name, &id],
+            )
+            .await?;
+        client
+            .execute(
                 "UPDATE remu_cluster_network_lease l SET state='held'
              WHERE l.cluster=$1 AND l.vm_id=$2 AND EXISTS (
                 SELECT 1 FROM remu_cluster_forward f
@@ -568,6 +575,22 @@ impl Controller {
             let mut guest: Guest = serde_json::from_value(row.get(2))?;
             guest.node = Some(row.get(3));
             return Ok(Reservation::Guest(guest));
+        }
+        let rbd_disks: Vec<_> = std::iter::once(&boot.disk)
+            .chain(&boot.data_disks)
+            .filter(|uri| crate::rbd::is_uri(uri))
+            .collect();
+        for uri in &rbd_disks {
+            if tx
+                .query_opt(
+                    "SELECT vm_id FROM remu_cluster_disk_lease WHERE cluster=$1 AND uri=$2",
+                    &[&self.0.name, uri],
+                )
+                .await?
+                .is_some()
+            {
+                return Ok(Reservation::DiskInUse((*uri).clone()));
+            }
         }
         let mut networks = Vec::new();
         for entry in &requested_lans {
@@ -671,6 +694,13 @@ impl Controller {
             snapshot_base: String::new(),
             error: String::new(),
         };
+        for uri in &rbd_disks {
+            tx.execute(
+                "INSERT INTO remu_cluster_disk_lease(cluster,uri,vm_id) VALUES($1,$2,$3)",
+                &[&self.0.name, uri, &guest.id],
+            )
+            .await?;
+        }
         let mut dispatch_request = request.clone();
         dispatch_request.lan.clear();
         dispatch_request.lan_cidr.clear();

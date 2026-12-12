@@ -1,0 +1,350 @@
+//! Minimal, pool-scoped librados/librbd client for VM disks.
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    env,
+    ffi::{CString, c_char, c_int, c_void},
+    io, ptr,
+};
+
+type Handle = *mut c_void;
+
+#[repr(C)]
+#[derive(Default)]
+struct ClusterStat {
+    kb: u64,
+    kb_used: u64,
+    kb_avail: u64,
+    num_objects: u64,
+}
+
+#[link(name = "librados.so.2", kind = "dylib", modifiers = "+verbatim")]
+unsafe extern "C" {
+    fn rados_create2(
+        cluster: *mut Handle,
+        name: *const c_char,
+        user: *const c_char,
+        flags: u64,
+    ) -> c_int;
+    fn rados_conf_read_file(cluster: Handle, path: *const c_char) -> c_int;
+    fn rados_conf_set(cluster: Handle, option: *const c_char, value: *const c_char) -> c_int;
+    fn rados_connect(cluster: Handle) -> c_int;
+    fn rados_cluster_stat(cluster: Handle, stat: *mut ClusterStat) -> c_int;
+    fn rados_shutdown(cluster: Handle);
+    fn rados_ioctx_create(cluster: Handle, pool: *const c_char, io: *mut Handle) -> c_int;
+    fn rados_ioctx_destroy(io: Handle);
+    fn rados_read(
+        io: Handle,
+        name: *const c_char,
+        data: *mut c_char,
+        len: usize,
+        offset: u64,
+    ) -> c_int;
+    fn rados_write_full(io: Handle, name: *const c_char, data: *const c_char, len: usize) -> c_int;
+}
+
+#[link(name = "librbd.so.1", kind = "dylib", modifiers = "+verbatim")]
+unsafe extern "C" {
+    fn rbd_open(io: Handle, name: *const c_char, image: *mut Handle, snap: *const c_char) -> c_int;
+    fn rbd_open_read_only(
+        io: Handle,
+        name: *const c_char,
+        image: *mut Handle,
+        snap: *const c_char,
+    ) -> c_int;
+    fn rbd_close(image: Handle) -> c_int;
+    fn rbd_get_size(image: Handle, size: *mut u64) -> c_int;
+    fn rbd_get_features(image: Handle, features: *mut u64) -> c_int;
+    fn rbd_lock_acquire(image: Handle, mode: c_int) -> c_int;
+    fn rbd_lock_release(image: Handle) -> c_int;
+    fn rbd_read(image: Handle, offset: u64, len: usize, data: *mut c_char) -> isize;
+    fn rbd_write(image: Handle, offset: u64, len: usize, data: *const c_char) -> isize;
+    fn rbd_flush(image: Handle) -> c_int;
+    fn rbd_create2(
+        io: Handle,
+        name: *const c_char,
+        size: u64,
+        features: u64,
+        order: *mut c_int,
+    ) -> c_int;
+}
+
+fn check(code: c_int) -> io::Result<()> {
+    if code < 0 {
+        Err(io::Error::from_raw_os_error(-code))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn parse(uri: &str) -> Result<(&str, &str)> {
+    let (pool, image) = uri
+        .strip_prefix("rbd:")
+        .context("RBD URI must start with rbd:")?
+        .split_once('/')
+        .context("RBD URI must be rbd:pool/image")?;
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    ensure!(
+        valid(pool) && valid(image),
+        "invalid RBD pool or image name"
+    );
+    Ok((pool, image))
+}
+
+pub fn is_uri(path: &str) -> bool {
+    path.starts_with("rbd:")
+}
+
+pub struct Pool {
+    cluster: Handle,
+    io: Handle,
+}
+
+// The handles are owned and used by the VM worker thread. librados/librbd
+// permits a connected cluster and image to move between threads.
+unsafe impl Send for Pool {}
+
+impl Pool {
+    pub fn open(name: &str) -> Result<Self> {
+        let id = env::var("REMU_CEPH_ID").unwrap_or_else(|_| "remu".into());
+        let id = CString::new(if id.starts_with("client.") {
+            id
+        } else {
+            format!("client.{id}")
+        })?;
+        let conf = CString::new(
+            env::var("REMU_CEPH_CONF").unwrap_or_else(|_| "/etc/ceph/ceph.conf".into()),
+        )?;
+        let keyring = CString::new(
+            env::var("REMU_CEPH_KEYRING")
+                .unwrap_or_else(|_| "/etc/ceph/ceph.client.remu.keyring".into()),
+        )?;
+        let mut cluster = ptr::null_mut();
+        check(unsafe { rados_create2(&mut cluster, ptr::null(), id.as_ptr(), 0) })
+            .context("create Ceph client")?;
+        let mut pool = Self {
+            cluster,
+            io: ptr::null_mut(),
+        };
+        check(unsafe { rados_conf_read_file(pool.cluster, conf.as_ptr()) })
+            .context("read Ceph configuration")?;
+        check(unsafe { rados_conf_set(pool.cluster, c"keyring".as_ptr(), keyring.as_ptr()) })
+            .context("configure Ceph keyring")?;
+        for (option, value) in [
+            (c"client_mount_timeout", c"10"),
+            (c"rados_mon_op_timeout", c"10"),
+            (c"rados_osd_op_timeout", c"10"),
+        ] {
+            check(unsafe { rados_conf_set(pool.cluster, option.as_ptr(), value.as_ptr()) })
+                .context("configure Ceph timeout")?;
+        }
+        check(unsafe { rados_connect(pool.cluster) }).context("connect to Ceph")?;
+        let name = CString::new(name)?;
+        check(unsafe { rados_ioctx_create(pool.cluster, name.as_ptr(), &mut pool.io) })
+            .context("open Ceph pool")?;
+        Ok(pool)
+    }
+
+    pub fn image_size(&self, name: &str) -> Result<u64> {
+        let image = self.open_image(name, false)?;
+        image.size()
+    }
+
+    pub fn space(&self) -> Result<(u64, u64)> {
+        let mut stat = ClusterStat::default();
+        check(unsafe { rados_cluster_stat(self.cluster, &mut stat) })?;
+        Ok((
+            stat.kb.saturating_mul(1024),
+            stat.kb_avail.saturating_mul(1024),
+        ))
+    }
+
+    pub fn create_image(&self, name: &str, size: u64) -> Result<()> {
+        ensure!(size >= 512 && size % 512 == 0, "invalid RBD image size");
+        let (_, available) = self.space()?;
+        ensure!(
+            size <= available.saturating_mul(9) / 10,
+            "RBD image size exceeds available Ceph capacity after a 10% safety margin"
+        );
+        let mut order = 22;
+        // layering + exclusive-lock. The latter is required for an exclusive VM writer.
+        let name = CString::new(name)?;
+        check(unsafe { rbd_create2(self.io, name.as_ptr(), size, 1 | 4, &mut order) })
+            .context("create RBD image")
+    }
+
+    pub fn read_object(&self, name: &str, len: usize) -> Result<Option<Vec<u8>>> {
+        let name = CString::new(name)?;
+        let mut data = vec![0; len];
+        let count = unsafe { rados_read(self.io, name.as_ptr(), data.as_mut_ptr().cast(), len, 0) };
+        if count == -libc::ENOENT {
+            return Ok(None);
+        }
+        check(count).context("read Ceph object")?;
+        ensure!(count as usize == len, "invalid Ceph object size");
+        Ok(Some(data))
+    }
+
+    pub fn write_object(&self, name: &str, data: &[u8]) -> Result<()> {
+        let name = CString::new(name)?;
+        check(unsafe { rados_write_full(self.io, name.as_ptr(), data.as_ptr().cast(), data.len()) })
+            .context("write Ceph object")
+    }
+
+    fn open_image(&self, name: &str, writable: bool) -> Result<ImageRef> {
+        let name = CString::new(name)?;
+        let mut image = ptr::null_mut();
+        let result = if writable {
+            unsafe { rbd_open(self.io, name.as_ptr(), &mut image, ptr::null()) }
+        } else {
+            unsafe { rbd_open_read_only(self.io, name.as_ptr(), &mut image, ptr::null()) }
+        };
+        check(result).context("open RBD image")?;
+        Ok(ImageRef(image))
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        if !self.io.is_null() {
+            unsafe { rados_ioctx_destroy(self.io) };
+        }
+        if !self.cluster.is_null() {
+            unsafe { rados_shutdown(self.cluster) };
+        }
+    }
+}
+
+struct ImageRef(Handle);
+impl ImageRef {
+    fn size(&self) -> Result<u64> {
+        let mut size = 0;
+        check(unsafe { rbd_get_size(self.0, &mut size) })?;
+        ensure!(size >= 512 && size % 512 == 0, "invalid RBD image size");
+        Ok(size)
+    }
+}
+impl Drop for ImageRef {
+    fn drop(&mut self) {
+        unsafe { rbd_close(self.0) };
+    }
+}
+unsafe impl Send for ImageRef {}
+
+pub struct Image {
+    // Drop order matters: close the image before its pool.
+    image: ImageRef,
+    _pool: Pool,
+    pub len: u64,
+}
+
+impl Image {
+    pub fn open(uri: &str) -> Result<Self> {
+        let (pool_name, image_name) = parse(uri)?;
+        let pool = Pool::open(pool_name)?;
+        let image = pool.open_image(image_name, true)?;
+        let len = image.size()?;
+        let mut features = 0;
+        check(unsafe { rbd_get_features(image.0, &mut features) })?;
+        ensure!(
+            features & 4 != 0,
+            "RBD image must have exclusive-lock feature"
+        );
+        check(unsafe { rbd_lock_acquire(image.0, 0) }).context("acquire exclusive RBD lock")?;
+        Ok(Self {
+            image,
+            _pool: pool,
+            len,
+        })
+    }
+
+    pub fn read(&self, offset: u64, data: &mut [u8]) -> io::Result<()> {
+        let count = unsafe { rbd_read(self.image.0, offset, data.len(), data.as_mut_ptr().cast()) };
+        if count < 0 {
+            return Err(io::Error::from_raw_os_error(-count as i32));
+        }
+        if count as usize != data.len() {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        Ok(())
+    }
+    pub fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let count = unsafe { rbd_write(self.image.0, offset, data.len(), data.as_ptr().cast()) };
+        if count < 0 {
+            return Err(io::Error::from_raw_os_error(-count as i32));
+        }
+        if count as usize != data.len() {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        Ok(())
+    }
+    pub fn flush(&self) -> io::Result<()> {
+        check(unsafe { rbd_flush(self.image.0) })
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        // A failed flush must be reported by the VM before dropping this image.
+        let _ = unsafe { rbd_lock_release(self.image.0) };
+    }
+}
+
+pub fn inspect(uri: &str) -> Result<u64> {
+    let (pool, image) = parse(uri)?;
+    Pool::open(pool)?.image_size(image)
+}
+
+pub fn create(uri: &str, size: u64) -> Result<()> {
+    let (pool, image) = parse(uri)?;
+    let pool = Pool::open(pool)?;
+    match pool.image_size(image) {
+        Ok(_) => bail!("RBD image already exists"),
+        Err(error)
+            if error
+                .root_cause()
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => {}
+        Err(error) => return Err(error).context("check existing RBD image"),
+    }
+    pool.create_image(image, size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rbd_uri_rejects_paths_and_option_injection() {
+        assert_eq!(parse("rbd:remu-vm/vm_01").unwrap(), ("remu-vm", "vm_01"));
+        for invalid in [
+            "rbd:remu-vm/",
+            "rbd:/image",
+            "rbd:pool/a/b",
+            "rbd:pool/a:b",
+            "rbd:pool/../x",
+            "rbd:pool/a b",
+        ] {
+            assert!(parse(invalid).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn live_image_round_trip_when_requested() -> Result<()> {
+        let Ok(uri) = std::env::var("REMU_CEPH_TEST_IMAGE") else {
+            return Ok(());
+        };
+        let image = Image::open(&uri)?;
+        let marker = b"remu-librbd-round-trip";
+        image.write(0, marker)?;
+        image.flush()?;
+        let mut data = vec![0; marker.len()];
+        image.read(0, &mut data)?;
+        ensure!(&data == marker, "RBD read did not match the write");
+        Ok(())
+    }
+}

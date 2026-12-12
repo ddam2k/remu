@@ -2,7 +2,7 @@
 
 `remu`는 x86-64 Linux 호스트에서 Alpine 같은 x86-64 게스트를 실행하는 Rust VMM입니다. `remud`가 `/dev/kvm`을 직접 열어 vCPU와 메모리를 관리하고, Rust로 구현된 PC 장치와 REST API를 제공합니다. `remu` CLI는 REST로 서버에 연결하거나 로컬에 빈 RAW 디스크를 만듭니다.
 
-Ceph RBD 서버를 단일 호스트에 구성하는 절차는 [Ceph RBD 설치 문서](docs/ceph-rbd-install.md)에 있습니다. `remu`의 RBD 디스크 연결은 후속 단계입니다.
+Ceph RBD 서버 구성은 [Ceph RBD 설치 문서](docs/ceph-rbd-install.md), 모든 KVM 노드에서 RBD 부트·데이터 디스크를 사용하는 방법은 [remu–Ceph 연결 문서](docs/ceph-rbd-remu.md)에 있습니다.
 
 ## 빌드 및 실행
 
@@ -78,7 +78,7 @@ PostgreSQL과 KVM 통합 동작은 `python3 tests/cluster.py --bin target/releas
 | 기능 | 옵션 |
 | --- | --- |
 | vCPU 및 RAM | `--cpus 1..16`, `--mem 256..65536` MiB |
-| 디스크 | 1~128 GiB 희소 RAW 생성, `--create-disk`, `--disk-controller ide\|virtio-blk` |
+| 디스크 | 1~128 GiB 희소 RAW 또는 Ceph RBD, VirtIO 블록 부트 디스크 1개와 RBD 데이터 디스크 최대 7개 |
 | 설치 미디어 | `--cdrom`, `--seed`, `--boot disk\|cdrom`. IDE 및 ATAPI 버스 마스터 DMA |
 | 펌웨어 | `--firmware bios\|uefi`, `--bios /usr/share/seabios/bios.bin`, `--debug-firmware` |
 | 커널 직접 부팅 | `--kernel`, `--initrd`, `--append` |
@@ -86,7 +86,7 @@ PostgreSQL과 KVM 통합 동작은 `python3 tests/cluster.py --bin target/releas
 | 네트워크 | `--nic virtio-net\|rtl8139`, `--no-network`, `--network lan\|bridge`, `--lan-nat` |
 | 페이지 회수 | `--free-page-reporting`과 게스트의 `virtio_balloon` 드라이버 |
 
-CLI의 디스크 부팅 기본값은 UEFI, 빠른 부팅, VirtIO 블록, VirtIO 네트워크입니다. REST의 생략 기본값은 SeaBIOS, IDE, RTL8139, RAM 2048 MiB, vCPU 1개입니다. OVMF의 변수 파일은 디스크 옆의 `.uefi-vars.fd`에 유지됩니다. 라이선스는 `remu ovmf-license`에서 확인할 수 있습니다.
+CLI의 RAW 디스크 부팅 기본값은 UEFI, 빠른 부팅, VirtIO 블록, VirtIO 네트워크입니다. RBD 디스크는 UEFI 일반 부팅을 사용합니다. REST의 생략 기본값은 SeaBIOS, IDE, RTL8139, RAM 2048 MiB, vCPU 1개입니다. RAW 디스크의 OVMF 변수는 디스크 옆의 `.uefi-vars.fd`에, RBD 디스크의 변수는 같은 Ceph 풀의 객체에 유지됩니다. 라이선스는 `remu ovmf-license`에서 확인할 수 있습니다.
 
 빠른 부팅은 `disk.img.boot.json`에서 `kernel`, `initrd`, `args`를 읽습니다. 부팅 파일 경로는 프로필 기준입니다. 프로필을 읽거나 직접 부팅하는 데 실패하면 지정한 펌웨어로 한 번 재시도합니다. 커널 패닉 또는 알려진 Alpine·Ubuntu initramfs 오류를 감지합니다.
 

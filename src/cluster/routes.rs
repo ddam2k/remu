@@ -836,6 +836,9 @@ async fn service_group_create(
     if let Some(boot) = &mut config.boot {
         boot.memory_stats |= config.autoscale.memory_target_percent != 0;
         boot::validate(boot).map_err(|error| bad(error.to_string()))?;
+        if crate::rbd::is_uri(&boot.disk) {
+            return Err(bad("RBD service group templates are not supported"));
+        }
     }
     let readiness = config.readiness.get_or_insert(GroupReadiness {
         kind: "tcp_connect".into(),
@@ -1560,6 +1563,16 @@ async fn cluster_status(
         .map(|node| node.status(&tracked))
         .collect::<Vec<_>>();
     let guests = guests(&nodes, &tracked);
+    let ceph = tokio::task::spawn_blocking(|| {
+        let pool = crate::rbd::Pool::open("remu-vm").ok()?;
+        let (total_bytes, available_bytes) = pool.space().ok()?;
+        Some(crate::cluster::CephSpace {
+            total_bytes,
+            available_bytes,
+        })
+    })
+    .await
+    .map_err(internal)?;
     Ok(Json(ClusterStatus {
         name: controller.0.name.clone(),
         nodes: nodes.len(),
@@ -1572,6 +1585,7 @@ async fn cluster_status(
         available: statuses.iter().fold(Resources::default(), |total, status| {
             total.add(status.available)
         }),
+        ceph,
     }))
 }
 
@@ -1751,6 +1765,9 @@ async fn vm_start(
                 }
                 Reservation::InvalidNetwork(message) => return Err(bad(message)),
                 Reservation::NetworkUnavailable(message) => return Err(conflict(message)),
+                Reservation::DiskInUse(uri) => {
+                    return Err(conflict(format!("RBD image is already attached: {uri}")));
+                }
             }
         }
         return Err(conflict(last_error.unwrap_or_else(|| {
@@ -1817,6 +1834,9 @@ async fn vm_start(
         }
         Reservation::InvalidNetwork(message) => return Err(bad(message)),
         Reservation::NetworkUnavailable(message) => return Err(conflict(message)),
+        Reservation::DiskInUse(uri) => {
+            return Err(conflict(format!("RBD image is already attached: {uri}")));
+        }
     };
     Ok((StatusCode::ACCEPTED, Json(guest)))
 }

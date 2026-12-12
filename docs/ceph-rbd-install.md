@@ -81,4 +81,4 @@ RBD 이미지 관리 명령과 풀 초기화는 [Ceph RBD 명령 문서](https:/
 - 클라이언트 설정: `/etc/ceph/ceph.conf`
 - 클라이언트 키: `/etc/ceph/ceph.client.remu.keyring` (root만 읽기)
 
-원격 KVM 노드가 이 풀을 사용할 때는 WireGuard에서 MON TCP 3300/6789와 OSD TCP 6800–7568에 접근할 수 있어야 한다. [Ceph 포트 지침](https://docs.ceph.com/en/latest/cephadm/ports/). 키는 각 노드에 권한을 제한해 배포해야 한다. 현재 `remu`의 디스크 백엔드는 일반 RAW 파일을 열므로, RBD 이미지를 VM 디스크로 지정하는 기능은 아직 없다. 이 문서는 Ceph 측 준비까지만 설명한다.
+원격 KVM 노드가 이 풀을 사용할 때는 WireGuard에서 MON TCP 3300/6789와 OSD TCP 6800–7568에 접근할 수 있어야 한다. [Ceph 포트 지침](https://docs.ceph.com/en/latest/cephadm/ports/). 키는 각 노드에 권한을 제한해 배포해야 한다. remu 연동 방법은 [별도 문서](ceph-rbd-remu.md)에 있다. 이 문서는 Ceph 서버 설치 당시의 구성과 검증 기록이다.

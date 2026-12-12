@@ -117,6 +117,9 @@ impl Vm {
         if let Some(disk) = &mut board.disk {
             disk.set_tracking(dirty_logging);
         }
+        for disk in &mut board.extra_disks {
+            disk.set_tracking(dirty_logging);
+        }
         vm.create_irq_chip()?;
         route_irqs(&vm)?;
         vm.create_pit2(kvm_pit_config {
@@ -389,6 +392,9 @@ impl Vm {
         register_memory(&self.vm, &board.memory, true)?;
         board.memory.start_tracking();
         if let Some(disk) = &mut board.disk {
+            disk.set_tracking(true);
+        }
+        for disk in &mut board.extra_disks {
             disk.set_tracking(true);
         }
         self.dirty_logging = true;

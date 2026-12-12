@@ -10,6 +10,8 @@ pub const CONSOLE_OFFSET: &str = "X-Remu-Console-Offset";
 #[serde(default, deny_unknown_fields)]
 pub struct Boot {
     pub disk: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub data_disks: Vec<String>,
     pub disk_controller: String,
     pub create_disk_gib: u16,
     pub cdrom: String,
@@ -35,6 +37,7 @@ impl Default for Boot {
     fn default() -> Self {
         Self {
             disk: String::new(),
+            data_disks: Vec::new(),
             disk_controller: "ide".into(),
             create_disk_gib: 0,
             cdrom: String::new(),
