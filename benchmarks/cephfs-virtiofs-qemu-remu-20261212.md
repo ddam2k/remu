@@ -1,5 +1,7 @@
 # CephFS VirtIO-fs: QEMU와 remu 비교 — 2026-12-12
 
+이 문서는 VirtIO-fs 성능 개선 전의 비교다. 병목 분석과 개선 후 결과는 [후속 측정](cephfs-virtiofs-optimization-20261212.md)에 있다.
+
 두 노드에서 **같은 호스트 커널 CephFS 마운트**(`/var/lib/remu/cephfs/remu-share/vm-shared`)를 QEMU와 remu의 VirtIO-fs 장치로 각각 제공했다. 회차별 원시 측정값은 [JSON](cephfs-virtiofs-qemu-remu-20261212.json)에 기록했다.
 
 ## 시험 조건

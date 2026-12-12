@@ -13,7 +13,7 @@ use std::{
     os::fd::AsRawFd,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering},
         mpsc,
     },
@@ -35,7 +35,7 @@ const MSRS: &[u32] = &[
 
 pub struct Vm {
     cpus: Vec<VcpuFd>,
-    vm: VmFd,
+    vm: Arc<VmFd>,
     pub board: Mutex<Machine>,
     map_size: usize,
     cpuid: Vec<kvm_cpuid_entry2>,
@@ -93,7 +93,13 @@ impl Vm {
     ) -> Result<Self> {
         setup_signal()?;
         let backend = open()?;
-        let vm = backend.create_vm().context("KVM_CREATE_VM")?;
+        if !config.shared_folder.is_empty() {
+            ensure!(
+                backend.check_extension(Cap::SignalMsi),
+                "KVM SIGNAL_MSI is required for VirtIO-fs MSI-X"
+            );
+        }
+        let vm = Arc::new(backend.create_vm().context("KVM_CREATE_VM")?);
         let identity = if rom_len == boot::OVMF.len() {
             0xfeffc000
         } else {
@@ -122,6 +128,7 @@ impl Vm {
         }
         vm.create_irq_chip()?;
         route_irqs(&vm)?;
+        board.attach_virtiofs_vm(Arc::clone(&vm));
         vm.create_pit2(kvm_pit_config {
             flags: KVM_PIT_SPEAKER_DUMMY,
             ..Default::default()
@@ -826,6 +833,7 @@ fn run_cpu(
                 KVM_EXIT_SHUTDOWN => bail!("KVM triple fault"),
                 _ => bail!("KVM exit {reason}: {:02x?}", &info[..16]),
             }
+            machine.sync_virtiofs_ioevents(vm)?;
             machine.update_irq(vm)?;
             if machine.take_wakeup() {
                 worker.unpark();

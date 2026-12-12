@@ -84,6 +84,6 @@ mount -t virtiofs remu-share /mnt/remu-share
 
 VM 실행 중 `virtiofsd` 또는 호스트 CephFS 연결이 끊기면 게스트 파일 작업이 실패할 수 있다. 호스트 마운트와 VM을 복구해야 한다.
 
-두 노드의 VirtIO-fs 읽기·쓰기와 QEMU 비교 결과는 [성능 측정](../benchmarks/cephfs-virtiofs-qemu-remu-20261212.md)에 정리했다.
+두 노드의 VirtIO-fs 읽기·쓰기, QEMU 비교, 병목 분석은 [성능 개선 측정](../benchmarks/cephfs-virtiofs-optimization-20261212.md)에 정리했다.
 
 관련 문서: [Ceph OSD·RBD 설치](ceph-rbd-install.md), [remu RBD 연결](ceph-rbd-remu.md), [클러스터 API](cluster-api.md).

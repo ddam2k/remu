@@ -1,0 +1,1690 @@
+{
+  "baseline": [
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 129,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 399,
+      "guest_ms": 190
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 246,
+      "guest_ms": 40
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 1310,
+      "guest_ms": 980
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 956,
+      "guest_ms": 760
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 247,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 397,
+      "guest_ms": 200
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 231,
+      "guest_ms": 40
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 1127,
+      "guest_ms": 980
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 844,
+      "guest_ms": 730
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 109,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 387,
+      "guest_ms": 200
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 288,
+      "guest_ms": 40
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 1183,
+      "guest_ms": 970
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 966,
+      "guest_ms": 750
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 140,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 4018,
+      "guest_ms": 3840
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 392,
+      "guest_ms": 20
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 4710,
+      "guest_ms": 4470
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 2707,
+      "guest_ms": 2480
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 177,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 3885,
+      "guest_ms": 3540
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 255,
+      "guest_ms": 20
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 4734,
+      "guest_ms": 4530
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 2740,
+      "guest_ms": 2310
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 128,
+      "guest_ms": 10
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 3694,
+      "guest_ms": 3540
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 636,
+      "guest_ms": 10
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 5089,
+      "guest_ms": 4420
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 3383,
+      "guest_ms": 2340
+    }
+  ],
+  "ioeventfd": [
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 96,
+      "guest_ms": 0
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 274,
+      "guest_ms": 180
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 94,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 1013,
+      "guest_ms": 940
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 665,
+      "guest_ms": 550
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 787,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 722,
+      "guest_ms": 190
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 691,
+      "guest_ms": 30
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 1515,
+      "guest_ms": 1000
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 1171,
+      "guest_ms": 760
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 173,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 466,
+      "guest_ms": 180
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 308,
+      "guest_ms": 40
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 1158,
+      "guest_ms": 960
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 930,
+      "guest_ms": 740
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 88,
+      "guest_ms": 0
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 295,
+      "guest_ms": 190
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 119,
+      "guest_ms": 20
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 969,
+      "guest_ms": 870
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 677,
+      "guest_ms": 560
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 69,
+      "guest_ms": 0
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 267,
+      "guest_ms": 190
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 135,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 1074,
+      "guest_ms": 950
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 676,
+      "guest_ms": 550
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 86,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 413,
+      "guest_ms": 190
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 240,
+      "guest_ms": 30
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 1210,
+      "guest_ms": 1000
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 853,
+      "guest_ms": 760
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 62,
+      "guest_ms": 0
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 3705,
+      "guest_ms": 3630
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 87,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 4349,
+      "guest_ms": 4260
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 2251,
+      "guest_ms": 2150
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 124,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 3352,
+      "guest_ms": 3060
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 156,
+      "guest_ms": 20
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 4522,
+      "guest_ms": 4240
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 2418,
+      "guest_ms": 2140
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 334,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 3329,
+      "guest_ms": 3050
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 241,
+      "guest_ms": 20
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 4591,
+      "guest_ms": 4360
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 2388,
+      "guest_ms": 2250
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 61,
+      "guest_ms": 0
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 3134,
+      "guest_ms": 3060
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 88,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 4093,
+      "guest_ms": 3990
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 2158,
+      "guest_ms": 2070
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 63,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 3087,
+      "guest_ms": 3010
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 88,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 4233,
+      "guest_ms": 4140
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 2186,
+      "guest_ms": 2090
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 137,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 3119,
+      "guest_ms": 3010
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 309,
+      "guest_ms": 10
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 4384,
+      "guest_ms": 4140
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 2475,
+      "guest_ms": 2230
+    }
+  ],
+  "ioeventfd_event_idx": [
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 91,
+      "guest_ms": 0
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 271,
+      "guest_ms": 170
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 90,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 986,
+      "guest_ms": 900
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 659,
+      "guest_ms": 540
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 1452,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 791,
+      "guest_ms": 200
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 709,
+      "guest_ms": 60
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 2096,
+      "guest_ms": 990
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 1691,
+      "guest_ms": 730
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 180,
+      "guest_ms": 10
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 379,
+      "guest_ms": 190
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 226,
+      "guest_ms": 40
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 1128,
+      "guest_ms": 1000
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 857,
+      "guest_ms": 740
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 89,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 257,
+      "guest_ms": 180
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 117,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 978,
+      "guest_ms": 880
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 646,
+      "guest_ms": 530
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 60,
+      "guest_ms": 0
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 271,
+      "guest_ms": 190
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 111,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 986,
+      "guest_ms": 900
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 662,
+      "guest_ms": 540
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 110,
+      "guest_ms": 10
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 309,
+      "guest_ms": 180
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 169,
+      "guest_ms": 30
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 1090,
+      "guest_ms": 960
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 895,
+      "guest_ms": 760
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 62,
+      "guest_ms": 0
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 4028,
+      "guest_ms": 3940
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 87,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 4229,
+      "guest_ms": 4130
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 2262,
+      "guest_ms": 2170
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 195,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 3837,
+      "guest_ms": 3510
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 248,
+      "guest_ms": 20
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 4859,
+      "guest_ms": 4680
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 2508,
+      "guest_ms": 2350
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 162,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 5734,
+      "guest_ms": 5620
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 147,
+      "guest_ms": 20
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 4684,
+      "guest_ms": 4580
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 4301,
+      "guest_ms": 3240
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 62,
+      "guest_ms": 0
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 4490,
+      "guest_ms": 4420
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 87,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 4273,
+      "guest_ms": 4180
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 2297,
+      "guest_ms": 2210
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 63,
+      "guest_ms": 0
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 3597,
+      "guest_ms": 3510
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 89,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 4340,
+      "guest_ms": 4250
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 2264,
+      "guest_ms": 2170
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 130,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 3627,
+      "guest_ms": 3310
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 328,
+      "guest_ms": 20
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 4599,
+      "guest_ms": 4460
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 2476,
+      "guest_ms": 2330
+    }
+  ],
+  "ioeventfd_event_idx_msix": [
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 90,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 279,
+      "guest_ms": 180
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 86,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 1019,
+      "guest_ms": 940
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 649,
+      "guest_ms": 550
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 113,
+      "guest_ms": 10
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 337,
+      "guest_ms": 180
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 151,
+      "guest_ms": 20
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 1045,
+      "guest_ms": 880
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 755,
+      "guest_ms": 600
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 151,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 291,
+      "guest_ms": 170
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 157,
+      "guest_ms": 20
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 1051,
+      "guest_ms": 880
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 704,
+      "guest_ms": 570
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 92,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 289,
+      "guest_ms": 200
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 118,
+      "guest_ms": 20
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 1005,
+      "guest_ms": 910
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 674,
+      "guest_ms": 560
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 64,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 280,
+      "guest_ms": 190
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 93,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 991,
+      "guest_ms": 910
+    },
+    {
+      "backend": "qemu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 679,
+      "guest_ms": 570
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 156,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 297,
+      "guest_ms": 180
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 292,
+      "guest_ms": 30
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 985,
+      "guest_ms": 860
+    },
+    {
+      "backend": "remu",
+      "node": "node-a",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 733,
+      "guest_ms": 610
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 62,
+      "guest_ms": 0
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 3586,
+      "guest_ms": 3510
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 85,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 4168,
+      "guest_ms": 4080
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 2201,
+      "guest_ms": 2110
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 1,
+      "host_ms": 147,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 1,
+      "host_ms": 3405,
+      "guest_ms": 3250
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 1,
+      "host_ms": 362,
+      "guest_ms": 10
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 1,
+      "host_ms": 4473,
+      "guest_ms": 4250
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 1,
+      "host_ms": 2308,
+      "guest_ms": 2120
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 373,
+      "guest_ms": 0
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 3630,
+      "guest_ms": 3300
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 223,
+      "guest_ms": 10
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 4711,
+      "guest_ms": 4200
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 3093,
+      "guest_ms": 2210
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 2,
+      "host_ms": 61,
+      "guest_ms": 0
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 2,
+      "host_ms": 3275,
+      "guest_ms": 3190
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 2,
+      "host_ms": 86,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 2,
+      "host_ms": 4519,
+      "guest_ms": 4430
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 2,
+      "host_ms": 2224,
+      "guest_ms": 2130
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 61,
+      "guest_ms": 0
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 3316,
+      "guest_ms": 3240
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 88,
+      "guest_ms": 10
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 4208,
+      "guest_ms": 4120
+    },
+    {
+      "backend": "qemu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 2298,
+      "guest_ms": 2200
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "noop",
+      "round": 3,
+      "host_ms": 134,
+      "guest_ms": 10
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "write32",
+      "round": 3,
+      "host_ms": 3726,
+      "guest_ms": 3390
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "read32",
+      "round": 3,
+      "host_ms": 229,
+      "guest_ms": 10
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50",
+      "round": 3,
+      "host_ms": 4519,
+      "guest_ms": 4340
+    },
+    {
+      "backend": "remu",
+      "node": "node-b",
+      "test": "tiny50_read_delete",
+      "round": 3,
+      "host_ms": 2528,
+      "guest_ms": 2250
+    }
+  ]
+}

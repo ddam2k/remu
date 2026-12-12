@@ -403,6 +403,22 @@ impl Machine {
         }
     }
 
+    pub(crate) fn sync_virtiofs_ioevents(&mut self, vm: &kvm_ioctls::VmFd) -> Result<()> {
+        if let Some(virtiofs) = &mut self.virtiofs {
+            let config = self.devices.pci.last().unwrap();
+            let base = u64::from(le32(config, 0x10) & !0x7fff);
+            let base = (config[4] & 2 != 0 && base != 0).then_some(base);
+            virtiofs.sync_ioevents(vm, base)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn attach_virtiofs_vm(&mut self, vm: std::sync::Arc<kvm_ioctls::VmFd>) {
+        if let Some(virtiofs) = &mut self.virtiofs {
+            virtiofs.attach_vm(vm);
+        }
+    }
+
     pub(crate) fn poll_timeout(&self) -> Option<Duration> {
         if self.block_pending || self.extra_block_pending.iter().any(|pending| *pending) {
             return Some(Duration::ZERO);
@@ -469,10 +485,9 @@ impl Machine {
                         ..DEVS.len() + d.extra_nics.len() + d.extra_blocks.len()],
                 )
                 .any(|(block, pci)| block.interrupt != 0 && pci[5] & 4 == 0);
-        let virtiofs = self
-            .virtiofs
-            .as_ref()
-            .is_some_and(|v| v.interrupt() && d.pci.last().unwrap()[5] & 4 == 0);
+        let virtiofs = self.virtiofs.as_ref().is_some_and(|v| {
+            !v.msix_enabled() && v.interrupt() && d.pci.last().unwrap()[5] & 4 == 0
+        });
         let rtc = d.cmos.bytes[0xc] & d.cmos.bytes[0xb] & 0x70 != 0;
         d.cmos.bytes[0xc] = d.cmos.bytes[0xc] & 0x7f | (u8::from(rtc) << 7);
         d.irq = (u16::from(d.uart.irq()) << 4)
@@ -565,6 +580,10 @@ impl Machine {
 
     pub fn io(&mut self, port: u16, width: usize, value: u32, write: bool) -> u32 {
         let result = self.port(port, width, value, write);
+        if let Some(virtiofs) = &mut self.virtiofs {
+            let config = self.devices.pci.last().unwrap();
+            virtiofs.set_msix_control(le16(config, 0x86));
+        }
         self.refresh_irq();
         result
     }
@@ -920,11 +939,11 @@ impl Machine {
     pub fn mmio(&mut self, address: u64, data: &mut [u8], write: bool) -> Result<()> {
         if let Some(virtiofs) = &mut self.virtiofs {
             let config = self.devices.pci.last().unwrap();
-            let base = u64::from(le32(config, 0x10) & !0x3fff);
+            let base = u64::from(le32(config, 0x10) & !0x7fff);
             if config[4] & 2 != 0
                 && base != 0
                 && address >= base
-                && address - base + data.len() as u64 <= 0x4000
+                && address - base + data.len() as u64 <= 0x8000
             {
                 virtiofs.mmio((address - base) as usize, data, write, &self.memory)?;
                 self.refresh_irq();
@@ -1041,11 +1060,15 @@ fn virtio_fs_pci(config: &mut [u8]) {
     config[0xb] = 0xff;
     config[0x3c] = 10;
     config[0x3d] = 1;
+    config[0x84] = 0x11;
+    config[0x86] = 2; // Three MSI-X vectors: config, hiprio, requests.
+    p32(config, 0x88, 0x4000); // Table in BAR 0.
+    p32(config, 0x8c, 0x5000); // Pending bit array in BAR 0.
     for (at, next, kind, offset, length) in [
         (0x40, 0x50, 1, 0x0000, 0x1000),
         (0x50, 0x64, 2, 0x1000, 0x1000),
         (0x64, 0x74, 3, 0x2000, 0x1000),
-        (0x74, 0x00, 4, 0x3000, 0x1000),
+        (0x74, 0x84, 4, 0x3000, 0x1000),
     ] {
         config[at] = 9;
         config[at + 1] = next as u8;
@@ -1103,7 +1126,7 @@ fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> 
         let extra_block = slot >= DEVS.len() + d.extra_nics.len()
             && slot < DEVS.len() + d.extra_nics.len() + d.extra_blocks.len();
         let size = match slot {
-            _ if virtiofs => 0x4000,
+            _ if virtiofs => 0x8000,
             3 if rtl => 256,
             _ if slot == 3 || extra_nic => NIC_BAR_SIZE,
             _ if extra_block => 64,
@@ -1120,6 +1143,7 @@ fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> 
                 _ => value & 3,
             },
             5 if virtiofs => 0,
+            0x87 if virtiofs => value & 0xc0,
             5 if matches!(slot, 3 | 4 | 6) || extra_nic || extra_block => value & 4,
             0xc | 0xd => value,
             0x10..=0x13 if size != 0 => {
