@@ -400,12 +400,19 @@ impl Machine {
         std::mem::take(&mut self.wake_worker)
     }
 
+    pub(crate) fn set_share_waker(&self, worker: std::thread::Thread) {
+        if let Some(share) = &self.share {
+            share.set_waker(worker);
+        }
+    }
+
     pub(crate) fn poll_timeout(&self) -> Option<Duration> {
         if self.block_pending || self.extra_block_pending.iter().any(|pending| *pending) {
             return Some(Duration::ZERO);
         }
         let now = self.now();
-        self.devices
+        let timer = self
+            .devices
             .uart
             .deadline()
             .into_iter()
@@ -418,7 +425,12 @@ impl Machine {
                     .then(|| now.saturating_add(1_000_000)),
             )
             .min()
-            .map(|at| Duration::from_nanos(at.saturating_sub(now)))
+            .map(|at| Duration::from_nanos(at.saturating_sub(now)));
+        let share = self.devices.share.as_ref().and_then(Virtio::share_timeout);
+        match (timer, share) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     pub fn input(&mut self, data: &[u8]) -> bool {
         let queue = &mut self.devices.uart.input;
@@ -516,6 +528,9 @@ impl Machine {
 
     pub fn poll(&mut self) {
         self.process_block();
+        if let (Some(device), Some(share)) = (&mut self.devices.share, &self.share) {
+            device.poll_share(&mut self.memory, share);
+        }
         let now = self.now();
         if self.cfg.memory_stats && now >= self.next_memory_sample {
             self.next_memory_sample = now + 1_000_000_000;

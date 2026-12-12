@@ -6,7 +6,11 @@ use crate::{
     share::{self, Share},
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{Ordering, fence};
+use std::{
+    collections::HashMap,
+    sync::atomic::{Ordering, fence},
+    time::{Duration, Instant},
+};
 
 const SIZE: u16 = 256;
 const AVAIL: u64 = 4096;
@@ -25,6 +29,12 @@ const POISON: u32 = 1 << 4;
 const FLUSH: u32 = 1 << 9;
 const EVENT_IDX: u32 = 1 << 29;
 
+fn share_error(tag: u16) -> [u8; 11] {
+    let mut error = [11, 0, 0, 0, 7, 0, 0, 5, 0, 0, 0];
+    error[5..7].copy_from_slice(&tag.to_le_bytes());
+    error
+}
+
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct Queue {
     page: u32,
@@ -38,24 +48,40 @@ struct Descriptor {
     write: bool,
 }
 
+struct SharePending {
+    head: u16,
+    output: Vec<Descriptor>,
+    capacity: usize,
+    flush_oldtag: Option<u16>,
+    submitted: Instant,
+}
+
 impl Queue {
     fn base(self) -> u64 {
         u64::from(self.page) * PAGE as u64
     }
 
     fn available(self, memory: &Memory) -> u16 {
+        self.available_at(memory, self.last)
+    }
+
+    fn available_at(self, memory: &Memory, index: u16) -> u16 {
         if self.page == 0 || memory.offset(self.base(), RING_LEN).is_none() {
             return 0;
         }
         let word = memory.load_ring(self.base() + AVAIL).unwrap_or(0);
-        let count = ((word >> 16) as u16).wrapping_sub(self.last);
+        let count = ((word >> 16) as u16).wrapping_sub(index);
         if count <= SIZE { count } else { 0 }
     }
 
     fn head(self, memory: &Memory) -> u16 {
+        self.head_at(memory, self.last)
+    }
+
+    fn head_at(self, memory: &Memory, index: u16) -> u16 {
         let mut head = [0; 2];
         memory.read(
-            self.base() + AVAIL + 4 + 2 * u64::from(self.last % SIZE),
+            self.base() + AVAIL + 4 + 2 * u64::from(index % SIZE),
             &mut head,
         );
         u16::from_le_bytes(head)
@@ -155,6 +181,10 @@ pub struct Virtio {
     block_chain: Vec<Descriptor>,
     #[serde(skip)]
     block_scratch: Vec<u8>,
+    #[serde(skip)]
+    share_next: u16,
+    #[serde(skip)]
+    share_pending: HashMap<u16, SharePending>,
 }
 
 impl Virtio {
@@ -314,9 +344,10 @@ impl Virtio {
 
     fn share(&mut self, memory: &mut Memory, share: &mut Share) {
         let queue = &mut self.queues[0];
-        for _ in 0..queue.available(memory) {
-            let head = queue.head(memory);
-            let mut written = 0;
+        for _ in 0..queue.available_at(memory, self.share_next) {
+            let head = queue.head_at(memory, self.share_next);
+            self.share_next = self.share_next.wrapping_add(1);
+            let mut deferred = false;
             if let Some(chain) = queue.descriptors(memory, head, SIZE as usize) {
                 let mut request = Vec::new();
                 let mut output = Vec::new();
@@ -336,38 +367,107 @@ impl Virtio {
                     }
                 }
                 let capacity = output.iter().try_fold(0usize, |n, d| n.checked_add(d.len));
-                if valid && !output.is_empty() && capacity.is_some_and(|n| n >= 11) {
-                    let reply = match share.request(&request) {
-                        Ok(reply) => reply,
-                        Err(_) => {
-                            let mut error = vec![11, 0, 0, 0, 7, 0, 0, 5, 0, 0, 0];
-                            if request.len() >= 7 {
-                                error[5..7].copy_from_slice(&request[5..7]);
-                            }
-                            error
-                        }
-                    };
-                    let reply = if capacity.unwrap() >= reply.len() {
-                        reply
-                    } else {
-                        let mut error = vec![11, 0, 0, 0, 7, 0, 0, 5, 0, 0, 0];
-                        if request.len() >= 7 {
-                            error[5..7].copy_from_slice(&request[5..7]);
-                        }
-                        error
-                    };
-                    for descriptor in &output {
-                        let len = descriptor.len.min(reply.len() - written);
-                        if len == 0 {
-                            break;
-                        }
-                        memory.write(descriptor.addr, &reply[written..written + len]);
-                        written += len;
+                if valid
+                    && !output.is_empty()
+                    && capacity.is_some_and(|n| n >= 11)
+                    && request.len() >= 7
+                {
+                    let tag = le16(&request, 5);
+                    let flush_oldtag =
+                        (request[4] == 108 && request.len() >= 9).then(|| le16(&request, 7));
+                    if !self.share_pending.contains_key(&tag) && share.submit(request) {
+                        self.share_pending.insert(
+                            tag,
+                            SharePending {
+                                head,
+                                output,
+                                capacity: capacity.unwrap(),
+                                flush_oldtag,
+                                submitted: Instant::now(),
+                            },
+                        );
+                        deferred = true;
                     }
                 }
             }
-            self.interrupt |= u8::from(queue.complete(memory, head, written as u32));
+            if !deferred {
+                self.interrupt |= u8::from(queue.complete(memory, head, 0));
+            }
         }
+    }
+
+    pub(crate) fn poll_share(&mut self, memory: &mut Memory, share: &Share) {
+        if self
+            .share_pending
+            .values()
+            .any(|pending| pending.submitted.elapsed() >= Duration::from_secs(30))
+        {
+            share.fail();
+            self.fail_share(memory);
+            return;
+        }
+        loop {
+            match share.try_reply() {
+                Ok(Some(share::Reply::Packet(reply))) if reply.len() >= 7 => {
+                    self.receive_share(memory, &reply)
+                }
+                Ok(Some(share::Reply::Packet(_))) | Ok(Some(share::Reply::Failed)) | Err(_) => {
+                    share.fail();
+                    self.fail_share(memory);
+                    break;
+                }
+                Ok(None) => break,
+            }
+        }
+    }
+
+    pub(crate) fn share_timeout(&self) -> Option<Duration> {
+        self.share_pending
+            .values()
+            .map(|pending| {
+                (pending.submitted + Duration::from_secs(30))
+                    .saturating_duration_since(Instant::now())
+            })
+            .min()
+    }
+
+    fn fail_share(&mut self, memory: &mut Memory) {
+        for (tag, pending) in self.share_pending.drain().collect::<Vec<_>>() {
+            self.complete_share(memory, pending, &share_error(tag));
+        }
+    }
+
+    fn receive_share(&mut self, memory: &mut Memory, reply: &[u8]) {
+        let tag = le16(reply, 5);
+        let Some(pending) = self.share_pending.remove(&tag) else {
+            return;
+        };
+        if reply[4] == 109
+            && let Some(oldtag) = pending.flush_oldtag
+            && let Some(old) = self.share_pending.remove(&oldtag)
+        {
+            self.complete_share(memory, old, &share_error(oldtag));
+        }
+        self.complete_share(memory, pending, reply);
+    }
+
+    fn complete_share(&mut self, memory: &mut Memory, pending: SharePending, reply: &[u8]) {
+        let fallback = share_error(le16(reply, 5));
+        let reply = if reply.len() <= pending.capacity {
+            reply
+        } else {
+            &fallback
+        };
+        let mut written = 0;
+        for descriptor in &pending.output {
+            let len = descriptor.len.min(reply.len() - written);
+            if len == 0 {
+                break;
+            }
+            memory.write(descriptor.addr, &reply[written..written + len]);
+            written += len;
+        }
+        self.interrupt |= u8::from(self.queues[0].complete(memory, pending.head, written as u32));
     }
 
     pub(crate) fn can_defer_block(&self, command: u8) -> bool {
@@ -665,7 +765,9 @@ fn block_request(
 
 #[cfg(test)]
 mod tests {
-    use super::needs_event;
+    use super::{Descriptor, SharePending, Virtio, needs_event};
+    use crate::memory::Memory;
+    use std::time::Instant;
 
     #[test]
     fn event_index_checks_the_completed_batch_and_wraps() {
@@ -673,5 +775,43 @@ mod tests {
         assert!(!needs_event(5, 5, 2));
         assert!(needs_event(u16::MAX, 1, u16::MAX));
         assert!(!needs_event(1, 1, u16::MAX));
+    }
+
+    #[test]
+    fn share_replies_complete_the_matching_tag_even_when_reordered() {
+        let mut memory = Memory::new(4 << 20, &[], None).unwrap();
+        let mut device = Virtio::default();
+        device.queues[0].page = 256;
+        for (tag, head, addr) in [(7, 1, 0x200000), (8, 2, 0x201000)] {
+            device.share_pending.insert(
+                tag,
+                SharePending {
+                    head,
+                    output: vec![Descriptor {
+                        addr,
+                        len: 11,
+                        write: true,
+                    }],
+                    capacity: 11,
+                    flush_oldtag: None,
+                    submitted: Instant::now(),
+                },
+            );
+        }
+        let second = [11, 0, 0, 0, 7, 8, 0, 5, 0, 0, 0];
+        let first = [11, 0, 0, 0, 7, 7, 0, 5, 0, 0, 0];
+        device.receive_share(&mut memory, &second);
+        device.receive_share(&mut memory, &first);
+        let mut actual = [0; 11];
+        assert!(memory.read(0x200000, &mut actual));
+        assert_eq!(actual, first);
+        assert!(memory.read(0x201000, &mut actual));
+        assert_eq!(actual, second);
+        let mut used = [0; 20];
+        assert!(memory.read(0x100000 + super::USED, &mut used));
+        assert_eq!(u16::from_le_bytes(used[2..4].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(used[4..8].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(used[12..16].try_into().unwrap()), 1);
+        assert!(device.share_pending.is_empty());
     }
 }

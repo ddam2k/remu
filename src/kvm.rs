@@ -251,6 +251,7 @@ impl Vm {
         let vm = &self.vm;
         let map_size = self.map_size;
         let worker = thread::current();
+        self.board.lock().unwrap().set_share_waker(worker.clone());
         let clocks: Vec<_> = if measure_cpu {
             self.cpus.iter().map(|_| AtomicI32::new(0)).collect()
         } else {
