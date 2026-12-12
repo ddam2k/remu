@@ -718,7 +718,11 @@ impl FileSystem for CephFs {
     }
     fn flush(&self, _: Context, id: u64, handle: u64, _: u64) -> io::Result<()> {
         let s = self.state.lock().unwrap();
-        ok(unsafe { ceph_ll_fsync(s.mount, s.handle(handle, id, false)?, 0) })
+        // FUSE FLUSH is sent on close, including after an explicit FSYNC. It
+        // does not promise durability; syncing here doubles the remote syncs
+        // for common close paths. FSYNC and RELEASE with flush still sync.
+        s.handle(handle, id, false)?;
+        Ok(())
     }
     fn fsync(&self, _: Context, id: u64, data: bool, handle: u64) -> io::Result<()> {
         let s = self.state.lock().unwrap();

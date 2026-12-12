@@ -1,5 +1,7 @@
 # 내장 CephFS remu와 호스트 마운트 QEMU 비교 — 2026-12-13
 
+이 문서는 `FLUSH` 최적화 전 측정이다. 변경 후 결과는 [후속 측정](cephfs-flush-optimization-20261213.md)에 있다.
+
 ## 구성
 
 - remu: 커밋 `2dbb17f`의 `remud`가 `libcephfs`로 `remu-share/vm-shared`를 직접 열고, 내장 VirtIO-fs 백엔드로 게스트에 제공한다. node-a와 node-b의 설치 바이너리 SHA-256은 모두 `715ae0f73005a5990e7ee19167bae761b88e1c1dd9f843aa44721b5cd0d447d8`이었다.
