@@ -117,4 +117,4 @@ node-a와 node-b에서 CephFS 마운트 상태, `remu-diod.service` 실행 상�
 
 node-a VM은 `share-20261212-1025-a`에 `a-share-20261212-1025`, node-b VM은 `share-20261212-1025-b`에 `b-share-20261212-1025`를 기록했다. 각 VM이 상대 파일의 내용을 읽고 일치 여부를 확인한 뒤 각각 `a-read-b`, `b-read-a` 확인 파일을 썼다. 두 게스트의 테스트 로그에도 `WRITE_OK` 및 `READ_PEER_OK`가 기록됐다. 테스트 후 VM은 정지하고 임시 RAW 이미지와 테스트 파일은 삭제했다. 두 노드 모두 fstab 항목으로 CephFS를 재마운트하고 9P 서비스를 다시 시작해 정상 상태를 확인했다.
 
-관련 문서: [Ceph OSD·RBD 설치](ceph-rbd-install.md), [remu RBD 연결](ceph-rbd-remu.md), [클러스터 API](cluster-api.md), [9P 비동기 처리 성능 측정](../benchmarks/cephfs-9p-async-20261212.md).
+관련 문서: [Ceph OSD·RBD 설치](ceph-rbd-install.md), [remu RBD 연결](ceph-rbd-remu.md), [클러스터 API](cluster-api.md), [9P 비동기 처리 성능 측정](../benchmarks/cephfs-9p-async-20261212.md), [QEMU와 remu의 CephFS 공유 폴더 비교](../benchmarks/cephfs-qemu-remu-20261212.md).
