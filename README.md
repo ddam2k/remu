@@ -3,7 +3,7 @@
 `remu`는 x86-64 Linux 호스트에서 Alpine 같은 x86-64 게스트를 실행하는 Rust VMM입니다. `remud`가 `/dev/kvm`을 직접 열어 vCPU와 메모리를 관리하고, Rust로 구현된 PC 장치와 REST API를 제공합니다. `remu` CLI는 REST로 서버에 연결하거나 로컬에 빈 RAW 디스크를 만듭니다.
 
 Ceph RBD 서버 구성은 [Ceph RBD 설치 문서](docs/ceph-rbd-install.md), 모든 KVM 노드에서 RBD 부트·데이터 디스크를 사용하는 방법은 [remu–Ceph 연결 문서](docs/ceph-rbd-remu.md)에 있습니다.
-CephFS 공유 폴더는 호스트 커널 CephFS 마운트와 독립 `virtiofsd`를 통해 VirtIO-fs 장치로 제공합니다. VM별 설정과 게스트 마운트는 [CephFS 공유 폴더 문서](docs/cephfs-shared-folder.md)에 있습니다.
+VM에서 CephFS 공유 폴더를 선택하면 호스트 커널 CephFS 마운트를 독립 `virtiofsd`를 통해 VirtIO-fs 장치로 제공하는 방식이 기본입니다. VM별 설정과 게스트 마운트는 [CephFS 공유 폴더 문서](docs/cephfs-shared-folder.md)에 있습니다.
 
 ## 빌드 및 실행
 

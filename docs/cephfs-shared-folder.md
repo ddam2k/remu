@@ -4,7 +4,7 @@
 
 node-a의 기존 `/dev/sda2` BlueStore OSD를 그대로 사용한다. `remu-vm` RBD 풀과 같은 OSD에 CephFS 메타데이터 풀 `remu-share-meta`, 데이터 풀 `remu-share-data`, 파일시스템 `remu-share`를 추가했다. OSD나 파티션을 다시 만들지 않는다. MON/MGR/OSD 및 MDS는 node-a에 있고, node-b는 WireGuard `10.1.0.0/24`를 통해 접근한다. 현재 복제 수는 1이므로 node-a 또는 디스크 장애 시 공유 폴더도 사용할 수 없다.
 
-각 KVM 호스트는 CephFS를 `/var/lib/remu/cephfs/remu-share`에 마운트한다. remu는 VM마다 `virtiofsd` 프로세스를 실행해 그 안의 `/vm-shared` 디렉터리만 **VirtIO-fs 장치**로 제공한다. VM에는 Ceph 설정, CephX 키, Ceph 네트워크 권한이 필요하지 않다. VM마다 `boot.shared_folder: "remu-share"` 또는 `--shared-folder remu-share`를 명시해야 장치가 생긴다. QEMU 실행 파일은 필요하지 않다.
+공유 폴더를 선택한 VM의 기본 CephFS 연결 경로는 **호스트 커널 CephFS 마운트 → VM별 `virtiofsd` → VirtIO-fs 장치**다. 각 KVM 호스트는 CephFS를 `/var/lib/remu/cephfs/remu-share`에 마운트하고, remu는 그 안의 `/vm-shared` 디렉터리만 게스트에 제공한다. VM에는 Ceph 설정, CephX 키, Ceph 네트워크 권한이 필요하지 않다. VM마다 `boot.shared_folder: "remu-share"` 또는 `--shared-folder remu-share`를 명시해야 장치가 생기며, 공유 폴더를 선택하지 않은 VM에는 장치가 추가되지 않는다. QEMU 실행 파일은 필요하지 않다.
 
 ## Ceph 서버 초기 구성
 
