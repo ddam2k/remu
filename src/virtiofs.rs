@@ -1,15 +1,14 @@
 use crate::{
     boot::{p16, p32, p64},
+    cephfs_virtio::Worker,
     memory::Memory,
 };
 use anyhow::{Context, Result, ensure};
 use kvm_bindings::kvm_msi;
 use kvm_ioctls::{IoEventAddress, NoDatamatch, VmFd};
 use std::{
-    fs,
     os::fd::AsRawFd,
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -24,9 +23,6 @@ use vhost::{
 use vmm_sys_util::eventfd::EventFd;
 
 pub const NAME: &str = "remu-share";
-pub const MOUNT: &str = "/var/lib/remu/cephfs/remu-share";
-pub const EXPORT: &str = "/var/lib/remu/cephfs/remu-share/vm-shared";
-const DAEMON: &str = "/usr/libexec/virtiofsd";
 const VERSION_1: u64 = 1 << 32;
 const INDIRECT: u64 = 1 << 28;
 const EVENT_IDX: u64 = 1 << 29;
@@ -135,7 +131,7 @@ impl Msix {
 
 pub struct VirtioFs {
     frontend: Frontend,
-    _daemon: Daemon,
+    _worker: Worker,
     _directory: tempfile::TempDir,
     kick: [EventFd; QUEUES],
     call: [EventFd; QUEUES],
@@ -156,36 +152,8 @@ pub struct VirtioFs {
     ioevent_base: Option<u64>,
 }
 
-struct Daemon(Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 pub fn available() -> Result<()> {
-    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-    ensure!(
-        mounts.lines().any(|line| {
-            let Some((location, fs)) = line.split_once(" - ") else {
-                return false;
-            };
-            location.split_whitespace().nth(4) == Some(MOUNT)
-                && fs.split_whitespace().next() == Some("ceph")
-        }),
-        "CephFS is not mounted at {MOUNT}"
-    );
-    ensure!(
-        Path::new(EXPORT).is_dir(),
-        "CephFS export {EXPORT} is unavailable"
-    );
-    ensure!(
-        Path::new(DAEMON).exists(),
-        "install the virtiofsd package on this node"
-    );
-    Ok(())
+    crate::cephfs::CephFs::available()
 }
 
 impl VirtioFs {
@@ -197,30 +165,15 @@ impl VirtioFs {
         );
         let directory = tempfile::Builder::new().prefix("remu-vfs-").tempdir()?;
         let socket = directory.path().join("daemon.sock");
-        let mut daemon = Daemon(
-            Command::new(DAEMON)
-                .arg("--socket-path")
-                .arg(&socket)
-                .arg("--shared-dir")
-                .arg(EXPORT)
-                .arg("--sandbox")
-                .arg("none")
-                .arg("--cache")
-                .arg("never")
-                .arg("--log-level")
-                .arg("warn")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("start virtiofsd")?,
-        );
-        let frontend = connect(&socket, &mut daemon.0)?;
-        frontend.set_owner().context("virtiofsd SET_OWNER")?;
-        let backend_features = frontend.get_features().context("virtiofsd GET_FEATURES")?;
+        let worker = Worker::start(&socket)?;
+        let frontend = connect(&socket)?;
+        frontend.set_owner().context("CephFS backend SET_OWNER")?;
+        let backend_features = frontend
+            .get_features()
+            .context("CephFS backend GET_FEATURES")?;
         ensure!(
             backend_features & VERSION_1 != 0 && backend_features & PROTOCOL != 0,
-            "virtiofsd lacks modern VirtIO or vhost-user protocol features"
+            "CephFS backend lacks modern VirtIO or vhost-user protocol features"
         );
         let kick = [
             EventFd::new(libc::EFD_NONBLOCK)?,
@@ -246,7 +199,7 @@ impl VirtioFs {
             })?;
         Ok(Self {
             frontend,
-            _daemon: daemon,
+            _worker: worker,
             _directory: directory,
             kick,
             call,
@@ -268,7 +221,7 @@ impl VirtioFs {
         })
     }
 
-    /// Route queue notifications directly from KVM to virtiofsd's eventfds.
+    /// Route queue notifications directly from KVM to the embedded backend.
     /// The PCI BAR can be moved or disabled by the guest, so keep registrations
     /// in step with the current mapping instead of pinning the first address.
     pub fn sync_ioevents(&mut self, vm: &VmFd, base: Option<u64>) -> Result<()> {
@@ -554,7 +507,7 @@ impl VirtioFs {
         let features = self.guest_features | PROTOCOL;
         self.frontend
             .set_features(features)
-            .context("virtiofsd SET_FEATURES")?;
+            .context("CephFS backend SET_FEATURES")?;
         let protocol = self.frontend.get_protocol_features()?;
         self.frontend.set_protocol_features(
             protocol & (VhostUserProtocolFeatures::MQ | VhostUserProtocolFeatures::REPLY_ACK),
@@ -577,7 +530,7 @@ impl VirtioFs {
             .collect();
         self.frontend
             .set_mem_table(&regions)
-            .context("virtiofsd SET_MEM_TABLE")?;
+            .context("CephFS backend SET_MEM_TABLE")?;
         for (i, queue) in self.queues.iter().enumerate() {
             ensure!(
                 queue.enabled
@@ -627,7 +580,7 @@ impl Drop for VirtioFs {
     }
 }
 
-fn connect(socket: &PathBuf, daemon: &mut Child) -> Result<Frontend> {
+fn connect(socket: &Path) -> Result<Frontend> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if socket.exists() {
@@ -635,22 +588,9 @@ fn connect(socket: &PathBuf, daemon: &mut Child) -> Result<Frontend> {
                 return Ok(frontend);
             }
         }
-        if let Some(status) = daemon.try_wait()? {
-            let stderr = daemon
-                .stderr
-                .take()
-                .map(|mut pipe| {
-                    use std::io::Read;
-                    let mut text = String::new();
-                    let _ = pipe.read_to_string(&mut text);
-                    text
-                })
-                .unwrap_or_default();
-            anyhow::bail!("virtiofsd exited {status}: {stderr}");
-        }
         ensure!(
             Instant::now() < deadline,
-            "virtiofsd socket did not become ready"
+            "CephFS backend socket did not become ready"
         );
         thread::sleep(Duration::from_millis(20));
     }

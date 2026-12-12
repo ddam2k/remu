@@ -1,0 +1,1066 @@
+//! CephFS inode backend for the in-process VirtIO-fs server.
+//! No path is handed to the host VFS: libcephfs is mounted at /vm-shared.
+
+use anyhow::Context as _;
+use std::{
+    collections::HashMap,
+    ffi::{CStr, CString, c_char, c_int, c_void},
+    io::{self, Read, Write},
+    mem, ptr,
+    sync::Mutex,
+    time::Duration,
+};
+use virtiofsd::filesystem::{
+    Context, DirEntry, DirectoryIterator, Entry, Extensions, FileSystem, FsOptions, GetxattrReply,
+    ListxattrReply, OpenOptions, SetattrValid, SetxattrFlags, ZeroCopyReader, ZeroCopyWriter,
+};
+
+const STATS: u32 = 0x7ff;
+const TIMEOUT: Duration = Duration::ZERO;
+const MAX_IO: u32 = 16 * 1024 * 1024;
+const MAX_XATTR: u32 = 64 * 1024;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Statx {
+    mask: u32,
+    blksize: u32,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    ino: u64,
+    size: u64,
+    blocks: u64,
+    dev: u64,
+    rdev: u64,
+    atime: libc::timespec,
+    ctime: libc::timespec,
+    mtime: libc::timespec,
+    btime: libc::timespec,
+    version: u64,
+}
+
+#[link(name = "libcephfs.so.2", kind = "dylib", modifiers = "+verbatim")]
+unsafe extern "C" {
+    fn ceph_create(out: *mut *mut c_void, id: *const c_char) -> c_int;
+    fn ceph_conf_read_file(m: *mut c_void, path: *const c_char) -> c_int;
+    fn ceph_conf_set(m: *mut c_void, key: *const c_char, value: *const c_char) -> c_int;
+    fn ceph_select_filesystem(m: *mut c_void, fs: *const c_char) -> c_int;
+    fn ceph_mount(m: *mut c_void, root: *const c_char) -> c_int;
+    fn ceph_unmount(m: *mut c_void) -> c_int;
+    fn ceph_release(m: *mut c_void) -> c_int;
+    fn ceph_userperm_new(uid: u32, gid: u32, n: c_int, gids: *const u32) -> *mut c_void;
+    fn ceph_userperm_destroy(p: *mut c_void);
+    fn ceph_ll_lookup_root(m: *mut c_void, out: *mut *mut c_void) -> c_int;
+    fn ceph_ll_lookup(
+        m: *mut c_void,
+        parent: *mut c_void,
+        name: *const c_char,
+        out: *mut *mut c_void,
+        st: *mut Statx,
+        want: u32,
+        flags: u32,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_forget(m: *mut c_void, inode: *mut c_void, count: c_int) -> c_int;
+    fn ceph_ll_getattr(
+        m: *mut c_void,
+        inode: *mut c_void,
+        st: *mut Statx,
+        want: u32,
+        flags: u32,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_setattr(
+        m: *mut c_void,
+        inode: *mut c_void,
+        st: *mut Statx,
+        mask: c_int,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_open(
+        m: *mut c_void,
+        inode: *mut c_void,
+        flags: c_int,
+        out: *mut *mut c_void,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_read(
+        m: *mut c_void,
+        fh: *mut c_void,
+        offset: i64,
+        len: u64,
+        buf: *mut c_char,
+    ) -> c_int;
+    fn ceph_ll_write(
+        m: *mut c_void,
+        fh: *mut c_void,
+        offset: i64,
+        len: u64,
+        buf: *const c_char,
+    ) -> c_int;
+    fn ceph_ll_fsync(m: *mut c_void, fh: *mut c_void, data_only: c_int) -> c_int;
+    fn ceph_ll_sync_inode(m: *mut c_void, inode: *mut c_void, data_only: c_int) -> c_int;
+    fn ceph_ll_fallocate(
+        m: *mut c_void,
+        fh: *mut c_void,
+        mode: c_int,
+        offset: i64,
+        length: i64,
+    ) -> c_int;
+    fn ceph_ll_close(m: *mut c_void, fh: *mut c_void) -> c_int;
+    fn ceph_ll_create(
+        m: *mut c_void,
+        parent: *mut c_void,
+        name: *const c_char,
+        mode: u32,
+        flags: c_int,
+        inode: *mut *mut c_void,
+        fh: *mut *mut c_void,
+        st: *mut Statx,
+        want: u32,
+        lflags: u32,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_mknod(
+        m: *mut c_void,
+        parent: *mut c_void,
+        name: *const c_char,
+        mode: u32,
+        dev: u64,
+        inode: *mut *mut c_void,
+        st: *mut Statx,
+        want: u32,
+        flags: u32,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_mkdir(
+        m: *mut c_void,
+        parent: *mut c_void,
+        name: *const c_char,
+        mode: u32,
+        inode: *mut *mut c_void,
+        st: *mut Statx,
+        want: u32,
+        flags: u32,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_unlink(
+        m: *mut c_void,
+        parent: *mut c_void,
+        name: *const c_char,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_rmdir(
+        m: *mut c_void,
+        parent: *mut c_void,
+        name: *const c_char,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_rename(
+        m: *mut c_void,
+        parent: *mut c_void,
+        name: *const c_char,
+        newparent: *mut c_void,
+        newname: *const c_char,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_link(
+        m: *mut c_void,
+        inode: *mut c_void,
+        parent: *mut c_void,
+        name: *const c_char,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_opendir(
+        m: *mut c_void,
+        inode: *mut c_void,
+        out: *mut *mut c_void,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_releasedir(m: *mut c_void, dir: *mut c_void) -> c_int;
+    fn ceph_readdir(m: *mut c_void, dir: *mut c_void) -> *mut libc::dirent64;
+    fn ceph_seekdir(m: *mut c_void, dir: *mut c_void, offset: i64);
+    fn ceph_telldir(m: *mut c_void, dir: *mut c_void) -> i64;
+    fn ceph_ll_statfs(m: *mut c_void, inode: *mut c_void, st: *mut libc::statvfs64) -> c_int;
+    fn ceph_sync_fs(m: *mut c_void) -> c_int;
+    fn ceph_ll_readlink(
+        m: *mut c_void,
+        inode: *mut c_void,
+        buf: *mut c_char,
+        len: usize,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_symlink(
+        m: *mut c_void,
+        parent: *mut c_void,
+        name: *const c_char,
+        value: *const c_char,
+        out: *mut *mut c_void,
+        st: *mut Statx,
+        want: u32,
+        flags: u32,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_getxattr(
+        m: *mut c_void,
+        inode: *mut c_void,
+        name: *const c_char,
+        buf: *mut c_void,
+        size: usize,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_setxattr(
+        m: *mut c_void,
+        inode: *mut c_void,
+        name: *const c_char,
+        buf: *const c_void,
+        size: usize,
+        flags: c_int,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_listxattr(
+        m: *mut c_void,
+        inode: *mut c_void,
+        buf: *mut c_char,
+        size: usize,
+        actual: *mut usize,
+        perm: *mut c_void,
+    ) -> c_int;
+    fn ceph_ll_removexattr(
+        m: *mut c_void,
+        inode: *mut c_void,
+        name: *const c_char,
+        perm: *mut c_void,
+    ) -> c_int;
+}
+
+fn ok(rc: c_int) -> io::Result<()> {
+    if rc < 0 {
+        Err(io::Error::from_raw_os_error(-rc))
+    } else {
+        Ok(())
+    }
+}
+fn result(rc: c_int) -> io::Result<usize> {
+    ok(rc).map(|_| rc as usize)
+}
+fn missing() -> io::Error {
+    io::Error::from_raw_os_error(libc::ESTALE)
+}
+fn bounded(size: u32, limit: u32) -> io::Result<usize> {
+    if size > limit {
+        Err(io::Error::from_raw_os_error(libc::E2BIG))
+    } else {
+        Ok(size as usize)
+    }
+}
+fn valid_name(name: &CStr) -> io::Result<()> {
+    let bytes = name.to_bytes();
+    if bytes.is_empty() || bytes.contains(&b'/') {
+        Err(io::Error::from_raw_os_error(libc::EINVAL))
+    } else {
+        Ok(())
+    }
+}
+
+struct Perm(*mut c_void);
+impl Perm {
+    fn service() -> io::Result<Self> {
+        // All VMs share one CephFS export identity. Guest UIDs never become host credentials.
+        let p = unsafe { ceph_userperm_new(1000, 1000, 0, ptr::null()) };
+        if p.is_null() {
+            Err(io::Error::other("CephFS UserPerm allocation failed"))
+        } else {
+            Ok(Self(p))
+        }
+    }
+}
+impl Drop for Perm {
+    fn drop(&mut self) {
+        unsafe { ceph_userperm_destroy(self.0) }
+    }
+}
+
+struct Inode {
+    ptr: *mut c_void,
+    refs: u64,
+}
+struct Handle {
+    ptr: *mut c_void,
+    inode: u64,
+    dir: bool,
+    append: bool,
+}
+struct State {
+    mount: *mut c_void,
+    inodes: HashMap<u64, Inode>,
+    handles: HashMap<u64, Handle>,
+    next_handle: u64,
+}
+unsafe impl Send for State {}
+
+impl State {
+    fn inode(&self, id: u64) -> io::Result<*mut c_void> {
+        self.inodes.get(&id).map(|v| v.ptr).ok_or_else(missing)
+    }
+    fn handle(&self, id: u64, inode: u64, dir: bool) -> io::Result<*mut c_void> {
+        self.handles
+            .get(&id)
+            .filter(|h| h.inode == inode && h.dir == dir)
+            .map(|h| h.ptr)
+            .ok_or_else(missing)
+    }
+    fn add_inode(&mut self, st: Statx, ptr: *mut c_void) -> Entry {
+        self.inodes
+            .entry(st.ino)
+            .and_modify(|v| v.refs += 1)
+            .or_insert(Inode { ptr, refs: 1 });
+        Entry {
+            inode: st.ino,
+            generation: 0,
+            attr: stat(st),
+            attr_flags: 0,
+            attr_timeout: TIMEOUT,
+            entry_timeout: TIMEOUT,
+        }
+    }
+    fn add_handle(&mut self, ptr: *mut c_void, inode: u64, dir: bool, append: bool) -> u64 {
+        let id = self.next_handle;
+        self.next_handle += 1;
+        self.handles.insert(
+            id,
+            Handle {
+                ptr,
+                inode,
+                dir,
+                append,
+            },
+        );
+        id
+    }
+    fn lookup(&mut self, parent: u64, name: &CStr, perm: *mut c_void) -> io::Result<Entry> {
+        valid_name(name)?;
+        let mut ptr = ptr::null_mut();
+        let mut st = Statx::default();
+        ok(unsafe {
+            ceph_ll_lookup(
+                self.mount,
+                self.inode(parent)?,
+                name.as_ptr(),
+                &mut ptr,
+                &mut st,
+                STATS,
+                0,
+                perm,
+            )
+        })?;
+        Ok(self.add_inode(st, ptr))
+    }
+    fn getattr(&self, id: u64, perm: *mut c_void) -> io::Result<libc::stat64> {
+        let mut st = Statx::default();
+        ok(unsafe { ceph_ll_getattr(self.mount, self.inode(id)?, &mut st, STATS, 0, perm) })?;
+        Ok(stat(st))
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        for (_, h) in self.handles.drain() {
+            unsafe {
+                if h.dir {
+                    ceph_ll_releasedir(self.mount, h.ptr);
+                } else {
+                    ceph_ll_close(self.mount, h.ptr);
+                }
+            }
+        }
+        for (_, inode) in self.inodes.drain() {
+            unsafe {
+                ceph_ll_forget(
+                    self.mount,
+                    inode.ptr,
+                    inode.refs.min(c_int::MAX as u64) as c_int,
+                );
+            }
+        }
+        unsafe {
+            ceph_unmount(self.mount);
+            ceph_release(self.mount);
+        }
+    }
+}
+
+fn stat(s: Statx) -> libc::stat64 {
+    let mut out: libc::stat64 = unsafe { mem::zeroed() };
+    out.st_dev = s.dev;
+    out.st_ino = s.ino;
+    out.st_mode = s.mode as _;
+    out.st_nlink = s.nlink as _;
+    out.st_uid = s.uid;
+    out.st_gid = s.gid;
+    out.st_rdev = s.rdev;
+    out.st_size = s.size as _;
+    out.st_blksize = s.blksize as _;
+    out.st_blocks = s.blocks as _;
+    out.st_atime = s.atime.tv_sec;
+    out.st_atime_nsec = s.atime.tv_nsec;
+    out.st_mtime = s.mtime.tv_sec;
+    out.st_mtime_nsec = s.mtime.tv_nsec;
+    out.st_ctime = s.ctime.tv_sec;
+    out.st_ctime_nsec = s.ctime.tv_nsec;
+    out
+}
+
+pub struct CephFs {
+    state: Mutex<State>,
+}
+impl CephFs {
+    pub fn available() -> anyhow::Result<()> {
+        let _ = Self::identity()?;
+        Ok(())
+    }
+    fn identity() -> anyhow::Result<(&'static str, &'static str)> {
+        for (id, key) in [
+            (
+                "remu_virtiofs_a",
+                "/etc/ceph/ceph.client.remu_virtiofs_a.keyring",
+            ),
+            (
+                "remu_virtiofs_b",
+                "/etc/ceph/ceph.client.remu_virtiofs_b.keyring",
+            ),
+        ] {
+            if std::fs::metadata(key).is_ok_and(|m| m.is_file()) {
+                std::fs::File::open(key)
+                    .map_err(|e| anyhow::anyhow!("CephFS keyring {key}: {e}"))?;
+                return Ok((id, key));
+            }
+        }
+        anyhow::bail!("CephFS client keyring is missing")
+    }
+    pub fn connect() -> anyhow::Result<Self> {
+        let (id, key) = Self::identity()?;
+        let mut mount = ptr::null_mut();
+        ok(unsafe { ceph_create(&mut mount, CString::new(id)?.as_ptr()) })
+            .context("ceph_create")?;
+        let setup = (|| -> anyhow::Result<*mut c_void> {
+            ok(unsafe { ceph_conf_read_file(mount, c"/etc/ceph/ceph.conf".as_ptr()) })
+                .context("ceph_conf_read_file")?;
+            ok(unsafe {
+                ceph_conf_set(
+                    mount,
+                    c"keyring".as_ptr(),
+                    CString::new(key).unwrap().as_ptr(),
+                )
+            })
+            .context("ceph_conf_set keyring")?;
+            ok(unsafe { ceph_select_filesystem(mount, c"remu-share".as_ptr()) })
+                .context("ceph_select_filesystem")?;
+            ok(unsafe { ceph_mount(mount, c"/vm-shared".as_ptr()) })
+                .context("ceph_mount /vm-shared")?;
+            let mut root = ptr::null_mut();
+            ok(unsafe { ceph_ll_lookup_root(mount, &mut root) }).context("ceph_ll_lookup_root")?;
+            Ok(root)
+        })();
+        let root = match setup {
+            Ok(root) => root,
+            Err(error) => {
+                unsafe {
+                    ceph_unmount(mount);
+                    ceph_release(mount);
+                }
+                return Err(error).context("initialize CephFS /vm-shared");
+            }
+        };
+        let mut inodes = HashMap::new();
+        inodes.insert(1, Inode { ptr: root, refs: 1 });
+        Ok(Self {
+            state: Mutex::new(State {
+                mount,
+                inodes,
+                handles: HashMap::new(),
+                next_handle: 1,
+            }),
+        })
+    }
+}
+
+pub struct Entries {
+    items: Vec<(u64, u64, u32, CString)>,
+    at: usize,
+}
+impl DirectoryIterator for Entries {
+    fn next(&mut self) -> Option<DirEntry<'_>> {
+        let (ino, offset, kind, name) = self.items.get(self.at)?;
+        self.at += 1;
+        Some(DirEntry {
+            ino: *ino,
+            offset: *offset,
+            type_: *kind,
+            name,
+        })
+    }
+}
+
+impl FileSystem for CephFs {
+    type Inode = u64;
+    type Handle = u64;
+    type DirIter = Entries;
+
+    fn init(&self, _: FsOptions) -> io::Result<FsOptions> {
+        Ok(FsOptions::empty())
+    }
+    fn lookup(&self, _: Context, parent: u64, name: &CStr) -> io::Result<Entry> {
+        let p = Perm::service()?;
+        self.state.lock().unwrap().lookup(parent, name, p.0)
+    }
+    fn forget(&self, _: Context, id: u64, count: u64) {
+        if id == 1 {
+            return;
+        }
+        let mut s = self.state.lock().unwrap();
+        let Some(inode) = s.inodes.get_mut(&id) else {
+            return;
+        };
+        let n = count.min(inode.refs).min(c_int::MAX as u64);
+        if n == 0 {
+            return;
+        }
+        inode.refs -= n;
+        let ptr = inode.ptr;
+        if inode.refs == 0 {
+            s.inodes.remove(&id);
+        }
+        unsafe {
+            ceph_ll_forget(s.mount, ptr, n as c_int);
+        }
+    }
+    fn getattr(&self, _: Context, id: u64, _: Option<u64>) -> io::Result<(libc::stat64, Duration)> {
+        let p = Perm::service()?;
+        Ok((self.state.lock().unwrap().getattr(id, p.0)?, TIMEOUT))
+    }
+    fn setattr(
+        &self,
+        _: Context,
+        id: u64,
+        attr: libc::stat64,
+        _: Option<u64>,
+        valid: SetattrValid,
+    ) -> io::Result<(libc::stat64, Duration)> {
+        let p = Perm::service()?;
+        let s = self.state.lock().unwrap();
+        let mut st = Statx::default();
+        let mut mask = 0;
+        if valid.contains(SetattrValid::MODE) {
+            st.mode = attr.st_mode as _;
+            mask |= 1;
+        }
+        if valid.contains(SetattrValid::UID) {
+            st.uid = attr.st_uid;
+            mask |= 4;
+        }
+        if valid.contains(SetattrValid::GID) {
+            st.gid = attr.st_gid;
+            mask |= 8;
+        }
+        if valid.contains(SetattrValid::SIZE) {
+            st.size = attr.st_size as _;
+            mask |= 0x200;
+        }
+        if valid.contains(SetattrValid::ATIME) {
+            st.atime = libc::timespec {
+                tv_sec: attr.st_atime,
+                tv_nsec: attr.st_atime_nsec,
+            };
+            mask |= 0x20;
+        }
+        if valid.contains(SetattrValid::MTIME) {
+            st.mtime = libc::timespec {
+                tv_sec: attr.st_mtime,
+                tv_nsec: attr.st_mtime_nsec,
+            };
+            mask |= 0x40;
+        }
+        if valid.intersects(SetattrValid::ATIME_NOW | SetattrValid::MTIME_NOW) {
+            let mut now: libc::timespec = unsafe { mem::zeroed() };
+            if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if valid.contains(SetattrValid::ATIME_NOW) {
+                st.atime = now;
+                mask |= 0x20;
+            }
+            if valid.contains(SetattrValid::MTIME_NOW) {
+                st.mtime = now;
+                mask |= 0x40;
+            }
+        }
+        ok(unsafe { ceph_ll_setattr(s.mount, s.inode(id)?, &mut st, mask, p.0) })?;
+        Ok((s.getattr(id, p.0)?, TIMEOUT))
+    }
+    fn open(
+        &self,
+        _: Context,
+        id: u64,
+        _: bool,
+        flags: u32,
+    ) -> io::Result<(Option<u64>, OpenOptions)> {
+        let p = Perm::service()?;
+        let mut s = self.state.lock().unwrap();
+        let mut fh = ptr::null_mut();
+        ok(unsafe { ceph_ll_open(s.mount, s.inode(id)?, flags as _, &mut fh, p.0) })?;
+        Ok((
+            Some(s.add_handle(fh, id, false, flags & libc::O_APPEND as u32 != 0)),
+            OpenOptions::DIRECT_IO,
+        ))
+    }
+    fn create(
+        &self,
+        _: Context,
+        parent: u64,
+        name: &CStr,
+        mode: u32,
+        _: bool,
+        flags: u32,
+        umask: u32,
+        _: Extensions,
+    ) -> io::Result<(Entry, Option<u64>, OpenOptions)> {
+        valid_name(name)?;
+        let p = Perm::service()?;
+        let mut s = self.state.lock().unwrap();
+        let mut inode = ptr::null_mut();
+        let mut fh = ptr::null_mut();
+        let mut st = Statx::default();
+        ok(unsafe {
+            ceph_ll_create(
+                s.mount,
+                s.inode(parent)?,
+                name.as_ptr(),
+                mode & !umask,
+                flags as _,
+                &mut inode,
+                &mut fh,
+                &mut st,
+                STATS,
+                0,
+                p.0,
+            )
+        })?;
+        let e = s.add_inode(st, inode);
+        let h = s.add_handle(fh, e.inode, false, flags & libc::O_APPEND as u32 != 0);
+        Ok((e, Some(h), OpenOptions::DIRECT_IO))
+    }
+    fn read<W: Write + ZeroCopyWriter>(
+        &self,
+        _: Context,
+        id: u64,
+        handle: u64,
+        mut writer: W,
+        size: u32,
+        offset: u64,
+        _: Option<u64>,
+        _: u32,
+    ) -> io::Result<usize> {
+        bounded(size, MAX_IO)?;
+        let s = self.state.lock().unwrap();
+        let fh = s.handle(handle, id, false)?;
+        let mut buf = vec![0; size as usize];
+        let n = result(unsafe {
+            ceph_ll_read(
+                s.mount,
+                fh,
+                offset
+                    .try_into()
+                    .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?,
+                size as _,
+                buf.as_mut_ptr().cast(),
+            )
+        })?;
+        writer.write_all(&buf[..n])?;
+        Ok(n)
+    }
+    fn write<R: Read + ZeroCopyReader>(
+        &self,
+        _: Context,
+        id: u64,
+        handle: u64,
+        mut reader: R,
+        size: u32,
+        offset: u64,
+        _: Option<u64>,
+        _: bool,
+        _: bool,
+        _: u32,
+    ) -> io::Result<usize> {
+        bounded(size, MAX_IO)?;
+        let mut buf = vec![0; size as usize];
+        reader.read_exact(&mut buf)?;
+        let s = self.state.lock().unwrap();
+        let fh = s.handle(handle, id, false)?;
+        let append = s.handles.get(&handle).is_some_and(|h| h.append);
+        result(unsafe {
+            ceph_ll_write(
+                s.mount,
+                fh,
+                if append {
+                    -1
+                } else {
+                    offset
+                        .try_into()
+                        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?
+                },
+                size as _,
+                buf.as_ptr().cast(),
+            )
+        })
+    }
+    fn flush(&self, _: Context, id: u64, handle: u64, _: u64) -> io::Result<()> {
+        let s = self.state.lock().unwrap();
+        ok(unsafe { ceph_ll_fsync(s.mount, s.handle(handle, id, false)?, 0) })
+    }
+    fn fsync(&self, _: Context, id: u64, data: bool, handle: u64) -> io::Result<()> {
+        let s = self.state.lock().unwrap();
+        ok(unsafe { ceph_ll_fsync(s.mount, s.handle(handle, id, false)?, i32::from(data)) })
+    }
+    fn fallocate(
+        &self,
+        _: Context,
+        id: u64,
+        handle: u64,
+        mode: u32,
+        offset: u64,
+        length: u64,
+    ) -> io::Result<()> {
+        let s = self.state.lock().unwrap();
+        ok(unsafe {
+            ceph_ll_fallocate(
+                s.mount,
+                s.handle(handle, id, false)?,
+                mode as _,
+                offset.try_into().map_err(|_| missing())?,
+                length.try_into().map_err(|_| missing())?,
+            )
+        })
+    }
+    fn release(
+        &self,
+        _: Context,
+        id: u64,
+        _: u32,
+        handle: u64,
+        flush: bool,
+        _: bool,
+        _: Option<u64>,
+    ) -> io::Result<()> {
+        let mut s = self.state.lock().unwrap();
+        let fh = s.handle(handle, id, false)?;
+        if flush {
+            ok(unsafe { ceph_ll_fsync(s.mount, fh, 0) })?;
+        }
+        s.handles.remove(&handle);
+        ok(unsafe { ceph_ll_close(s.mount, fh) })
+    }
+    fn mkdir(
+        &self,
+        _: Context,
+        parent: u64,
+        name: &CStr,
+        mode: u32,
+        umask: u32,
+        _: Extensions,
+    ) -> io::Result<Entry> {
+        valid_name(name)?;
+        let p = Perm::service()?;
+        let mut s = self.state.lock().unwrap();
+        let mut inode = ptr::null_mut();
+        let mut st = Statx::default();
+        ok(unsafe {
+            ceph_ll_mkdir(
+                s.mount,
+                s.inode(parent)?,
+                name.as_ptr(),
+                mode & !umask,
+                &mut inode,
+                &mut st,
+                STATS,
+                0,
+                p.0,
+            )
+        })?;
+        Ok(s.add_inode(st, inode))
+    }
+    fn mknod(
+        &self,
+        _: Context,
+        parent: u64,
+        name: &CStr,
+        mode: u32,
+        dev: u32,
+        umask: u32,
+        _: Extensions,
+    ) -> io::Result<Entry> {
+        valid_name(name)?;
+        let p = Perm::service()?;
+        let mut s = self.state.lock().unwrap();
+        let mut inode = ptr::null_mut();
+        let mut st = Statx::default();
+        ok(unsafe {
+            ceph_ll_mknod(
+                s.mount,
+                s.inode(parent)?,
+                name.as_ptr(),
+                mode & !umask,
+                dev as _,
+                &mut inode,
+                &mut st,
+                STATS,
+                0,
+                p.0,
+            )
+        })?;
+        Ok(s.add_inode(st, inode))
+    }
+    fn unlink(&self, _: Context, parent: u64, name: &CStr) -> io::Result<()> {
+        valid_name(name)?;
+        let p = Perm::service()?;
+        let s = self.state.lock().unwrap();
+        ok(unsafe { ceph_ll_unlink(s.mount, s.inode(parent)?, name.as_ptr(), p.0) })
+    }
+    fn rmdir(&self, _: Context, parent: u64, name: &CStr) -> io::Result<()> {
+        valid_name(name)?;
+        let p = Perm::service()?;
+        let s = self.state.lock().unwrap();
+        ok(unsafe { ceph_ll_rmdir(s.mount, s.inode(parent)?, name.as_ptr(), p.0) })
+    }
+    fn rename(
+        &self,
+        _: Context,
+        olddir: u64,
+        oldname: &CStr,
+        newdir: u64,
+        newname: &CStr,
+        flags: u32,
+    ) -> io::Result<()> {
+        valid_name(oldname)?;
+        valid_name(newname)?;
+        if flags != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let p = Perm::service()?;
+        let s = self.state.lock().unwrap();
+        ok(unsafe {
+            ceph_ll_rename(
+                s.mount,
+                s.inode(olddir)?,
+                oldname.as_ptr(),
+                s.inode(newdir)?,
+                newname.as_ptr(),
+                p.0,
+            )
+        })
+    }
+    fn link(&self, _: Context, inode: u64, parent: u64, name: &CStr) -> io::Result<Entry> {
+        valid_name(name)?;
+        let p = Perm::service()?;
+        let mut s = self.state.lock().unwrap();
+        ok(unsafe {
+            ceph_ll_link(
+                s.mount,
+                s.inode(inode)?,
+                s.inode(parent)?,
+                name.as_ptr(),
+                p.0,
+            )
+        })?;
+        s.lookup(parent, name, p.0)
+    }
+    fn symlink(
+        &self,
+        _: Context,
+        target: &CStr,
+        parent: u64,
+        name: &CStr,
+        _: Extensions,
+    ) -> io::Result<Entry> {
+        valid_name(name)?;
+        let p = Perm::service()?;
+        let mut s = self.state.lock().unwrap();
+        let mut inode = ptr::null_mut();
+        let mut st = Statx::default();
+        ok(unsafe {
+            ceph_ll_symlink(
+                s.mount,
+                s.inode(parent)?,
+                name.as_ptr(),
+                target.as_ptr(),
+                &mut inode,
+                &mut st,
+                STATS,
+                0,
+                p.0,
+            )
+        })?;
+        Ok(s.add_inode(st, inode))
+    }
+    fn readlink(&self, _: Context, id: u64) -> io::Result<Vec<u8>> {
+        let p = Perm::service()?;
+        let s = self.state.lock().unwrap();
+        let mut buf = vec![0; 4096];
+        let n = result(unsafe {
+            ceph_ll_readlink(
+                s.mount,
+                s.inode(id)?,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                p.0,
+            )
+        })?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+    fn opendir(&self, _: Context, id: u64, _: u32) -> io::Result<(Option<u64>, OpenOptions)> {
+        let p = Perm::service()?;
+        let mut s = self.state.lock().unwrap();
+        let mut dir = ptr::null_mut();
+        ok(unsafe { ceph_ll_opendir(s.mount, s.inode(id)?, &mut dir, p.0) })?;
+        Ok((
+            Some(s.add_handle(dir, id, true, false)),
+            OpenOptions::empty(),
+        ))
+    }
+    fn readdir(
+        &self,
+        _: Context,
+        id: u64,
+        handle: u64,
+        _: u32,
+        offset: u64,
+    ) -> io::Result<Entries> {
+        let s = self.state.lock().unwrap();
+        let dir = s.handle(handle, id, true)?;
+        unsafe {
+            ceph_seekdir(s.mount, dir, offset as i64);
+        }
+        let mut items = Vec::new();
+        loop {
+            let de = unsafe { ceph_readdir(s.mount, dir) };
+            if de.is_null() {
+                break;
+            }
+            let de = unsafe { &*de };
+            let name = unsafe { CStr::from_ptr(de.d_name.as_ptr()) }.to_owned();
+            let next = unsafe { ceph_telldir(s.mount, dir) };
+            items.push((de.d_ino as _, next as _, de.d_type as _, name));
+            if items.len() >= 4096 {
+                break;
+            }
+        }
+        Ok(Entries { items, at: 0 })
+    }
+    fn releasedir(&self, _: Context, id: u64, _: u32, handle: u64) -> io::Result<()> {
+        let mut s = self.state.lock().unwrap();
+        let dir = s.handle(handle, id, true)?;
+        s.handles.remove(&handle);
+        ok(unsafe { ceph_ll_releasedir(s.mount, dir) })
+    }
+    fn fsyncdir(&self, _: Context, id: u64, data: bool, handle: u64) -> io::Result<()> {
+        let s = self.state.lock().unwrap();
+        s.handle(handle, id, true)?;
+        ok(unsafe { ceph_ll_sync_inode(s.mount, s.inode(id)?, i32::from(data)) })
+    }
+    fn statfs(&self, _: Context, id: u64) -> io::Result<libc::statvfs64> {
+        let s = self.state.lock().unwrap();
+        let mut st = unsafe { mem::zeroed() };
+        ok(unsafe { ceph_ll_statfs(s.mount, s.inode(id)?, &mut st) })?;
+        Ok(st)
+    }
+    fn syncfs(&self, _: Context, _: u64) -> io::Result<()> {
+        let s = self.state.lock().unwrap();
+        ok(unsafe { ceph_sync_fs(s.mount) })
+    }
+    fn setxattr(
+        &self,
+        _: Context,
+        id: u64,
+        name: &CStr,
+        value: &[u8],
+        flags: u32,
+        _: SetxattrFlags,
+    ) -> io::Result<()> {
+        valid_name(name)?;
+        bounded(
+            value
+                .len()
+                .try_into()
+                .map_err(|_| io::Error::from_raw_os_error(libc::E2BIG))?,
+            MAX_XATTR,
+        )?;
+        let p = Perm::service()?;
+        let s = self.state.lock().unwrap();
+        ok(unsafe {
+            ceph_ll_setxattr(
+                s.mount,
+                s.inode(id)?,
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                flags as _,
+                p.0,
+            )
+        })
+    }
+    fn getxattr(&self, _: Context, id: u64, name: &CStr, size: u32) -> io::Result<GetxattrReply> {
+        valid_name(name)?;
+        bounded(size, MAX_XATTR)?;
+        let p = Perm::service()?;
+        let s = self.state.lock().unwrap();
+        let mut buf = vec![0; size as usize];
+        let n = result(unsafe {
+            ceph_ll_getxattr(
+                s.mount,
+                s.inode(id)?,
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                p.0,
+            )
+        })?;
+        if size == 0 {
+            Ok(GetxattrReply::Count(n as _))
+        } else {
+            buf.truncate(n);
+            Ok(GetxattrReply::Value(buf))
+        }
+    }
+    fn listxattr(&self, _: Context, id: u64, size: u32) -> io::Result<ListxattrReply> {
+        bounded(size, MAX_XATTR)?;
+        let p = Perm::service()?;
+        let s = self.state.lock().unwrap();
+        let mut buf = vec![0; size as usize];
+        let mut actual = 0;
+        ok(unsafe {
+            ceph_ll_listxattr(
+                s.mount,
+                s.inode(id)?,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut actual,
+                p.0,
+            )
+        })?;
+        if size == 0 {
+            Ok(ListxattrReply::Count(actual as _))
+        } else {
+            buf.truncate(actual);
+            Ok(ListxattrReply::Names(buf))
+        }
+    }
+    fn removexattr(&self, _: Context, id: u64, name: &CStr) -> io::Result<()> {
+        valid_name(name)?;
+        let p = Perm::service()?;
+        let s = self.state.lock().unwrap();
+        ok(unsafe { ceph_ll_removexattr(s.mount, s.inode(id)?, name.as_ptr(), p.0) })
+    }
+}

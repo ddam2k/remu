@@ -32,4 +32,4 @@ remu의 VirtIO-fs 구현은 두 노드에서 게스트 읽기·쓰기와 교차 
 
 읽기는 직전에 쓴 파일을 대상으로 해 호스트·게스트 캐시가 데워진 값이다. 모드 순서는 QEMU 다음 remu였고, 캐시를 강제로 제거하지 않았다. QEMU는 직렬 Unix 소켓, remu는 콘솔 API로 명령을 전달했으므로 작은 작업에는 제어 경로 시간도 포함된다. node-b QEMU 쓰기는 1회차 5.198초, 다음 두 회차 3.112·3.139초로 변동했다. 이 수치는 현재 구성의 **종단 간 성능**이며 VirtIO-fs 장치 구현의 순수 처리 시간만 분리한 값은 아니다.
 
-`remu`의 `shared_folder: "remu-share"`는 이제 VirtIO-fs 장치를 뜻한다. 게스트에는 `virtiofs` 드라이버가 필요하고, 호스트에는 `virtiofsd` 패키지와 CephFS 마운트가 필요하다. QEMU 실행 파일은 remu 운영 경로에 포함되지 않는다. VM 스냅샷은 외부 CephFS 상태를 담지 않으므로 이 장치가 달린 VM에서는 지원하지 않는다. 설정 방법은 [CephFS 공유 폴더 문서](../docs/cephfs-shared-folder.md)를 따른다.
+`remu`의 `shared_folder: "remu-share"`는 VirtIO-fs 장치를 뜻한다. 이 측정 당시에는 호스트 `virtiofsd` 패키지와 CephFS 마운트가 필요했다. 현재 remu는 `remud` 내부의 `libcephfs` 백엔드를 사용한다. VM 스냅샷은 외부 CephFS 상태를 담지 않으므로 이 장치가 달린 VM에서는 지원하지 않는다. 현재 설정 방법은 [CephFS 공유 폴더 문서](../docs/cephfs-shared-folder.md)를 따른다.
