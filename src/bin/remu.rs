@@ -437,7 +437,7 @@ struct Start {
     /// Attach an RBD data image; repeat up to seven times.
     #[arg(long = "data-disk")]
     data_disk: Vec<String>,
-    /// Attach the CephFS-backed VirtIO 9P shared folder (remu-share).
+    /// Attach the CephFS-backed VirtIO-fs shared folder (remu-share).
     #[arg(long, default_value = "")]
     shared_folder: String,
     #[arg(long, default_value = "")]

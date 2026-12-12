@@ -21,7 +21,7 @@ const CMDLINE: usize = 0x20000;
 
 pub fn validate(b: &Boot) -> Result<()> {
     ensure!(
-        b.shared_folder.is_empty() || b.shared_folder == crate::share::NAME,
+        b.shared_folder.is_empty() || b.shared_folder == crate::virtiofs::NAME,
         "shared_folder must be remu-share"
     );
     ensure!(

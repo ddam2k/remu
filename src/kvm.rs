@@ -251,7 +251,10 @@ impl Vm {
         let vm = &self.vm;
         let map_size = self.map_size;
         let worker = thread::current();
-        self.board.lock().unwrap().set_share_waker(worker.clone());
+        self.board
+            .lock()
+            .unwrap()
+            .set_virtiofs_waker(worker.clone());
         let clocks: Vec<_> = if measure_cpu {
             self.cpus.iter().map(|_| AtomicI32::new(0)).collect()
         } else {
@@ -449,7 +452,13 @@ fn cpu_sample(clocks: &[AtomicI32], previous: &mut Option<(Instant, u64)>) -> Op
 }
 
 pub fn ram(config: &Boot, rom: &[u8], backing: Option<&File>) -> Result<Memory> {
-    Memory::new((config.memory_mib as usize) << 20, rom, backing)
+    let len = (config.memory_mib as usize) << 20;
+    if config.shared_folder.is_empty() {
+        Memory::new(len, rom, backing)
+    } else {
+        ensure!(backing.is_none(), "VirtIO-fs snapshots are unsupported");
+        Memory::new_shared(len, rom)
+    }
 }
 
 fn register_memory(vm: &VmFd, memory: &Memory, track: bool) -> Result<()> {
@@ -797,7 +806,7 @@ fn run_cpu(
                     let width = boot::le32(&info, 16) as usize;
                     ensure!((1..=8).contains(&width), "invalid KVM MMIO width");
                     let write = info[20] != 0;
-                    machine.mmio(boot::le64(&info, 0), &mut info[8..8 + width], write);
+                    machine.mmio(boot::le64(&info, 0), &mut info[8..8 + width], write)?;
                     if !write {
                         unsafe {
                             std::ptr::copy_nonoverlapping(info[8..].as_ptr(), raw.add(40), width);

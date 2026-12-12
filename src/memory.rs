@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr::NonNull;
 
 pub const HIGH_RAM: u64 = 1 << 32;
@@ -15,6 +15,7 @@ pub struct Memory {
     pub low: usize,
     rom_len: usize,
     backed: bool,
+    shared: Option<File>,
     tracking: bool,
     pub dirty: BTreeSet<u64>,
 }
@@ -25,8 +26,16 @@ unsafe impl Send for Memory {}
 
 impl Memory {
     pub fn new(len: usize, rom: &[u8], backing: Option<&File>) -> Result<Self> {
+        Self::create(len, rom, backing, false)
+    }
+
+    pub fn new_shared(len: usize, rom: &[u8]) -> Result<Self> {
+        Self::create(len, rom, None, true)
+    }
+
+    fn create(len: usize, rom: &[u8], backing: Option<&File>, shared: bool) -> Result<Self> {
         ensure!(
-            backing.is_none() || rom.is_empty(),
+            (backing.is_none() || rom.is_empty()) && !(backing.is_some() && shared),
             "firmware snapshots are unsupported"
         );
         if let Some(file) = backing {
@@ -35,9 +44,24 @@ impl Memory {
                 "snapshot RAM length differs from VM configuration"
             );
         }
-        let flags = libc::MAP_PRIVATE
-            | libc::MAP_NORESERVE
-            | if backing.is_none() {
+        let shared_file = if shared {
+            let fd =
+                unsafe { libc::memfd_create(c"remu-virtiofs-ram".as_ptr(), libc::MFD_CLOEXEC) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error()).context("create shared VM RAM");
+            }
+            let file = unsafe { File::from_raw_fd(fd) };
+            file.set_len((len + rom.len()) as u64)?;
+            Some(file)
+        } else {
+            None
+        };
+        let flags = if shared {
+            libc::MAP_SHARED
+        } else {
+            libc::MAP_PRIVATE
+        } | libc::MAP_NORESERVE
+            | if backing.is_none() && !shared {
                 libc::MAP_ANONYMOUS
             } else {
                 0
@@ -48,7 +72,10 @@ impl Memory {
                 len + rom.len(),
                 libc::PROT_READ | libc::PROT_WRITE,
                 flags,
-                backing.map_or(-1, AsRawFd::as_raw_fd),
+                shared_file
+                    .as_ref()
+                    .or(backing)
+                    .map_or(-1, AsRawFd::as_raw_fd),
                 0,
             )
         };
@@ -61,6 +88,7 @@ impl Memory {
             low: len.min(LOW_LIMIT),
             rom_len: rom.len(),
             backed: backing.is_some(),
+            shared: shared_file,
             tracking: false,
             dirty: BTreeSet::new(),
         };
@@ -82,10 +110,15 @@ impl Memory {
         Ok(memory)
     }
 
+    pub(crate) fn shared_fd(&self) -> Option<i32> {
+        self.shared.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
     pub(crate) fn prefer_huge_pages(&self) {
         const HUGE_PAGE: usize = 2 << 20;
         let len = self.len / HUGE_PAGE * HUGE_PAGE;
         if self.backed
+            || self.shared.is_some()
             || self.rom_len != 0
             || len == 0
             || !self.base.addr().get().is_multiple_of(HUGE_PAGE)

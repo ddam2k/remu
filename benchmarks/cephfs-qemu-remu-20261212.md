@@ -1,5 +1,7 @@
 # CephFS 공유 폴더: QEMU 9P와 remu 9P 비교 — 2026-12-12
 
+이 문서는 VirtIO-fs 구현 전의 역사적 측정이다. 현재 remu는 9P를 제거하고 VirtIO-fs를 사용한다. [현재 구현의 QEMU 비교](cephfs-virtiofs-qemu-remu-20261212.md)를 참조한다.
+
 ## 비교 대상
 
 두 제품 모두 node-a와 node-b에 이미 마운트된 **같은 CephFS `remu-share/vm-shared` 디렉터리**를 게스트에 VirtIO 9P 장치로 제공했다. 게스트에는 CephX 키나 Ceph 네트워크 연결을 주지 않았다.

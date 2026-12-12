@@ -1,5 +1,7 @@
 # CephFS 호스트 커널 마운트 공유: VirtIO-fs, remu 9P, 게스트 직접 마운트
 
+이 문서는 VirtIO-fs 구현 전의 역사적 측정이다. 현재 remu는 9P를 제거하고 VirtIO-fs를 사용한다. [현재 구현의 QEMU 비교](cephfs-virtiofs-qemu-remu-20261212.md)를 참조한다.
+
 시험일: 2026-12-12. node-a와 node-b의 동일한 CephFS `remu-share/vm-shared` 디렉터리를 사용했다. 회차별 값은 [JSON](cephfs-host-mount-3way-20261212.json)에 있다.
 
 ## 비교한 경로
