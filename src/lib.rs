@@ -11,4 +11,5 @@ pub mod memory;
 pub mod net;
 pub mod rbd;
 pub mod server;
+pub mod share;
 pub mod virtio;

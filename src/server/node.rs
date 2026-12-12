@@ -115,6 +115,13 @@ pub(super) async fn inspect(
 ) -> Http<Json<DiskDemand>> {
     app.auth(&headers)?;
     boot::validate(&boot).map_err(bad)?;
+    if !boot.shared_folder.is_empty() {
+        crate::share::Share::available().map_err(|error| {
+            conflict(&format!(
+                "shared folder unavailable on this node: {error:#}"
+            ))
+        })?;
+    }
     for path in [
         &boot.kernel,
         &boot.initrd,

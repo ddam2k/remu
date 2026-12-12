@@ -423,7 +423,7 @@ struct Start {
     #[arg(long)]
     source_node: Option<String>,
     /// Start a new VM from a snapshot's disk as a cold boot.
-    #[arg(long, requires = "source_node", conflicts_with_all = ["disk", "boot_disk", "data_disk", "cdrom", "seed", "kernel", "initrd", "bios", "create_disk"])]
+    #[arg(long, requires = "source_node", conflicts_with_all = ["disk", "boot_disk", "data_disk", "shared_folder", "cdrom", "seed", "kernel", "initrd", "bios", "create_disk"])]
     snapshot_template: Option<String>,
     /// Reuse this ID when retrying the same cluster start request.
     #[arg(long)]
@@ -437,6 +437,9 @@ struct Start {
     /// Attach an RBD data image; repeat up to seven times.
     #[arg(long = "data-disk")]
     data_disk: Vec<String>,
+    /// Attach the CephFS-backed VirtIO 9P shared folder (remu-share).
+    #[arg(long, default_value = "")]
+    shared_folder: String,
     #[arg(long, default_value = "")]
     cdrom: String,
     #[arg(long, default_value = "")]
@@ -866,6 +869,7 @@ impl Client {
                 request.boot = Some(Boot {
                     disk,
                     data_disks: start.data_disk,
+                    shared_folder: start.shared_folder,
                     order,
                     fast_boot: fast,
                     disk_controller: start.disk_controller,

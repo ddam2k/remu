@@ -12,6 +12,8 @@ pub struct Boot {
     pub disk: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub data_disks: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub shared_folder: String,
     pub disk_controller: String,
     pub create_disk_gib: u16,
     pub cdrom: String,
@@ -38,6 +40,7 @@ impl Default for Boot {
         Self {
             disk: String::new(),
             data_disks: Vec::new(),
+            shared_folder: String::new(),
             disk_controller: "ide".into(),
             create_disk_gib: 0,
             cdrom: String::new(),

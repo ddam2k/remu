@@ -1,6 +1,6 @@
 use crate::{
     api::Boot,
-    machine::{FIRST_DATA_DISK, FIRST_EXTRA_NIC, NIC_IRQ},
+    machine::{FIRST_DATA_DISK, FIRST_EXTRA_NIC, NIC_IRQ, SHARE_SLOT},
     memory::{HIGH_RAM, LOW_LIMIT, Memory},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -20,6 +20,10 @@ const PARAMS: usize = 0x90000;
 const CMDLINE: usize = 0x20000;
 
 pub fn validate(b: &Boot) -> Result<()> {
+    ensure!(
+        b.shared_folder.is_empty() || b.shared_folder == crate::share::NAME,
+        "shared_folder must be remu-share"
+    );
     ensure!(
         b.data_disks.len() <= 7,
         "a VM supports at most seven data disks"
@@ -118,7 +122,8 @@ pub fn validate(b: &Boot) -> Result<()> {
 }
 
 pub fn can_snapshot(b: &Boot) -> bool {
-    !b.kernel.is_empty()
+    b.shared_folder.is_empty()
+        && !b.kernel.is_empty()
         && !crate::rbd::is_uri(&b.disk)
         && b.data_disks.is_empty()
         && !b.disk.is_empty()
@@ -534,7 +539,11 @@ fn devices(b: &Boot, extra_nics: usize) -> Vec<u8> {
         )
     }))
     .chain((0..b.data_disks.len()).map(|i| (true, u32::from(FIRST_DATA_DISK) + i as u32, 10)))
-    {
+    .chain(std::iter::once((
+        !b.shared_folder.is_empty(),
+        u32::from(SHARE_SLOT),
+        10,
+    ))) {
         if enabled {
             routes[0] += 1;
             routes.extend(package(
@@ -750,6 +759,23 @@ mod rbd_tests {
         assert!(validate(&boot).is_err());
         boot.data_disks.pop();
         boot.disk_controller = "ide".into();
+        assert!(validate(&boot).is_err());
+    }
+
+    #[test]
+    fn shared_folder_accepts_only_the_fixed_export_and_disables_snapshots() {
+        let mut boot = Boot {
+            disk: "test.raw".into(),
+            kernel: "vmlinuz".into(),
+            disk_controller: "virtio-blk".into(),
+            no_network: true,
+            ..Boot::default()
+        };
+        assert!(can_snapshot(&boot));
+        boot.shared_folder = "remu-share".into();
+        validate(&boot).unwrap();
+        assert!(!can_snapshot(&boot));
+        boot.shared_folder = "/tmp/arbitrary-export".into();
         assert!(validate(&boot).is_err());
     }
 }

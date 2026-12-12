@@ -3,6 +3,7 @@ use crate::{
     disk::Disk,
     memory::{Memory, PAGE},
     net::Network,
+    share::{self, Share},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{Ordering, fence};
@@ -136,6 +137,7 @@ pub enum Kind {
     Block,
     Network,
     Balloon { reporting: bool, stats: bool },
+    Share,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -167,6 +169,7 @@ impl Virtio {
         memory: &mut Memory,
         disk: Option<&mut Disk>,
         net: Option<&mut Network>,
+        share: Option<&mut Share>,
         mac: &mut [u8; 6],
         command: u8,
     ) -> u32 {
@@ -183,6 +186,11 @@ impl Virtio {
                 }
                 Kind::Network => &mut mac[..],
                 Kind::Balloon { .. } => &mut self.balloon[..],
+                Kind::Share => {
+                    config[..2].copy_from_slice(&(share::NAME.len() as u16).to_le_bytes());
+                    config[2..2 + share::NAME.len()].copy_from_slice(share::NAME.as_bytes());
+                    &mut config[..2 + share::NAME.len()]
+                }
             };
             let mut output = [0; 4];
             for (i, out) in output[..width].iter_mut().enumerate() {
@@ -208,6 +216,7 @@ impl Virtio {
                 (if reporting { POISON | REPORTING } else { 0 })
                     | (if stats { BALLOON_STATS } else { 0 })
             }
+            Kind::Share => 1,
         };
         let nr = match kind {
             Kind::Block => 1,
@@ -216,6 +225,7 @@ impl Virtio {
                 2 + u16::from(self.features & REPORTING != 0)
                     + u16::from(self.features & BALLOON_STATS != 0)
             }
+            Kind::Share => 1,
         };
         match (offset, width) {
             (0, 4) => features,
@@ -271,6 +281,11 @@ impl Virtio {
                                 self.report(memory, (value as usize).min(2));
                             }
                         }
+                        Kind::Share => {
+                            if let Some(share) = share {
+                                self.share(memory, share);
+                            }
+                        }
                     }
                 }
                 0
@@ -295,6 +310,64 @@ impl Virtio {
 
     fn ready(&self, command: u8) -> bool {
         self.status & 0xc4 == 4 && command & 4 != 0
+    }
+
+    fn share(&mut self, memory: &mut Memory, share: &mut Share) {
+        let queue = &mut self.queues[0];
+        for _ in 0..queue.available(memory) {
+            let head = queue.head(memory);
+            let mut written = 0;
+            if let Some(chain) = queue.descriptors(memory, head, SIZE as usize) {
+                let mut request = Vec::new();
+                let mut output = Vec::new();
+                let mut valid = true;
+                for descriptor in &chain {
+                    if descriptor.write {
+                        output.push(*descriptor);
+                    } else if !output.is_empty()
+                        || descriptor.len > share::MAX_PDU.saturating_sub(request.len())
+                    {
+                        valid = false;
+                        break;
+                    } else {
+                        let offset = request.len();
+                        request.resize(offset + descriptor.len, 0);
+                        valid &= memory.read(descriptor.addr, &mut request[offset..]);
+                    }
+                }
+                let capacity = output.iter().try_fold(0usize, |n, d| n.checked_add(d.len));
+                if valid && !output.is_empty() && capacity.is_some_and(|n| n >= 11) {
+                    let reply = match share.request(&request) {
+                        Ok(reply) => reply,
+                        Err(_) => {
+                            let mut error = vec![11, 0, 0, 0, 7, 0, 0, 5, 0, 0, 0];
+                            if request.len() >= 7 {
+                                error[5..7].copy_from_slice(&request[5..7]);
+                            }
+                            error
+                        }
+                    };
+                    let reply = if capacity.unwrap() >= reply.len() {
+                        reply
+                    } else {
+                        let mut error = vec![11, 0, 0, 0, 7, 0, 0, 5, 0, 0, 0];
+                        if request.len() >= 7 {
+                            error[5..7].copy_from_slice(&request[5..7]);
+                        }
+                        error
+                    };
+                    for descriptor in &output {
+                        let len = descriptor.len.min(reply.len() - written);
+                        if len == 0 {
+                            break;
+                        }
+                        memory.write(descriptor.addr, &reply[written..written + len]);
+                        written += len;
+                    }
+                }
+            }
+            self.interrupt |= u8::from(queue.complete(memory, head, written as u32));
+        }
     }
 
     pub(crate) fn can_defer_block(&self, command: u8) -> bool {

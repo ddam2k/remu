@@ -8,6 +8,7 @@ use crate::{
     disk::Disk,
     memory::Memory,
     net::{Network, NetworkMonitor},
+    share::Share,
     virtio::{Kind, Virtio},
 };
 use anyhow::Result;
@@ -27,6 +28,7 @@ const SERIAL_CAPACITY: usize = 4096;
 const DEVS: [u8; 7] = [0, 8, 9, 24, 32, 11, 40];
 pub(crate) const FIRST_EXTRA_NIC: u8 = 6;
 pub(crate) const FIRST_DATA_DISK: u8 = 13;
+pub(crate) const SHARE_SLOT: u8 = 20;
 pub(crate) const NIC_IRQ: u8 = 11;
 const NIC_BAR_SIZE: u32 = 32;
 
@@ -60,6 +62,8 @@ pub struct Devices {
     extra_nics: Vec<ExtraNic>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     extra_blocks: Vec<Virtio>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    share: Option<Virtio>,
 }
 
 impl Devices {
@@ -71,14 +75,23 @@ impl Devices {
         anyhow::ensure!(
             self.extra_nics.len() < crate::net::MAX_NICS
                 && self.extra_blocks.len() <= 7
-                && self.pci.len() == DEVS.len() + self.extra_nics.len() + self.extra_blocks.len()
+                && self.pci.len()
+                    == DEVS.len()
+                        + self.extra_nics.len()
+                        + self.extra_blocks.len()
+                        + usize::from(self.share.is_some())
                 && self.pci.iter().all(|row| row.len() == 256)
                 && self.pci[DEVS.len()..DEVS.len() + self.extra_nics.len()]
                     .iter()
                     .all(|row| le32(row, 0) == 0x10001af4)
-                && self.pci[DEVS.len() + self.extra_nics.len()..]
+                && self.pci[DEVS.len() + self.extra_nics.len()
+                    ..DEVS.len() + self.extra_nics.len() + self.extra_blocks.len()]
                     .iter()
                     .all(|row| le32(row, 0) == 0x10011af4)
+                && self
+                    .share
+                    .as_ref()
+                    .is_none_or(|_| le32(self.pci.last().unwrap(), 0) == 0x10091af4)
                 && self.cmos.bytes.len() == 128
                 && self.cmos.index < 128
                 && self.uart.input.len() <= SERIAL_CAPACITY,
@@ -99,6 +112,7 @@ pub struct Machine {
     pub devices: Devices,
     pub network: Option<Network>,
     extra_networks: Vec<Network>,
+    share: Option<Share>,
     pub event: Option<Event>,
     cfg: Boot,
     ide: [Channel; 2],
@@ -148,6 +162,11 @@ impl Machine {
             .iter()
             .map(|uri| Disk::open_rbd(uri))
             .collect::<Result<Vec<_>>>()?;
+        let share = if cfg.shared_folder.is_empty() {
+            None
+        } else {
+            Some(Share::open()?)
+        };
         let ide_disk = disk.is_some() && cfg.disk_controller == "ide";
         let virt_disk = disk.is_some() && !ide_disk;
         let uefi = cfg.kernel.is_empty() && cfg.firmware == "uefi";
@@ -162,7 +181,13 @@ impl Machine {
         } else {
             None
         };
-        let mut pci = vec![vec![0; 256]; DEVS.len() + extra_networks.len() + extra_disks.len()];
+        let mut pci = vec![
+            vec![0; 256];
+            DEVS.len()
+                + extra_networks.len()
+                + extra_disks.len()
+                + usize::from(share.is_some())
+        ];
         for (slot, id) in [(0, 0x12378086), (1, 0x70008086), (2, 0x70108086)] {
             p32(&mut pci[slot], 0, id);
             pci[slot][4] = 3;
@@ -205,11 +230,15 @@ impl Machine {
         {
             virtio_nic(row, 0xc300 + i as u32 * NIC_BAR_SIZE);
         }
-        for (i, row) in pci[DEVS.len() + extra_networks.len()..]
+        for (i, row) in pci[DEVS.len() + extra_networks.len()
+            ..DEVS.len() + extra_networks.len() + extra_disks.len()]
             .iter_mut()
             .enumerate()
         {
             virtio_block(row, 0xc400 + i as u32 * 64);
+        }
+        if share.is_some() {
+            virtio_share(pci.last_mut().unwrap());
         }
         if cfg.free_page_reporting || cfg.memory_stats {
             p32(&mut pci[6], 0, 0x10021af4);
@@ -266,10 +295,12 @@ impl Machine {
                 })
                 .collect(),
             extra_blocks: (0..extra_disks.len()).map(|_| Virtio::default()).collect(),
+            share: share.as_ref().map(|_| Virtio::default()),
         });
         anyhow::ensure!(
             devices.extra_nics.len() == extra_networks.len()
-                && devices.extra_blocks.len() == extra_disks.len(),
+                && devices.extra_blocks.len() == extra_disks.len()
+                && devices.share.is_some() == share.is_some(),
             "snapshot device count does not match the attached disks and networks"
         );
         let irq_applied = devices.irq;
@@ -289,6 +320,7 @@ impl Machine {
                 .into_iter()
                 .map(|(network, _)| network)
                 .collect(),
+            share,
             event: None,
             cfg,
             ide,
@@ -427,14 +459,21 @@ impl Machine {
         let block = d.block.interrupt != 0 && d.pci[4][5] & 4 == 0
             || d.extra_blocks
                 .iter()
-                .zip(&d.pci[DEVS.len() + d.extra_nics.len()..])
+                .zip(
+                    &d.pci[DEVS.len() + d.extra_nics.len()
+                        ..DEVS.len() + d.extra_nics.len() + d.extra_blocks.len()],
+                )
                 .any(|(block, pci)| block.interrupt != 0 && pci[5] & 4 == 0);
+        let share = d
+            .share
+            .as_ref()
+            .is_some_and(|v| v.interrupt != 0 && d.pci.last().unwrap()[5] & 4 == 0);
         let rtc = d.cmos.bytes[0xc] & d.cmos.bytes[0xb] & 0x70 != 0;
         d.cmos.bytes[0xc] = d.cmos.bytes[0xc] & 0x7f | (u8::from(rtc) << 7);
         d.irq = (u16::from(d.uart.irq()) << 4)
             | (u16::from(rtc) << 8)
             | (u16::from(nic) << NIC_IRQ)
-            | (u16::from(block) << 10)
+            | (u16::from(block || share) << 10)
             | (u16::from(d.balloon.interrupt != 0 && d.pci[6][5] & 4 == 0) << 5)
             | (u16::from(self.ide[0].irq()) << 14)
             | (u16::from(self.ide[1].irq()) << 15);
@@ -582,7 +621,12 @@ impl Machine {
             (DEVS.len()..DEVS.len() + d.extra_nics.len())
                 .map(|slot| (slot, Kind::Network, NIC_BAR_SIZE)),
         )
-        .chain((DEVS.len() + d.extra_nics.len()..d.pci.len()).map(|slot| (slot, Kind::Block, 64)))
+        .chain(
+            (DEVS.len() + d.extra_nics.len()
+                ..DEVS.len() + d.extra_nics.len() + d.extra_blocks.len())
+                .map(|slot| (slot, Kind::Block, 64)),
+        )
+        .chain(d.share.as_ref().map(|_| (d.pci.len() - 1, Kind::Share, 64)))
         {
             let config = &d.pci[slot];
             let base = le32(config, 0x10) & !(size - 1);
@@ -607,7 +651,23 @@ impl Machine {
                     &mut self.memory,
                     None,
                     self.extra_networks.get_mut(i),
+                    None,
                     &mut nic.mac,
+                    cmd,
+                );
+            }
+            if matches!(kind, Kind::Share) {
+                return d.share.as_mut().unwrap().io(
+                    kind,
+                    offset,
+                    width,
+                    value,
+                    write,
+                    &mut self.memory,
+                    None,
+                    None,
+                    self.share.as_mut(),
+                    &mut d.mac,
                     cmd,
                 );
             }
@@ -631,6 +691,7 @@ impl Machine {
                     &mut self.memory,
                     Some(&mut self.extra_disks[i]),
                     None,
+                    None,
                     &mut d.mac,
                     cmd,
                 );
@@ -639,6 +700,7 @@ impl Machine {
                 Kind::Block => &mut d.block,
                 Kind::Network => &mut d.nic,
                 Kind::Balloon { .. } => &mut d.balloon,
+                Kind::Share => unreachable!(),
             };
             if slot == 4
                 && offset == 16
@@ -665,6 +727,7 @@ impl Machine {
                 &mut self.memory,
                 self.disk.as_mut(),
                 self.network.as_mut(),
+                None,
                 &mut d.mac,
                 cmd,
             );
@@ -965,6 +1028,16 @@ fn virtio_block(config: &mut [u8], base: u32) {
     config[0x3d] = 1;
 }
 
+fn virtio_share(config: &mut [u8]) {
+    p32(config, 0, 0x10091af4);
+    p32(config, 0x10, 0xc601);
+    p32(config, 0x2c, 0x00091af4);
+    config[4] = 1;
+    config[0xb] = 0xff;
+    config[0x3c] = 10;
+    config[0x3d] = 1;
+}
+
 fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> u8 {
     if port < 0xcfc {
         let off = ((port - 0xcf8) * 8) as u32;
@@ -988,6 +1061,8 @@ fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> 
             && usize::from(number - FIRST_DATA_DISK) < d.extra_blocks.len()
         {
             Some(DEVS.len() + d.extra_nics.len() + usize::from(number - FIRST_DATA_DISK))
+        } else if number == SHARE_SLOT && d.share.is_some() {
+            Some(d.pci.len() - 1)
         } else {
             None
         }
