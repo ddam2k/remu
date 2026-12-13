@@ -18,20 +18,20 @@ Go 서버는 `combined` 또는 `controller` 역할의 **클러스터 관리 API*
 | --- | --- | --- | --- |
 | 대시보드 | 클러스터명, 노드·VM 수, 가용 CPU/RAM/디스크, 장애 요약 | `GET /v1/cluster/status`, `/v1/nodes`, `/v1/vms` | 1노드에서도 같은 집계 사용. 시계열 통계는 현재 없음 |
 | 노드 | 목록에서 CPU·메모리·호스트 디스크의 사용·예약량/배치 가용량과 VM·비정상 VM 수 확인, 상세·도달성, 등록·해제, 수신 IP 수정 | `GET/POST /v1/nodes`, `GET/PUT/DELETE /v1/nodes/{node}`, `GET /v1/vms` | VM 수에는 중지된 기록 포함. 비정상은 실패 또는 활성 상태에서 노드 연결 끊김. 등록 토큰은 입력 시만 취급. 노드가 활성 VM을 가지면 제거 불가 |
-| VM | 목록·검색·상태, 상세·리소스·LAN·트래픽, 시작·일시 정지·재개·중지 | `GET/POST /v1/vms`, `GET /v1/vms/{vm}`, `POST /v1/vms/{vm}/{pause,resume,stop}` | 상세 응답에는 원래의 전체 시작 요청 설정이 없음. VM 설정 수정 API도 없음 |
+| VM | 목록·검색·상태, 상세·리소스·LAN·트래픽, 중지 후 시작·일시 정지·재개·중지 | `GET/POST /v1/vms`, `GET /v1/vms/{vm}`, `POST /v1/vms/{vm}/{start,pause,resume,stop}` | 일시 정지의 재개와 중지 후 시작을 구분. 중지 후 시작은 기존 노드와 VM ID를 사용 |
 | VM 생성 | RAW/RBD 부트·데이터 디스크, CephFS 공유 폴더, ISO/seed, BIOS/UEFI, 직접 커널 부팅, CPU/RAM, NIC, 빠른 부팅, 페이지 회수, 메모리 통계, 네트워크 선택 | `POST /v1/vms`; `Request`·`Boot` | 대상/원본 노드, 멱등 키, 스냅샷 디스크 템플릿 지원. VM별 `hostfwd`와 NAT는 클러스터 생성에서 거절됨 |
 | 콘솔 | 부팅 화면·전체 화면 보기·키보드·마우스, 시리얼 출력 읽기·입력, 로그 저장 | `GET /api/remu/vms/{vm}/screen/ws`, `GET /v1/vms/{vm}/screen/ws`, `GET/POST /v1/vms/{vm}/console` | 브라우저↔Go 관리 서버↔컨트롤러↔remud를 지속 WebSocket으로 연결한다. remud가 약 50ms 간격으로 KVM 비디오 메모리 더티 페이지와 화면 모드 변경을 확인해 변화가 없으면 캡처를 생략하고, 변화가 있으면 이전 프레임의 픽셀을 64×64 타일 단위로 직접 비교해 변경분을 이진 `RSD1` 메시지로 전송하고, 키·마우스 입력은 같은 연결의 JSON 텍스트 메시지로 즉시 전달한다. 연결 해제 시 노드가 눌린 키·버튼을 해제한다. 시리얼 출력은 offset 기반 폴링이며 최근 256 KiB만 유지 |
 
 Bochs VBE 그래픽 장치는 게스트가 비디오 메모리에 직접 쓰며 변경 사각형을 장치 이벤트로 알려주지 않는다. 화면 WebSocket 연결이 있을 때만 KVM 비디오 메모리 슬롯 10의 더티 페이지 기록을 켠다. 보이는 VRAM 페이지의 쓰기나 화면 모드 변경이 없으면 프레임 캡처와 타일 비교를 건너뛴다. 더티 페이지가 있어도 실제 픽셀이 달라졌는지는 64×64 타일 직접 비교로 확인한다. 연결이 없으면 더티 기록을 끄며, KVM 조회가 실패하면 기존 전체 캡처 방식으로 전환한다. 기존 HTTP delta API는 클라이언트가 보관하는 타일 해시를 사용한다.
 
-VM 생성 화면에서 VRAM 16·32·64 MiB와 최대 해상도를 선택한다. 기본값은 16 MiB·1920×1080이다. 선택 가능한 해상도는 VRAM 단계에 맞춰 제한하고, VM 상세 화면에 저장된 값을 표시한다. 최대 해상도는 가상 모니터 EDID의 권장 해상도로도 전달되지만 실제 출력 크기는 게스트가 결정한다. 기존 VM의 실행 중 하드웨어 설정 변경은 지원하지 않으며 새 VM 생성 시 선택한 값이 적용된다.
+VM 생성 화면에서 VRAM 16·32·64 MiB와 최대 해상도를 선택한다. 기본값은 16 MiB·1920×1080이다. 선택 가능한 해상도는 VRAM 단계에 맞춰 제한하고, VM 상세 화면에 저장된 값을 표시한다. 중지·실패한 그래픽 VM은 상세 화면에서 이 값을 바꾸고 다음 시작에 적용한다. 최대 해상도는 가상 모니터 EDID의 권장 해상도로도 전달되지만 실제 출력 크기는 게스트가 결정한다. 실행 중 하드웨어 설정 변경은 지원하지 않는다.
 | 스냅샷 | 전체·증분 생성, 클러스터 전체·VM별 목록, 상세·상태 조회, 안전한 삭제, 디스크 템플릿으로 새 VM 생성 | `POST /v1/vms/{vm}/snapshots`, `GET/DELETE /v1/snapshots[/{id}]`, `POST /v1/vms`의 `snapshot_template_id` | 새 스냅샷의 소유 VM과 생성 시각을 디스크에 보존. 템플릿은 디스크 콜드 부팅이며 RAM 복원이 아님. RBD·CephFS·일부 UEFI VM 등은 `can_snapshot=false` |
 | 클러스터 네트워크 | LAN 목록·상세·생성, CIDR/MTU/NAT 게이트웨이, 노드별 적용 상태 | `GET/POST /v1/networks`, `GET /v1/networks/{network}` | 수정·삭제 API 없음. `default` LAN은 자동 생성 |
 | 포트 포워딩 | TCP/UDP 규칙 목록·상세·생성·대상 수정·삭제, 노드별 적용 상태 | `GET/POST /v1/network-forwards`, `GET/PUT/DELETE /v1/network-forwards/{name}` | UDP는 고정 LAN IP 대상만 지원. 프로토콜·포트·대상 LAN 변경은 삭제 후 재생성 필요 |
 | 가상 라우터 | 인터페이스, 경로 광고, 방화벽 규칙, 소유 노드, 적용 상태 관리 | `GET/POST /v1/routers`, `GET/PUT/DELETE /v1/routers/{name}`, `GET /v1/routers/{name}/nodes` | NAT가 꺼진 클러스터 LAN에 연결 |
 | 서비스 그룹 | TCP 그룹 생성·조회·삭제, 준비 상태·멤버·확장 정책·오류 | `GET/POST /v1/service-groups`, `GET/DELETE /v1/service-groups/{name}` | 수정 API 없음. 스냅샷 또는 `Boot` 원본을 사용. 1노드에도 동일하게 적용 |
 | 스토리지 | 노드별 RAW 이미지와 RBD 이미지 목록·생성·확장·삭제, CephFS 공유 폴더 목록·생성·삭제, VM 생성 시 할당 | `GET/POST /v1/storage/raw/{node}`, `GET/PUT/DELETE /v1/storage/raw/{node}/{name}`, 대응하는 `/v1/storage/rbd`, `/v1/storage/cephfs`, `POST /v1/vms` | RAW는 remud 관리 디렉터리의 희소 이미지. RBD는 `remu-vm` 풀. CephFS는 기존 `remu-share`의 `/vm-shared` 하위 폴더. 축소·핫플러그는 지원하지 않음 |
-| ISO 미디어 | 클러스터 공유 업로드·목록·삭제, VM 생성 시 선택, 실행·일시 정지 중 연결·분리 | `GET /v1/storage/iso`, `GET/DELETE /v1/storage/iso/{name}`, `PUT .../chunks/{offset}`, `POST .../complete`, `PUT/DELETE /v1/vms/{vm}/cdrom` | ISO는 CephFS의 ISO 전용 볼륨. 업로드는 ISO 9660 및 2048바이트 정렬 검사. 사용 중 삭제 불가 |
+| ISO 미디어 | 클러스터 공유 업로드·목록·삭제, VM 생성 시 선택, 실행·일시 정지 중 연결·분리, 중지·실패 상태에서 다음 시작용 미디어 변경 | `GET /v1/storage/iso`, `GET/DELETE /v1/storage/iso/{name}`, `PUT .../chunks/{offset}`, `POST .../complete`, `PUT/DELETE /v1/vms/{vm}/cdrom` | ISO는 CephFS의 ISO 전용 볼륨. 업로드는 ISO 9660 및 2048바이트 정렬 검사. VM에 할당된 ISO는 중지 상태에서도 삭제 불가 |
 | 아티팩트 전송 | 원본 노드의 부팅 파일을 다른 노드로 복사 | `POST /v1/vms`의 `source_node`; 내부 노드 `/v1/node/artifacts/*` | 내부 전송 API를 UI에 공개하지 않음 |
 | 서버·인증 | 사용자, 세션, 권한, 감사 기록 | remud는 단일 bearer 토큰만 제공 | Go 관리 서버가 새로 구현. remud 토큰은 서버에만 저장 |
 
@@ -95,13 +95,13 @@ UI 전용 저장소는 1노드 설치에도 동작하도록 SQLite를 기본으�
 | `GET/POST /api/users`, `PATCH /api/users/{id}`, `POST /api/users/{id}/password`, `POST /api/users/{id}/revoke-sessions` | 사용자 관리; 관리자 전용 |
 | `GET /api/capabilities` | 연결된 클러스터 모드와 사용자 역할 |
 | `GET /api/remu/cluster/status` | 대시보드 집계; 화면은 노드·VM 목록도 병합 조회 |
-| `GET/POST /api/remu/vms`, `GET /api/remu/vms/{id}`, `POST /api/remu/vms/{id}/{pause,resume,stop}` | VM 조회·생성·조작 |
+| `GET/POST /api/remu/vms`, `GET /api/remu/vms/{id}`, `POST /api/remu/vms/{id}/{start,pause,resume,stop}`, `PUT /api/remu/vms/{id}/display` | VM 조회·생성·조작, 중지 후 시작과 그래픽 설정 변경 |
 | `GET/POST /api/remu/vms/{id}/console`, `POST /api/remu/vms/{id}/snapshots`, `GET /api/remu/vms/{id}/snapshots/{snapshot}` | 콘솔·스냅샷 중계 |
 | `GET /api/remu/snapshots`, `GET/DELETE /api/remu/snapshots/{id}` | 저장된 스냅샷 목록·상세·삭제 |
 | `/api/remu/nodes`, `/api/remu/networks`, `/api/remu/network-forwards`, `/api/remu/routers`, `/api/remu/service-groups` | 각 리소스에 허용된 메서드와 경로만 중계 |
 | `/api/remu/storage/raw/{node}[/{name}]`, `/api/remu/storage/rbd[/{name}]`, `/api/remu/storage/cephfs[/{name}]` | 관리형 스토리지 조회·생성·확장·삭제. 쓰기는 operator 이상 |
 | `/api/remu/storage/iso[/{name}]`, `/api/remu/storage/iso/{name}/chunks/{offset}`, `/api/remu/storage/iso/{name}/complete` | 공유 ISO 조회·업로드·완료·삭제 |
-| `PUT/DELETE /api/remu/vms/{id}/cdrom` | 실행 중인 VM의 관리형 ISO 연결·분리 |
+| `PUT/DELETE /api/remu/vms/{id}/cdrom` | 실행 중 ISO 연결·분리, 중지 중 다음 시작용 ISO 지정 |
 | `GET /api/audit` | 관리자 전용 감사 조회 |
 
 위 Go 경로 중 `/api/remu/*`는 **허용 목록에 등록된 경로만** 중계한다. 쓰기 요청은 Go에서 역할을 확인한 뒤 정확히 대응하는 remud API만 호출한다. 노드 내부 `/v1/node/*` 적용·아티팩트 API는 UI API에 노출하지 않는다.

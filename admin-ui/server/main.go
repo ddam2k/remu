@@ -687,6 +687,12 @@ func allowedRemu(method string, p []string) bool {
 			return method == "GET" || method == "DELETE"
 		}
 		if len(p) == 3 {
+			if p[2] == "start" {
+				return method == "POST"
+			}
+			if p[2] == "display" {
+				return method == "PUT"
+			}
 			if p[2] == "cdrom" {
 				return method == "PUT" || method == "DELETE"
 			}
