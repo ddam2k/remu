@@ -13,16 +13,6 @@ pub(super) struct Manifest {
     hashes: Vec<u64>,
 }
 
-impl Manifest {
-    pub(super) fn initial() -> Self {
-        Self {
-            width: 0,
-            height: 0,
-            hashes: Vec::new(),
-        }
-    }
-}
-
 pub(super) fn parse_request(data: &[u8]) -> Result<Manifest> {
     ensure!(
         data.len() >= 10 && &data[..4] == b"RDR1",
@@ -91,6 +81,26 @@ fn tile_hashes(frame: &Frame) -> Vec<u64> {
     hashes
 }
 
+fn changed_pixels(frame: &Frame, previous: &Frame) -> Vec<usize> {
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let mut changed = Vec::new();
+    let columns = width.div_ceil(TILE);
+    for y in (0..height).step_by(TILE) {
+        for x in (0..width).step_by(TILE) {
+            let end = (x + TILE).min(width);
+            if (y..(y + TILE).min(height)).any(|row| {
+                let start = (row * width + x) * 4;
+                let stop = (row * width + end) * 4;
+                frame.rgba[start..stop] != previous.rgba[start..stop]
+            }) {
+                changed.push(y / TILE * columns + x / TILE);
+            }
+        }
+    }
+    changed
+}
+
 fn full_packet(frame: &Frame) -> Result<Vec<u8>> {
     let mut packet = Vec::with_capacity(9 + frame.rgba.len() / 4);
     packet.extend_from_slice(b"RSD1");
@@ -146,7 +156,50 @@ pub(super) fn render_packet(
     if same_dimensions && changed.is_empty() {
         return Ok(None);
     }
-    let packet = if !same_dimensions || changed.len() > hashes.len() / 3 {
+    let packet = packet_for_changes(frame, !same_dimensions, &changed)?;
+    Ok(Some((
+        Manifest {
+            width: frame.width as u16,
+            height: frame.height as u16,
+            hashes,
+        },
+        packet,
+    )))
+}
+
+pub(super) fn render_frame_packet(
+    frame: &Frame,
+    previous: Option<&Frame>,
+) -> Result<Option<Vec<u8>>> {
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    ensure!(
+        (64..=1920).contains(&width)
+            && (64..=1200).contains(&height)
+            && frame.rgba.len() == width * height * 4,
+        "invalid frame buffer"
+    );
+    let prior = previous.filter(|old| {
+        old.width == frame.width && old.height == frame.height && old.rgba.len() == frame.rgba.len()
+    });
+    let changed = prior
+        .map(|old| changed_pixels(frame, old))
+        .unwrap_or_default();
+    if prior.is_some() && changed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(packet_for_changes(frame, prior.is_none(), &changed)?))
+}
+
+fn packet_for_changes(
+    frame: &Frame,
+    changed_dimensions: bool,
+    changed: &[usize],
+) -> Result<Vec<u8>> {
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let tile_count = width.div_ceil(TILE) * height.div_ceil(TILE);
+    let packet = if changed_dimensions || changed.len() > tile_count / 3 {
         full_packet(frame)?
     } else {
         let mut packet = Vec::new();
@@ -156,7 +209,7 @@ pub(super) fn render_packet(
         packet.extend_from_slice(&(frame.height as u16).to_be_bytes());
         packet.extend_from_slice(&(changed.len() as u16).to_be_bytes());
         let columns = width.div_ceil(TILE);
-        for i in changed {
+        for &i in changed {
             let x = (i % columns) * TILE;
             let y = (i / columns) * TILE;
             let tw = TILE.min(width - x);
@@ -176,19 +229,13 @@ pub(super) fn render_packet(
         }
         packet
     };
-    Ok(Some((
-        Manifest {
-            width: frame.width as u16,
-            height: frame.height as u16,
-            hashes,
-        },
-        packet,
-    )))
+    Ok(packet)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::hint::black_box;
     use std::io::Cursor;
 
     fn frame() -> Frame {
@@ -247,6 +294,170 @@ mod tests {
             b"RDR1\0\x80\0\x80\0\x04",
         ] {
             assert!(parse_request(request).is_err());
+        }
+    }
+
+    #[test]
+    fn pixel_comparison_matches_hash_packets() {
+        let previous = frame();
+        let manifest = Manifest {
+            width: previous.width as u16,
+            height: previous.height as u16,
+            hashes: tile_hashes(&previous),
+        };
+        let initial = render_frame_packet(&previous, None).unwrap().unwrap();
+        assert_eq!(
+            initial,
+            render_packet(
+                &previous,
+                &Manifest {
+                    width: 0,
+                    height: 0,
+                    hashes: Vec::new()
+                }
+            )
+            .unwrap()
+            .unwrap()
+            .1
+        );
+        assert!(
+            render_frame_packet(&previous, Some(&previous))
+                .unwrap()
+                .is_none()
+        );
+
+        let mut sparse = previous.clone();
+        sparse.rgba[0] ^= 1;
+        let direct = render_frame_packet(&sparse, Some(&previous))
+            .unwrap()
+            .unwrap();
+        let hashed = render_packet(&sparse, &manifest).unwrap().unwrap().1;
+        assert_eq!(direct, hashed);
+        assert_eq!(direct[4], 1);
+
+        let mut dense = previous.clone();
+        for (x, y) in [(0, 0), (64, 0), (0, 64)] {
+            dense.rgba[(y * dense.width as usize + x) * 4] ^= 1;
+        }
+        let direct = render_frame_packet(&dense, Some(&previous))
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct, render_packet(&dense, &manifest).unwrap().unwrap().1);
+        assert_eq!(direct[4], 0);
+
+        let mut edge = Frame {
+            width: 96,
+            height: 65,
+            rgba: vec![0; 96 * 65 * 4],
+        };
+        let before = edge.clone();
+        edge.rgba.last_mut().map(|byte| *byte = 255);
+        assert_eq!(changed_pixels(&edge, &before), vec![3]);
+        assert_eq!(
+            render_frame_packet(&edge, Some(&before)).unwrap().unwrap()[4],
+            1
+        );
+        assert_eq!(
+            render_frame_packet(&edge, Some(&previous))
+                .unwrap()
+                .unwrap()[4],
+            0
+        );
+    }
+
+    fn thread_cpu_ns() -> u64 {
+        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()) },
+            0
+        );
+        let time = unsafe { time.assume_init() };
+        time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+    }
+
+    fn median(mut samples: Vec<u64>) -> u64 {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    #[test]
+    #[ignore = "run with cargo test --release --lib benchmark_screen_comparison -- --ignored --nocapture"]
+    fn benchmark_screen_comparison() {
+        for &(width, height, iterations) in &[(1024usize, 768usize, 80usize), (1920, 1200, 30)] {
+            let mut pixels = vec![0; width * height * 4];
+            for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(&[(i as u8).wrapping_mul(17), (i >> 5) as u8, 37, 255]);
+            }
+            let previous = Frame {
+                width: width as u32,
+                height: height as u32,
+                rgba: pixels,
+            };
+            let manifest = Manifest {
+                width: width as u16,
+                height: height as u16,
+                hashes: tile_hashes(&previous),
+            };
+            for changed in [false, true] {
+                let mut current = previous.clone();
+                if changed {
+                    current.rgba[0] ^= 1;
+                }
+                let hash_packet = render_packet(&current, &manifest)
+                    .unwrap()
+                    .map(|(_, packet)| packet);
+                assert_eq!(
+                    hash_packet,
+                    render_frame_packet(&current, Some(&previous)).unwrap()
+                );
+                let mut hash_samples = Vec::new();
+                let mut pixel_samples = Vec::new();
+                for round in 0..7 {
+                    let hash = || {
+                        let start = thread_cpu_ns();
+                        for _ in 0..iterations {
+                            black_box(
+                                render_packet(black_box(&current), black_box(&manifest)).unwrap(),
+                            );
+                        }
+                        thread_cpu_ns() - start
+                    };
+                    let pixel = || {
+                        let start = thread_cpu_ns();
+                        for _ in 0..iterations {
+                            black_box(
+                                render_frame_packet(
+                                    black_box(&current),
+                                    Some(black_box(&previous)),
+                                )
+                                .unwrap(),
+                            );
+                        }
+                        thread_cpu_ns() - start
+                    };
+                    if round % 2 == 0 {
+                        hash_samples.push(hash());
+                        pixel_samples.push(pixel());
+                    } else {
+                        pixel_samples.push(pixel());
+                        hash_samples.push(hash());
+                    }
+                }
+                let hash_ns = median(hash_samples) as f64 / iterations as f64;
+                let pixel_ns = median(pixel_samples) as f64 / iterations as f64;
+                println!(
+                    "screen {width}x{height} {}: hash {:.3} ms/frame, pixels {:.3} ms/frame, reduction {:.1}% ({:.2}x)",
+                    if changed {
+                        "one tile changed"
+                    } else {
+                        "unchanged"
+                    },
+                    hash_ns / 1e6,
+                    pixel_ns / 1e6,
+                    (1.0 - pixel_ns / hash_ns) * 100.0,
+                    hash_ns / pixel_ns
+                );
+            }
         }
     }
 }

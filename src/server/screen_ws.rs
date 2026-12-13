@@ -33,7 +33,7 @@ async fn stream(entry: Arc<Entry>, socket: WebSocket) {
     let mut input_task = tokio::spawn(receive_inputs(entry.clone(), receiver, stop.clone()));
     let mut ticker = tokio::time::interval(Duration::from_millis(50));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut previous = screen_delta::Manifest::initial();
+    let mut previous: Option<Arc<crate::machine::video::Frame>> = None;
     let mut reader_finished = false;
     loop {
         tokio::select! {
@@ -55,14 +55,19 @@ async fn stream(entry: Arc<Entry>, socket: WebSocket) {
         };
         let Some(frame) = frame else { continue };
         let last = previous.clone();
-        let packet =
-            tokio::task::spawn_blocking(move || screen_delta::render_packet(&frame, &last)).await;
-        let (manifest, packet) = match packet {
-            Ok(Ok(Some(packet))) => packet,
-            Ok(Ok(None)) => continue,
+        let packet = tokio::task::spawn_blocking(move || {
+            let result = screen_delta::render_frame_packet(&frame, last.as_deref());
+            (frame, result)
+        })
+        .await;
+        let packet = match packet {
+            Ok((frame, Ok(packet))) => {
+                previous = Some(frame);
+                packet
+            }
             _ => break,
         };
-        previous = manifest;
+        let Some(packet) = packet else { continue };
         if sender.send(Message::Binary(packet.into())).await.is_err() {
             break;
         }
@@ -161,12 +166,11 @@ mod tests {
             height: 64,
             rgba: vec![255; 64 * 64 * 4],
         };
-        let initial = screen_delta::Manifest::initial();
-        let Some((next, packet)) = screen_delta::render_packet(&frame, &initial)? else {
+        let Some(packet) = screen_delta::render_frame_packet(&frame, None)? else {
             anyhow::bail!("initial screen was omitted");
         };
         assert_eq!(&packet[..5], b"RSD1\0");
-        assert!(screen_delta::render_packet(&frame, &next)?.is_none());
+        assert!(screen_delta::render_frame_packet(&frame, Some(&frame))?.is_none());
         Ok(())
     }
 }
