@@ -157,7 +157,7 @@ pub fn available() -> Result<()> {
 }
 
 impl VirtioFs {
-    pub fn new(memory: &Memory) -> Result<Self> {
+    pub fn new(memory: &Memory, share: &str) -> Result<Self> {
         available()?;
         ensure!(
             memory.shared_fd().is_some(),
@@ -165,7 +165,7 @@ impl VirtioFs {
         );
         let directory = tempfile::Builder::new().prefix("remu-vfs-").tempdir()?;
         let socket = directory.path().join("daemon.sock");
-        let worker = Worker::start(&socket)?;
+        let worker = Worker::start_share(&socket, share)?;
         let frontend = connect(&socket)?;
         frontend.set_owner().context("CephFS backend SET_OWNER")?;
         let backend_features = frontend

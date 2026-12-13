@@ -47,7 +47,7 @@ umount /var/lib/remu/cephfs/remu-share
 
 ## VM 연결과 게스트 마운트
 
-RAW 또는 RBD 부트 디스크와 함께 사용할 수 있다. 클러스터 요청에 `boot.shared_folder: "remu-share"`를 넣거나 CLI에서 다음처럼 지정한다.
+RAW 또는 RBD 부트 디스크와 함께 사용할 수 있다. 클러스터 요청에 `boot.shared_folder: "remu-share"`를 넣거나 CLI에서 다음처럼 지정한다. 관리 API `POST /v1/storage/cephfs`로 `/vm-shared/NAME` 하위 폴더를 만든 뒤 `boot.shared_folder: "remu-share/NAME"`으로 지정하면 VM에는 그 폴더만 루트로 보인다. 관리 화면에서도 같은 작업을 할 수 있다. 공유 폴더를 삭제하려면 비어 있어야 하고 연결된 활성 VM이 없어야 한다.
 
 ```sh
 remu --token-file /var/lib/remu/api.token vm start --name app-a --node node-a \
@@ -64,7 +64,7 @@ mkdir -p /mnt/remu-share
 mount -t virtiofs remu-share /mnt/remu-share
 ```
 
-두 VM은 같은 파일을 읽고 쓸 수 있다. 별도 VM별 ACL이나 용량 제한은 없다. 게스트 파일 접근은 제한된 CephX 키를 가진 `remud`를 통과한다. 이 구조에서는 백엔드 프로세스 격리가 없으므로 `remud`와 게스트가 공유 폴더를 신뢰 경계에 맞게 사용해야 한다. CephFS 연결이 끊기면 게스트 파일 작업은 실패할 수 있다. VM 스냅샷에 외부 CephFS 상태가 포함되지 않으므로 공유 폴더가 달린 VM의 remu 스냅샷은 비활성화되어 있다.
+같은 공유 폴더를 선택한 VM은 파일을 함께 읽고 쓸 수 있다. 서로 다른 관리형 하위 폴더는 VM의 VirtIO-fs 루트에서 분리되지만 CephX 클라이언트 자격 증명은 공통이다. 별도 VM별 ACL이나 용량 제한은 없다. 게스트 파일 접근은 제한된 CephX 키를 가진 `remud`를 통과한다. 이 구조에서는 백엔드 프로세스 격리가 없으므로 `remud`와 게스트가 공유 폴더를 신뢰 경계에 맞게 사용해야 한다. CephFS 연결이 끊기면 게스트 파일 작업은 실패할 수 있다. VM 스냅샷에 외부 CephFS 상태가 포함되지 않으므로 공유 폴더가 달린 VM의 remu 스냅샷은 비활성화되어 있다.
 
 연결 점검: `cargo test --test cephfs_live -- --ignored`, 실제 게스트 점검: `python3 tests/cephfs_guest.py --bin target/debug --iso <Alpine ISO> --node <노드명>`.
 

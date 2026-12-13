@@ -18,6 +18,22 @@ JSON 요청에는 `Content-Type: application/json`을 사용한다. 관리 API �
 
 ## 컨트롤러 관리 API
 
+### 스토리지 관리 API
+
+모든 경로는 클러스터 토큰으로 인증한다. 이름은 RAW·CephFS에서 영숫자·`-`·`_` 1~48자, RBD에서 영숫자·`-`·`_`·`.` 1~128자다. 용량은 1~128 GiB이고 확장만 지원한다.
+
+| 리소스 | 목록·생성 | 상세·변경·삭제 | 응답/범위 |
+| --- | --- | --- | --- |
+| 호스트 RAW | `GET/POST /v1/storage/raw/{node}` | `GET/PUT/DELETE /v1/storage/raw/{node}/{name}` | `{name,path,size_bytes,allocated_bytes}`. 노드의 `<snapshots>/volumes/{name}.raw`에 희소 파일 생성 |
+| Ceph RBD | `GET/POST /v1/storage/rbd` | `GET/PUT/DELETE /v1/storage/rbd/{name}` | `{name,uri,size_bytes}`. `remu-vm` 풀만 관리 |
+| CephFS 공유 | `GET/POST /v1/storage/cephfs` | `GET/DELETE /v1/storage/cephfs/{name}` | `{name,export}`. 기존 `remu-share` 파일시스템의 `/vm-shared/{name}` 디렉터리 |
+
+RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`, CephFS 생성 본문은 `{"name":"team-01"}`이다. 크기 변경은 `{"size_gib":16}`을 PUT으로 전송한다. 생성은 `201`, 목록·상세·변경은 `200`, 삭제는 `204`를 반환한다. 사용 중인 RAW 파일과 RBD 이미지는 삭제할 수 없고, RBD 사용 중에는 확장도 거부한다. RAW의 파일 잠금은 사용 중 확장·삭제를 거부한다. CephFS는 빈 공유 폴더만 삭제할 수 있으며 활성 VM이 연결한 폴더는 삭제할 수 없다. 노드에 접근할 수 없으면 호스트 RAW 작업은 `503`을 반환한다.
+
+VM에 할당할 때 RAW 응답의 `path`를 `boot.disk`에 넣고 해당 노드를 `X-Remu-Target-Node`로 지정한다. RBD 응답의 `uri`는 `boot.disk` 또는 `boot.data_disks`에 넣는다. 데이터 디스크는 RBD 부트 디스크를 쓰는 VM에 최대 7개까지 연결할 수 있다. CephFS 응답의 `export`는 `boot.shared_folder`에 넣는다. 이 값은 `remu-share/{name}`이고, 게스트의 VirtIO-fs 마운트 태그는 항상 `remu-share`다. 할당은 VM 생성 시 적용되며 실행 중 핫플러그는 지원하지 않는다.
+
+컨트롤러는 RAW와 CephFS 요청을 인증된 노드 API에 전달하고 RBD는 librbd로 직접 처리한다. 내부 노드 API는 `/v1/node/storage/raw[/{name}]`, `/v1/node/storage/cephfs[/{name}]`이며 브라우저에 직접 노출하지 않는다.
+
 ### GET /v1/cluster/status
 
 등록된 노드와 VM 수, `ready` 노드의 배치 가능 자원을 조회한다.
@@ -311,7 +327,7 @@ Content-Type: application/json
 
 Ceph RBD VM은 `boot.disk`에 `rbd:remu-vm/boot-image`, `boot.data_disks`에 데이터 이미지 URI 배열을 지정한다. `disk_controller`는 `virtio-blk`로 지정하며 데이터 디스크는 최대 7개다. RBD 이미지는 노드 로컬 디스크 복사나 파일시스템 검사를 거치지 않고 각 후보 노드에서 Ceph 연결과 이미지 크기를 확인한다. 같은 RBD 이미지가 활성 VM에 이미 할당돼 있으면 `409`를 반환한다. RBD VM은 스냅샷을 지원하지 않는다. 자세한 준비 절차는 [remu–Ceph 연결 문서](ceph-rbd-remu.md)에 있다.
 
-CephFS 공유 폴더는 `boot.shared_folder: "remu-share"`로 지정한다. 선택한 VM에서는 `remud` 내부의 VM별 파일시스템 스레드가 `libcephfs`로 `/vm-shared`에 연결하고 VirtIO-fs 요청을 처리한다. 해당 노드에서 전용 CephX 키 접근을 확인하며, 공유 폴더를 선택하지 않은 VM에는 장치를 추가하지 않는다. 게스트 마운트 방법과 보안 경계는 [CephFS 공유 폴더 문서](cephfs-shared-folder.md)를 따른다. 공유 폴더를 연결한 VM은 스냅샷을 지원하지 않는다.
+CephFS 공유 폴더는 `boot.shared_folder: "remu-share"` 또는 관리 API에서 생성한 `"remu-share/NAME"`으로 지정한다. 선택한 VM에서는 `remud` 내부의 VM별 파일시스템 스레드가 `libcephfs`로 해당 디렉터리에 연결하고 VirtIO-fs 요청을 처리한다. 해당 노드에서 전용 CephX 키 접근을 확인하며, 공유 폴더를 선택하지 않은 VM에는 장치를 추가하지 않는다. 게스트 마운트 방법과 보안 경계는 [CephFS 공유 폴더 문서](cephfs-shared-folder.md)를 따른다. 공유 폴더를 연결한 VM은 스냅샷을 지원하지 않는다.
 
 `snapshot_template_id`와 `source_node`를 함께 지정하면 원본 노드의 스냅샷 디스크를 새 VM의 부팅 원본으로 복사한다. 이 방식은 **콜드 부팅**이며 스냅샷의 RAM·CPU 실행 상태를 복원하지 않는다. 새 VM에는 대상 LAN의 새 IP를 예약한다. `boot`와 `snapshot_template_id`는 함께 지정할 수 없다. CLI에서는 `remu vm start --name clone --source-node node-a --snapshot-template snap-... --lan app`을 사용한다. 메모리 상태를 포함하는 클러스터 스냅샷 복원은 아직 지원하지 않는다.
 

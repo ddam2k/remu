@@ -1,5 +1,6 @@
 //! Minimal, pool-scoped librados/librbd client for VM disks.
 use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
 use std::{
     env,
     ffi::{CString, c_char, c_int, c_void},
@@ -81,6 +82,9 @@ unsafe extern "C" {
         features: u64,
         order: *mut c_int,
     ) -> c_int;
+    fn rbd_list(io: Handle, names: *mut c_char, size: *mut usize) -> c_int;
+    fn rbd_remove(io: Handle, name: *const c_char) -> c_int;
+    fn rbd_resize(image: Handle, size: u64) -> c_int;
 }
 
 fn check(code: c_int) -> io::Result<()> {
@@ -190,6 +194,43 @@ impl Pool {
         let name = CString::new(name)?;
         check(unsafe { rbd_create2(self.io, name.as_ptr(), size, 1 | 4, &mut order) })
             .context("create RBD image")
+    }
+
+    pub fn list_images(&self) -> Result<Vec<String>> {
+        let mut names = vec![0u8; 4096];
+        loop {
+            let mut size = names.len();
+            let result = unsafe { rbd_list(self.io, names.as_mut_ptr().cast(), &mut size) };
+            if result == -libc::ERANGE {
+                ensure!(size <= 4 << 20, "RBD image list is too large");
+                names.resize(size.max(names.len() * 2), 0);
+                continue;
+            }
+            check(result).context("list RBD images")?;
+            names.truncate(size);
+            let mut result = names
+                .split(|byte| *byte == 0)
+                .filter(|name| !name.is_empty())
+                .map(|name| String::from_utf8(name.to_vec()))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            result.sort();
+            return Ok(result);
+        }
+    }
+
+    pub fn resize_image(&self, name: &str, size: u64) -> Result<()> {
+        ensure!(
+            size >= 512 && size <= crate::disk::MAX_DISK && size % 512 == 0,
+            "invalid RBD image size"
+        );
+        let image = self.open_image(name, true)?;
+        ensure!(size >= image.size()?, "shrinking RBD images is unsupported");
+        check(unsafe { rbd_resize(image.0, size) }).context("resize RBD image")
+    }
+
+    pub fn remove_image(&self, name: &str) -> Result<()> {
+        let name = CString::new(name)?;
+        check(unsafe { rbd_remove(self.io, name.as_ptr()) }).context("remove RBD image")
     }
 
     pub fn read_object(&self, name: &str, len: usize) -> Result<Option<Vec<u8>>> {
@@ -365,6 +406,51 @@ pub fn create(uri: &str, size: u64) -> Result<()> {
     pool.create_image(image, size)
 }
 
+#[derive(Serialize)]
+pub struct ManagedImage {
+    pub name: String,
+    pub uri: String,
+    pub size_bytes: u64,
+}
+
+pub fn list_managed() -> Result<Vec<ManagedImage>> {
+    let pool = Pool::open("remu-vm")?;
+    pool.list_images()?
+        .into_iter()
+        .map(|name| {
+            let size_bytes = pool.image_size(&name)?;
+            Ok(ManagedImage {
+                uri: format!("rbd:remu-vm/{name}"),
+                name,
+                size_bytes,
+            })
+        })
+        .collect()
+}
+
+pub fn managed_image(name: &str) -> Result<ManagedImage> {
+    let uri = format!("rbd:remu-vm/{name}");
+    parse(&uri)?;
+    Ok(ManagedImage {
+        name: name.into(),
+        uri: uri.clone(),
+        size_bytes: inspect(&uri)?,
+    })
+}
+
+pub fn resize_managed(name: &str, size: u64) -> Result<ManagedImage> {
+    let uri = format!("rbd:remu-vm/{name}");
+    parse(&uri)?;
+    Pool::open("remu-vm")?.resize_image(name, size)?;
+    managed_image(name)
+}
+
+pub fn remove_managed(name: &str) -> Result<()> {
+    let uri = format!("rbd:remu-vm/{name}");
+    parse(&uri)?;
+    Pool::open("remu-vm")?.remove_image(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +505,33 @@ mod tests {
             "RBD vectored read did not match the write"
         );
         Ok(())
+    }
+
+    #[test]
+    fn managed_image_round_trip_when_requested() -> Result<()> {
+        if std::env::var_os("REMU_RBD_STORAGE_TEST").is_none() {
+            return Ok(());
+        }
+        let name = format!("remu_test_{}", std::process::id());
+        let uri = format!("rbd:remu-vm/{name}");
+        create(&uri, 1 << 30)?;
+        let result = (|| {
+            ensure!(
+                list_managed()?.iter().any(|image| image.name == name),
+                "image absent from list"
+            );
+            ensure!(
+                managed_image(&name)?.size_bytes == 1 << 30,
+                "image size mismatch"
+            );
+            ensure!(
+                resize_managed(&name, 2 << 30)?.size_bytes == 2 << 30,
+                "resized image size mismatch"
+            );
+            Ok(())
+        })();
+        let cleanup = remove_managed(&name);
+        result?;
+        cleanup
     }
 }

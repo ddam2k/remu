@@ -21,8 +21,8 @@ const CMDLINE: usize = 0x20000;
 
 pub fn validate(b: &Boot) -> Result<()> {
     ensure!(
-        b.shared_folder.is_empty() || b.shared_folder == crate::virtiofs::NAME,
-        "shared_folder must be remu-share"
+        b.shared_folder.is_empty() || crate::cephfs::CephFs::valid_export(&b.shared_folder),
+        "shared_folder must be remu-share or remu-share/NAME"
     );
     ensure!(
         b.data_disks.len() <= 7,
@@ -775,6 +775,8 @@ mod rbd_tests {
         boot.shared_folder = "remu-share".into();
         validate(&boot).unwrap();
         assert!(!can_snapshot(&boot));
+        boot.shared_folder = "remu-share/app_01".into();
+        validate(&boot).unwrap();
         boot.shared_folder = "/tmp/arbitrary-export".into();
         assert!(validate(&boot).is_err());
     }

@@ -1,0 +1,297 @@
+use super::{App, Http, bad, conflict, internal, missing};
+use crate::disk;
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+    path::{Path as FsPath, PathBuf},
+};
+
+#[derive(Serialize)]
+struct RawImage {
+    name: String,
+    path: String,
+    size_bytes: u64,
+    allocated_bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateImage {
+    name: String,
+    size_gib: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResizeImage {
+    size_gib: u16,
+}
+
+pub(super) fn routes() -> Router<App> {
+    Router::new()
+        .route("/v1/node/storage/raw", get(list).post(create))
+        .route(
+            "/v1/node/storage/raw/{name}",
+            get(show).put(resize).delete(remove),
+        )
+        .route(
+            "/v1/node/storage/cephfs",
+            get(share_list).post(share_create),
+        )
+        .route(
+            "/v1/node/storage/cephfs/{name}",
+            get(share_show).delete(share_remove),
+        )
+}
+
+#[derive(Serialize)]
+struct Share {
+    name: String,
+    export: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateShare {
+    name: String,
+}
+
+fn share(name: String) -> Share {
+    Share {
+        export: format!("remu-share/{name}"),
+        name,
+    }
+}
+
+async fn share_list(State(app): State<App>, headers: HeaderMap) -> Http<Json<Vec<Share>>> {
+    app.auth(&headers)?;
+    let names = tokio::task::spawn_blocking(crate::cephfs::CephFs::list_shares)
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(Json(names.into_iter().map(share).collect()))
+}
+
+async fn share_show(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<Json<Share>> {
+    app.auth(&headers)?;
+    if !crate::cephfs::CephFs::valid_share(&name) {
+        return Err(bad("invalid CephFS share name"));
+    }
+    let names = tokio::task::spawn_blocking(crate::cephfs::CephFs::list_shares)
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    if !names.contains(&name) {
+        return Err(missing("CephFS share not found"));
+    }
+    Ok(Json(share(name)))
+}
+
+async fn share_create(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<CreateShare>,
+) -> Http<(StatusCode, Json<Share>)> {
+    app.auth(&headers)?;
+    if !crate::cephfs::CephFs::valid_share(&body.name) {
+        return Err(bad("invalid CephFS share name"));
+    }
+    let name = body.name;
+    tokio::task::spawn_blocking({
+        let name = name.clone();
+        move || crate::cephfs::CephFs::create_share(&name)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| conflict(&error.to_string()))?;
+    Ok((StatusCode::CREATED, Json(share(name))))
+}
+
+async fn share_remove(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<StatusCode> {
+    app.auth(&headers)?;
+    if !crate::cephfs::CephFs::valid_share(&name) {
+        return Err(bad("invalid CephFS share name"));
+    }
+    tokio::task::spawn_blocking(move || crate::cephfs::CephFs::delete_share(&name))
+        .await
+        .map_err(internal)?
+        .map_err(|error| conflict(&error.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=48).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn root(app: &App) -> Http<PathBuf> {
+    let root = app.0.store.root.join("volumes");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&root)
+        .map_err(internal)?;
+    Ok(root)
+}
+
+fn image_path(root: &FsPath, name: &str) -> Http<PathBuf> {
+    if !valid_name(name) {
+        return Err(bad("invalid RAW image name"));
+    }
+    Ok(root.join(format!("{name}.raw")))
+}
+
+fn describe(path: &FsPath, name: String) -> Http<RawImage> {
+    let meta = fs::symlink_metadata(path).map_err(|_| missing("RAW image not found"))?;
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || !(512..=disk::MAX_DISK).contains(&meta.len())
+        || meta.len() % 512 != 0
+    {
+        return Err(conflict("invalid managed RAW image"));
+    }
+    Ok(RawImage {
+        name,
+        path: path.to_string_lossy().into_owned(),
+        size_bytes: meta.len(),
+        allocated_bytes: meta.blocks().saturating_mul(512),
+    })
+}
+
+fn locked(path: &FsPath) -> Http<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| missing("RAW image not found"))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(conflict("RAW image is in use"));
+    }
+    Ok(file)
+}
+
+async fn list(State(app): State<App>, headers: HeaderMap) -> Http<Json<Vec<RawImage>>> {
+    app.auth(&headers)?;
+    let root = root(&app)?;
+    let mut out = Vec::new();
+    for entry in fs::read_dir(root).map_err(internal)? {
+        let entry = entry.map_err(internal)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(name) = name.strip_suffix(".raw").filter(|name| valid_name(name)) {
+            if let Ok(image) = describe(&entry.path(), name.to_owned()) {
+                out.push(image);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Json(out))
+}
+
+async fn show(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<Json<RawImage>> {
+    app.auth(&headers)?;
+    Ok(Json(describe(&image_path(&root(&app)?, &name)?, name)?))
+}
+
+async fn create(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<CreateImage>,
+) -> Http<(StatusCode, Json<RawImage>)> {
+    app.auth(&headers)?;
+    let path = image_path(&root(&app)?, &body.name)?;
+    disk::create(&path, body.size_gib)
+        .map_err(|error| conflict(&format!("create RAW image: {error:#}")))?;
+    Ok((StatusCode::CREATED, Json(describe(&path, body.name)?)))
+}
+
+async fn resize(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<ResizeImage>,
+) -> Http<Json<RawImage>> {
+    app.auth(&headers)?;
+    if !(1..=128).contains(&body.size_gib) {
+        return Err(bad("size_gib must be 1–128"));
+    }
+    let path = image_path(&root(&app)?, &name)?;
+    let file = locked(&path)?;
+    let old = describe(&path, name.clone())?;
+    let next = u64::from(body.size_gib) << 30;
+    if next < old.size_bytes {
+        return Err(conflict("shrinking RAW images is unsupported"));
+    }
+    file.set_len(next)
+        .and_then(|_| file.sync_all())
+        .map_err(internal)?;
+    Ok(Json(describe(&path, name)?))
+}
+
+async fn remove(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<StatusCode> {
+    app.auth(&headers)?;
+    let path = image_path(&root(&app)?, &name)?;
+    let _file = locked(&path)?;
+    describe(&path, name)?;
+    fs::remove_file(path).map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn names_cannot_escape_managed_directory() {
+        for name in ["", "../x", "a/b", ".", "a.raw", "a b"] {
+            assert!(!valid_name(name));
+        }
+        assert!(valid_name("vm_01"));
+    }
+
+    #[test]
+    fn managed_raw_is_sparse_and_locked_while_in_use() {
+        let root = tempfile::tempdir().unwrap();
+        let path = image_path(root.path(), "vm_01").ok().unwrap();
+        disk::create(&path, 1).unwrap();
+        let image = describe(&path, "vm_01".into()).ok().unwrap();
+        assert_eq!(image.size_bytes, 1 << 30);
+        assert!(image.allocated_bytes < image.size_bytes);
+        let file = locked(&path).ok().unwrap();
+        assert!(locked(&path).is_err());
+        file.set_len(2 << 30).unwrap();
+        assert_eq!(
+            describe(&path, "vm_01".into()).ok().unwrap().size_bytes,
+            2 << 30
+        );
+        drop(file);
+        fs::remove_file(path).unwrap();
+    }
+}

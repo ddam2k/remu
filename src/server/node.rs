@@ -121,6 +121,13 @@ pub(super) async fn inspect(
                 "shared folder unavailable on this node: {error:#}"
             ))
         })?;
+        if boot.shared_folder != "remu-share" {
+            let export = boot.shared_folder.clone();
+            tokio::task::spawn_blocking(move || crate::cephfs::CephFs::connect_share(&export))
+                .await
+                .map_err(internal)?
+                .map_err(|error| conflict(&format!("shared folder unavailable: {error:#}")))?;
+        }
     }
     for path in [
         &boot.kernel,

@@ -162,7 +162,7 @@ impl Machine {
         let virtiofs = if cfg.shared_folder.is_empty() {
             None
         } else {
-            Some(VirtioFs::new(&memory)?)
+            Some(VirtioFs::new(&memory, &cfg.shared_folder)?)
         };
         let ide_disk = disk.is_some() && cfg.disk_controller == "ide";
         let virt_disk = disk.is_some() && !ide_disk;

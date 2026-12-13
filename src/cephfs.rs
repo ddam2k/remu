@@ -417,6 +417,19 @@ pub struct CephFs {
     state: Mutex<State>,
 }
 impl CephFs {
+    pub fn valid_share(name: &str) -> bool {
+        (1..=48).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    pub fn valid_export(export: &str) -> bool {
+        export == "remu-share"
+            || export
+                .strip_prefix("remu-share/")
+                .is_some_and(Self::valid_share)
+    }
     pub fn available() -> anyhow::Result<()> {
         let _ = Self::identity()?;
         Ok(())
@@ -441,6 +454,15 @@ impl CephFs {
         anyhow::bail!("CephFS client keyring is missing")
     }
     pub fn connect() -> anyhow::Result<Self> {
+        Self::connect_share("remu-share")
+    }
+
+    pub fn connect_share(export: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(Self::valid_export(export), "invalid CephFS shared folder");
+        let root_path = match export.strip_prefix("remu-share/") {
+            Some(name) => CString::new(format!("/vm-shared/{name}"))?,
+            None => CString::new("/vm-shared")?,
+        };
         let (id, key) = Self::identity()?;
         let mut mount = ptr::null_mut();
         ok(unsafe { ceph_create(&mut mount, CString::new(id)?.as_ptr()) })
@@ -458,8 +480,8 @@ impl CephFs {
             .context("ceph_conf_set keyring")?;
             ok(unsafe { ceph_select_filesystem(mount, c"remu-share".as_ptr()) })
                 .context("ceph_select_filesystem")?;
-            ok(unsafe { ceph_mount(mount, c"/vm-shared".as_ptr()) })
-                .context("ceph_mount /vm-shared")?;
+            ok(unsafe { ceph_mount(mount, root_path.as_ptr()) })
+                .context("ceph_mount shared folder")?;
             let mut root = ptr::null_mut();
             ok(unsafe { ceph_ll_lookup_root(mount, &mut root) }).context("ceph_ll_lookup_root")?;
             Ok(root)
@@ -484,6 +506,69 @@ impl CephFs {
                 next_handle: 1,
             }),
         })
+    }
+
+    pub fn list_shares() -> anyhow::Result<Vec<String>> {
+        let fs = Self::connect()?;
+        let state = fs.state.lock().unwrap();
+        let perm = Perm::service()?;
+        let mut dir = ptr::null_mut();
+        ok(unsafe { ceph_ll_opendir(state.mount, state.inode(1)?, &mut dir, perm.0) })?;
+        let mut out = Vec::new();
+        loop {
+            let entry = unsafe { ceph_readdir(state.mount, dir) };
+            if entry.is_null() {
+                break;
+            }
+            let entry = unsafe { &*entry };
+            if entry.d_type != libc::DT_DIR {
+                continue;
+            }
+            let name = unsafe { CStr::from_ptr(entry.d_name.as_ptr()) }.to_string_lossy();
+            if Self::valid_share(&name) {
+                out.push(name.into_owned());
+            }
+        }
+        ok(unsafe { ceph_ll_releasedir(state.mount, dir) })?;
+        out.sort();
+        Ok(out)
+    }
+
+    pub fn create_share(name: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(Self::valid_share(name), "invalid CephFS share name");
+        let fs = Self::connect()?;
+        let state = fs.state.lock().unwrap();
+        let perm = Perm::service()?;
+        let mut inode = ptr::null_mut();
+        let mut st = Statx::default();
+        let name = CString::new(name)?;
+        ok(unsafe {
+            ceph_ll_mkdir(
+                state.mount,
+                state.inode(1)?,
+                name.as_ptr(),
+                0o700,
+                &mut inode,
+                &mut st,
+                STATS,
+                0,
+                perm.0,
+            )
+        })?;
+        if !inode.is_null() {
+            unsafe { ceph_ll_forget(state.mount, inode, 1) };
+        }
+        Ok(())
+    }
+
+    pub fn delete_share(name: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(Self::valid_share(name), "invalid CephFS share name");
+        let fs = Self::connect()?;
+        let state = fs.state.lock().unwrap();
+        let perm = Perm::service()?;
+        let name = CString::new(name)?;
+        ok(unsafe { ceph_ll_rmdir(state.mount, state.inode(1)?, name.as_ptr(), perm.0) })?;
+        Ok(())
     }
 }
 
@@ -1066,5 +1151,30 @@ impl FileSystem for CephFs {
         let p = Perm::service()?;
         let s = self.state.lock().unwrap();
         ok(unsafe { ceph_ll_removexattr(s.mount, s.inode(id)?, name.as_ptr(), p.0) })
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[test]
+    fn managed_share_round_trip_when_requested() -> anyhow::Result<()> {
+        if std::env::var_os("REMU_CEPHFS_STORAGE_TEST").is_none() {
+            return Ok(());
+        }
+        let name = format!("remu_test_{}", std::process::id());
+        CephFs::create_share(&name)?;
+        let result = (|| {
+            anyhow::ensure!(
+                CephFs::list_shares()?.contains(&name),
+                "share absent from list"
+            );
+            let _mounted = CephFs::connect_share(&format!("remu-share/{name}"))?;
+            Ok(())
+        })();
+        let cleanup = CephFs::delete_share(&name);
+        result?;
+        cleanup
     }
 }

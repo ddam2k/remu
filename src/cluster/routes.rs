@@ -86,6 +86,27 @@ pub(super) fn router(controller: Controller) -> Router {
             "/v1/service-groups/{group}",
             get(service_group_show).delete(service_group_delete),
         )
+        .route(
+            "/v1/storage/raw/{node}",
+            get(raw_collection).post(raw_collection),
+        )
+        .route(
+            "/v1/storage/raw/{node}/{name}",
+            get(raw_item).put(raw_item).delete(raw_item),
+        )
+        .route("/v1/storage/rbd", get(rbd_list).post(rbd_create))
+        .route(
+            "/v1/storage/rbd/{name}",
+            get(rbd_show).put(rbd_resize).delete(rbd_delete),
+        )
+        .route(
+            "/v1/storage/cephfs",
+            get(cephfs_collection).post(cephfs_collection),
+        )
+        .route(
+            "/v1/storage/cephfs/{name}",
+            get(cephfs_item).delete(cephfs_item),
+        )
         .route("/v1/vms", get(vm_list).post(vm_start))
         .route("/v1/vms/{vm}", get(vm_status))
         .route(
@@ -95,6 +116,284 @@ pub(super) fn router(controller: Controller) -> Router {
         .route("/v1/vms/{vm}/snapshots/{id}", get(proxy_snapshot))
         .layer(DefaultBodyLimit::max(64 << 10))
         .with_state(controller)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageCreate {
+    name: String,
+    size_gib: u16,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageResize {
+    size_gib: u16,
+}
+
+async fn rbd_in_use(controller: &Controller, uri: &str) -> Http<bool> {
+    let slot = controller.db().await.map_err(internal)?;
+    Ok(slot
+        .as_ref()
+        .unwrap()
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_disk_lease WHERE cluster=$1 AND uri=$2",
+            &[&controller.0.name, &uri],
+        )
+        .await
+        .map_err(internal)?
+        .is_some())
+}
+
+fn managed_rbd_name(name: &str) -> Http<String> {
+    let uri = format!("rbd:remu-vm/{name}");
+    crate::rbd::parse(&uri).map_err(|error| bad(error.to_string()))?;
+    Ok(uri)
+}
+
+async fn rbd_list(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+) -> Http<Json<Vec<crate::rbd::ManagedImage>>> {
+    auth(&controller, &headers)?;
+    let images = tokio::task::spawn_blocking(crate::rbd::list_managed)
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(Json(images))
+}
+
+async fn rbd_show(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<Json<crate::rbd::ManagedImage>> {
+    auth(&controller, &headers)?;
+    managed_rbd_name(&name)?;
+    let image = tokio::task::spawn_blocking(move || crate::rbd::managed_image(&name))
+        .await
+        .map_err(internal)?
+        .map_err(|error| missing(&error.to_string()))?;
+    Ok(Json(image))
+}
+
+async fn rbd_create(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Json(body): Json<StorageCreate>,
+) -> Http<(StatusCode, Json<crate::rbd::ManagedImage>)> {
+    auth(&controller, &headers)?;
+    let uri = managed_rbd_name(&body.name)?;
+    if !(1..=128).contains(&body.size_gib) {
+        return Err(bad("size_gib must be 1–128"));
+    }
+    let image = tokio::task::spawn_blocking(move || {
+        crate::rbd::create(&uri, u64::from(body.size_gib) << 30)?;
+        crate::rbd::managed_image(&body.name)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| conflict(&error.to_string()))?;
+    Ok((StatusCode::CREATED, Json(image)))
+}
+
+async fn rbd_resize(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<StorageResize>,
+) -> Http<Json<crate::rbd::ManagedImage>> {
+    auth(&controller, &headers)?;
+    let uri = managed_rbd_name(&name)?;
+    if rbd_in_use(&controller, &uri).await? {
+        return Err(conflict("RBD image is assigned to an active VM"));
+    }
+    if !(1..=128).contains(&body.size_gib) {
+        return Err(bad("size_gib must be 1–128"));
+    }
+    let image = tokio::task::spawn_blocking(move || {
+        crate::rbd::resize_managed(&name, u64::from(body.size_gib) << 30)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| conflict(&error.to_string()))?;
+    Ok(Json(image))
+}
+
+async fn rbd_delete(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<StatusCode> {
+    auth(&controller, &headers)?;
+    let uri = managed_rbd_name(&name)?;
+    if rbd_in_use(&controller, &uri).await? {
+        return Err(conflict("RBD image is assigned to an active VM"));
+    }
+    tokio::task::spawn_blocking(move || crate::rbd::remove_managed(&name))
+        .await
+        .map_err(internal)?
+        .map_err(|error| conflict(&error.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn raw_collection(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(node): Path<String>,
+    method: Method,
+    body: Bytes,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    if !matches!(method, Method::GET | Method::POST) {
+        return Err(missing("unsupported storage action"));
+    }
+    raw_proxy(&controller, &node, None, method, body).await
+}
+
+async fn raw_item(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path((node, name)): Path<(String, String)>,
+    method: Method,
+    body: Bytes,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    if !matches!(method, Method::GET | Method::PUT | Method::DELETE) {
+        return Err(missing("unsupported storage action"));
+    }
+    raw_proxy(&controller, &node, Some(&name), method, body).await
+}
+
+async fn raw_proxy(
+    controller: &Controller,
+    node: &str,
+    name: Option<&str>,
+    method: Method,
+    body: Bytes,
+) -> Http<Response> {
+    if !valid_name(node) || name.is_some_and(|name| !valid_name(name)) {
+        return Err(bad("invalid node or image name"));
+    }
+    let (nodes, _) = controller.inventory().await.map_err(internal)?;
+    let selected = nodes
+        .into_iter()
+        .find(|entry| entry.endpoint.name == node)
+        .ok_or_else(|| missing("node not found"))?;
+    if !selected.fresh {
+        return Err(unavailable("node unreachable"));
+    }
+    let path = format!(
+        "/v1/node/storage/raw{}",
+        name.map(|name| format!("/{name}")).unwrap_or_default()
+    );
+    if method == Method::DELETE {
+        let item = controller
+            .node_request(
+                selected.endpoint.clone(),
+                Method::GET,
+                path.clone(),
+                Bytes::new(),
+                None,
+            )
+            .await
+            .map_err(internal)?;
+        if !item.status.is_success() {
+            return Ok((item.status, item.body).into_response());
+        }
+        let item: serde_json::Value = serde_json::from_slice(&item.body).map_err(internal)?;
+        let path = item
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| unavailable("node returned no image path"))?;
+        let slot = controller.db().await.map_err(internal)?;
+        let in_use = slot.as_ref().unwrap().query_opt(
+            "SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND desired='running' AND request->'boot'->>'disk'=$2 LIMIT 1",
+            &[&controller.0.name, &path],
+        ).await.map_err(internal)?.is_some();
+        if in_use {
+            return Err(conflict("RAW image is assigned to an active VM"));
+        }
+    }
+    let reply = controller
+        .node_request(selected.endpoint, method, path, body, None)
+        .await
+        .map_err(internal)?;
+    let mut response = (reply.status, reply.body).into_response();
+    if let Some(value) = reply.headers.get(header::CONTENT_TYPE) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, value.clone());
+    }
+    Ok(response)
+}
+
+async fn cephfs_collection(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    method: Method,
+    body: Bytes,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    if !matches!(method, Method::GET | Method::POST) {
+        return Err(missing("unsupported CephFS action"));
+    }
+    cephfs_proxy(&controller, None, method, body).await
+}
+
+async fn cephfs_item(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    method: Method,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    if !matches!(method, Method::GET | Method::DELETE) {
+        return Err(missing("unsupported CephFS action"));
+    }
+    cephfs_proxy(&controller, Some(&name), method, Bytes::new()).await
+}
+
+async fn cephfs_proxy(
+    controller: &Controller,
+    name: Option<&str>,
+    method: Method,
+    body: Bytes,
+) -> Http<Response> {
+    if name.is_some_and(|name| !crate::cephfs::CephFs::valid_share(name)) {
+        return Err(bad("invalid CephFS share name"));
+    }
+    if method == Method::DELETE {
+        let export = format!("remu-share/{}", name.unwrap());
+        let slot = controller.db().await.map_err(internal)?;
+        let in_use = slot.as_ref().unwrap().query_opt(
+            "SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND desired='running' AND request->'boot'->>'shared_folder'=$2 LIMIT 1",
+            &[&controller.0.name, &export],
+        ).await.map_err(internal)?.is_some();
+        if in_use {
+            return Err(conflict("CephFS share is assigned to an active VM"));
+        }
+    }
+    let (nodes, _) = controller.inventory().await.map_err(internal)?;
+    let node = nodes
+        .into_iter()
+        .find(|node| node.fresh)
+        .ok_or_else(|| unavailable("no ready node"))?;
+    let path = format!(
+        "/v1/node/storage/cephfs{}",
+        name.map(|name| format!("/{name}")).unwrap_or_default()
+    );
+    let reply = controller
+        .node_request(node.endpoint, method, path, body, None)
+        .await
+        .map_err(internal)?;
+    let mut response = (reply.status, reply.body).into_response();
+    if let Some(value) = reply.headers.get(header::CONTENT_TYPE) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, value.clone());
+    }
+    Ok(response)
 }
 
 async fn validated_router(

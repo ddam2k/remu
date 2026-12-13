@@ -5,6 +5,7 @@ mod node;
 mod overlay;
 mod routers;
 mod snapshots;
+mod storage;
 
 use crate::{
     api::{
@@ -203,6 +204,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         .merge(artifacts::routes())
         .merge(autoscale::routes())
         .merge(routers::routes())
+        .merge(storage::routes())
         .route("/v1/node/resources", get(node::resources))
         .route("/v1/node/inspect", post(node::inspect))
         .route("/v1/node/vms/{vm}/tcp-probe", post(node::tcp_probe))

@@ -141,7 +141,11 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(socket: &Path) -> anyhow::Result<Self> {
-        let fs = CephFs::connect()?;
+        Self::start_share(socket, "remu-share")
+    }
+
+    pub fn start_share(socket: &Path, share: &str) -> anyhow::Result<Self> {
+        let fs = CephFs::connect_share(share)?;
         let backend = Backend(Arc::new(Inner {
             state: Mutex::new(State {
                 memory: None,
