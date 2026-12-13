@@ -6,10 +6,21 @@ const MAX_TILES: usize = 570; // ceil(1920/64) * ceil(1200/64)
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 
+#[derive(Clone)]
 pub(super) struct Manifest {
     width: u16,
     height: u16,
     hashes: Vec<u64>,
+}
+
+impl Manifest {
+    pub(super) fn initial() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            hashes: Vec::new(),
+        }
+    }
 }
 
 pub(super) fn parse_request(data: &[u8]) -> Result<Manifest> {
@@ -91,6 +102,25 @@ fn full_packet(frame: &Frame) -> Result<Vec<u8>> {
 }
 
 pub(super) fn render(frame: &Frame, previous: &Manifest) -> Result<Option<Vec<u8>>> {
+    let Some((manifest, packet)) = render_packet(frame, previous)? else {
+        return Ok(None);
+    };
+    let mut response = Vec::with_capacity(10 + manifest.hashes.len() * 8 + packet.len());
+    response.extend_from_slice(b"RDM1");
+    response.extend_from_slice(&manifest.width.to_be_bytes());
+    response.extend_from_slice(&manifest.height.to_be_bytes());
+    response.extend_from_slice(&(manifest.hashes.len() as u16).to_be_bytes());
+    for hash in manifest.hashes {
+        response.extend_from_slice(&hash.to_be_bytes());
+    }
+    response.extend_from_slice(&packet);
+    Ok(Some(response))
+}
+
+pub(super) fn render_packet(
+    frame: &Frame,
+    previous: &Manifest,
+) -> Result<Option<(Manifest, Vec<u8>)>> {
     let width = frame.width as usize;
     let height = frame.height as usize;
     ensure!(
@@ -146,16 +176,14 @@ pub(super) fn render(frame: &Frame, previous: &Manifest) -> Result<Option<Vec<u8
         }
         packet
     };
-    let mut response = Vec::with_capacity(10 + hashes.len() * 8 + packet.len());
-    response.extend_from_slice(b"RDM1");
-    response.extend_from_slice(&(frame.width as u16).to_be_bytes());
-    response.extend_from_slice(&(frame.height as u16).to_be_bytes());
-    response.extend_from_slice(&(hashes.len() as u16).to_be_bytes());
-    for hash in hashes {
-        response.extend_from_slice(&hash.to_be_bytes());
-    }
-    response.extend_from_slice(&packet);
-    Ok(Some(response))
+    Ok(Some((
+        Manifest {
+            width: frame.width as u16,
+            height: frame.height as u16,
+            hashes,
+        },
+        packet,
+    )))
 }
 
 #[cfg(test)]

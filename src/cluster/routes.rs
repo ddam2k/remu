@@ -5,13 +5,19 @@ use crate::{
 };
 use axum::{
     Json, Router,
+    extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
     extract::{DefaultBodyLimit, Path, State},
     http::{Uri, header},
     response::{IntoResponse, Response},
     routing::get,
 };
+use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use subtle::ConstantTimeEq;
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message as NodeMessage, client::IntoClientRequest},
+};
 
 struct Error(StatusCode, String);
 type Http<T> = std::result::Result<T, Error>;
@@ -132,6 +138,7 @@ pub(super) fn router(controller: Controller) -> Router {
             "/v1/vms/{vm}/screen/delta",
             axum::routing::post(proxy_screen_delta),
         )
+        .route("/v1/vms/{vm}/screen/ws", get(proxy_screen_ws))
         .route("/v1/vms/{vm}/snapshots/{id}", get(proxy_snapshot))
         .route(
             "/v1/vms/{vm}/cdrom",
@@ -2620,6 +2627,87 @@ async fn proxy_screen_delta(
         return Err(bad("screen delta request too large"));
     }
     proxy(&controller, &vm, Method::POST, "screen/delta", body).await
+}
+
+async fn proxy_screen_ws(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(vm): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+    let guest = lookup(guests(&nodes, &tracked), &vm)?;
+    let node = nodes
+        .into_iter()
+        .find(|node| Some(&node.endpoint.name) == guest.node.as_ref())
+        .ok_or_else(|| unavailable("node unavailable"))?;
+    if !node.fresh {
+        return Err(unavailable("node unreachable"));
+    }
+    let base = node.endpoint.url.trim_end_matches('/');
+    let url = if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}/v1/vms/{}/screen/ws", guest.id)
+    } else if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}/v1/vms/{}/screen/ws", guest.id)
+    } else {
+        return Err(unavailable("invalid node WebSocket address"));
+    };
+    let mut request = url.into_client_request().map_err(internal)?;
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", node.endpoint.token)
+            .parse()
+            .map_err(internal)?,
+    );
+    let (node_socket, _) = tokio::time::timeout(Duration::from_secs(5), connect_async(request))
+        .await
+        .map_err(|_| unavailable("node WebSocket timeout"))?
+        .map_err(|_| unavailable("node WebSocket unavailable"))?;
+    Ok(ws
+        .on_upgrade(move |browser| relay_screen_ws(browser, node_socket))
+        .into_response())
+}
+
+async fn relay_screen_ws(
+    browser: WebSocket,
+    node: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) {
+    let (mut browser_tx, mut browser_rx) = browser.split();
+    let (mut node_tx, mut node_rx) = node.split();
+    let video = async {
+        while let Some(Ok(message)) = node_rx.next().await {
+            match message {
+                NodeMessage::Binary(bytes) => {
+                    if browser_tx.send(WsMessage::Binary(bytes)).await.is_err() {
+                        break;
+                    }
+                }
+                NodeMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+    };
+    let input = async {
+        while let Some(Ok(message)) = browser_rx.next().await {
+            match message {
+                WsMessage::Text(text) if text.len() <= 256 => {
+                    if node_tx
+                        .send(NodeMessage::Text(text.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                WsMessage::Ping(_) | WsMessage::Pong(_) => {}
+                _ => break,
+            }
+        }
+    };
+    tokio::select! { _ = video => {}, _ = input => {} }
 }
 
 async fn proxy(

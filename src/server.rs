@@ -6,6 +6,7 @@ mod node;
 mod overlay;
 mod routers;
 mod screen_delta;
+mod screen_ws;
 mod snapshot_admin;
 mod snapshots;
 mod storage;
@@ -245,6 +246,7 @@ pub async fn serve(
         .route("/v1/vms/{vm}/console", get(console).post(send))
         .route("/v1/vms/{vm}/screen", get(screen))
         .route("/v1/vms/{vm}/screen/delta", post(screen_delta_stream))
+        .route("/v1/vms/{vm}/screen/ws", get(screen_ws::upgrade))
         .route("/v1/vms/{vm}/input", post(graphic_input))
         .route("/v1/vms/{vm}/snapshots", post(snapshot))
         .route("/v1/vms/{vm}/snapshots/{id}", get(snapshot_status))
