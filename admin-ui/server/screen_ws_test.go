@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -125,6 +126,10 @@ func TestScreenWebSocketAuthAndChangedFrame(t *testing.T) {
 	var frame atomic.Value
 	frame.Store(pngBytes(t, first))
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/vms/vm-0123456789abcdef0123456789abcdef/screen/delta" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if r.URL.Path != "/v1/vms/vm-0123456789abcdef0123456789abcdef/screen" || r.Header.Get("Authorization") != "Bearer test-token" {
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -206,6 +211,100 @@ func TestScreenWebSocketAuthAndChangedFrame(t *testing.T) {
 		t.Fatal(err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("changed frame was not delivered")
+	}
+}
+
+func TestScreenWebSocketUsesRemuDelta(t *testing.T) {
+	a, _ := testApp(t)
+	first := sampleScreen()
+	original := pngBytes(t, first)
+	full, previous, err := screenUpdate(original, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := image.NewNRGBA(first.Bounds())
+	copy(next.Pix, first.Pix)
+	next.SetNRGBA(10, 10, color.NRGBA{R: 255, A: 255})
+	patch, _, err := screenUpdate(pngBytes(t, next), previous)
+	if err != nil || patch[4] != 1 {
+		t.Fatalf("test patch: %v", err)
+	}
+	response := func(packet []byte, firstHash uint64) []byte {
+		body := append([]byte("RDM1"), 1, 0, 1, 0, 0, 16)
+		for i := 0; i < 16; i++ {
+			var hash [8]byte
+			value := uint64(1)
+			if i == 0 {
+				value = firstHash
+			}
+			binary.BigEndian.PutUint64(hash[:], value)
+			body = append(body, hash[:]...)
+		}
+		return append(body, packet...)
+	}
+	var changed atomic.Bool
+	var sawManifest atomic.Bool
+	var legacyGET atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			legacyGET.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.URL.Path != "/v1/vms/vm-0123456789abcdef0123456789abcdef/screen/delta" || r.Header.Get("Authorization") != "Bearer test-token" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		request, _ := io.ReadAll(r.Body)
+		if len(request) < 4 || string(request[:4]) != "RDR1" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if len(request) == 10 {
+			_, _ = w.Write(response(full, 1))
+			return
+		}
+		sawManifest.Store(true)
+		if !changed.Load() {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_, _ = w.Write(response(patch, 2))
+	}))
+	defer upstream.Close()
+	a.upstream, _ = url.Parse(upstream.URL)
+	a.client = &http.Client{Timeout: time.Second}
+	server := httptest.NewServer(http.HandlerFunc(a.api))
+	defer server.Close()
+	cookie, _ := loginTest(t, a, "admin", "admin-password-123")
+	endpoint := "ws" + server.URL[4:] + "/api/remu/vms/vm-0123456789abcdef0123456789abcdef/screen/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(endpoint, http.Header{"Origin": []string{server.URL}, "Cookie": []string{cookie.String()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, firstPacket, err := conn.ReadMessage()
+	if err != nil || firstPacket[4] != 0 {
+		t.Fatalf("initial delta frame: %v", err)
+	}
+	canvas := applyScreenPacket(t, firstPacket, nil)
+	deadline := time.Now().Add(time.Second)
+	for !sawManifest.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !sawManifest.Load() {
+		t.Fatal("delta manifest was not sent back to remud")
+	}
+	changed.Store(true)
+	_, nextPacket, err := conn.ReadMessage()
+	if err != nil || nextPacket[4] != 1 {
+		t.Fatalf("changed delta frame: %v", err)
+	}
+	canvas = applyScreenPacket(t, nextPacket, canvas)
+	if !bytes.Equal(canvas.Pix, next.Pix) || legacyGET.Load() != 0 {
+		t.Fatal("remud delta was not forwarded directly")
 	}
 }
 
