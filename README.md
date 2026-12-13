@@ -102,6 +102,8 @@ remu vm start --name alpine --mem 512 --free-page-reporting alpine-install.img
 
 이 스크립트는 정지 상태인 디스크의 ext4 루트 파티션을 읽기 전용으로 열어 `/boot`를 읽습니다. 별도 `/boot` 파티션을 쓰는 경우 프로필을 직접 작성할 수 있습니다. 커널 또는 initrd 갱신 후 프로필을 다시 만듭니다.
 
+Ubuntu·Rocky·Alpine을 포함한 설치 후 자동 직접 부팅 방식은 [설계 문서](docs/auto-direct-boot.md)를 참고합니다.
+
 ## 네트워크
 
 네트워크 옵션을 생략하면 `default` LAN(`10.42.0.0/24`)에 연결하고 NAT를 켭니다. 첫 게스트 주소는 `10.42.0.2`, 게이트웨이와 DNS는 `10.42.0.1`입니다. 포트 포워딩은 TCP와 UDP를 지원하며 반복 지정할 수 있습니다. 호스트 IP를 생략하면 `127.0.0.1`, 게스트 IP를 생략하면 해당 VM의 LAN 주소를 사용합니다.
