@@ -1,6 +1,8 @@
 mod ide;
+pub(crate) mod ps2;
 mod rtl;
 mod uart;
+pub(crate) mod video;
 
 use crate::{
     api::{Boot, Request},
@@ -50,6 +52,8 @@ pub struct Devices {
     pci_addr: u32,
     cmos: Cmos,
     uart: uart::Uart,
+    #[serde(default)]
+    ps2: ps2::Ps2,
     pm: [u8; 12],
     reset: u8,
     irq: u16,
@@ -64,6 +68,8 @@ pub struct Devices {
     extra_blocks: Vec<Virtio>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     virtiofs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    video: Option<video::Registers>,
 }
 
 impl Devices {
@@ -79,6 +85,7 @@ impl Devices {
                     == DEVS.len()
                         + self.extra_nics.len()
                         + self.extra_blocks.len()
+                        + usize::from(self.video.is_some())
                         + usize::from(self.virtiofs)
                 && self.pci.iter().all(|row| row.len() == 256)
                 && self.pci[DEVS.len()..DEVS.len() + self.extra_nics.len()]
@@ -89,6 +96,12 @@ impl Devices {
                     .iter()
                     .all(|row| le32(row, 0) == 0x10011af4)
                 && (!self.virtiofs || le32(self.pci.last().unwrap(), 0) == 0x105a1af4)
+                && self.video.as_ref().is_none_or(|_| {
+                    le32(
+                        &self.pci[DEVS.len() + self.extra_nics.len() + self.extra_blocks.len()],
+                        0,
+                    ) == 0x11111234
+                })
                 && self.cmos.bytes.len() == 128
                 && self.cmos.index < 128
                 && self.uart.input.len() <= SERIAL_CAPACITY,
@@ -110,6 +123,10 @@ pub struct Machine {
     pub network: Option<Network>,
     extra_networks: Vec<Network>,
     virtiofs: Option<VirtioFs>,
+    video: Option<video::Memory>,
+    video_mapped: Option<u64>,
+    video_rom_mapped: Option<u64>,
+    ps2_retrigger: u16,
     pub event: Option<Event>,
     cfg: Boot,
     ide: [Channel; 2],
@@ -146,7 +163,7 @@ impl Machine {
 
     pub(crate) fn with_networks(
         cfg: Boot,
-        memory: Memory,
+        mut memory: Memory,
         disk: Option<Disk>,
         network: Option<Network>,
         mac: [u8; 6],
@@ -154,6 +171,18 @@ impl Machine {
         devices: Option<Devices>,
     ) -> Result<Self> {
         let cd = [Cd::open(&cfg.cdrom)?, Cd::open(&cfg.seed)?];
+        let video_rom = if cfg.graphics && cfg.kernel.is_empty() && cfg.firmware == "bios" {
+            Some(std::fs::read(
+                "/usr/share/seabios/vgabios-bochs-display.bin",
+            )?)
+        } else {
+            None
+        };
+        if devices.is_none()
+            && let Some(rom) = &video_rom
+        {
+            anyhow::ensure!(memory.write(0xc0000, rom), "map SeaVGABIOS option ROM");
+        }
         let extra_disks = cfg
             .data_disks
             .iter()
@@ -164,6 +193,10 @@ impl Machine {
         } else {
             Some(VirtioFs::new(&memory, &cfg.shared_folder)?)
         };
+        let video = cfg
+            .graphics
+            .then(|| video::Memory::new(video_rom.as_deref()))
+            .transpose()?;
         let ide_disk = disk.is_some() && cfg.disk_controller == "ide";
         let virt_disk = disk.is_some() && !ide_disk;
         let uefi = cfg.kernel.is_empty() && cfg.firmware == "uefi";
@@ -183,6 +216,7 @@ impl Machine {
             DEVS.len()
                 + extra_networks.len()
                 + extra_disks.len()
+                + usize::from(video.is_some())
                 + usize::from(virtiofs.is_some())
         ];
         for (slot, id) in [(0, 0x12378086), (1, 0x70008086), (2, 0x70108086)] {
@@ -234,6 +268,10 @@ impl Machine {
         {
             virtio_block(row, 0xc400 + i as u32 * 64);
         }
+        if video.is_some() {
+            let slot = DEVS.len() + extra_networks.len() + extra_disks.len();
+            video_pci(&mut pci[slot], video_rom.is_some());
+        }
         if virtiofs.is_some() {
             virtio_fs_pci(pci.last_mut().unwrap());
         }
@@ -276,6 +314,7 @@ impl Machine {
             pci_addr: 0,
             cmos,
             uart: uart::Uart::default(),
+            ps2: ps2::Ps2::default(),
             pm: [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
             reset: 0,
             irq: 0,
@@ -293,11 +332,13 @@ impl Machine {
                 .collect(),
             extra_blocks: (0..extra_disks.len()).map(|_| Virtio::default()).collect(),
             virtiofs: virtiofs.is_some(),
+            video: video.as_ref().map(|_| video::Registers::default()),
         });
         anyhow::ensure!(
             devices.extra_nics.len() == extra_networks.len()
                 && devices.extra_blocks.len() == extra_disks.len()
-                && devices.virtiofs == virtiofs.is_some(),
+                && devices.virtiofs == virtiofs.is_some()
+                && devices.video.is_some() == video.is_some(),
             "snapshot device count does not match the attached disks and networks"
         );
         let irq_applied = devices.irq;
@@ -318,6 +359,10 @@ impl Machine {
                 .map(|(network, _)| network)
                 .collect(),
             virtiofs,
+            video,
+            video_mapped: None,
+            video_rom_mapped: None,
+            ps2_retrigger: 0,
             event: None,
             cfg,
             ide,
@@ -341,6 +386,91 @@ impl Machine {
 
     pub(crate) fn extra_nic_count(&self) -> usize {
         self.extra_networks.len()
+    }
+
+    pub(crate) fn frame(&self) -> Option<video::Frame> {
+        self.video.as_ref()?.frame(self.devices.video.as_ref()?)
+    }
+
+    pub(crate) fn save_video(&self, path: &Path) -> Result<()> {
+        if let Some(video) = &self.video {
+            video.save(path)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_video(&mut self, file: &std::fs::File) -> Result<()> {
+        self.video
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("snapshot has video RAM without a display"))?
+            .load(file)
+    }
+
+    pub(crate) fn sync_video_mapping(&mut self, vm: &kvm_ioctls::VmFd) -> Result<()> {
+        let Some(video) = &self.video else {
+            return Ok(());
+        };
+        let slot = DEVS.len() + self.devices.extra_nics.len() + self.devices.extra_blocks.len();
+        let pci = &self.devices.pci[slot];
+        let base = u64::from(le32(pci, 0x10) & 0xff00_0000);
+        let wanted =
+            (pci[4] & 2 != 0 && (0x8000_0000..=0xfd00_0000).contains(&base)).then_some(base);
+        if self.video_mapped != wanted {
+            if let Some(old) = self.video_mapped.take() {
+                unsafe {
+                    vm.set_user_memory_region(kvm_bindings::kvm_userspace_memory_region {
+                        slot: 10,
+                        flags: 0,
+                        guest_phys_addr: old,
+                        memory_size: 0,
+                        userspace_addr: 0,
+                    })?;
+                }
+            }
+            if let Some(base) = wanted {
+                unsafe {
+                    vm.set_user_memory_region(kvm_bindings::kvm_userspace_memory_region {
+                        slot: 10,
+                        flags: 0,
+                        guest_phys_addr: base,
+                        memory_size: video::VRAM_SIZE as u64,
+                        userspace_addr: video.host(),
+                    })?;
+                }
+                self.video_mapped = Some(base);
+            }
+        }
+        if let Some(host) = video.rom_host() {
+            let base = u64::from(le32(pci, 0x30) & 0xffff_0000);
+            let wanted =
+                (pci[0x30] & 1 != 0 && (0x8000_0000..0xff00_0000).contains(&base)).then_some(base);
+            if self.video_rom_mapped != wanted {
+                if let Some(old) = self.video_rom_mapped.take() {
+                    unsafe {
+                        vm.set_user_memory_region(kvm_bindings::kvm_userspace_memory_region {
+                            slot: 11,
+                            flags: 0,
+                            guest_phys_addr: old,
+                            memory_size: 0,
+                            userspace_addr: 0,
+                        })?;
+                    }
+                }
+                if let Some(base) = wanted {
+                    unsafe {
+                        vm.set_user_memory_region(kvm_bindings::kvm_userspace_memory_region {
+                            slot: 11,
+                            flags: kvm_bindings::KVM_MEM_READONLY,
+                            guest_phys_addr: base,
+                            memory_size: video::ROM_SIZE as u64,
+                            userspace_addr: host,
+                        })?;
+                    }
+                    self.video_rom_mapped = Some(base);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn set_cdrom(&mut self, path: &str) -> Result<()> {
@@ -461,7 +591,30 @@ impl Machine {
         true
     }
 
+    pub(crate) fn graphic_input(&mut self, input: &ps2::Input) -> bool {
+        let Some(_) = &self.video else {
+            return false;
+        };
+        let accepted = match input {
+            ps2::Input::Key { code, down } => self.devices.ps2.key(code, *down),
+            ps2::Input::Mouse { dx, dy, buttons } => {
+                self.devices.ps2.mouse(*dx, *dy, *buttons);
+                true
+            }
+        };
+        self.refresh_irq();
+        accepted
+    }
+
     pub fn update_irq(&mut self, vm: &kvm_ioctls::VmFd) -> Result<()> {
+        let retrigger = std::mem::take(&mut self.ps2_retrigger) & self.irq_applied;
+        for line in [1u32, 12] {
+            let bit = 1u16 << line;
+            if retrigger & bit != 0 {
+                vm.set_irq_line(line, false)?;
+                self.irq_applied &= !bit;
+            }
+        }
         let mut changed = self.irq_applied ^ self.devices.irq;
         while changed != 0 {
             let line = changed.trailing_zeros();
@@ -498,7 +651,9 @@ impl Machine {
         });
         let rtc = d.cmos.bytes[0xc] & d.cmos.bytes[0xb] & 0x70 != 0;
         d.cmos.bytes[0xc] = d.cmos.bytes[0xc] & 0x7f | (u8::from(rtc) << 7);
-        d.irq = (u16::from(d.uart.irq()) << 4)
+        d.irq = (u16::from(d.ps2.irq_keyboard()) << 1)
+            | (u16::from(d.ps2.irq_mouse()) << 12)
+            | (u16::from(d.uart.irq()) << 4)
             | (u16::from(rtc) << 8)
             | (u16::from(nic) << NIC_IRQ)
             | (u16::from(block || virtiofs) << 10)
@@ -598,6 +753,11 @@ impl Machine {
 
     fn port(&mut self, port: u16, width: usize, value: u32, write: bool) -> u32 {
         let d = &mut self.devices;
+        if let Some(video) = &mut d.video
+            && matches!(port, 0x1ce | 0x1cf)
+        {
+            return video.port(port, value, write);
+        }
         if (0xcf8..=0xcff).contains(&port) && !(port == 0xcf9 && width == 1) {
             let mut out = [0; 4];
             for (i, byte) in out[..width].iter_mut().enumerate() {
@@ -812,6 +972,18 @@ impl Machine {
         };
         let d = &mut self.devices;
         match port {
+            0x64 if write && value == 0xfe => {
+                self.event = Some(Event::Reset);
+                0
+            }
+            0x60 | 0x64 if d.video.is_some() => {
+                let result = d.ps2.io(port, value, write);
+                if port == 0x60 && !write {
+                    self.ps2_retrigger = (u16::from(d.ps2.irq_keyboard()) << 1)
+                        | (u16::from(d.ps2.irq_mouse()) << 12);
+                }
+                result
+            }
             0x3f8..=0x3ff => {
                 let old_deadline = d.uart.deadline();
                 d.uart.advance(now);
@@ -868,10 +1040,6 @@ impl Machine {
                     .unwrap_or(0);
                 self.fw_pos = self.fw_pos.saturating_add(1);
                 data
-            }
-            0x64 if write && value == 0xfe => {
-                self.event = Some(Event::Reset);
-                0
             }
             0x64 if self.flash.is_none() => 0,
             0x92 => {
@@ -945,6 +1113,19 @@ impl Machine {
     }
 
     pub fn mmio(&mut self, address: u64, data: &mut [u8], write: bool) -> Result<()> {
+        if let Some(video) = &mut self.devices.video {
+            let slot = DEVS.len() + self.devices.extra_nics.len() + self.devices.extra_blocks.len();
+            let config = &self.devices.pci[slot];
+            let base = u64::from(le32(config, 0x18) & !0xfff);
+            if config[4] & 2 != 0
+                && base != 0
+                && address >= base
+                && address - base + data.len() as u64 <= 0x1000
+            {
+                video.mmio((address - base) as usize, data, write);
+                return Ok(());
+            }
+        }
         if let Some(virtiofs) = &mut self.virtiofs {
             let config = self.devices.pci.last().unwrap();
             let base = u64::from(le32(config, 0x10) & !0x7fff);
@@ -1090,6 +1271,19 @@ fn virtio_fs_pci(config: &mut [u8]) {
     }
 }
 
+fn video_pci(config: &mut [u8], has_rom: bool) {
+    p32(config, 0, 0x11111234);
+    p32(config, 0x10, video::VRAM_BASE as u32 | 8);
+    p32(config, 0x18, video::MMIO_BASE as u32);
+    if has_rom {
+        p32(config, 0x30, video::ROM_BASE as u32 | 1);
+    }
+    config[4] = 2;
+    config[8] = 2;
+    config[0xb] = 3;
+    config[0xa] = 0x80;
+}
+
 fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> u8 {
     if port < 0xcfc {
         let off = ((port - 0xcf8) * 8) as u32;
@@ -1115,6 +1309,8 @@ fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> 
             Some(DEVS.len() + d.extra_nics.len() + usize::from(number - FIRST_DATA_DISK))
         } else if number == SHARE_SLOT && d.virtiofs {
             Some(d.pci.len() - 1)
+        } else if number == 21 && d.video.is_some() {
+            Some(DEVS.len() + d.extra_nics.len() + d.extra_blocks.len())
         } else {
             None
         }
@@ -1122,6 +1318,7 @@ fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> 
         return 255;
     };
     let virtiofs = d.virtiofs && slot == d.pci.len() - 1;
+    let video = d.video.is_some() && slot == DEVS.len() + d.extra_nics.len() + d.extra_blocks.len();
     let Some(config) = d.pci.get_mut(slot) else {
         return 255;
     };
@@ -1142,6 +1339,9 @@ fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> 
             _ => 0,
         };
         config[offset] = match offset {
+            0x10..=0x13 if video => value & ((0xff00_0008u32 >> (8 * (offset - 0x10))) as u8),
+            0x18..=0x1b if video => value & ((0xffff_f000u32 >> (8 * (offset - 0x18))) as u8),
+            0x30..=0x33 if video => value & ((0xffff_0001u32 >> (8 * (offset - 0x30))) as u8),
             4 => match slot {
                 2 => value & 5 | 2,
                 3 if rtl => value & 7,

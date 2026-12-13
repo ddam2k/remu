@@ -577,6 +577,21 @@ fn devices(b: &Boot, extra_nics: usize) -> Vec<u8> {
             &[name(b"_HID", &integer(id)), resources(res.to_vec())].concat(),
         ));
     }
+    if b.graphics {
+        for (key, id, res) in [
+            (
+                b"KBD0",
+                0x0303d041,
+                &[0x4b, 0x60, 0, 1, 0x4b, 0x64, 0, 1, 0x22, 2, 0][..],
+            ),
+            (b"MOU0", 0x130fd041, &[0x22, 0, 0x10][..]),
+        ] {
+            isa.extend(device(
+                key,
+                &[name(b"_HID", &integer(id)), resources(res.to_vec())].concat(),
+            ));
+        }
+    }
     body.extend(device(b"ISA0", &isa));
     package(
         &[0x10],
@@ -646,8 +661,10 @@ pub(crate) fn firmware_data_with_nics(
         ("etc/table-loader", loader),
         ("etc/boot-menu-wait", vec![0, 0]),
         ("etc/boot-fail-wait", vec![255; 4]),
-        ("etc/sercon-port", vec![0xf8, 3]),
     ];
+    if !b.graphics {
+        files.push(("etc/sercon-port", vec![0xf8, 3]));
+    }
     if b.firmware == "uefi" {
         let mut order = Vec::new();
         let cd = "/pci@i0cf8/ide@1,1/drive@1/disk@0";

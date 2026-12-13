@@ -89,6 +89,9 @@ struct EntryState {
     offset: u64,
     input: VecDeque<Vec<u8>>,
     input_size: usize,
+    frame: Option<Arc<crate::machine::video::Frame>>,
+    frame_requested: bool,
+    graphic_input: VecDeque<crate::machine::ps2::Input>,
     routed: VecDeque<net::RoutedTcp>,
     cpu: Option<ResourceSample>,
     memory: Option<ResourceSample>,
@@ -239,6 +242,8 @@ pub async fn serve(
         .route("/v1/vms/{vm}/resume", post(resume))
         .route("/v1/vms/{vm}/stop", post(stop))
         .route("/v1/vms/{vm}/console", get(console).post(send))
+        .route("/v1/vms/{vm}/screen", get(screen))
+        .route("/v1/vms/{vm}/input", post(graphic_input))
         .route("/v1/vms/{vm}/snapshots", post(snapshot))
         .route("/v1/vms/{vm}/snapshots/{id}", get(snapshot_status))
         .route(
@@ -620,6 +625,7 @@ fn start_guest(
         name: request.name.clone(),
         state: State::Starting,
         can_snapshot: false,
+        graphics: config.is_some_and(|boot| boot.graphics),
         cdrom: config.map_or(String::new(), |boot| boot.cdrom.clone()),
         node: None,
         unreachable: false,
@@ -646,6 +652,9 @@ fn start_guest(
             offset: 0,
             input: VecDeque::new(),
             input_size: 0,
+            frame: None,
+            frame_requested: false,
+            graphic_input: VecDeque::new(),
             routed: VecDeque::new(),
             cpu: None,
             memory: None,
@@ -823,6 +832,89 @@ async fn send(
     }
     state.input_size += data.len();
     state.input.push_back(data.to_vec());
+    entry.notify();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn screen(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+) -> Http<Response> {
+    let entry = app.guest(&headers, &vm)?;
+    let frame = {
+        let mut state = entry.state.lock().unwrap();
+        if !state.info.graphics {
+            return Err(missing("VM has no graphical display"));
+        }
+        state.frame_requested = true;
+        let frame = state.frame.clone();
+        entry.notify();
+        frame
+    };
+    let Some(frame) = frame else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, frame.width, frame.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&frame.rgba)?;
+        writer.finish()?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn graphic_input(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+    data: Bytes,
+) -> Http<StatusCode> {
+    let entry = app.guest(&headers, &vm)?;
+    if data.is_empty() || data.len() > 256 {
+        return Err(bad("invalid graphical input size"));
+    }
+    let input: crate::machine::ps2::Input = serde_json::from_slice(&data).map_err(bad)?;
+    match &input {
+        crate::machine::ps2::Input::Key { code, .. } if code.len() > 24 => {
+            return Err(bad("invalid key code"));
+        }
+        crate::machine::ps2::Input::Mouse { dx, dy, buttons }
+            if dx.unsigned_abs() > 1024 || dy.unsigned_abs() > 1024 || *buttons > 7 =>
+        {
+            return Err(bad("invalid mouse input"));
+        }
+        _ => {}
+    }
+    let mut state = entry.state.lock().unwrap();
+    if !state.info.graphics {
+        return Err(missing("VM has no graphical input"));
+    }
+    if state.info.state != State::Running {
+        return Err(conflict("VM is not running"));
+    }
+    if state.graphic_input.len() >= 256 {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "graphical input queue is full".into(),
+        ));
+    }
+    state.graphic_input.push_back(input);
     entry.notify();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1108,6 +1200,9 @@ fn work(
                 extra_networks,
                 restore_devices.take(),
             )?;
+            if let Some(video) = images.as_ref().and_then(|image| image.video.as_ref()) {
+                board.load_video(video)?;
+            }
             board.monitor_network(&mut entry.state.lock().unwrap().network_monitors);
             Vm::new(
                 board,
@@ -1231,6 +1326,9 @@ fn work(
                 }
                 entry.output(&data);
                 let mut state = entry.state.lock().unwrap();
+                if std::mem::take(&mut state.frame_requested) {
+                    state.frame = board.frame().map(Arc::new);
+                }
                 if state.info.state != State::Running
                     || state.pending.is_some()
                     || state.media_change.is_some()
@@ -1265,6 +1363,9 @@ fn work(
                     }
                     state.input_size -= data.len();
                     state.input.pop_front();
+                }
+                while let Some(input) = state.graphic_input.pop_front() {
+                    board.graphic_input(&input);
                 }
                 Ok(false)
             });

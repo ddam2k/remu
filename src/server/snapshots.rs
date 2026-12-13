@@ -56,6 +56,7 @@ struct ManifestRef<'a> {
 pub struct Images {
     pub ram: File,
     pub disk: File,
+    pub video: Option<File>,
 }
 
 pub struct Store {
@@ -231,10 +232,16 @@ impl Store {
         let base = self.root.join(current);
         let base_ram = File::open(base.join("ram.raw"))?;
         let base_disk = File::open(base.join("disk.raw"))?;
+        let video = last
+            .boot
+            .graphics
+            .then(|| File::open(self.root.join(id).join("video.raw")))
+            .transpose()?;
         let image = if parents.is_empty() {
             Images {
                 ram: base_ram,
                 disk: base_disk,
+                video,
             }
         } else {
             let ram = tempfile::tempfile_in(&self.root)?;
@@ -246,7 +253,7 @@ impl Store {
                 disk::apply_delta(File::open(path.join("ram.delta"))?, &ram)?;
                 disk::apply_delta(File::open(path.join("disk.delta"))?, &disk)?;
             }
-            Images { ram, disk }
+            Images { ram, disk, video }
         };
         let image = Arc::new(image);
         cache.insert(id.to_owned(), Arc::downgrade(&image));
@@ -264,12 +271,17 @@ impl Store {
         let saved = vm.capture()?;
         let machine = vm.board.get_mut().unwrap();
         let leases: Vec<_> = machine.lan_leases().cloned().collect();
-        let disk = machine.disk.as_mut().context("snapshot requires a disk")?;
-        disk.flush()?;
+        machine
+            .disk
+            .as_ref()
+            .context("snapshot requires a disk")?
+            .flush()?;
         let temp = tempfile::Builder::new()
             .prefix(".saving-")
             .tempdir_in(&self.root)?;
         let path = temp.path();
+        machine.save_video(&path.join("video.raw"))?;
+        let disk = machine.disk.as_mut().unwrap();
         let delta = match job.kind {
             SnapshotKind::Full => {
                 full_ram(path, &machine.memory)?;

@@ -2566,8 +2566,8 @@ async fn proxy_action(
         (&method, action.as_str()),
         (
             &Method::POST,
-            "pause" | "resume" | "stop" | "snapshots" | "console"
-        ) | (&Method::GET, "console")
+            "pause" | "resume" | "stop" | "snapshots" | "console" | "input"
+        ) | (&Method::GET, "console" | "screen")
     ) {
         return Err(missing("unknown VM action"));
     }

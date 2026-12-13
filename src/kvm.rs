@@ -117,6 +117,7 @@ impl Vm {
             board.memory.prefer_huge_pages();
         }
         register_memory(&vm, &board.memory, dirty_logging)?;
+        board.sync_video_mapping(&vm)?;
         if dirty_logging {
             board.memory.start_tracking();
         }
@@ -834,6 +835,7 @@ fn run_cpu(
                 _ => bail!("KVM exit {reason}: {:02x?}", &info[..16]),
             }
             machine.sync_virtiofs_ioevents(vm)?;
+            machine.sync_video_mapping(vm)?;
             machine.update_irq(vm)?;
             if machine.take_wakeup() {
                 worker.unpark();

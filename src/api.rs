@@ -33,6 +33,8 @@ pub struct Boot {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub memory_stats: bool,
     pub debug_firmware: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub graphics: bool,
 }
 
 impl Default for Boot {
@@ -59,6 +61,7 @@ impl Default for Boot {
             free_page_reporting: false,
             memory_stats: false,
             debug_firmware: false,
+            graphics: false,
         }
     }
 }
@@ -384,6 +387,8 @@ pub struct Guest {
     pub name: String,
     pub state: State,
     pub can_snapshot: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub graphics: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cdrom: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

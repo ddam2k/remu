@@ -680,6 +680,7 @@ impl Controller {
             name: request.name.clone(),
             state: State::Starting,
             can_snapshot: false,
+            graphics: boot.graphics,
             cdrom: request
                 .boot
                 .as_ref()

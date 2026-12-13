@@ -39,7 +39,7 @@ VM에 할당할 때 RAW 응답의 `path`를 `boot.disk`에 넣고 해당 노드�
 
 ISO 이름은 영숫자·`-`·`_` 1~48자다. `PUT /v1/storage/iso/{name}/chunks/{offset}`에 `application/octet-stream`으로 최대 1 MiB씩 순서대로 올린다. offset은 1 MiB 배수이며 0부터 시작한다. 같은 청크의 재전송은 바이트가 같을 때만 허용한다. 완료 후 `POST /v1/storage/iso/{name}/complete`에 `{"size_bytes":65536}`을 보내 등록한다. ISO 9660 헤더, 2048바이트 정렬, 최대 16 GiB를 검사한다. 업로드 중인 파일도 같은 DELETE 경로로 취소할 수 있다. 사용 중인 ISO는 삭제할 수 없다. `--iso-root`를 지정한 노드는 이 경로가 CephFS가 아니면 ISO 작업에 `503`을 반환한다.
 
-ISO는 CD-ROM에 연결해 부팅한다. `boot.append`는 직접 커널 부팅에만 적용되며 ISO 내부 부트로더에는 전달되지 않는다. remu의 시리얼 콘솔에 출력하지 않는 ISO 설치기는 현재 웹 콘솔에서 조작할 수 없다.
+ISO는 CD-ROM에 연결해 부팅한다. `boot.append`는 직접 커널 부팅에만 적용되며 ISO 내부 부트로더에는 전달되지 않는다. VM 생성 시 `boot.graphics: true`를 지정하면 그래픽 화면과 PS/2 키보드·마우스를 사용할 수 있다. 기존 시리얼 전용 VM은 `graphics: false` 기본값을 유지한다.
 
 VM 생성 시 ISO 응답의 `path`를 `boot.cdrom`에 넣는다. 모든 노드에서 동일한 경로로 읽을 수 있으므로 ISO만을 위해 대상 노드를 고정할 필요는 없다. 설치 미디어로 부팅하려면 `boot.order`를 `cdrom`으로 설정한다. 실행 중 또는 일시 정지된 VM에는 `PUT /v1/vms/{vm}/cdrom` 본문 `{"name":"installer"}`로 공유 ISO를 연결하고, `DELETE /v1/vms/{vm}/cdrom`으로 분리한다. 응답은 갱신된 `Guest`다. 게스트에는 항상 빈 광학 드라이브가 노출되어 동작 중 미디어 연결을 감지할 수 있다. 서비스 그룹 소유 VM과 스냅샷 작업 중인 VM의 미디어 변경은 거부한다.
 
@@ -520,6 +520,22 @@ HTTP/1.1 204 No Content
 ```
 
 위의 `\r` 표기는 실제 요청에서 한 바이트의 carriage return으로 보낸다.
+
+### GET /v1/vms/{vm}/screen
+
+`boot.graphics`가 활성화된 실행 중 VM의 현재 화면을 PNG(`image/png`)로 반환한다. 게스트가 유효한 화면 모드를 설정하기 전에는 `204`를 반환한다. 응답은 저장하지 않도록 `Cache-Control: no-store`를 설정한다. 클러스터 API는 해당 VM의 소유 노드로 요청을 전달한다. VM 상태 응답의 `graphics`로 사용 가능 여부를 확인할 수 있다.
+
+### POST /v1/vms/{vm}/input
+
+그래픽 VM에 키보드 또는 상대 좌표 마우스 입력을 전달한다. 키보드 코드는 브라우저 `KeyboardEvent.code` 형식이다. `down`은 누름·뗌 상태다. 마우스 `dx`와 `dy`는 이동량, `buttons`는 왼쪽 1·오른쪽 2·가운데 4 비트 조합이다. 성공하면 `204`를 반환한다. 실행 중인 그래픽 VM에서만 사용한다.
+
+```json
+{"type":"key","code":"Enter","down":true}
+{"type":"key","code":"Enter","down":false}
+{"type":"mouse","dx":12,"dy":-4,"buttons":1}
+```
+
+그래픽 VM의 스냅샷에는 장치 레지스터와 비디오 RAM도 저장된다. BIOS 그래픽 부팅은 호스트에 `/usr/share/seabios/vgabios-bochs-display.bin`이 필요하다.
 
 ### POST /v1/vms/{vm}/snapshots
 
