@@ -150,7 +150,7 @@ func TestISOChunkProxyAndLimits(t *testing.T) {
 	cookie, csrf := loginTest(t, a, "admin", "admin-password-123")
 	var received []byte
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/storage/iso/node-a/install/chunks/0" || r.Method != "PUT" {
+		if r.URL.Path != "/v1/storage/iso/install/chunks/0" || r.Method != "PUT" {
 			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
 		}
 		if r.Header.Get("Content-Type") != "application/octet-stream" {
@@ -172,16 +172,16 @@ func TestISOChunkProxyAndLimits(t *testing.T) {
 		a.api(w, r)
 		return w
 	}
-	if got := call(data, "/api/remu/storage/iso/node-a/install/chunks/0"); got.Code != 200 {
+	if got := call(data, "/api/remu/storage/iso/install/chunks/0"); got.Code != 200 {
 		t.Fatalf("ISO chunk upload: %d %s", got.Code, got.Body.String())
 	}
 	if !bytes.Equal(received, data) {
 		t.Fatal("ISO bytes changed in proxy")
 	}
-	if got := call(append(data, 0), "/api/remu/storage/iso/node-a/install/chunks/0"); got.Code != 413 {
+	if got := call(append(data, 0), "/api/remu/storage/iso/install/chunks/0"); got.Code != 413 {
 		t.Fatalf("oversized ISO chunk: %d", got.Code)
 	}
-	if got := call([]byte{1}, "/api/remu/storage/iso/node-a/install/chunks/1"); got.Code != 404 {
+	if got := call([]byte{1}, "/api/remu/storage/iso/install/chunks/1"); got.Code != 404 {
 		t.Fatalf("unaligned ISO chunk: %d", got.Code)
 	}
 }

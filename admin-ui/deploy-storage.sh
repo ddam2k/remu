@@ -40,6 +40,8 @@ PY
 test -x "$stage/remud"
 test -x "$stage/remu-admin"
 test -f "$stage/web/index.html"
+test "$(findmnt -n -o FSTYPE /var/lib/remu/iso)" = ceph
+ssh "$remote" 'test "$(findmnt -n -o FSTYPE /var/lib/remu/iso)" = ceph'
 ssh "$remote" "test -x $remote_binary"
 sha256sum "$stage/remud"
 ssh "$remote" "sha256sum $remote_binary"
@@ -84,7 +86,7 @@ for attempt in range(20):
 else:
     raise SystemExit('Both nodes did not return to ready state.')
 for path in ('/v1/storage/raw/node-a', '/v1/storage/raw/node-b',
-             '/v1/storage/rbd', '/v1/storage/cephfs', '/v1/snapshots'):
+             '/v1/storage/rbd', '/v1/storage/cephfs', '/v1/storage/iso', '/v1/snapshots'):
     request = urllib.request.Request(base + path,
         headers={'Authorization': 'Bearer ' + token})
     with urllib.request.urlopen(request, timeout=15) as reply:

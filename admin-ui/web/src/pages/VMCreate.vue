@@ -8,24 +8,18 @@ let requestKey=crypto.randomUUID().replaceAll('-',''),submittedPayload=''
 const source=ref('disk'),targetNode=ref(''),sourceNode=ref(''),name=ref(''),disk=ref(''),template=ref(''),lan=ref('default'),cpus=ref(1),memory=ref(2048),firmware=ref('uefi'),cdrom=ref(''),seed=ref(''),kernel=ref(''),initrd=ref(''),append=ref(''),shared=ref(false),shareExport=ref('remu-share'),dataDisks=ref(''),noNetwork=ref(false),fastBoot=ref(false),freePages=ref(false),memoryStats=ref(false),debugFirmware=ref(false),diskController=ref('virtio-blk'),nic=ref('virtio-net'),order=ref('disk'),createDisk=ref(0)
 onMounted(async()=>{try{
   [nodes.value,networks.value]=await Promise.all([remu('nodes'),remu('networks')])
-  const storage=await Promise.allSettled([remu('storage/rbd'),remu('storage/cephfs')])
+  const storage=await Promise.allSettled([remu('storage/rbd'),remu('storage/cephfs'),remu('storage/iso')])
   if(storage[0].status==='fulfilled')rbdImages.value=storage[0].value
   if(storage[1].status==='fulfilled')shares.value=storage[1].value
+  if(storage[2].status==='fulfilled')isoImages.value=storage[2].value
   if(route.query.snapshot){source.value='snapshot';template.value=String(route.query.snapshot);sourceNode.value=String(route.query.node||'')}
   if(route.query.rawPath){disk.value=String(route.query.rawPath);targetNode.value=String(route.query.rawNode||'')}
-  if(route.query.isoPath){cdrom.value=String(route.query.isoPath);targetNode.value=String(route.query.isoNode||'');order.value='cdrom'}
+  if(route.query.isoPath){cdrom.value=String(route.query.isoPath);order.value='cdrom'}
   if(route.query.bootRbd)disk.value=String(route.query.bootRbd)
   if(route.query.dataRbd)dataDisks.value=String(route.query.dataRbd)
   if(route.query.share){shared.value=true;shareExport.value=String(route.query.share)}
   else if(route.query.storage==='cephfs')shared.value=true
 }catch(e){error.value=e.message}})
-watch(targetNode, async node => {
-  if (isoImages.value.some(image => image.path === cdrom.value)) cdrom.value = ''
-  isoImages.value = []
-  if (!node) return
-  try { isoImages.value = await remu(`storage/iso/${encodeURIComponent(node)}`) }
-  catch (e) { error.value = e.message }
-})
 const payload=computed(()=>{
   const request={name:name.value,network:noNetwork.value?'':'lan',lan:noNetwork.value?'':lan.value}
   if(sourceNode.value)request.source_node=sourceNode.value
@@ -38,7 +32,6 @@ async function submit(){busy.value=true;error.value='';try{
   const body=advanced.value?JSON.parse(raw.value):payload.value
   if(!body.name?.trim())throw new Error('VM 이름을 입력하세요.')
   if(body.snapshot_template_id&&!body.source_node)throw new Error('스냅샷 템플릿에는 원본 노드가 필요합니다.')
-  if(body.boot?.cdrom && isoImages.value.some(image => image.path === body.boot.cdrom) && !targetNode.value)throw new Error('관리형 ISO의 노드를 선택하세요.')
   const fingerprint=JSON.stringify(body)+'|'+targetNode.value
   if(submittedPayload&&submittedPayload!==fingerprint)requestKey=crypto.randomUUID().replaceAll('-','')
   submittedPayload=fingerprint
@@ -53,7 +46,7 @@ async function submit(){busy.value=true;error.value='';try{
   <form class="form-layout" @submit.prevent="submit">
     <div class="form-main">
       <section class="panel padded"><div class="eyebrow">01 / SOURCE</div><h2>부팅 원본</h2><div class="field-grid"><label>VM 이름<input v-model="name" required placeholder="web-01"></label><label>원본 종류<select v-model="source"><option value="disk">디스크 / 미디어</option><option value="snapshot">스냅샷 디스크 템플릿</option></select></label></div>
-        <div v-if="source==='disk'" class="field-grid"><label>부트 디스크 경로 또는 RBD URI<input v-model="disk" placeholder="/srv/remu/alpine.img 또는 rbd:pool/image"></label><label>관리형 RBD 부트 이미지<select v-model="disk"><option value="">직접 입력 / 선택 안 함</option><option v-for="image in rbdImages" :key="image.uri" :value="image.uri">{{image.name}} · {{(image.size_bytes/1073741824).toFixed(1)}} GiB</option></select></label><label>새 RAW 디스크 용량 (GiB)<input v-model.number="createDisk" type="number" min="0" max="128"></label><label>CD-ROM ISO 경로<input v-model="cdrom" placeholder="/srv/remu/alpine.iso"></label><label>선택한 노드의 관리형 ISO<select v-model="cdrom" :disabled="!targetNode"><option value="">없음 / 직접 입력</option><option v-for="image in isoImages" :key="image.name" :value="image.path">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB</option></select></label><label>Seed 이미지<input v-model="seed" placeholder="/srv/remu/seed.iso"></label><label class="wide">RBD 데이터 디스크 URI (줄마다 하나, 최대 7개)<textarea v-model="dataDisks" rows="2" placeholder="rbd:remu-vm/data-1"></textarea></label><p class="muted wide">ISO를 사용하려면 배치 노드를 선택하세요. CD-ROM에서 설치하려면 부팅 순서를 CD-ROM으로 지정합니다.</p></div>
+        <div v-if="source==='disk'" class="field-grid"><label>부트 디스크 경로 또는 RBD URI<input v-model="disk" placeholder="/srv/remu/alpine.img 또는 rbd:pool/image"></label><label>관리형 RBD 부트 이미지<select v-model="disk"><option value="">직접 입력 / 선택 안 함</option><option v-for="image in rbdImages" :key="image.uri" :value="image.uri">{{image.name}} · {{(image.size_bytes/1073741824).toFixed(1)}} GiB</option></select></label><label>새 RAW 디스크 용량 (GiB)<input v-model.number="createDisk" type="number" min="0" max="128"></label><label>CD-ROM ISO 경로<input v-model="cdrom" placeholder="/var/lib/remu/iso/installer.iso"></label><label>공유 ISO<select v-model="cdrom"><option value="">없음 / 직접 입력</option><option v-for="image in isoImages" :key="image.name" :value="image.path">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB</option></select></label><label>Seed 이미지<input v-model="seed" placeholder="/srv/remu/seed.iso"></label><label class="wide">RBD 데이터 디스크 URI (줄마다 하나, 최대 7개)<textarea v-model="dataDisks" rows="2" placeholder="rbd:remu-vm/data-1"></textarea></label><p class="muted wide">공유 ISO는 모든 노드에서 사용할 수 있습니다. CD-ROM에서 설치하려면 부팅 순서를 CD-ROM으로 지정합니다.</p></div>
         <div v-else class="field-grid"><label>스냅샷 ID<input v-model="template" placeholder="snap-..."></label><label>원본 노드<select v-model="sourceNode" required><option value="">선택</option><option v-for="n in nodes" :key="n.name">{{n.name}}</option></select></label></div>
       </section>
       <section v-if="source==='disk'" class="panel padded"><div class="eyebrow">02 / COMPUTE</div><h2>컴퓨팅과 부팅</h2><div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" max="16"></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536"></label><label>펌웨어<select v-model="firmware"><option value="uefi">UEFI</option><option value="bios">BIOS</option></select></label><label>디스크 컨트롤러<select v-model="diskController"><option value="virtio-blk">VirtIO 블록</option><option value="ide">IDE</option></select></label><label>부팅 순서<select v-model="order"><option value="disk">디스크</option><option value="cdrom">CD-ROM</option></select></label><label>NIC<select v-model="nic"><option value="virtio-net">VirtIO 네트워크</option><option value="rtl8139">RTL8139</option></select></label><label>직접 부팅 커널<input v-model="kernel" placeholder="선택 사항"></label><label>initrd<input v-model="initrd" placeholder="선택 사항"></label><label class="wide">커널 인수<input v-model="append" placeholder="console=ttyS0"></label></div><div class="checks"><label><input v-model="fastBoot" type="checkbox"> 빠른 부팅</label><label><input v-model="freePages" type="checkbox"> 빈 페이지 회수</label><label><input v-model="memoryStats" type="checkbox"> 메모리 통계</label><label><input v-model="debugFirmware" type="checkbox"> 펌웨어 디버그</label><label><input v-model="shared" type="checkbox"> CephFS 공유 폴더</label></div><label v-if="shared" class="storage-share-label">CephFS 공유 폴더<select v-model="shareExport"><option value="remu-share">기존 공용 루트 (remu-share)</option><option v-for="item in shares" :key="item.export" :value="item.export">{{item.name}}</option></select></label></section>

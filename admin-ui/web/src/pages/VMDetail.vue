@@ -14,7 +14,7 @@ async function makeSnapshot(type){busy.value=true;try{snapshot.value=await remu(
 async function checkSnapshot(){if(!snapshotId.value)return;try{snapshot.value=await remu('vms/'+encodeURIComponent(id)+'/snapshots/'+encodeURIComponent(snapshotId.value));error.value=''}catch(e){error.value=e.message}}
 async function loadSnapshots(){try{snapshots.value=(await remu('snapshots')).filter(item=>item.vm_id===(vm.value?.id||id));error.value=''}catch(e){error.value=e.message}}
 async function removeSnapshot(item){if(!confirm(item.id+' 스냅샷을 삭제할까요?'))return;busy.value=true;try{await remu('snapshots/'+encodeURIComponent(item.id),{method:'DELETE'});if(snapshotId.value===item.id){snapshotId.value='';snapshot.value=null}notice.value='스냅샷을 삭제했습니다.';await loadSnapshots()}catch(e){error.value=e.message}finally{busy.value=false}}
-async function loadIso(){if(!vm.value?.node)return;try{isoImages.value=await remu(`storage/iso/${encodeURIComponent(vm.value.node)}`)}catch(e){error.value=e.message}}
+async function loadIso(){try{isoImages.value=await remu('storage/iso')}catch(e){error.value=e.message}}
 async function changeIso(mount){busy.value=true;error.value='';notice.value='';try{
   vm.value=await remu(`vms/${encodeURIComponent(id)}/cdrom`,mount?{method:'PUT',body:{name:isoName.value}}:{method:'DELETE'})
   notice.value=mount?'ISO를 연결했습니다.':'ISO를 분리했습니다.'

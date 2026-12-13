@@ -27,7 +27,7 @@ Go 서버는 `combined` 또는 `controller` 역할의 **클러스터 관리 API*
 | 가상 라우터 | 인터페이스, 경로 광고, 방화벽 규칙, 소유 노드, 적용 상태 관리 | `GET/POST /v1/routers`, `GET/PUT/DELETE /v1/routers/{name}`, `GET /v1/routers/{name}/nodes` | NAT가 꺼진 클러스터 LAN에 연결 |
 | 서비스 그룹 | TCP 그룹 생성·조회·삭제, 준비 상태·멤버·확장 정책·오류 | `GET/POST /v1/service-groups`, `GET/DELETE /v1/service-groups/{name}` | 수정 API 없음. 스냅샷 또는 `Boot` 원본을 사용. 1노드에도 동일하게 적용 |
 | 스토리지 | 노드별 RAW 이미지와 RBD 이미지 목록·생성·확장·삭제, CephFS 공유 폴더 목록·생성·삭제, VM 생성 시 할당 | `GET/POST /v1/storage/raw/{node}`, `GET/PUT/DELETE /v1/storage/raw/{node}/{name}`, 대응하는 `/v1/storage/rbd`, `/v1/storage/cephfs`, `POST /v1/vms` | RAW는 remud 관리 디렉터리의 희소 이미지. RBD는 `remu-vm` 풀. CephFS는 기존 `remu-share`의 `/vm-shared` 하위 폴더. 축소·핫플러그는 지원하지 않음 |
-| ISO 미디어 | 노드별 업로드·목록·삭제, VM 생성 시 선택, 실행·일시 정지 중 연결·분리 | `GET/DELETE /v1/storage/iso/{node}[/{name}]`, `PUT .../chunks/{offset}`, `POST .../complete`, `PUT/DELETE /v1/vms/{vm}/cdrom` | ISO는 노드 로컬 파일. 업로드는 ISO 9660 및 2048바이트 정렬 검사. 사용 중 삭제 불가 |
+| ISO 미디어 | 클러스터 공유 업로드·목록·삭제, VM 생성 시 선택, 실행·일시 정지 중 연결·분리 | `GET /v1/storage/iso`, `GET/DELETE /v1/storage/iso/{name}`, `PUT .../chunks/{offset}`, `POST .../complete`, `PUT/DELETE /v1/vms/{vm}/cdrom` | ISO는 CephFS의 ISO 전용 볼륨. 업로드는 ISO 9660 및 2048바이트 정렬 검사. 사용 중 삭제 불가 |
 | 아티팩트 전송 | 원본 노드의 부팅 파일을 다른 노드로 복사 | `POST /v1/vms`의 `source_node`; 내부 노드 `/v1/node/artifacts/*` | 내부 전송 API를 UI에 공개하지 않음 |
 | 서버·인증 | 사용자, 세션, 권한, 감사 기록 | remud는 단일 bearer 토큰만 제공 | Go 관리 서버가 새로 구현. remud 토큰은 서버에만 저장 |
 
@@ -46,7 +46,7 @@ Go 서버는 `combined` 또는 `controller` 역할의 **클러스터 관리 API*
 | `/forwards`, `/forwards/:name` | 포워딩 | 생성·대상 수정·삭제, 적용 상태 |
 | `/routers`, `/routers/:name` | 라우터 | 인터페이스·방화벽 규칙 편집, 적용 상태 |
 | `/service-groups`, `/service-groups/:name` | 서비스 그룹 | 생성·삭제, 멤버 및 자동 확장 상태 |
-| `/storage` | 스토리지 | 노드별 RAW·ISO, RBD, CephFS 공유 폴더 관리와 VM 할당 흐름 |
+| `/storage` | 스토리지 | 노드별 RAW, 공유 ISO, RBD, CephFS 공유 폴더 관리와 VM 할당 흐름 |
 | `/settings/users`, `/settings/audit` | 사용자·감사 | 관리자 전용 사용자 관리, 작업 이력 |
 
 VM 생성은 ① 원본(기존 디스크/새 RAW/RBD/스냅샷 템플릿) ② CPU·RAM·부팅 장치 ③ LAN 선택 ④ 검토·생성 순서로 만든다. 배치 노드를 자동/고정으로 고르고 원본 노드를 지정할 수 있게 한다. 외부 포트는 VM 생성 후 클러스터 포워딩 화면에서 설정한다. 생성 시 고유 멱등 키를 붙여 네트워크 재시도에서 중복 기동을 막는다. 수 분 걸리는 복사는 진행률 API가 없으므로 요청 중 상태와 최종 결과만 보여준다.
@@ -96,7 +96,7 @@ UI 전용 저장소는 1노드 설치에도 동작하도록 SQLite를 기본으�
 | `GET /api/remu/snapshots`, `GET/DELETE /api/remu/snapshots/{id}` | 저장된 스냅샷 목록·상세·삭제 |
 | `/api/remu/nodes`, `/api/remu/networks`, `/api/remu/network-forwards`, `/api/remu/routers`, `/api/remu/service-groups` | 각 리소스에 허용된 메서드와 경로만 중계 |
 | `/api/remu/storage/raw/{node}[/{name}]`, `/api/remu/storage/rbd[/{name}]`, `/api/remu/storage/cephfs[/{name}]` | 관리형 스토리지 조회·생성·확장·삭제. 쓰기는 operator 이상 |
-| `/api/remu/storage/iso/{node}[/{name}]`, `/api/remu/storage/iso/{node}/{name}/chunks/{offset}`, `/api/remu/storage/iso/{node}/{name}/complete` | ISO 조회·업로드·완료·삭제 |
+| `/api/remu/storage/iso[/{name}]`, `/api/remu/storage/iso/{name}/chunks/{offset}`, `/api/remu/storage/iso/{name}/complete` | 공유 ISO 조회·업로드·완료·삭제 |
 | `PUT/DELETE /api/remu/vms/{id}/cdrom` | 실행 중인 VM의 관리형 ISO 연결·분리 |
 | `GET /api/audit` | 관리자 전용 감사 조회 |
 
@@ -114,7 +114,7 @@ UI 전용 저장소는 1노드 설치에도 동작하도록 SQLite를 기본으�
 
 1. **기반:** `admin-ui/` 골격, Go 세션·사용자 DB·권한·감사, Vue 레이아웃·로그인, 컨트롤러 API 클라이언트. 1노드 `combined`와 여러 노드 클러스터에서 같은 동작을 확인.
 2. **기존 API 화면:** 대시보드, VM 목록·생성·상태 조작·콘솔·스냅샷 작업 상태, 노드·LAN·포워딩·라우터·서비스 그룹.
-3. **스토리지와 스냅샷 API:** remud에 관리형 RAW·RBD·CephFS·ISO API와 스냅샷 목록·상세·삭제 API를 구현한다. RAW와 ISO는 스냅샷 루트의 관리 디렉터리, RBD는 `remu-vm` 풀, CephFS는 `/vm-shared` 하위 폴더로 제한한다. 사용 중 디스크·ISO 삭제와 축소, 의존 관계가 있는 스냅샷 삭제를 거부한다. VM 시작 요청 조회는 후속 범위다.
+3. **스토리지와 스냅샷 API:** remud에 관리형 RAW·RBD·CephFS·ISO API와 스냅샷 목록·상세·삭제 API를 구현한다. RAW는 스냅샷 루트, ISO는 모든 노드에서 같은 경로로 마운트한 CephFS, RBD는 `remu-vm` 풀, CephFS 공유 폴더는 `/vm-shared` 하위로 제한한다. 사용 중 디스크·ISO 삭제와 축소, 의존 관계가 있는 스냅샷 삭제를 거부한다. VM 시작 요청 조회는 후속 범위다.
 4. **완결성 검증:** 1노드와 여러 노드 구성의 화면별 권한, 401/403/409/503, 노드 단절, 비동기 작업, 중복 제출, 세션 만료, 마지막 관리자 보호를 검증한다. 문서와 UI의 기능 목록을 실제 remud 버전에 맞춰 갱신한다.
 
 ### 수용 기준
@@ -128,5 +128,5 @@ UI 전용 저장소는 1노드 설치에도 동작하도록 SQLite를 기본으�
 ## 설계 결정이 필요한 항목
 
 - 첫 배포에서 UI를 제공할 HTTPS 종료 지점과 호스트 이름.
-- Seed 이미지 업로드를 허용할 서버 경로. 관리형 ISO는 스냅샷 루트의 `iso` 디렉터리에 저장한다.
+- Seed 이미지 업로드를 허용할 서버 경로. 관리형 ISO는 `--iso-root`로 지정한 CephFS 마운트에 저장한다.
 - 사용자 수와 감사 로그 보존 기간. 기본 구현은 소규모 운영자를 위한 단일 Go 인스턴스와 로컬 SQLite를 전제로 한다.
