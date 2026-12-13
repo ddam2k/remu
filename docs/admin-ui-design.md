@@ -23,6 +23,8 @@ Go 서버는 `combined` 또는 `controller` 역할의 **클러스터 관리 API*
 | 콘솔 | 부팅 화면·전체 화면 보기·키보드·마우스, 시리얼 출력 읽기·입력, 로그 저장 | `GET /api/remu/vms/{vm}/screen/ws`, `GET /v1/vms/{vm}/screen/ws`, `GET/POST /v1/vms/{vm}/console` | 브라우저↔Go 관리 서버↔컨트롤러↔remud를 지속 WebSocket으로 연결한다. remud가 약 50ms 간격으로 KVM 비디오 메모리 더티 페이지와 화면 모드 변경을 확인해 변화가 없으면 캡처를 생략하고, 변화가 있으면 이전 프레임의 픽셀을 64×64 타일 단위로 직접 비교해 변경분을 이진 `RSD1` 메시지로 전송하고, 키·마우스 입력은 같은 연결의 JSON 텍스트 메시지로 즉시 전달한다. 연결 해제 시 노드가 눌린 키·버튼을 해제한다. 시리얼 출력은 offset 기반 폴링이며 최근 256 KiB만 유지 |
 
 Bochs VBE 그래픽 장치는 게스트가 비디오 메모리에 직접 쓰며 변경 사각형을 장치 이벤트로 알려주지 않는다. 화면 WebSocket 연결이 있을 때만 KVM 비디오 메모리 슬롯 10의 더티 페이지 기록을 켠다. 보이는 VRAM 페이지의 쓰기나 화면 모드 변경이 없으면 프레임 캡처와 타일 비교를 건너뛴다. 더티 페이지가 있어도 실제 픽셀이 달라졌는지는 64×64 타일 직접 비교로 확인한다. 연결이 없으면 더티 기록을 끄며, KVM 조회가 실패하면 기존 전체 캡처 방식으로 전환한다. 기존 HTTP delta API는 클라이언트가 보관하는 타일 해시를 사용한다.
+
+VM 생성 화면에서 VRAM 16·32·64 MiB와 최대 해상도를 선택한다. 기본값은 16 MiB·1920×1080이다. 선택 가능한 해상도는 VRAM 단계에 맞춰 제한하고, VM 상세 화면에 저장된 값을 표시한다. 최대 해상도는 가상 모니터 EDID의 권장 해상도로도 전달되지만 실제 출력 크기는 게스트가 결정한다. 기존 VM의 실행 중 하드웨어 설정 변경은 지원하지 않으며 새 VM 생성 시 선택한 값이 적용된다.
 | 스냅샷 | 전체·증분 생성, 클러스터 전체·VM별 목록, 상세·상태 조회, 안전한 삭제, 디스크 템플릿으로 새 VM 생성 | `POST /v1/vms/{vm}/snapshots`, `GET/DELETE /v1/snapshots[/{id}]`, `POST /v1/vms`의 `snapshot_template_id` | 새 스냅샷의 소유 VM과 생성 시각을 디스크에 보존. 템플릿은 디스크 콜드 부팅이며 RAM 복원이 아님. RBD·CephFS·일부 UEFI VM 등은 `can_snapshot=false` |
 | 클러스터 네트워크 | LAN 목록·상세·생성, CIDR/MTU/NAT 게이트웨이, 노드별 적용 상태 | `GET/POST /v1/networks`, `GET /v1/networks/{network}` | 수정·삭제 API 없음. `default` LAN은 자동 생성 |
 | 포트 포워딩 | TCP/UDP 규칙 목록·상세·생성·대상 수정·삭제, 노드별 적용 상태 | `GET/POST /v1/network-forwards`, `GET/PUT/DELETE /v1/network-forwards/{name}` | UDP는 고정 LAN IP 대상만 지원. 프로토콜·포트·대상 LAN 변경은 삭제 후 재생성 필요 |

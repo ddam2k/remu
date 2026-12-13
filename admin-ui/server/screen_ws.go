@@ -8,7 +8,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const screenFrameLimit = 16 << 20
+const screenFrameLimit = 40 << 20
 
 // RSD1: magic(4), kind(1), width(2), height(2), then either a full PNG
 // (kind 0) or count(2) and [x,y,w,h (2 each), png length(4), PNG] patches.

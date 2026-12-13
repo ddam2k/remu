@@ -836,7 +836,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	limit := int64(2 << 20)
 	if len(parts) == 3 && parts[0] == "vms" && parts[2] == "screen" {
-		limit = 16 << 20
+		limit = 40 << 20
 		w.Header().Set("Cache-Control", "no-store")
 	}
 	w.WriteHeader(resp.StatusCode)
