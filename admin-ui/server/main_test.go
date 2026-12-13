@@ -1,0 +1,148 @@
+package main
+
+import (
+	"bytes"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func testApp(t *testing.T) (*App, *int) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := createUser(db, "admin", "Administrator", "admin", "admin-password-123"); err != nil {
+		t.Fatal(err)
+	}
+	if err := createUser(db, "viewer", "Viewer", "viewer", "viewer-password-123"); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Error("missing upstream token")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"name":"test","nodes":1}`))
+	}))
+	t.Cleanup(up.Close)
+	u, _ := url.Parse(up.URL)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("test-token\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{cfg: Config{TokenFile: tokenFile, RemuURL: up.URL}, db: db, upstream: u, client: &http.Client{Timeout: time.Second}, loginFails: map[string][]time.Time{}}
+	return a, &calls
+}
+
+func loginTest(t *testing.T, a *App, user, password string) (*http.Cookie, string) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"username": user, "password": password})
+	r := httptest.NewRequest("POST", "/api/auth/login", bytes.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	a.api(w, r)
+	if w.Code != 200 {
+		t.Fatalf("login: %d %s", w.Code, w.Body.String())
+	}
+	var result struct {
+		CSRF string `json:"csrf"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	return w.Result().Cookies()[0], result.CSRF
+}
+
+func TestAccessControlAndProxy(t *testing.T) {
+	a, calls := testApp(t)
+	adminCookie, csrf := loginTest(t, a, "admin", "admin-password-123")
+	viewerCookie, viewerCSRF := loginTest(t, a, "viewer", "viewer-password-123")
+	call := func(method, path, body string, cookie *http.Cookie, token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		if token != "" {
+			r.Header.Set("X-CSRF-Token", token)
+		}
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		a.api(w, r)
+		return w
+	}
+	if got := call("GET", "/api/remu/cluster/status", "", nil, ""); got.Code != 401 {
+		t.Fatalf("anonymous read: %d", got.Code)
+	}
+	if got := call("GET", "/api/remu/cluster/status", "", viewerCookie, ""); got.Code != 200 {
+		t.Fatalf("viewer read: %d", got.Code)
+	}
+	if got := call("POST", "/api/remu/vms", `{"name":"x"}`, viewerCookie, viewerCSRF); got.Code != 403 {
+		t.Fatalf("viewer write: %d", got.Code)
+	}
+	if got := call("POST", "/api/remu/vms", `{"name":"x"}`, adminCookie, ""); got.Code != 403 {
+		t.Fatalf("missing CSRF: %d", got.Code)
+	}
+	if got := call("GET", "/api/remu/node/resources", "", adminCookie, ""); got.Code != 404 {
+		t.Fatalf("internal API escaped allowlist: %d", got.Code)
+	}
+	if got := call("GET", "/api/remu/storage/raw/../../etc", "", adminCookie, ""); got.Code != 404 {
+		t.Fatalf("storage path escaped allowlist: %d", got.Code)
+	}
+	if got := call("GET", "/api/remu/storage/rbd", "", viewerCookie, ""); got.Code != 200 {
+		t.Fatalf("storage read: %d", got.Code)
+	}
+	if got := call("POST", "/api/remu/storage/rbd", `{"name":"test","size_gib":1}`, viewerCookie, viewerCSRF); got.Code != 403 {
+		t.Fatalf("viewer storage write: %d", got.Code)
+	}
+	if got := call("DELETE", "/api/remu/storage/cephfs/test", "", viewerCookie, viewerCSRF); got.Code != 403 {
+		t.Fatalf("viewer storage delete: %d", got.Code)
+	}
+	if got := call("POST", "/api/remu/vms", `{"name":"x"}`, adminCookie, csrf); got.Code != 200 {
+		t.Fatalf("admin write: %d %s", got.Code, got.Body.String())
+	}
+	if *calls != 3 {
+		t.Fatalf("upstream calls=%d, want 3", *calls)
+	}
+}
+
+func TestLastAdminAndPasswordReset(t *testing.T) {
+	a, _ := testApp(t)
+	cookie, csrf := loginTest(t, a, "admin", "admin-password-123")
+	r := httptest.NewRequest("PATCH", "/api/users/1", strings.NewReader(`{"display_name":"Administrator","role":"viewer","active":true}`))
+	r.AddCookie(cookie)
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-CSRF-Token", csrf)
+	w := httptest.NewRecorder()
+	a.api(w, r)
+	if w.Code != 409 {
+		t.Fatalf("last admin changed: %d %s", w.Code, w.Body.String())
+	}
+	r = httptest.NewRequest("POST", "/api/users/2/password", strings.NewReader(`{"password":"new-viewer-password-123"}`))
+	r.AddCookie(cookie)
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-CSRF-Token", csrf)
+	w = httptest.NewRecorder()
+	a.api(w, r)
+	if w.Code != 204 {
+		t.Fatalf("reset password: %d %s", w.Code, w.Body.String())
+	}
+	loginTest(t, a, "viewer", "new-viewer-password-123")
+}

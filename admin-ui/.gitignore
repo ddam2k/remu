@@ -1,0 +1,10 @@
+/web/node_modules/
+/web/dist/
+/ACCESS.md
+/server/remu-admin
+/*.db
+/server/*.db
+/server/*.db-shm
+/server/*.db-wal
+/*.db-shm
+/*.db-wal

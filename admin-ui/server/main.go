@@ -1,0 +1,809 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/crypto/argon2"
+	_ "modernc.org/sqlite"
+)
+
+const cookieName = "remu_admin_session"
+
+type Config struct {
+	Listen, RemuURL, TokenFile, DBPath, WebDir string
+	TLSCert, TLSKey                            string
+	SecureCookie                               bool
+}
+
+type App struct {
+	cfg        Config
+	db         *sql.DB
+	upstream   *url.URL
+	client     *http.Client
+	loginMu    sync.Mutex
+	loginFails map[string][]time.Time
+}
+
+type User struct {
+	ID          int64  `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role"`
+	Active      bool   `json:"active"`
+	CreatedAt   string `json:"created_at"`
+	LastLogin   string `json:"last_login,omitempty"`
+}
+
+type Session struct {
+	User User
+	CSRF string
+	Hash string
+}
+
+func main() {
+	syscall.Umask(0o077)
+	var cfg Config
+	var username string
+	flag.StringVar(&cfg.Listen, "listen", "127.0.0.1:3300", "web listener")
+	flag.StringVar(&cfg.RemuURL, "remu-url", "http://127.0.0.1:8080", "cluster controller URL")
+	flag.StringVar(&cfg.TokenFile, "token-file", "/var/lib/remu/api.token", "cluster controller token file")
+	flag.StringVar(&cfg.DBPath, "db", "remu-admin.db", "UI database path")
+	flag.StringVar(&cfg.WebDir, "web-dir", "../web/dist", "built Vue files")
+	flag.StringVar(&cfg.TLSCert, "tls-cert", "", "HTTPS certificate PEM")
+	flag.StringVar(&cfg.TLSKey, "tls-key", "", "HTTPS private key PEM")
+	flag.BoolVar(&cfg.SecureCookie, "secure-cookie", true, "send session cookie over HTTPS only")
+	flag.StringVar(&username, "username", "", "initial admin username for create-admin")
+	flag.Parse()
+	command := "serve"
+	if flag.NArg() > 0 {
+		command = flag.Arg(0)
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.DBPath), 0700); err != nil {
+		log.Fatal(err)
+	}
+	f, err := os.OpenFile(cfg.DBPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		log.Fatal(err)
+	}
+	if err := os.Chmod(cfg.DBPath, 0600); err != nil {
+		log.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", cfg.DBPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := migrate(db); err != nil {
+		log.Fatal(err)
+	}
+	if command == "create-admin" {
+		if username == "" {
+			log.Fatal("--username is required")
+		}
+		fmt.Fprint(os.Stderr, "Password from stdin: ")
+		password, err := io.ReadAll(io.LimitReader(os.Stdin, 1024))
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := createUser(db, username, username, "admin", strings.TrimSpace(string(password))); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("admin created:", username)
+		return
+	}
+	if command != "serve" {
+		log.Fatal("unknown command")
+	}
+	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
+		log.Fatal("--tls-cert and --tls-key must be set together")
+	}
+	u, err := url.Parse(cfg.RemuURL)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" {
+		log.Fatal("invalid --remu-url")
+	}
+	a := &App{cfg: cfg, db: db, upstream: u, client: &http.Client{Timeout: 10 * time.Minute, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}, loginFails: map[string][]time.Time{}}
+	if _, err := os.Stat(cfg.WebDir + "/index.html"); err != nil {
+		log.Fatal("build web first: ", err)
+	}
+	if _, err := a.token(); err != nil {
+		log.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := a.health(ctx); err != nil {
+		log.Fatal("cluster controller unavailable: ", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/", a.api)
+	mux.HandleFunc("/", a.web)
+	server := &http.Server{Addr: cfg.Listen, Handler: securityHeaders(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 11 * time.Minute, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
+	log.Printf("remu-admin listening on %s", cfg.Listen)
+	if cfg.TLSCert != "" {
+		log.Fatal(server.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey))
+	}
+	log.Fatal(server.ListenAndServe())
+}
+
+func migrate(db *sql.DB) error {
+	_, err := db.Exec(`PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS users (
+ id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
+ password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','operator','viewer')),
+ active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, last_login TEXT
+);
+CREATE TABLE IF NOT EXISTS sessions (
+ token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ csrf TEXT NOT NULL, expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit (
+ id INTEGER PRIMARY KEY, at TEXT NOT NULL, user_id INTEGER, username TEXT,
+ action TEXT NOT NULL, resource TEXT NOT NULL, result TEXT NOT NULL
+);`)
+	return err
+}
+
+func randomToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+func hashToken(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
+func hashPassword(password string) (string, error) {
+	if len(password) < 12 || len(password) > 1024 {
+		return "", errors.New("password must be 12–1024 characters")
+	}
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	hash := argon2.IDKey([]byte(password), salt, 3, 64*1024, 4, 32)
+	return "argon2id$" + base64.RawStdEncoding.EncodeToString(salt) + "$" + base64.RawStdEncoding.EncodeToString(hash), nil
+}
+func verifyPassword(stored, password string) bool {
+	parts := strings.Split(stored, "$")
+	if len(parts) != 3 || parts[0] != "argon2id" {
+		return false
+	}
+	salt, e1 := base64.RawStdEncoding.DecodeString(parts[1])
+	want, e2 := base64.RawStdEncoding.DecodeString(parts[2])
+	if e1 != nil || e2 != nil || len(salt) != 16 || len(want) != 32 {
+		return false
+	}
+	got := argon2.IDKey([]byte(password), salt, 3, 64*1024, 4, 32)
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+func validUsername(s string) bool {
+	if len(s) < 3 || len(s) > 48 {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+func createUser(db *sql.DB, username, displayName, role, password string) error {
+	if !validUsername(username) || strings.TrimSpace(displayName) == "" || len(displayName) > 100 || !validRole(role) {
+		return errors.New("invalid user fields")
+	}
+	hash, err := hashPassword(password)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(`INSERT INTO users(username,display_name,password_hash,role,active,created_at) VALUES(?,?,?,?,1,?)`, username, displayName, hash, role, time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+func validRole(s string) bool { return s == "admin" || s == "operator" || s == "viewer" }
+
+func (a *App) token() (string, error) {
+	b, err := os.ReadFile(a.cfg.TokenFile)
+	if err != nil {
+		return "", err
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return "", errors.New("empty remud token")
+	}
+	return s, nil
+}
+func (a *App) health(ctx context.Context) error {
+	token, err := a.token()
+	if err != nil {
+		return err
+	}
+	req, _ := http.NewRequestWithContext(ctx, "GET", a.cfg.RemuURL+"/v1/cluster/status", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("cluster status: HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+		next.ServeHTTP(w, r)
+	})
+}
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+func fail(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+func readJSON(r *http.Request, v any) error {
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		return errors.New("Content-Type must be application/json")
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	var extra any
+	if dec.Decode(&extra) != io.EOF {
+		return errors.New("one JSON object required")
+	}
+	return nil
+}
+func (a *App) session(r *http.Request) (*Session, error) {
+	c, err := r.Cookie(cookieName)
+	if err != nil {
+		return nil, err
+	}
+	hash := hashToken(c.Value)
+	var s Session
+	var active int
+	var expires int64
+	err = a.db.QueryRow(`SELECT u.id,u.username,u.display_name,u.role,u.active,u.created_at,COALESCE(u.last_login,''),s.csrf,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?`, hash).Scan(&s.User.ID, &s.User.Username, &s.User.DisplayName, &s.User.Role, &active, &s.User.CreatedAt, &s.User.LastLogin, &s.CSRF, &expires)
+	if err != nil || active != 1 || expires <= time.Now().Unix() {
+		return nil, errors.New("session expired")
+	}
+	s.User.Active = true
+	s.Hash = hash
+	return &s, nil
+}
+func (a *App) audit(user *User, action, resource, result string) {
+	var id any
+	var username any
+	if user != nil {
+		id = user.ID
+		username = user.Username
+	}
+	_, err := a.db.Exec(`INSERT INTO audit(at,user_id,username,action,resource,result) VALUES(?,?,?,?,?,?)`, time.Now().UTC().Format(time.RFC3339), id, username, action, resource, result)
+	if err != nil {
+		log.Print("audit insert: ", err)
+	}
+}
+func (a *App) originOK(r *http.Request) bool {
+	o := r.Header.Get("Origin")
+	if o == "" {
+		return true
+	}
+	u, err := url.Parse(o)
+	return err == nil && u.Host == r.Host && (u.Scheme == "https" || u.Scheme == "http")
+}
+func (a *App) api(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/auth/login" && r.Method == "POST" {
+		if !a.originOK(r) {
+			fail(w, 403, "invalid origin")
+			return
+		}
+		a.login(w, r)
+		return
+	}
+	s, err := a.session(r)
+	if err != nil {
+		fail(w, 401, "login required")
+		return
+	}
+	if r.Method != "GET" && r.Method != "HEAD" {
+		if !a.originOK(r) || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(s.CSRF)) != 1 {
+			fail(w, 403, "invalid CSRF token or origin")
+			return
+		}
+	}
+	switch {
+	case r.URL.Path == "/api/auth/me" && r.Method == "GET":
+		writeJSON(w, 200, map[string]any{"user": s.User, "csrf": s.CSRF})
+		return
+	case r.URL.Path == "/api/auth/logout" && r.Method == "POST":
+		_, _ = a.db.Exec(`DELETE FROM sessions WHERE token_hash=?`, s.Hash)
+		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: a.cfg.SecureCookie, SameSite: http.SameSiteLaxMode})
+		w.WriteHeader(204)
+		return
+	case r.URL.Path == "/api/capabilities" && r.Method == "GET":
+		writeJSON(w, 200, map[string]any{"mode": "cluster", "role": s.User.Role})
+		return
+	case r.URL.Path == "/api/users" || strings.HasPrefix(r.URL.Path, "/api/users/"):
+		a.users(w, r, s)
+		return
+	case r.URL.Path == "/api/audit" && r.Method == "GET":
+		if s.User.Role != "admin" {
+			fail(w, 403, "admin required")
+			return
+		}
+		a.auditList(w)
+		return
+	case strings.HasPrefix(r.URL.Path, "/api/remu/"):
+		a.remu(w, r, s)
+		return
+	default:
+		fail(w, 404, "not found")
+	}
+}
+func (a *App) limited(ip string) bool {
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	now := time.Now()
+	var recent []time.Time
+	for _, t := range a.loginFails[ip] {
+		if now.Sub(t) < 10*time.Minute {
+			recent = append(recent, t)
+		}
+	}
+	a.loginFails[ip] = recent
+	return len(recent) >= 8
+}
+func (a *App) login(w http.ResponseWriter, r *http.Request) {
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if a.limited(ip) {
+		fail(w, 429, "too many login attempts")
+		return
+	}
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		fail(w, 400, "invalid login request")
+		return
+	}
+	var u User
+	var hash string
+	var active int
+	err := a.db.QueryRow(`SELECT id,username,display_name,role,active,created_at,COALESCE(last_login,''),password_hash FROM users WHERE username=?`, body.Username).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &active, &u.CreatedAt, &u.LastLogin, &hash)
+	if err != nil || active != 1 || !verifyPassword(hash, body.Password) {
+		a.loginMu.Lock()
+		a.loginFails[ip] = append(a.loginFails[ip], time.Now())
+		a.loginMu.Unlock()
+		a.audit(nil, "login", body.Username, "failed")
+		fail(w, 401, "invalid credentials")
+		return
+	}
+	secret, err := randomToken()
+	if err != nil {
+		fail(w, 500, "session error")
+		return
+	}
+	csrf, err := randomToken()
+	if err != nil {
+		fail(w, 500, "session error")
+		return
+	}
+	if _, err = a.db.Exec(`INSERT INTO sessions(token_hash,user_id,csrf,expires_at) VALUES(?,?,?,?)`, hashToken(secret), u.ID, csrf, time.Now().Add(12*time.Hour).Unix()); err != nil {
+		fail(w, 500, "session error")
+		return
+	}
+	_, _ = a.db.Exec(`UPDATE users SET last_login=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), u.ID)
+	u.Active = true
+	a.audit(&u, "login", "session", "ok")
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: secret, Path: "/", HttpOnly: true, Secure: a.cfg.SecureCookie, SameSite: http.SameSiteLaxMode, MaxAge: 12 * 3600})
+	writeJSON(w, 200, map[string]any{"user": u, "csrf": csrf})
+}
+
+func (a *App) users(w http.ResponseWriter, r *http.Request, s *Session) {
+	if s.User.Role != "admin" {
+		fail(w, 403, "admin required")
+		return
+	}
+	if r.URL.Path == "/api/users" {
+		switch r.Method {
+		case "GET":
+			rows, err := a.db.Query(`SELECT id,username,display_name,role,active,created_at,COALESCE(last_login,'') FROM users ORDER BY id`)
+			if err != nil {
+				fail(w, 500, "database error")
+				return
+			}
+			defer rows.Close()
+			out := []User{}
+			for rows.Next() {
+				var u User
+				var active int
+				if rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &active, &u.CreatedAt, &u.LastLogin) == nil {
+					u.Active = active == 1
+					out = append(out, u)
+				}
+			}
+			writeJSON(w, 200, out)
+			return
+		case "POST":
+			var b struct {
+				Username    string `json:"username"`
+				DisplayName string `json:"display_name"`
+				Role        string `json:"role"`
+				Password    string `json:"password"`
+			}
+			if readJSON(r, &b) != nil {
+				fail(w, 400, "invalid user")
+				return
+			}
+			if err := createUser(a.db, b.Username, b.DisplayName, b.Role, b.Password); err != nil {
+				fail(w, 400, err.Error())
+				return
+			}
+			a.audit(&s.User, "create_user", b.Username, "ok")
+			writeJSON(w, 201, map[string]string{"username": b.Username})
+			return
+		}
+	}
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/users/"), "/")
+	id, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || id < 1 {
+		fail(w, 404, "user not found")
+		return
+	}
+	var role string
+	var active int
+	if err = a.db.QueryRow(`SELECT role,active FROM users WHERE id=?`, id).Scan(&role, &active); err != nil {
+		fail(w, 404, "user not found")
+		return
+	}
+	if len(parts) == 1 && r.Method == "PATCH" {
+		var b struct {
+			DisplayName string `json:"display_name"`
+			Role        string `json:"role"`
+			Active      bool   `json:"active"`
+		}
+		if readJSON(r, &b) != nil || !validRole(b.Role) || strings.TrimSpace(b.DisplayName) == "" || len(b.DisplayName) > 100 {
+			fail(w, 400, "invalid user")
+			return
+		}
+		if role == "admin" && (!b.Active || b.Role != "admin") && a.adminCount() <= 1 {
+			fail(w, 409, "last admin cannot be disabled")
+			return
+		}
+		if id == s.User.ID && (!b.Active || b.Role != "admin") {
+			fail(w, 409, "cannot remove own admin access")
+			return
+		}
+		v := 0
+		if b.Active {
+			v = 1
+		}
+		_, err = a.db.Exec(`UPDATE users SET display_name=?,role=?,active=? WHERE id=?`, b.DisplayName, b.Role, v, id)
+		if err != nil {
+			fail(w, 500, "database error")
+			return
+		}
+		if !b.Active || b.Role != role {
+			_, _ = a.db.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
+		}
+		a.audit(&s.User, "update_user", parts[0], "ok")
+		w.WriteHeader(204)
+		return
+	}
+	if len(parts) == 2 && r.Method == "POST" {
+		switch parts[1] {
+		case "password":
+			var b struct {
+				Password string `json:"password"`
+			}
+			if readJSON(r, &b) != nil {
+				fail(w, 400, "invalid password")
+				return
+			}
+			hash, err := hashPassword(b.Password)
+			if err != nil {
+				fail(w, 400, err.Error())
+				return
+			}
+			_, err = a.db.Exec(`UPDATE users SET password_hash=? WHERE id=?`, hash, id)
+			if err != nil {
+				fail(w, 500, "database error")
+				return
+			}
+			_, _ = a.db.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
+			a.audit(&s.User, "reset_password", parts[0], "ok")
+			w.WriteHeader(204)
+			return
+		case "revoke-sessions":
+			_, _ = a.db.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
+			a.audit(&s.User, "revoke_sessions", parts[0], "ok")
+			w.WriteHeader(204)
+			return
+		}
+	}
+	fail(w, 404, "not found")
+}
+func (a *App) adminCount() int {
+	var n int
+	_ = a.db.QueryRow(`SELECT COUNT(*) FROM users WHERE active=1 AND role='admin'`).Scan(&n)
+	return n
+}
+func (a *App) auditList(w http.ResponseWriter) {
+	rows, err := a.db.Query(`SELECT id,at,COALESCE(username,''),action,resource,result FROM audit ORDER BY id DESC LIMIT 300`)
+	if err != nil {
+		fail(w, 500, "database error")
+		return
+	}
+	defer rows.Close()
+	type event struct {
+		ID       int64  `json:"id"`
+		At       string `json:"at"`
+		Username string `json:"username"`
+		Action   string `json:"action"`
+		Resource string `json:"resource"`
+		Result   string `json:"result"`
+	}
+	out := []event{}
+	for rows.Next() {
+		var e event
+		if rows.Scan(&e.ID, &e.At, &e.Username, &e.Action, &e.Resource, &e.Result) == nil {
+			out = append(out, e)
+		}
+	}
+	writeJSON(w, 200, out)
+}
+
+func validName(s string) bool {
+	if len(s) < 1 || len(s) > 80 {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+func validRBDName(s string) bool {
+	if len(s) < 1 || len(s) > 128 {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+func allowedRemu(method string, p []string) bool {
+	if len(p) == 0 {
+		return false
+	}
+	switch p[0] {
+	case "storage":
+		if len(p) < 2 {
+			return false
+		}
+		switch p[1] {
+		case "raw":
+			if len(p) == 3 && validName(p[2]) {
+				return method == "GET" || method == "POST"
+			}
+			return len(p) == 4 && validName(p[2]) && validName(p[3]) && (method == "GET" || method == "PUT" || method == "DELETE")
+		case "rbd":
+			if len(p) == 2 {
+				return method == "GET" || method == "POST"
+			}
+			return len(p) == 3 && validRBDName(p[2]) && (method == "GET" || method == "PUT" || method == "DELETE")
+		case "cephfs":
+			if len(p) == 2 {
+				return method == "GET" || method == "POST"
+			}
+			return len(p) == 3 && validName(p[2]) && (method == "GET" || method == "DELETE")
+		}
+		return false
+	case "cluster":
+		return len(p) == 2 && p[1] == "status" && method == "GET"
+	case "vms":
+		if len(p) == 1 {
+			return method == "GET" || method == "POST"
+		}
+		if !validName(p[1]) {
+			return false
+		}
+		if len(p) == 2 {
+			return method == "GET"
+		}
+		if len(p) == 3 {
+			if p[2] == "console" {
+				return method == "GET" || method == "POST"
+			}
+			if p[2] == "snapshots" {
+				return method == "POST"
+			}
+			return (p[2] == "pause" || p[2] == "resume" || p[2] == "stop") && method == "POST"
+		}
+		return len(p) == 4 && p[2] == "snapshots" && validName(p[3]) && method == "GET"
+	case "nodes":
+		if len(p) == 1 {
+			return method == "GET" || method == "POST"
+		}
+		return len(p) == 2 && validName(p[1]) && (method == "GET" || method == "PUT" || method == "DELETE")
+	case "networks":
+		if len(p) == 1 {
+			return method == "GET" || method == "POST"
+		}
+		return len(p) == 2 && validName(p[1]) && method == "GET"
+	case "routers":
+		if len(p) == 1 {
+			return method == "GET" || method == "POST"
+		}
+		if len(p) == 2 && validName(p[1]) {
+			return method == "GET" || method == "PUT" || method == "DELETE"
+		}
+		return len(p) == 3 && validName(p[1]) && p[2] == "nodes" && method == "GET"
+	case "network-forwards":
+		if len(p) == 1 {
+			return method == "GET" || method == "POST"
+		}
+		return len(p) == 2 && validName(p[1]) && (method == "GET" || method == "PUT" || method == "DELETE")
+	case "service-groups":
+		if len(p) == 1 {
+			return method == "GET" || method == "POST"
+		}
+		return len(p) == 2 && validName(p[1]) && (method == "GET" || method == "DELETE")
+	}
+	return false
+}
+func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/remu/"), "/")
+	if !allowedRemu(r.Method, parts) {
+		fail(w, 404, "unsupported cluster operation")
+		return
+	}
+	if r.Method != "GET" && s.User.Role == "viewer" {
+		fail(w, 403, "operator required")
+		return
+	}
+	if r.URL.RawQuery != "" && !(len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" && r.Method == "GET" && r.URL.Query().Has("offset") && len(r.URL.Query()) == 1) {
+		fail(w, 400, "unsupported query")
+		return
+	}
+	if len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" && r.Method == "GET" {
+		if _, err := strconv.ParseUint(r.URL.Query().Get("offset"), 10, 64); err != nil {
+			fail(w, 400, "invalid offset")
+			return
+		}
+	}
+	var body io.Reader
+	if r.Method != "GET" {
+		limit := int64(64 << 10)
+		if len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" {
+			limit = 4096
+		}
+		b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+		if err != nil || int64(len(b)) > limit {
+			fail(w, 413, "request too large")
+			return
+		}
+		if r.Method == "POST" || r.Method == "PUT" {
+			if len(parts) == 3 && parts[2] == "console" {
+				if len(b) == 0 {
+					fail(w, 400, "empty console input")
+					return
+				}
+			} else if !json.Valid(b) {
+				fail(w, 400, "invalid JSON")
+				return
+			}
+		}
+		body = strings.NewReader(string(b))
+	}
+	token, err := a.token()
+	if err != nil {
+		fail(w, 503, "cluster credential unavailable")
+		return
+	}
+	up := *a.upstream
+	up.Path = "/v1/" + strings.Join(parts, "/")
+	up.RawQuery = r.URL.RawQuery
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, up.String(), body)
+	if err != nil {
+		fail(w, 500, "request error")
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if r.Method != "GET" {
+		req.Header.Set("Content-Type", r.Header.Get("Content-Type"))
+	}
+	if parts[0] == "vms" && len(parts) == 1 && r.Method == "POST" {
+		for _, h := range []string{"Idempotency-Key", "X-Remu-Target-Node"} {
+			if v := r.Header.Get(h); v != "" {
+				if !validName(v) {
+					fail(w, 400, "invalid request header")
+					return
+				}
+				req.Header.Set(h, v)
+			}
+		}
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		if r.Method != "GET" {
+			a.audit(&s.User, r.Method, up.Path, "upstream unavailable")
+		}
+		fail(w, 503, "cluster API unavailable")
+		return
+	}
+	defer resp.Body.Close()
+	if v := resp.Header.Get("X-Remu-Console-Offset"); v != "" {
+		w.Header().Set("X-Remu-Console-Offset", v)
+	}
+	if v := resp.Header.Get("Content-Type"); v != "" {
+		w.Header().Set("Content-Type", v)
+	}
+	if r.Method != "GET" {
+		result := "ok"
+		if resp.StatusCode >= 400 {
+			result = "HTTP " + strconv.Itoa(resp.StatusCode)
+		}
+		a.audit(&s.User, r.Method, up.Path, result)
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 2<<20))
+}
+func (a *App) web(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" && r.Method != "HEAD" {
+		fail(w, 405, "method not allowed")
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		fail(w, 404, "not found")
+		return
+	}
+	path := filepath.Join(a.cfg.WebDir, filepath.FromSlash(strings.TrimPrefix(r.URL.Path, "/")))
+	rel, err := filepath.Rel(a.cfg.WebDir, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		fail(w, 404, "not found")
+		return
+	}
+	if info, err := os.Stat(path); err == nil && !info.IsDir() {
+		http.ServeFile(w, r, path)
+		return
+	}
+	http.ServeFile(w, r, filepath.Join(a.cfg.WebDir, "index.html"))
+}
