@@ -196,6 +196,17 @@ func TestGraphicalConsoleAllowlist(t *testing.T) {
 	}
 }
 
+func TestGraphicalScreenBlobAllowedByCSP(t *testing.T) {
+	w := httptest.NewRecorder()
+	securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	csp := w.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "img-src 'self' data: blob:") {
+		t.Fatalf("graphical VM screen blob blocked by CSP: %s", csp)
+	}
+}
+
 func TestISOBootEndpointRemoved(t *testing.T) {
 	for _, tc := range []struct {
 		method string
