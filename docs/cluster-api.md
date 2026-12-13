@@ -16,7 +16,7 @@ VM 응답의 `cdrom`은 현재 연결된 ISO 경로다. 비어 있으면 필드�
 
 `NodeStatus`의 `total`, `allocated`, `available`은 각각 `cpus`, `memory_mib`, `disk_bytes`를 담는다. `disk_bytes`는 바이트, `memory_mib`는 MiB다. `ready` 노드만 `available`에 배치 가능 자원을 표시한다. `network_ready`는 등록된 망의 VXLAN·TAP 적용 여부다. VM 배치는 요청한 LAN 각각의 노드별 적용 상태를 검사한다. NAT 게이트웨이와 외부 포워딩은 이 값에 포함되지 않는다. `ingress_bind_ip`는 외부 포워딩에서 사용할 노드별 희망 바인드 주소이며 기본값은 `0.0.0.0`이다. 마지막 보고가 15초 이상 지난 노드는 `unreachable`이 되며 배치 가능 자원은 0이다. `last_seen_unix_ms`는 마지막 관측의 Unix 밀리초다.
 
-`Guest`의 `id`는 `vm-` 뒤에 32자리 16진수가 붙는다. `node`는 소유 노드 이름이며, 연결이 끊긴 노드의 VM에는 `unreachable: true`가 붙는다. `cpus`, `memory_mib`, `disk_bytes`는 할당량이다. 디스크가 없는 VM에서는 `disk_bytes`가 생략될 수 있다. `network_stats`는 VM별 누적 네트워크 카운터이며 `cpu_percent`, `memory_percent`는 수집 가능한 경우의 최근 표본이다. 아래 VM 응답에는 대표 형태를 사용한다.
+`Guest`의 `id`는 `vm-` 뒤에 32자리 16진수가 붙는다. `node`는 소유 노드 이름이며, 연결이 끊긴 노드의 VM에는 `unreachable: true`가 붙는다. `cpus`, `memory_mib`, `disk_bytes`는 할당량이다. 디스크가 없는 VM에서는 `disk_bytes`가 생략될 수 있다. `network_stats`는 VM별 누적 네트워크 카운터이며 `cpu_percent`, `memory_percent`는 수집 가능한 경우의 최근 표본이다. `memory_used_bytes`와 `memory_total_bytes`는 게스트 VirtIO 통계, `host_memory_resident_bytes`는 호스트의 상주 게스트 RAM, `disk_allocated_bytes`는 RAW 파일의 실제 할당량이다. 메모리 통계의 제공 조건과 수치 해석은 [VM 자원 사용량](vm-metrics.md)에 있다. 아래 VM 응답에는 대표 형태를 사용한다.
 
 ## 컨트롤러 관리 API
 
@@ -47,7 +47,7 @@ VM 생성 시 ISO 응답의 `path`를 `boot.cdrom`에 넣는다. 모든 노드�
 
 중지·실패한 일반 VM은 `POST /v1/vms/{vm}/start`로 같은 VM ID와 디스크를 사용해 다시 시작한다. 응답은 `202 Accepted`와 `starting` 상태의 `Guest`다. VM은 기존 노드에서 재시작하며, 호스트 디스크와 ISO가 존재하고 자원과 네트워크가 준비되어 있어야 한다. VM 생성 때 지정한 디스크 생성 요청은 다시 실행하지 않는다. 일시 정지 상태의 `resume`과 중지 상태의 `start`는 별개다. 서비스 그룹 VM과 디스크 템플릿 기반 VM은 이 경로로 시작할 수 없다.
 
-중지·실패한 일반 VM의 CPU·메모리는 `PUT /v1/vms/{vm}/compute`에 `{"cpus":4,"memory_mib":4096}`을 보내 변경한다. CPU는 1–16개, 메모리는 256–65536 MiB이며 응답은 변경된 `Guest`다. 새 값은 다음 시작에 적용되고, 시작 시 기존 노드의 가용 자원을 다시 확인한다. 실행 중 VM과 서비스 그룹 VM의 CPU·메모리는 이 경로로 변경할 수 없다.
+중지·실패한 일반 VM의 CPU·메모리는 `PUT /v1/vms/{vm}/compute`에 `{"cpus":4,"memory_mib":4096,"memory_stats":true}`를 보내 변경한다. `memory_stats`는 선택 필드이며 생략하면 기존 설정을 유지한다. CPU는 1–16개, 메모리는 256–65536 MiB이며 응답은 변경된 `Guest`다. 새 값은 다음 시작에 적용되고, 시작 시 기존 노드의 가용 자원을 다시 확인한다. 실행 중 VM과 서비스 그룹 VM의 CPU·메모리는 이 경로로 변경할 수 없다.
 
 ### GET /v1/cluster/status
 

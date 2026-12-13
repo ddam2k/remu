@@ -26,6 +26,33 @@ pub struct Memory {
 unsafe impl Send for Memory {}
 
 impl Memory {
+    /// Resident guest RAM pages on this host. This is host physical residency,
+    /// not the amount of memory used by processes inside the guest.
+    pub(crate) fn resident_bytes(&self) -> io::Result<u64> {
+        const CHUNK: usize = 64 << 20;
+        let mut residency = vec![0u8; CHUNK / PAGE];
+        let mut pages = 0u64;
+        for offset in (0..self.len).step_by(CHUNK) {
+            let len = (self.len - offset).min(CHUNK);
+            let count = len.div_ceil(PAGE);
+            let result = unsafe {
+                libc::mincore(
+                    self.base.as_ptr().wrapping_add(offset).cast(),
+                    len,
+                    residency.as_mut_ptr(),
+                )
+            };
+            if result != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            pages += residency[..count]
+                .iter()
+                .filter(|page| **page & 1 != 0)
+                .count() as u64;
+        }
+        Ok(pages.saturating_mul(PAGE as u64))
+    }
+
     pub fn new(len: usize, rom: &[u8], backing: Option<&File>) -> Result<Self> {
         Self::create(len, rom, backing, false)
     }
@@ -379,6 +406,15 @@ impl Drop for Memory {
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn resident_bytes_counts_touched_guest_pages() -> io::Result<()> {
+        let mut memory = Memory::new(2 * PAGE, &[], None).unwrap();
+        let before = memory.resident_bytes()?;
+        assert!(memory.write(0, &[1]));
+        assert!(memory.resident_bytes()? >= before + PAGE as u64);
+        Ok(())
+    }
 
     #[test]
     fn disk_io_scatters_and_gathers_with_snapshot_tracking() -> io::Result<()> {

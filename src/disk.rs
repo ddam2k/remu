@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 pub const BLOCK: usize = 4096;
@@ -59,6 +59,19 @@ impl Disk {
 
     pub fn is_rbd(&self) -> bool {
         self.rbd.is_some()
+    }
+
+    /// Physical blocks consumed by a RAW image, including a private overlay.
+    /// RBD images have no comparable local filesystem allocation measurement.
+    pub(crate) fn allocated_bytes(&self) -> io::Result<Option<u64>> {
+        let Some(base) = &self.base else {
+            return Ok(None);
+        };
+        let mut blocks = base.metadata()?.blocks();
+        if let Some(overlay) = &self.overlay {
+            blocks = blocks.saturating_add(overlay.metadata()?.blocks());
+        }
+        Ok(Some(blocks.saturating_mul(512)))
     }
 
     pub fn open(path: &Path, create_gib: u16) -> Result<Self> {
@@ -312,6 +325,19 @@ impl Disk {
 mod template_tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn allocated_bytes_tracks_sparse_raw_blocks() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("sparse.raw");
+        create(&path, 1)?;
+        let mut disk = Disk::open(&path, 0)?;
+        let before = disk.allocated_bytes()?.unwrap();
+        assert!(before < disk.len);
+        disk.write(0, &[1; BLOCK])?;
+        assert!(disk.allocated_bytes()?.unwrap() >= before + BLOCK as u64);
+        Ok(())
+    }
 
     #[test]
     fn private_disk_uses_template_filesystem_without_modifying_base() -> Result<()> {

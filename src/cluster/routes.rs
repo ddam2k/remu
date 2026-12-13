@@ -2434,6 +2434,8 @@ async fn vm_display_update(
 struct ComputeUpdate {
     cpus: u8,
     memory_mib: u32,
+    #[serde(default)]
+    memory_stats: Option<bool>,
 }
 
 async fn vm_compute_update(
@@ -2482,9 +2484,13 @@ async fn vm_compute_update(
         .ok_or_else(|| conflict("snapshot VM has no editable boot settings"))?;
     boot.cpus = update.cpus;
     boot.memory_mib = update.memory_mib;
+    if let Some(enabled) = update.memory_stats {
+        boot.memory_stats = enabled;
+    }
     boot::validate(boot).map_err(|error| bad(error.to_string()))?;
     guest.cpus = Some(update.cpus);
     guest.memory_mib = Some(update.memory_mib);
+    guest.memory_stats_enabled = boot.memory_stats;
     tx.execute(
         "UPDATE remu_cluster_vm SET request=$3,guest=$4,desired='stopped',request_key=NULL WHERE cluster=$1 AND id=$2",
         &[&controller.0.name, &vm, &serde_json::to_value(&request).map_err(internal)?,

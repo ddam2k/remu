@@ -21,6 +21,18 @@ const REPORTING: u32 = 1 << 5;
 const STAT_SIZE: usize = 10;
 const STAT_MEMTOTAL: u16 = 5;
 const STAT_MEMAVAILABLE: u16 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MemoryUsage {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl MemoryUsage {
+    pub fn percent(self) -> f64 {
+        self.used_bytes as f64 * 100.0 / self.total_bytes as f64
+    }
+}
 const POISON: u32 = 1 << 4;
 const FLUSH: u32 = 1 << 9;
 const EVENT_IDX: u32 = 1 << 29;
@@ -451,7 +463,7 @@ impl Virtio {
         &mut self,
         memory: &mut Memory,
         command: u8,
-    ) -> Option<Option<f64>> {
+    ) -> Option<Option<MemoryUsage>> {
         if !self.ready(command) || self.features & BALLOON_STATS == 0 {
             return None;
         }
@@ -489,8 +501,10 @@ impl Virtio {
                 }
                 let total = total?;
                 let available = available?;
-                (total != 0 && available <= total)
-                    .then(|| (total - available) as f64 * 100.0 / total as f64)
+                (total != 0 && available <= total).then_some(MemoryUsage {
+                    used_bytes: total.saturating_sub(available),
+                    total_bytes: total,
+                })
             });
         self.interrupt |= u8::from(queue.complete(memory, head, 0));
         Some(usage)

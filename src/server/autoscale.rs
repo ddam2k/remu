@@ -473,7 +473,12 @@ impl Controller {
                 warmed && now.saturating_duration_since(sample.at) <= RESOURCE_SAMPLE_MAX_AGE
             };
             member.cpu_percent = state.cpu.filter(fresh).map(|sample| sample.percent);
-            member.memory_percent = state.memory.filter(fresh).map(|sample| sample.percent);
+            member.memory_percent = state
+                .memory
+                .filter(|(_, at)| {
+                    warmed && now.saturating_duration_since(*at) <= RESOURCE_SAMPLE_MAX_AGE
+                })
+                .map(|(sample, _)| sample.percent());
             cpu.add(member.cpu_percent);
             memory.add(member.memory_percent);
         }

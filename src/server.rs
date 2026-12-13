@@ -97,7 +97,7 @@ struct EntryState {
     graphic_input: VecDeque<crate::machine::ps2::Input>,
     routed: VecDeque<net::RoutedTcp>,
     cpu: Option<ResourceSample>,
-    memory: Option<ResourceSample>,
+    memory: Option<(crate::virtio::MemoryUsage, Instant)>,
 }
 
 struct MediaChange {
@@ -109,6 +109,15 @@ struct MediaChange {
 struct ResourceSample {
     percent: f64,
     at: Instant,
+}
+
+fn allocated_disk_bytes(board: &Machine) -> Option<u64> {
+    let primary = board.disk.as_ref()?;
+    std::iter::once(primary)
+        .chain(board.extra_disks.iter())
+        .try_fold(0u64, |total, disk| {
+            Some(total.saturating_add(disk.allocated_bytes().ok()??))
+        })
 }
 impl Entry {
     async fn wait_for_boot_cancel(&self) {
@@ -146,6 +155,7 @@ impl Entry {
         };
         state.info.error = error.unwrap_or_default();
         state.info.can_snapshot = false;
+        state.info.host_memory_resident_bytes = None;
         state.fail_pending("VM stopped before capture");
         if let Some(change) = state.media_change.take() {
             let _ = change
@@ -164,10 +174,12 @@ impl EntryState {
             .cpu
             .filter(|sample| sample.at.elapsed() < Duration::from_secs(10))
             .map(|sample| sample.percent);
-        info.memory_percent = self
+        let memory = self
             .memory
-            .filter(|sample| sample.at.elapsed() < Duration::from_secs(10))
-            .map(|sample| sample.percent);
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(10));
+        info.memory_percent = memory.map(|(sample, _)| sample.percent());
+        info.memory_used_bytes = memory.map(|(sample, _)| sample.used_bytes);
+        info.memory_total_bytes = memory.map(|(sample, _)| sample.total_bytes);
         info.network_stats = NetworkStats::from_interfaces(
             self.network_monitors
                 .iter()
@@ -645,9 +657,14 @@ fn start_guest(
         unreachable: false,
         cpus: config.map(|boot| boot.cpus),
         memory_mib: config.map(|boot| boot.memory_mib),
+        memory_stats_enabled: config.is_some_and(|boot| boot.memory_stats),
         disk_bytes: None,
+        disk_allocated_bytes: None,
         cpu_percent: None,
         memory_percent: None,
+        memory_used_bytes: None,
+        memory_total_bytes: None,
+        host_memory_resident_bytes: None,
         lan: lans.first().map(|port| port.lease.clone()),
         lans: lans.iter().map(|port| port.lease.clone()).collect(),
         network_stats: NetworkStats::default(),
@@ -1287,6 +1304,7 @@ fn work(
                     .iter()
                     .fold(disk.len, |total, disk| total.saturating_add(disk.len))
             });
+            state.info.disk_allocated_bytes = allocated_disk_bytes(board);
             state.cpu = None;
             state.memory = None;
             if reboot_clear_base {
@@ -1297,6 +1315,7 @@ fn work(
         let mut failure = false;
         let mut line = Vec::new();
         let mut pause_start = None;
+        let mut next_host_sample = Instant::now();
         let transition = loop {
             let mut state = entry.state.lock().unwrap();
             if state.info.state == State::Stopping {
@@ -1358,7 +1377,7 @@ fn work(
             drop(state);
             let mut previous_video_mode = None;
             let mut dirty_log_failed = false;
-            let outcome = vm.run(entry.managed, |board, vm_fd, cpu| {
+            let outcome = vm.run(true, |board, vm_fd, cpu| {
                 let data = board.ready_output();
                 if !data.is_empty()
                     && boot_slot
@@ -1422,17 +1441,19 @@ fn work(
                     return Ok(true);
                 }
                 state.info.reported_pages = board.devices.reported_pages();
+                if Instant::now() >= next_host_sample {
+                    state.info.host_memory_resident_bytes = board.memory.resident_bytes().ok();
+                    state.info.disk_allocated_bytes = allocated_disk_bytes(board);
+                    next_host_sample = Instant::now() + Duration::from_secs(10);
+                }
                 if let Some(percent) = cpu {
                     state.cpu = Some(ResourceSample {
                         percent,
                         at: Instant::now(),
                     });
                 }
-                if let Some(percent) = board.take_memory_sample() {
-                    state.memory = Some(ResourceSample {
-                        percent,
-                        at: Instant::now(),
-                    });
+                if let Some(sample) = board.take_memory_sample() {
+                    state.memory = Some((sample, Instant::now()));
                 }
                 for route in state.routed.drain(..) {
                     if let Some(network) = &mut board.network {

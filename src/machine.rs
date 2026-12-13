@@ -147,7 +147,7 @@ pub struct Machine {
     input_needed: usize,
     next_memory_sample: u64,
     stats_primed: bool,
-    memory_sample: Option<f64>,
+    memory_sample: Option<crate::virtio::MemoryUsage>,
 }
 
 impl Machine {
@@ -773,7 +773,7 @@ impl Machine {
         self.refresh_irq();
     }
 
-    pub(crate) fn take_memory_sample(&mut self) -> Option<f64> {
+    pub(crate) fn take_memory_sample(&mut self) -> Option<crate::virtio::MemoryUsage> {
         self.memory_sample.take()
     }
 
