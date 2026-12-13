@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/draw"
@@ -204,5 +206,129 @@ func TestScreenWebSocketAuthAndChangedFrame(t *testing.T) {
 		t.Fatal(err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("changed frame was not delivered")
+	}
+}
+
+func TestGraphicQueueCoalescesMotionWithoutReorderingButtons(t *testing.T) {
+	queue := newGraphicQueue()
+	integer := func(value int) *int { return &value }
+	for _, dx := range []int{3, 4, -2} {
+		if err := queue.push(graphicEvent{Type: "mouse", DX: integer(dx), DY: integer(1), Buttons: integer(0)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := queue.push(graphicEvent{Type: "mouse", DX: integer(0), DY: integer(0), Buttons: integer(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.push(graphicEvent{Type: "mouse", DX: integer(5), DY: integer(0), Buttons: integer(1)}); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := queue.pop(context.Background())
+	button, _ := queue.pop(context.Background())
+	last, _ := queue.pop(context.Background())
+	if *first.DX != 5 || *first.DY != 3 || *first.Buttons != 0 || *button.Buttons != 1 || *button.DX != 0 || *last.DX != 5 || *last.Buttons != 1 {
+		t.Fatal("motion was not coalesced or button order changed")
+	}
+}
+
+func TestScreenWebSocketForwardsInputAndReleasesKeys(t *testing.T) {
+	a, _ := testApp(t)
+	frame := pngBytes(t, sampleScreen())
+	inputs := make(chan graphicEvent, 8)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/vms/vm-0123456789abcdef0123456789abcdef/screen":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(frame)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/vms/vm-0123456789abcdef0123456789abcdef/input":
+			var event graphicEvent
+			if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			inputs <- event
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+	a.upstream, _ = url.Parse(upstream.URL)
+	a.client = &http.Client{Timeout: 2 * time.Second}
+	server := httptest.NewServer(http.HandlerFunc(a.api))
+	defer server.Close()
+	endpoint := "ws" + server.URL[4:] + "/api/remu/vms/vm-0123456789abcdef0123456789abcdef/screen/ws"
+	dial := func(user, password string) *websocket.Conn {
+		cookie, _ := loginTest(t, a, user, password)
+		conn, _, err := websocket.DefaultDialer.Dial(endpoint, http.Header{"Origin": []string{server.URL}, "Cookie": []string{cookie.String()}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+	viewer := dial("viewer", "viewer-password-123")
+	if err := viewer.WriteMessage(websocket.TextMessage, []byte(`{"type":"key","code":"KeyA","down":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	viewer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		_, _, err := viewer.ReadMessage()
+		if err != nil {
+			closeError, ok := err.(*websocket.CloseError)
+			if !ok || closeError.Code != websocket.ClosePolicyViolation {
+				t.Fatalf("viewer input was not rejected: %v", err)
+			}
+			break
+		}
+	}
+	viewer.Close()
+	select {
+	case <-inputs:
+		t.Fatal("viewer input reached VM")
+	default:
+	}
+	admin := dial("admin", "admin-password-123")
+	if err := admin.WriteMessage(websocket.TextMessage, []byte(`{"type":"key","code":"KeyA","down":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-inputs:
+		if event.Type != "key" || event.Code != "KeyA" || event.Down == nil || !*event.Down {
+			t.Fatalf("wrong key input: %+v", event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WebSocket key input did not reach upstream")
+	}
+	if err := admin.WriteMessage(websocket.TextMessage, []byte(`{"type":"mouse","dx":4,"dy":-2,"buttons":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-inputs:
+		if event.Type != "mouse" || event.DX == nil || *event.DX != 4 || event.DY == nil || *event.DY != -2 || event.Buttons == nil || *event.Buttons != 1 {
+			t.Fatalf("wrong mouse input: %+v", event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WebSocket mouse input did not reach upstream")
+	}
+	admin.Close()
+	select {
+	case event := <-inputs:
+		if event.Type != "key" || event.Code != "KeyA" || event.Down == nil || *event.Down {
+			t.Fatalf("key was not released on disconnect: %+v", event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("key release did not reach upstream")
+	}
+	select {
+	case event := <-inputs:
+		if event.Type != "mouse" || event.Buttons == nil || *event.Buttons != 0 {
+			t.Fatalf("mouse button was not released on disconnect: %+v", event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("mouse button release did not reach upstream")
 	}
 }

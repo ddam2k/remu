@@ -47,17 +47,12 @@ func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
-	conn.SetReadLimit(1024)
+	conn.SetReadLimit(256)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	go func() {
-		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
-				cancel()
-				return
-			}
-		}
-	}()
+	inputURL := *a.upstream
+	inputURL.Path = "/v1/vms/" + parts[1] + "/input"
+	go a.receiveScreenInput(ctx, cancel, conn, r, inputURL.String(), token)
 
 	ticker := time.NewTicker(screenFrameInterval)
 	defer ticker.Stop()
