@@ -13,6 +13,7 @@ pub const VRAM_BASE: u64 = 0xe000_0000;
 pub const MMIO_BASE: u64 = 0xf000_0000;
 pub const ROM_BASE: u64 = 0xf100_0000;
 pub const ROM_SIZE: usize = 64 << 10;
+pub(crate) type Mode = (usize, usize, usize, usize, usize);
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Registers {
@@ -77,7 +78,7 @@ impl Registers {
         }
     }
 
-    fn mode(&self) -> Option<(usize, usize, usize, usize, usize)> {
+    pub(crate) fn mode(&self) -> Option<Mode> {
         if self.vbe[4] & 1 == 0 {
             return None;
         }
@@ -106,6 +107,17 @@ impl Registers {
             bytes_per_pixel,
         ))
     }
+}
+
+pub(crate) fn visible_pages_dirty(bitmap: &[u64], mode: Mode, page_size: usize) -> bool {
+    let (_, height, stride, offset, _) = mode;
+    let first = offset / page_size;
+    let last = (offset + height * stride - 1) / page_size;
+    (first..=last).any(|page| {
+        bitmap
+            .get(page / 64)
+            .is_some_and(|word| word & (1u64 << (page % 64)) != 0)
+    })
 }
 
 #[derive(Clone)]
@@ -272,6 +284,142 @@ impl Drop for Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, kvm_userspace_memory_region};
+    use kvm_ioctls::{Kvm, VcpuExit};
+    use std::hint::black_box;
+
+    #[test]
+    fn only_visible_video_pages_trigger_capture() {
+        let mode = (64, 64, 256, 4096, 4);
+        let mut bitmap = [0u64; 1];
+        assert!(!visible_pages_dirty(&bitmap, mode, 4096));
+        bitmap[0] = (1 << 0) | (1 << 5);
+        assert!(!visible_pages_dirty(&bitmap, mode, 4096));
+        bitmap[0] |= 1 << 4;
+        assert!(visible_pages_dirty(&bitmap, mode, 4096));
+    }
+
+    #[test]
+    fn kvm_dirty_log_skips_unwritten_video_pages() {
+        let Ok(kvm) = Kvm::new() else { return };
+        let vm = kvm.create_vm().unwrap();
+        let code = Memory::new(None).unwrap();
+        let video = Memory::new(None).unwrap();
+        let mut video_region = kvm_userspace_memory_region {
+            slot: 10,
+            flags: 0,
+            guest_phys_addr: 0x2000,
+            memory_size: VRAM_SIZE as u64,
+            userspace_addr: video.host(),
+        };
+        let program = [0xc6, 0x06, 0x00, 0x20, 0x5a, 0xf4]; // mov byte [0x2000], 0x5a; hlt
+        unsafe {
+            std::ptr::copy_nonoverlapping(program.as_ptr(), code.base.as_ptr(), program.len());
+            vm.set_user_memory_region(kvm_userspace_memory_region {
+                slot: 0,
+                flags: 0,
+                guest_phys_addr: 0x1000,
+                memory_size: 4096,
+                userspace_addr: code.host(),
+            })
+            .unwrap();
+            vm.set_user_memory_region(video_region).unwrap();
+            video_region.flags = KVM_MEM_LOG_DIRTY_PAGES;
+            vm.set_user_memory_region(video_region).unwrap();
+        }
+        let mut cpu = vm.create_vcpu(0).unwrap();
+        let mut sregs = cpu.get_sregs().unwrap();
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        cpu.set_sregs(&sregs).unwrap();
+        let mut regs = cpu.get_regs().unwrap();
+        regs.rip = 0x1000;
+        regs.rflags = 2;
+        cpu.set_regs(&regs).unwrap();
+        assert!(matches!(cpu.run().unwrap(), VcpuExit::Hlt));
+        assert_eq!(vm.get_dirty_log(10, VRAM_SIZE).unwrap()[0] & 1, 1);
+        assert!(
+            vm.get_dirty_log(10, VRAM_SIZE)
+                .unwrap()
+                .iter()
+                .all(|word| *word == 0)
+        );
+        video_region.flags = 0;
+        unsafe { vm.set_user_memory_region(video_region) }.unwrap();
+    }
+
+    #[test]
+    #[ignore = "run with cargo test --release --lib benchmark_idle_video_capture -- --ignored --nocapture"]
+    fn benchmark_idle_video_capture() {
+        let Ok(kvm) = Kvm::new() else { return };
+        let vm = kvm.create_vm().unwrap();
+        let video = Memory::new(None).unwrap();
+        unsafe {
+            vm.set_user_memory_region(kvm_userspace_memory_region {
+                slot: 10,
+                flags: KVM_MEM_LOG_DIRTY_PAGES,
+                guest_phys_addr: VRAM_BASE,
+                memory_size: VRAM_SIZE as u64,
+                userspace_addr: video.host(),
+            })
+            .unwrap();
+        }
+        let mut regs = Registers::default();
+        regs.vbe[1] = 1024;
+        regs.vbe[2] = 768;
+        regs.vbe[3] = 32;
+        regs.vbe[4] = 1;
+        regs.vbe[6] = 1024;
+        let mode = regs.mode().unwrap();
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let cpu_ns = || {
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) },
+                0
+            );
+            time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+        };
+        let mut dirty_samples = Vec::new();
+        let mut capture_samples = Vec::new();
+        for round in 0..7 {
+            let dirty = || {
+                let start = cpu_ns();
+                for _ in 0..1000 {
+                    let bitmap = black_box(vm.get_dirty_log(10, VRAM_SIZE).unwrap());
+                    assert!(!visible_pages_dirty(&bitmap, mode, page_size));
+                }
+                (cpu_ns() - start) as f64 / 1000.0
+            };
+            let capture = || {
+                let start = cpu_ns();
+                for _ in 0..50 {
+                    black_box(video.frame(black_box(&regs)).unwrap());
+                }
+                (cpu_ns() - start) as f64 / 50.0
+            };
+            if round % 2 == 0 {
+                dirty_samples.push(dirty());
+                capture_samples.push(capture());
+            } else {
+                capture_samples.push(capture());
+                dirty_samples.push(dirty());
+            }
+        }
+        dirty_samples.sort_by(f64::total_cmp);
+        capture_samples.sort_by(f64::total_cmp);
+        let dirty = dirty_samples[3];
+        let capture = capture_samples[3];
+        println!(
+            "idle 1024x768: KVM dirty log {:.3} ms/check; full RGBA capture {:.3} ms/frame; capture skipped saves {:.1}% of these two stages",
+            dirty / 1e6,
+            capture / 1e6,
+            100.0 * capture / (dirty + capture)
+        );
+    }
 
     #[test]
     fn vbe_mode_and_pixel_copy() {

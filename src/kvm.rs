@@ -239,7 +239,7 @@ impl Vm {
     pub fn run(
         &mut self,
         measure_cpu: bool,
-        mut tick: impl FnMut(&mut Machine, Option<f64>) -> Result<bool>,
+        mut tick: impl FnMut(&mut Machine, &VmFd, Option<f64>) -> Result<bool>,
     ) -> Result<Option<Event>> {
         if let Some(mut clock) = self.clock.take() {
             clock.flags = if std::mem::take(&mut self.advance_clock_on_restore) {
@@ -319,7 +319,7 @@ impl Vm {
                         break Ok(machine.event);
                     }
                     machine.poll();
-                    match tick(&mut machine, cpu_sample(&clocks, &mut previous)) {
+                    match tick(&mut machine, vm, cpu_sample(&clocks, &mut previous)) {
                         Ok(true) => break Ok(None),
                         Ok(false) => {}
                         Err(error) => break Err(error),

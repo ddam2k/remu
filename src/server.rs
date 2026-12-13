@@ -42,7 +42,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -76,6 +76,7 @@ struct Inner {
 }
 struct Entry {
     state: Mutex<EntryState>,
+    screen_watchers: AtomicUsize,
     changed: Condvar,
     worker: OnceLock<thread::Thread>,
     boot_cancel: Notify,
@@ -663,6 +664,7 @@ fn start_guest(
             cpu: None,
             memory: None,
         }),
+        screen_watchers: AtomicUsize::new(0),
         changed: Condvar::new(),
         worker: OnceLock::new(),
         boot_cancel: Notify::new(),
@@ -1345,7 +1347,9 @@ fn work(
                 continue;
             }
             drop(state);
-            let outcome = vm.run(entry.managed, |board, cpu| {
+            let mut previous_video_mode = None;
+            let mut dirty_log_failed = false;
+            let outcome = vm.run(entry.managed, |board, vm_fd, cpu| {
                 let data = board.ready_output();
                 if !data.is_empty()
                     && boot_slot
@@ -1368,8 +1372,35 @@ fn work(
                 }
                 entry.output(&data);
                 let mut state = entry.state.lock().unwrap();
+                let watchers = entry.screen_watchers.load(Ordering::Acquire);
+                if watchers > 0 && !board.video_dirty_logging_enabled() && !dirty_log_failed {
+                    if board.set_video_dirty_logging(vm_fd, true) {
+                        previous_video_mode = None;
+                    } else {
+                        dirty_log_failed = true;
+                    }
+                } else if watchers == 0 && board.video_dirty_logging_enabled() {
+                    if !board.set_video_dirty_logging(vm_fd, false) {
+                        previous_video_mode = None;
+                    }
+                }
                 if std::mem::take(&mut state.frame_requested) {
-                    state.frame = board.frame().map(Arc::new);
+                    let capture = if dirty_log_failed || watchers == 0 {
+                        true
+                    } else {
+                        match board.video_needs_capture(vm_fd, &mut previous_video_mode) {
+                            Ok(capture) => capture,
+                            Err(error) => {
+                                eprintln!("video dirty log failed; using full capture: {error:#}");
+                                dirty_log_failed = true;
+                                board.set_video_dirty_logging(vm_fd, false);
+                                true
+                            }
+                        }
+                    };
+                    if capture {
+                        state.frame = board.frame().map(Arc::new);
+                    }
                 }
                 if state.info.state != State::Running
                     || state.pending.is_some()

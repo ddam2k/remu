@@ -9,6 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt, stream::SplitStream};
+use std::sync::atomic::Ordering;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::sync::Notify;
 
@@ -28,6 +29,9 @@ pub(super) async fn upgrade(
 }
 
 async fn stream(entry: Arc<Entry>, socket: WebSocket) {
+    entry.screen_watchers.fetch_add(1, Ordering::AcqRel);
+    let _watch = ScreenWatch(entry.clone());
+    entry.notify();
     let (mut sender, receiver) = socket.split();
     let stop = Arc::new(Notify::new());
     let mut input_task = tokio::spawn(receive_inputs(entry.clone(), receiver, stop.clone()));
@@ -54,6 +58,12 @@ async fn stream(entry: Arc<Entry>, socket: WebSocket) {
             frame
         };
         let Some(frame) = frame else { continue };
+        if previous
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(last, &frame))
+        {
+            continue;
+        }
         let last = previous.clone();
         let packet = tokio::task::spawn_blocking(move || {
             let result = screen_delta::render_frame_packet(&frame, last.as_deref());
@@ -75,6 +85,15 @@ async fn stream(entry: Arc<Entry>, socket: WebSocket) {
     if !reader_finished {
         stop.notify_one();
         let _ = input_task.await;
+    }
+}
+
+struct ScreenWatch(Arc<Entry>);
+
+impl Drop for ScreenWatch {
+    fn drop(&mut self) {
+        self.0.screen_watchers.fetch_sub(1, Ordering::AcqRel);
+        self.0.notify();
     }
 }
 

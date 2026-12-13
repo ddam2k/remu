@@ -125,6 +125,8 @@ pub struct Machine {
     virtiofs: Option<VirtioFs>,
     video: Option<video::Memory>,
     video_mapped: Option<u64>,
+    video_dirty_logging: bool,
+    video_dirty_supported: bool,
     video_rom_mapped: Option<u64>,
     ps2_retrigger: u16,
     pub event: Option<Event>,
@@ -361,6 +363,8 @@ impl Machine {
             virtiofs,
             video,
             video_mapped: None,
+            video_dirty_logging: false,
+            video_dirty_supported: true,
             video_rom_mapped: None,
             ps2_retrigger: 0,
             event: None,
@@ -390,6 +394,64 @@ impl Machine {
 
     pub(crate) fn frame(&self) -> Option<video::Frame> {
         self.video.as_ref()?.frame(self.devices.video.as_ref()?)
+    }
+
+    pub(crate) fn video_needs_capture(
+        &self,
+        vm: &kvm_ioctls::VmFd,
+        previous_mode: &mut Option<video::Mode>,
+    ) -> Result<bool> {
+        let mode = self.devices.video.as_ref().and_then(video::Registers::mode);
+        let mode_changed = *previous_mode != mode;
+        *previous_mode = mode;
+        let Some(mode) = mode else {
+            return Ok(mode_changed);
+        };
+        if self.video_mapped.is_none() {
+            return Ok(mode_changed);
+        }
+        if !self.video_dirty_logging {
+            anyhow::bail!("video dirty logging unavailable");
+        }
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            anyhow::bail!("video dirty log page size unavailable");
+        }
+        let dirty = vm.get_dirty_log(10, video::VRAM_SIZE)?;
+        Ok(mode_changed || video::visible_pages_dirty(&dirty, mode, page_size as usize))
+    }
+
+    pub(crate) fn video_dirty_logging_enabled(&self) -> bool {
+        self.video_dirty_logging
+    }
+
+    pub(crate) fn set_video_dirty_logging(&mut self, vm: &kvm_ioctls::VmFd, enabled: bool) -> bool {
+        if self.video.is_none() || !self.video_dirty_supported {
+            return self.video_dirty_logging;
+        }
+        if self.video_dirty_logging == enabled {
+            return enabled;
+        }
+        if let (Some(base), Some(video)) = (self.video_mapped, &self.video) {
+            let region = kvm_bindings::kvm_userspace_memory_region {
+                slot: 10,
+                flags: if enabled {
+                    kvm_bindings::KVM_MEM_LOG_DIRTY_PAGES
+                } else {
+                    0
+                },
+                guest_phys_addr: base,
+                memory_size: video::VRAM_SIZE as u64,
+                userspace_addr: video.host(),
+            };
+            if let Err(error) = unsafe { vm.set_user_memory_region(region) } {
+                eprintln!("change video dirty logging failed; using previous mode: {error}");
+                self.video_dirty_supported = false;
+                return self.video_dirty_logging;
+            }
+        }
+        self.video_dirty_logging = enabled;
+        enabled
     }
 
     pub(crate) fn save_video(&self, path: &Path) -> Result<()> {
@@ -428,14 +490,25 @@ impl Machine {
                 }
             }
             if let Some(base) = wanted {
+                let mut region = kvm_bindings::kvm_userspace_memory_region {
+                    slot: 10,
+                    flags: if self.video_dirty_logging {
+                        kvm_bindings::KVM_MEM_LOG_DIRTY_PAGES
+                    } else {
+                        0
+                    },
+                    guest_phys_addr: base,
+                    memory_size: video::VRAM_SIZE as u64,
+                    userspace_addr: video.host(),
+                };
                 unsafe {
-                    vm.set_user_memory_region(kvm_bindings::kvm_userspace_memory_region {
-                        slot: 10,
-                        flags: 0,
-                        guest_phys_addr: base,
-                        memory_size: video::VRAM_SIZE as u64,
-                        userspace_addr: video.host(),
-                    })?;
+                    if let Err(error) = vm.set_user_memory_region(region) {
+                        eprintln!("video dirty logging unavailable; using full capture: {error}");
+                        region.flags = 0;
+                        vm.set_user_memory_region(region)?;
+                        self.video_dirty_logging = false;
+                        self.video_dirty_supported = false;
+                    }
                 }
                 self.video_mapped = Some(base);
             }
