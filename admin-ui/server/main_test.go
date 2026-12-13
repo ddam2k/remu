@@ -177,13 +177,13 @@ func TestVMDeleteProxy(t *testing.T) {
 	}
 }
 
-func TestISOBootAllowlist(t *testing.T) {
+func TestISOBootEndpointRemoved(t *testing.T) {
 	for _, tc := range []struct {
 		method string
 		parts  []string
 		want   bool
 	}{
-		{"POST", []string{"storage", "iso", "ubuntu", "boot"}, true},
+		{"POST", []string{"storage", "iso", "ubuntu", "boot"}, false},
 		{"GET", []string{"storage", "iso", "ubuntu", "boot"}, false},
 		{"POST", []string{"storage", "iso", "../token", "boot"}, false},
 	} {
