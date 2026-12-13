@@ -6,11 +6,13 @@
 
 `combined`와 `controller` 역할의 관리 API는 기본적으로 `http://127.0.0.1:8080`에서 수신한다. `combined`의 로컬 노드 API는 기본적으로 `http://127.0.0.1:8081`에서 수신한다. 모든 요청은 해당 API의 토큰을 `Authorization: Bearer <token>`으로 전달한다. 두 API의 토큰은 서로 다르다. 노드 API는 컨트롤러가 노드 자원과 VM 실행 상태를 확인할 때 사용한다.
 
-JSON 요청에는 `Content-Type: application/json`을 사용한다. 관리 API 요청 본문 한도는 64 KiB이며, 노드 API 요청 본문 한도는 1 MiB + 64 KiB다. 오류 응답은 `{"error":"설명"}` 형태다. `401`은 토큰 오류, `400`은 요청 형식·값 오류, `404`는 리소스 부재, `409`는 상태·자원 충돌, `503`은 컨트롤러가 노드나 PostgreSQL 작업을 완료할 수 없는 상태를 나타낸다. JSON으로 반환하는 VM 상태는 `starting`, `running`, `pausing`, `paused`, `resuming`, `stopping`, `stopped`, `failed` 중 하나다.
+JSON 요청에는 `Content-Type: application/json`을 사용한다. 관리 API와 노드 API의 요청 본문 한도는 각각 1 MiB + 64 KiB다. 오류 응답은 `{"error":"설명"}` 형태다. `401`은 토큰 오류, `400`은 요청 형식·값 오류, `404`는 리소스 부재, `409`는 상태·자원 충돌, `503`은 컨트롤러가 노드나 PostgreSQL 작업을 완료할 수 없는 상태를 나타낸다. JSON으로 반환하는 VM 상태는 `starting`, `running`, `pausing`, `paused`, `resuming`, `stopping`, `stopped`, `failed` 중 하나다.
 
 아래 HTTP 예시에는 `Authorization`을 모두 표시했다. `<cluster-token>`과 `<node-token>`을 실제 토큰으로 바꿔야 한다. 노드 이름은 영숫자, `-`, `_`로 이루어진 1~48자다.
 
 ### 공통 응답 객체
+
+VM 응답의 `cdrom`은 현재 연결된 ISO 경로다. 비어 있으면 필드가 생략된다.
 
 `NodeStatus`의 `total`, `allocated`, `available`은 각각 `cpus`, `memory_mib`, `disk_bytes`를 담는다. `disk_bytes`는 바이트, `memory_mib`는 MiB다. `ready` 노드만 `available`에 배치 가능 자원을 표시한다. `network_ready`는 등록된 망의 VXLAN·TAP 적용 여부다. VM 배치는 요청한 LAN 각각의 노드별 적용 상태를 검사한다. NAT 게이트웨이와 외부 포워딩은 이 값에 포함되지 않는다. `ingress_bind_ip`는 외부 포워딩에서 사용할 노드별 희망 바인드 주소이며 기본값은 `0.0.0.0`이다. 마지막 보고가 15초 이상 지난 노드는 `unreachable`이 되며 배치 가능 자원은 0이다. `last_seen_unix_ms`는 마지막 관측의 Unix 밀리초다.
 
@@ -27,12 +29,17 @@ JSON 요청에는 `Content-Type: application/json`을 사용한다. 관리 API �
 | 호스트 RAW | `GET/POST /v1/storage/raw/{node}` | `GET/PUT/DELETE /v1/storage/raw/{node}/{name}` | `{name,path,size_bytes,allocated_bytes}`. 노드의 `<snapshots>/volumes/{name}.raw`에 희소 파일 생성 |
 | Ceph RBD | `GET/POST /v1/storage/rbd` | `GET/PUT/DELETE /v1/storage/rbd/{name}` | `{name,uri,size_bytes}`. `remu-vm` 풀만 관리 |
 | CephFS 공유 | `GET/POST /v1/storage/cephfs` | `GET/DELETE /v1/storage/cephfs/{name}` | `{name,export}`. 기존 `remu-share` 파일시스템의 `/vm-shared/{name}` 디렉터리 |
+| ISO 이미지 | `GET /v1/storage/iso/{node}` | `GET/DELETE /v1/storage/iso/{node}/{name}` | `{name,path,size_bytes}`. 노드의 `<snapshots>/iso/{name}.iso`에 저장 |
 
 RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`, CephFS 생성 본문은 `{"name":"team-01"}`이다. 크기 변경은 `{"size_gib":16}`을 PUT으로 전송한다. 생성은 `201`, 목록·상세·변경은 `200`, 삭제는 `204`를 반환한다. 사용 중인 RAW 파일과 RBD 이미지는 삭제할 수 없고, RBD 사용 중에는 확장도 거부한다. RAW의 파일 잠금은 사용 중 확장·삭제를 거부한다. CephFS는 빈 공유 폴더만 삭제할 수 있으며 활성 VM이 연결한 폴더는 삭제할 수 없다. 노드에 접근할 수 없으면 호스트 RAW 작업은 `503`을 반환한다.
 
 VM에 할당할 때 RAW 응답의 `path`를 `boot.disk`에 넣고 해당 노드를 `X-Remu-Target-Node`로 지정한다. RBD 응답의 `uri`는 `boot.disk` 또는 `boot.data_disks`에 넣는다. 데이터 디스크는 RBD 부트 디스크를 쓰는 VM에 최대 7개까지 연결할 수 있다. CephFS 응답의 `export`는 `boot.shared_folder`에 넣는다. 이 값은 `remu-share/{name}`이고, 게스트의 VirtIO-fs 마운트 태그는 항상 `remu-share`다. 할당은 VM 생성 시 적용되며 실행 중 핫플러그는 지원하지 않는다.
 
 컨트롤러는 RAW와 CephFS 요청을 인증된 노드 API에 전달하고 RBD는 librbd로 직접 처리한다. 내부 노드 API는 `/v1/node/storage/raw[/{name}]`, `/v1/node/storage/cephfs[/{name}]`이며 브라우저에 직접 노출하지 않는다.
+
+ISO 이름은 영숫자·`-`·`_` 1~48자다. `PUT /v1/storage/iso/{node}/{name}/chunks/{offset}`에 `application/octet-stream`으로 최대 1 MiB씩 순서대로 올린다. offset은 1 MiB 배수이며 0부터 시작한다. 같은 청크의 재전송은 바이트가 같을 때만 허용한다. 완료 후 `POST /v1/storage/iso/{node}/{name}/complete`에 `{"size_bytes":65536}`을 보내 등록한다. ISO 9660 헤더, 2048바이트 정렬, 최대 16 GiB를 검사한다. 업로드 중인 파일도 같은 DELETE 경로로 취소할 수 있다. 사용 중인 ISO는 삭제할 수 없다.
+
+VM 생성 시 ISO 응답의 `path`를 `boot.cdrom`에 넣고 해당 노드를 `X-Remu-Target-Node`로 지정한다. 설치 미디어로 부팅하려면 `boot.order`를 `cdrom`으로 설정한다. 실행 중 또는 일시 정지된 VM에는 `PUT /v1/vms/{vm}/cdrom` 본문 `{"name":"installer"}`로 VM 소유 노드의 관리형 ISO를 연결하고, `DELETE /v1/vms/{vm}/cdrom`으로 분리한다. 응답은 갱신된 `Guest`다. 게스트에는 항상 빈 광학 드라이브가 노출되어 동작 중 미디어 연결을 감지할 수 있다. 서비스 그룹 소유 VM과 스냅샷 작업 중인 VM의 미디어 변경은 거부한다.
 
 ### GET /v1/cluster/status
 

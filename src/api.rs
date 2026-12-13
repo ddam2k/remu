@@ -384,6 +384,8 @@ pub struct Guest {
     pub name: String,
     pub state: State,
     pub can_snapshot: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cdrom: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -343,6 +343,14 @@ impl Machine {
         self.extra_networks.len()
     }
 
+    pub(crate) fn set_cdrom(&mut self, path: &str) -> Result<()> {
+        let next = Cd::open(path)?;
+        self.cd[0] = next;
+        self.cfg.cdrom = path.into();
+        self.ide[1].change_media();
+        Ok(())
+    }
+
     pub(crate) fn lan_leases(&self) -> impl Iterator<Item = &crate::api::LanLease> {
         self.network
             .iter()

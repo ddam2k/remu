@@ -680,6 +680,10 @@ impl Controller {
             name: request.name.clone(),
             state: State::Starting,
             can_snapshot: false,
+            cdrom: request
+                .boot
+                .as_ref()
+                .map_or(String::new(), |boot| boot.cdrom.clone()),
             node: Some(node.endpoint.name.clone()),
             unreachable: false,
             cpus: Some(boot.cpus),

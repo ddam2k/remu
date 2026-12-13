@@ -1,6 +1,7 @@
 pub(crate) mod artifacts;
 mod autoscale;
 mod forwards;
+pub(crate) mod iso;
 mod node;
 mod overlay;
 mod routers;
@@ -82,6 +83,7 @@ struct EntryState {
     network_monitors: Vec<net::NetworkMonitor>,
     snapshots: HashMap<String, Snapshot>,
     pending: Option<String>,
+    media_change: Option<MediaChange>,
     serial: VecDeque<u8>,
     offset: u64,
     input: VecDeque<Vec<u8>>,
@@ -89,6 +91,11 @@ struct EntryState {
     routed: VecDeque<net::RoutedTcp>,
     cpu: Option<ResourceSample>,
     memory: Option<ResourceSample>,
+}
+
+struct MediaChange {
+    path: String,
+    reply: tokio::sync::oneshot::Sender<std::result::Result<Guest, String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -133,6 +140,11 @@ impl Entry {
         state.info.error = error.unwrap_or_default();
         state.info.can_snapshot = false;
         state.fail_pending("VM stopped before capture");
+        if let Some(change) = state.media_change.take() {
+            let _ = change
+                .reply
+                .send(Err("VM stopped before media change".into()));
+        }
         state.routed.clear();
         self.changed.notify_all();
     }
@@ -206,6 +218,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         .merge(autoscale::routes())
         .merge(routers::routes())
         .merge(storage::routes())
+        .merge(iso::routes())
         .merge(snapshot_admin::routes())
         .route("/v1/node/resources", get(node::resources))
         .route("/v1/node/inspect", post(node::inspect))
@@ -221,6 +234,10 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         .route("/v1/vms/{vm}/console", get(console).post(send))
         .route("/v1/vms/{vm}/snapshots", post(snapshot))
         .route("/v1/vms/{vm}/snapshots/{id}", get(snapshot_status))
+        .route(
+            "/v1/vms/{vm}/cdrom",
+            axum::routing::put(mount_iso).delete(unmount_iso),
+        )
         .layer(DefaultBodyLimit::max(artifacts::CHUNK + (64 << 10)))
         .with_state(app.clone());
     eprintln!("remud listening at http://{}", listener.local_addr()?);
@@ -570,6 +587,7 @@ fn start_guest(
         name: request.name.clone(),
         state: State::Starting,
         can_snapshot: false,
+        cdrom: config.map_or(String::new(), |boot| boot.cdrom.clone()),
         node: None,
         unreachable: false,
         cpus: config.map(|boot| boot.cpus),
@@ -590,6 +608,7 @@ fn start_guest(
             network_monitors: Vec::new(),
             snapshots: HashMap::new(),
             pending: None,
+            media_change: None,
             serial: VecDeque::new(),
             offset: 0,
             input: VecDeque::new(),
@@ -811,6 +830,7 @@ fn queue_snapshot(store: &Store, entry: &Entry, kind: SnapshotKind) -> Http<Snap
     let mut state = entry.state.lock().unwrap();
     if !state.info.can_snapshot
         || state.pending.is_some()
+        || state.media_change.is_some()
         || !matches!(state.info.state, State::Running | State::Paused)
     {
         return Err(conflict("VM is busy or does not support snapshots"));
@@ -873,6 +893,55 @@ async fn snapshot_status(
         return Err(missing("snapshot request not found"));
     }
     Ok(Json(snapshot))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MountIso {
+    name: String,
+}
+
+async fn mount_iso(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+    Json(body): Json<MountIso>,
+) -> Http<Json<Guest>> {
+    let entry = app.guest(&headers, &vm)?;
+    let path = iso::managed_path(&app, &body.name)?;
+    change_media(entry, path.to_string_lossy().into_owned()).await
+}
+
+async fn unmount_iso(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+) -> Http<Json<Guest>> {
+    change_media(app.guest(&headers, &vm)?, String::new()).await
+}
+
+async fn change_media(entry: Arc<Entry>, path: String) -> Http<Json<Guest>> {
+    if entry.managed {
+        return Err(conflict("VM media is owned by its service group"));
+    }
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    {
+        let mut state = entry.state.lock().unwrap();
+        if !matches!(state.info.state, State::Running | State::Paused)
+            || state.pending.is_some()
+            || state.media_change.is_some()
+        {
+            return Err(conflict("VM is not ready for a CD-ROM change"));
+        }
+        state.media_change = Some(MediaChange { path, reply });
+    }
+    entry.notify();
+    let result = tokio::time::timeout(Duration::from_secs(15), receive)
+        .await
+        .map_err(|_| conflict("CD-ROM change timed out"))?
+        .map_err(|_| conflict("VM stopped before CD-ROM change"))?
+        .map_err(|message| conflict(&message))?;
+    Ok(Json(result))
 }
 
 fn reserve_boot(
@@ -1048,9 +1117,26 @@ fn work(
         let mut line = Vec::new();
         let mut pause_start = None;
         let transition = loop {
-            let state = entry.state.lock().unwrap();
+            let mut state = entry.state.lock().unwrap();
             if state.info.state == State::Stopping {
                 break Ok(None);
+            }
+            if let Some(change) = state.media_change.take() {
+                drop(state);
+                let result = vm.board.get_mut().unwrap().set_cdrom(&change.path);
+                let mut state = entry.state.lock().unwrap();
+                let response = match result {
+                    Ok(()) => {
+                        active.cdrom = change.path;
+                        state.info.cdrom = active.cdrom.clone();
+                        state.info.can_snapshot = boot::can_snapshot(&active);
+                        Ok(state.guest())
+                    }
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                drop(state);
+                let _ = change.reply.send(response);
+                continue;
             }
             if let Some(id) = &state.pending {
                 let job = state.snapshots[id].clone();
@@ -1112,7 +1198,11 @@ fn work(
                 }
                 entry.output(&data);
                 let mut state = entry.state.lock().unwrap();
-                if state.info.state != State::Running || state.pending.is_some() || failure {
+                if state.info.state != State::Running
+                    || state.pending.is_some()
+                    || state.media_change.is_some()
+                    || failure
+                {
                     if state.pending.is_some() {
                         pause_start = Some(Instant::now());
                     }

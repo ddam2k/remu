@@ -4,7 +4,11 @@ use crate::{
     memory::Memory,
 };
 use anyhow::{Result, ensure};
-use std::{fs::File, os::unix::fs::FileExt, path::Path};
+use std::{
+    fs::File,
+    os::{fd::AsRawFd, unix::fs::FileExt},
+    path::Path,
+};
 
 pub struct Cd {
     file: File,
@@ -16,6 +20,9 @@ impl Cd {
             return Ok(None);
         }
         let file = File::open(Path::new(path))?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
         let info = file.metadata()?;
         ensure!(
             info.is_file() && info.len() >= 2048 && info.len() % 2048 == 0,
@@ -63,6 +70,7 @@ struct Drive {
     sense: [u8; 3],
     ejected: bool,
     locked: bool,
+    unit_attention: bool,
     cd: bool,
 }
 
@@ -139,13 +147,16 @@ impl Channel {
             drives: if primary {
                 [Drive::new(false, ide), Drive::new(false, false)]
             } else {
-                [
-                    Drive::new(true, cds[0].is_some()),
-                    Drive::new(true, cds[1].is_some()),
-                ]
+                [Drive::new(true, true), Drive::new(true, cds[1].is_some())]
             },
             ..Self::default()
         }
+    }
+    pub fn change_media(&mut self) {
+        self.drives[0] = Drive::new(true, true);
+        self.drives[0].unit_attention = true;
+        self.bm_status &= !1;
+        self.command &= !1;
     }
     pub fn irq(&mut self) -> bool {
         let pending = self.drives[self.selected].pending;
@@ -174,6 +185,7 @@ impl Channel {
         }
         let cd = cds.and_then(|cds| cds[self.selected].as_ref());
         let has_disk = cds.is_none() && self.selected == 0 && disk.is_some();
+        let optical = cds.is_some() && (self.selected == 0 || cd.is_some());
         if write && reg == 8 {
             let old = self.control;
             self.control = value as u8;
@@ -185,16 +197,14 @@ impl Channel {
                     drive.regs[7] = 0x80;
                 }
             } else if old & 4 != 0 {
-                let present = cds.map_or([disk.is_some(), false], |cds| {
-                    [cds[0].is_some(), cds[1].is_some()]
-                });
+                let present = cds.map_or([disk.is_some(), false], |cds| [true, cds[1].is_some()]);
                 for (drive, present) in self.drives.iter_mut().zip(present) {
                     *drive = Drive::new(cds.is_some(), present);
                 }
             }
             return 0;
         }
-        if !has_disk && cd.is_none() {
+        if !has_disk && !optical {
             return 0;
         }
         let d = &mut self.drives[self.selected];
@@ -228,7 +238,7 @@ impl Channel {
                 if d.cursor == d.buffer.len() {
                     if d.phase == Phase::Packet {
                         let packet: [u8; 12] = d.buffer.as_slice().try_into().unwrap();
-                        atapi(d, cd.unwrap(), packet);
+                        atapi(d, cd, packet);
                     } else if let Some(disk) = &mut disk {
                         if disk.write(d.lba * 512, &d.buffer).is_err() {
                             d.error(0x40);
@@ -255,7 +265,13 @@ impl Channel {
                             advance(d);
                             pio_disk(d, disk.as_mut().unwrap(), true, true);
                         }
-                        Phase::CdRead => pio_cd(d, cd.unwrap()),
+                        Phase::CdRead => {
+                            if let Some(cd) = cd {
+                                pio_cd(d, cd)
+                            } else {
+                                sense(d, 2, 0x3a, 0)
+                            }
+                        }
                         Phase::CdReply => d.finish(),
                         Phase::Reply => {
                             d.phase = Phase::Idle;
@@ -271,8 +287,8 @@ impl Channel {
             let feature = d.regs[1];
             d.phase = Phase::Idle;
             d.pending = false;
-            if let Some(cd) = cd {
-                cd_command(d, cd, command);
+            if optical {
+                cd_command(d, command);
             } else {
                 ata_command(d, disk.as_mut().unwrap(), command);
             }
@@ -595,7 +611,7 @@ fn identify(disk: Option<&Disk>) -> Vec<u8> {
     data
 }
 
-fn cd_command(d: &mut Drive, _cd: &Cd, cmd: u8) {
+fn cd_command(d: &mut Drive, cmd: u8) {
     match cmd {
         0xa1 => d.data(Phase::Reply, identify(None), true),
         0xa0 => {
@@ -644,13 +660,19 @@ fn pio_cd(d: &mut Drive, cd: &Cd) {
     }
 }
 
-fn atapi(d: &mut Drive, cd: &Cd, q: [u8; 12]) {
+fn atapi(d: &mut Drive, cd: Option<&Cd>, q: [u8; 12]) {
     let be16 = |i| u16::from_be_bytes(q[i..i + 2].try_into().unwrap());
     let be32 = |i| u32::from_be_bytes(q[i..i + 4].try_into().unwrap());
-    if d.ejected && matches!(q[0], 0 | 0x25 | 0x28 | 0xa8 | 0x43) {
+    if d.unit_attention && !matches!(q[0], 3 | 0x12) {
+        d.unit_attention = false;
+        sense(d, 6, 0x28, 0);
+        return;
+    }
+    if (d.ejected || cd.is_none()) && matches!(q[0], 0 | 0x25 | 0x28 | 0xa8 | 0x43) {
         sense(d, 2, 0x3a, 0);
         return;
     }
+    let sectors = cd.map_or(0, |cd| cd.sectors);
     let (mut data, alloc) = match q[0] {
         0 => {
             d.finish();
@@ -672,7 +694,7 @@ fn atapi(d: &mut Drive, cd: &Cd, q: [u8; 12]) {
             (reply, q[4] as usize)
         }
         0x25 => (
-            [&(cd.sectors - 1).to_be_bytes()[..], &2048u32.to_be_bytes()].concat(),
+            [&(sectors - 1).to_be_bytes()[..], &2048u32.to_be_bytes()].concat(),
             8,
         ),
         0x28 | 0xa8 => {
@@ -682,7 +704,7 @@ fn atapi(d: &mut Drive, cd: &Cd, q: [u8; 12]) {
             } else {
                 be32(6)
             };
-            if lba > cd.sectors || count > cd.sectors - lba || count > 1 << 20 {
+            if lba > sectors || count > sectors - lba || count > 1 << 20 {
                 sense(d, 5, 0x21, 0);
                 return;
             }
@@ -698,7 +720,7 @@ fn atapi(d: &mut Drive, cd: &Cd, q: [u8; 12]) {
             } else {
                 d.lba = u64::from(lba) * 2048;
                 d.remaining = count * 2048;
-                pio_cd(d, cd);
+                pio_cd(d, cd.unwrap());
             }
             return;
         }
@@ -720,7 +742,7 @@ fn atapi(d: &mut Drive, cd: &Cd, q: [u8; 12]) {
         }
         0x43 => {
             let mut reply = vec![0, 0, 1, 1];
-            for (track, sector) in [(1, 0u32), (0xaa, cd.sectors)] {
+            for (track, sector) in [(1, 0u32), (0xaa, sectors)] {
                 if q[6] == 0xaa && track == 1 {
                     continue;
                 }
@@ -760,5 +782,45 @@ fn atapi(d: &mut Drive, cd: &Cd, q: [u8; 12]) {
         d.regs[7] = 0x40;
     } else {
         d.data(Phase::CdReply, data, true);
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn empty_drive_reports_no_media_and_change_reports_attention() {
+        let cds = [None, None];
+        let mut channel = Channel::new(false, false, &cds);
+        assert!(channel.drives[0].cd);
+        let mut drive = Drive::new(true, true);
+        atapi(&mut drive, None, [0; 12]);
+        assert_eq!(drive.sense, [2, 0x3a, 0]);
+        channel.change_media();
+        assert!(channel.drives[0].unit_attention);
+        atapi(&mut channel.drives[0], None, [0; 12]);
+        assert_eq!(channel.drives[0].sense, [6, 0x28, 0]);
+        atapi(&mut channel.drives[0], None, [0; 12]);
+        assert_eq!(channel.drives[0].sense, [2, 0x3a, 0]);
+    }
+
+    #[test]
+    fn mounted_media_prevents_deletion_lock() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&vec![0; 2048]).unwrap();
+        let cd = Cd::open(file.path().to_str().unwrap()).unwrap();
+        assert!(cd.is_some());
+        let other = File::open(file.path()).unwrap();
+        assert_ne!(
+            unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        drop(cd);
+        assert_eq!(
+            unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
     }
 }
