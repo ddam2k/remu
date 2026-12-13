@@ -384,9 +384,7 @@ impl Controller {
         body: Bytes,
         identity: Option<(String, String)>,
     ) -> Result<NodeReply> {
-        let agent = if path.starts_with("/v1/node/artifacts/")
-            || (path.starts_with("/v1/node/storage/iso/") && path.ends_with("/boot"))
-        {
+        let agent = if path.starts_with("/v1/node/artifacts/") {
             self.0.artifact_agent.clone()
         } else {
             self.0.agent.clone()

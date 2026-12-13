@@ -9,14 +9,13 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     os::{
         fd::AsRawFd,
         unix::ffi::OsStrExt,
         unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path as FsPath, PathBuf},
-    process::{Command, Stdio},
 };
 
 pub(crate) const CHUNK: usize = 1 << 20;
@@ -32,14 +31,6 @@ struct Iso {
 struct Progress {
     offset: u64,
 }
-#[derive(Serialize)]
-struct IsoBoot {
-    cdrom: String,
-    kernel: String,
-    initrd: String,
-    append: &'static str,
-    order: &'static str,
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Finish {
@@ -50,10 +41,6 @@ pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/v1/node/storage/iso", get(list))
         .route("/v1/node/storage/iso/{name}", get(show).delete(remove))
-        .route(
-            "/v1/node/storage/iso/{name}/boot",
-            axum::routing::post(boot),
-        )
         .route(
             "/v1/node/storage/iso/{name}/chunks/{offset}",
             axum::routing::put(upload),
@@ -252,132 +239,13 @@ async fn complete(
     let (path, _) = paths(&root, &name)?;
     Ok((StatusCode::CREATED, Json(describe(&path, name)?)))
 }
-
-fn valid_boot_file(path: &FsPath, limit: u64, kernel: bool) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 || meta.len() > limit {
-        return false;
-    }
-    if !kernel {
-        return true;
-    }
-    let mut header = [0u8; 0x268];
-    File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .is_ok()
-        && header[0x1fe..0x200] == [0x55, 0xaa]
-        && &header[0x202..0x206] == b"HdrS"
-        && header[0x236] & 1 != 0
-}
-
-fn extract_boot_file(iso: &FsPath, record: &str, destination: &FsPath, limit: u64) -> Http<()> {
-    let directory = destination
-        .parent()
-        .ok_or_else(|| internal("boot directory missing"))?;
-    let mut stage = tempfile::NamedTempFile::new_in(directory).map_err(internal)?;
-    let mut child = Command::new("isoinfo")
-        .arg("-i")
-        .arg(iso)
-        .arg("-x")
-        .arg(record)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| internal(format!("start isoinfo: {error}")))?;
-    let copied = io::copy(
-        &mut child.stdout.take().unwrap().take(limit + 1),
-        stage.as_file_mut(),
-    );
-    if copied.as_ref().map_or(true, |size| *size > limit) {
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(internal)?;
-    let size = copied.map_err(internal)?;
-    if !status.success() || size == 0 || size > limit {
-        return Err(conflict(
-            "ISO does not contain a supported Ubuntu casper kernel and initrd",
-        ));
-    }
-    stage.as_file().sync_all().map_err(internal)?;
-    stage
-        .persist(destination)
-        .map_err(|error| internal(error.error))?;
-    Ok(())
-}
-
-async fn boot(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Http<Json<IsoBoot>> {
-    app.auth(&headers)?;
-    let root = root(&app)?;
-    let (iso, _) = paths(&root, &name)?;
-    describe(&iso, name.clone())?;
-    let directory = root.join(".boot").join(&name);
-    let result = tokio::task::spawn_blocking(move || -> Http<IsoBoot> {
-        let iso_file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&iso)
-            .map_err(|_| missing("ISO not found"))?;
-        if unsafe { libc::flock(iso_file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
-            return Err(conflict("ISO is being changed"));
-        }
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)
-            .map_err(internal)?;
-        let meta = fs::symlink_metadata(&directory).map_err(internal)?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            return Err(conflict("invalid ISO boot directory"));
-        }
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(directory.join(".lock"))
-            .map_err(internal)?;
-        lock(&lock_file)?;
-        let kernel = directory.join("vmlinuz");
-        let initrd = directory.join("initrd");
-        if !valid_boot_file(&kernel, 128 << 20, true) || !valid_boot_file(&initrd, 512 << 20, false)
-        {
-            extract_boot_file(&iso, "/CASPER/VMLINUZ.;1", &kernel, 128 << 20)?;
-            extract_boot_file(&iso, "/CASPER/INITRD.;1", &initrd, 512 << 20)?;
-            if !valid_boot_file(&kernel, 128 << 20, true)
-                || !valid_boot_file(&initrd, 512 << 20, false)
-            {
-                return Err(conflict("ISO boot files are invalid"));
-            }
-        }
-        Ok(IsoBoot {
-            cdrom: iso.to_string_lossy().into_owned(),
-            kernel: kernel.to_string_lossy().into_owned(),
-            initrd: initrd.to_string_lossy().into_owned(),
-            append: "---",
-            order: "disk",
-        })
-    })
-    .await
-    .map_err(internal)??;
-    Ok(Json(result))
-}
-
 async fn remove(
     State(app): State<App>,
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Http<StatusCode> {
     app.auth(&headers)?;
-    let root = root(&app)?;
-    let (target, stage) = paths(&root, &name)?;
-    let boot_directory = root.join(".boot").join(&name);
+    let (target, stage) = paths(&root(&app)?, &name)?;
     tokio::task::spawn_blocking(move || -> Http<()> {
         let path = if target.exists() { target } else { stage };
         let file = OpenOptions::new()
@@ -386,13 +254,6 @@ async fn remove(
             .open(&path)
             .map_err(|_| missing("ISO not found"))?;
         lock(&file)?;
-        if boot_directory.exists() {
-            let meta = fs::symlink_metadata(&boot_directory).map_err(internal)?;
-            if !meta.is_dir() || meta.file_type().is_symlink() {
-                return Err(conflict("invalid ISO boot directory"));
-            }
-            fs::remove_dir_all(boot_directory).map_err(internal)?;
-        }
         fs::remove_file(path).map_err(internal)?;
         Ok(())
     })
