@@ -234,7 +234,7 @@ pub async fn serve(
         .route("/v1/node/network-forwards/apply", post(forwards::apply))
         .route("/v1/node/network-forwards/delete", post(forwards::delete))
         .route("/v1/vms", get(list).post(create))
-        .route("/v1/vms/{vm}", get(status))
+        .route("/v1/vms/{vm}", get(status).delete(delete))
         .route("/v1/vms/{vm}/pause", post(pause))
         .route("/v1/vms/{vm}/resume", post(resume))
         .route("/v1/vms/{vm}/stop", post(stop))
@@ -397,6 +397,32 @@ async fn status(
     Ok(Json(
         app.guest(&headers, &vm)?.state.lock().unwrap().guest(),
     ))
+}
+
+async fn delete(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+) -> Http<StatusCode> {
+    let entry = app.guest(&headers, &vm)?;
+    if entry.managed {
+        return Err(conflict("VM lifecycle is owned by its autoscale group"));
+    }
+    let mut guests = app.0.guests.lock().unwrap();
+    let state = entry.state.lock().unwrap();
+    if !state.info.state.finished() {
+        return Err(conflict("stop the VM before deleting it"));
+    }
+    let id = state.info.id.clone();
+    drop(state);
+    if !guests
+        .get(&id)
+        .is_some_and(|current| Arc::ptr_eq(current, &entry))
+    {
+        return Err(missing("VM not found"));
+    }
+    guests.remove(&id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> Http<Response> {

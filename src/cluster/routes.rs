@@ -123,7 +123,7 @@ pub(super) fn router(controller: Controller) -> Router {
             get(snapshot_show).delete(snapshot_delete),
         )
         .route("/v1/vms", get(vm_list).post(vm_start))
-        .route("/v1/vms/{vm}", get(vm_status))
+        .route("/v1/vms/{vm}", get(vm_status).delete(vm_delete))
         .route(
             "/v1/vms/{vm}/{action}",
             get(proxy_action).post(proxy_action),
@@ -2125,11 +2125,9 @@ fn guests(nodes: &[StoredNode], tracked: &[TrackedVm]) -> Vec<Guest> {
             guests.push(guest);
         }
         if let Some(sample) = &node.sample {
-            for guest in sample
-                .guests
-                .iter()
-                .filter(|guest| !tracked.iter().any(|vm| vm.guest.id == guest.id))
-            {
+            for guest in sample.guests.iter().filter(|guest| {
+                !guest.state.finished() && !tracked.iter().any(|vm| vm.guest.id == guest.id)
+            }) {
                 let mut guest = guest.clone();
                 guest.node = Some(name.clone());
                 guest.unreachable = !node.fresh;
@@ -2211,6 +2209,114 @@ async fn vm_status(
 ) -> Http<Json<Guest>> {
     let Json(list) = vm_list(State(controller), headers).await?;
     Ok(Json(lookup(list, &vm)?))
+}
+
+async fn vm_delete(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(vm): Path<String>,
+) -> Http<StatusCode> {
+    auth(&controller, &headers)?;
+    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+    let guest = lookup(guests(&nodes, &tracked), &vm)?;
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    let row = tx
+        .query_opt(
+            "SELECT node,guest,observed FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE",
+            &[&controller.0.name, &guest.id],
+        )
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| missing("VM not found"))?;
+    let node_name: String = row.get(0);
+    let current: Guest = serde_json::from_value(row.get(1)).map_err(internal)?;
+    if !row.get::<_, bool>(2) || !current.state.finished() {
+        return Err(conflict("stop the VM before deleting it"));
+    }
+    let node = controller
+        .nodes(&tx)
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .find(|node| node.endpoint.name == node_name)
+        .ok_or_else(|| unavailable("VM node is unavailable"))?;
+    if !node.fresh {
+        return Err(unavailable("VM node is unreachable"));
+    }
+    if node
+        .sample
+        .as_ref()
+        .and_then(|sample| sample.guests.iter().find(|item| item.id == guest.id))
+        .is_some_and(|item| !item.state.finished())
+    {
+        return Err(conflict("stop the VM before deleting it"));
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 LIMIT 1",
+            &[&controller.0.name, &guest.id],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict("remove the service group before deleting its VM"));
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_network_lease WHERE cluster=$1 AND vm_id=$2 AND state='held' LIMIT 1",
+            &[&controller.0.name, &guest.id],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict("remove fixed-IP forwards before deleting the VM"));
+    }
+    let reply = controller
+        .node_request(
+            node.endpoint,
+            Method::DELETE,
+            format!("/v1/vms/{}", guest.id),
+            Bytes::new(),
+            None,
+        )
+        .await
+        .map_err(|_| unavailable("VM node request failed"))?;
+    if !matches!(reply.status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND) {
+        return Err(if reply.status == StatusCode::CONFLICT {
+            conflict("stop the VM before deleting it")
+        } else {
+            unavailable(format!("VM node rejected deletion ({})", reply.status))
+        });
+    }
+    tx.execute(
+        "DELETE FROM remu_cluster_disk_lease WHERE cluster=$1 AND vm_id=$2",
+        &[&controller.0.name, &guest.id],
+    )
+    .await
+    .map_err(internal)?;
+    tx.execute(
+        "DELETE FROM remu_cluster_network_lease WHERE cluster=$1 AND vm_id=$2",
+        &[&controller.0.name, &guest.id],
+    )
+    .await
+    .map_err(internal)?;
+    tx.execute(
+        "DELETE FROM remu_cluster_vm WHERE cluster=$1 AND id=$2",
+        &[&controller.0.name, &guest.id],
+    )
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn vm_start(

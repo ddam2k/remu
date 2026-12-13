@@ -389,6 +389,18 @@ Content-Type: application/json
 
 예시 VM은 UEFI 부팅이므로 `can_snapshot`이 `false`다. 커널 직접 부팅 등 스냅샷 조건을 충족하면 `true`가 될 수 있다.
 
+### DELETE /v1/vms/{vm}
+
+종료된 VM의 클러스터 기록과 디스크·네트워크 할당을 삭제한다. VM을 먼저 중지해 `stopped` 또는 `failed` 상태가 된 뒤 요청한다. 실행 중이거나 노드에 연결할 수 없으면 삭제를 거부한다. 서비스 그룹 소속 VM과 고정 IP 포워딩이 남은 VM도 먼저 해당 자원을 정리해야 한다. 삭제가 끝나면 `204`를 반환한다. RAW·RBD 디스크, ISO, 스냅샷 파일은 보존하며 스토리지·스냅샷 API에서 별도로 관리한다.
+
+```http
+DELETE /v1/vms/vm-0123456789abcdef0123456789abcdef HTTP/1.1
+Host: 127.0.0.1:8080
+Authorization: Bearer <cluster-token>
+
+HTTP/1.1 204 No Content
+```
+
 ### POST /v1/vms/{vm}/pause
 
 실행 중인 VM의 일시 정지를 요청한다. 응답 직후 상태는 `pausing`이며, 완료 시 `paused`가 된다.
