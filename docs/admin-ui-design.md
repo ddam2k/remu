@@ -17,7 +17,7 @@ Go 서버는 `combined` 또는 `controller` 역할의 **클러스터 관리 API*
 | 영역 | 화면과 사용자 작업 | 기존 API 또는 구현 | 남은 접점과 제약 |
 | --- | --- | --- | --- |
 | 대시보드 | 클러스터명, 노드·VM 수, 가용 CPU/RAM/디스크, 장애 요약 | `GET /v1/cluster/status`, `/v1/nodes`, `/v1/vms` | 1노드에서도 같은 집계 사용. 시계열 통계는 현재 없음 |
-| 노드 | 목록·상세, 자원·도달성, 등록·해제, 수신 IP 수정 | `GET/POST /v1/nodes`, `GET/PUT/DELETE /v1/nodes/{node}` | 등록 토큰은 입력 시만 취급. 노드가 활성 VM을 가지면 제거 불가 |
+| 노드 | 목록에서 CPU·메모리·호스트 디스크의 사용·예약량/배치 가용량과 VM·비정상 VM 수 확인, 상세·도달성, 등록·해제, 수신 IP 수정 | `GET/POST /v1/nodes`, `GET/PUT/DELETE /v1/nodes/{node}`, `GET /v1/vms` | VM 수에는 중지된 기록 포함. 비정상은 실패 또는 활성 상태에서 노드 연결 끊김. 등록 토큰은 입력 시만 취급. 노드가 활성 VM을 가지면 제거 불가 |
 | VM | 목록·검색·상태, 상세·리소스·LAN·트래픽, 시작·일시 정지·재개·중지 | `GET/POST /v1/vms`, `GET /v1/vms/{vm}`, `POST /v1/vms/{vm}/{pause,resume,stop}` | 상세 응답에는 원래의 전체 시작 요청 설정이 없음. VM 설정 수정 API도 없음 |
 | VM 생성 | RAW/RBD 부트·데이터 디스크, CephFS 공유 폴더, ISO/seed, BIOS/UEFI, 직접 커널 부팅, CPU/RAM, NIC, 빠른 부팅, 페이지 회수, 메모리 통계, 네트워크 선택 | `POST /v1/vms`; `Request`·`Boot` | 대상/원본 노드, 멱등 키, 스냅샷 디스크 템플릿 지원. VM별 `hostfwd`와 NAT는 클러스터 생성에서 거절됨 |
 | 콘솔 | 시리얼 출력 읽기·입력, 로그 저장 | `GET/POST /v1/vms/{vm}/console` | offset 기반 폴링. WebSocket은 remud에 없음. 출력은 최근 256 KiB만 유지 |
