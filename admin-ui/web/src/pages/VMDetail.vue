@@ -1,5 +1,5 @@
 <script setup>
-import { nextTick,onMounted,onUnmounted,ref,watch } from 'vue'
+import { nextTick,onBeforeUnmount,onMounted,onUnmounted,ref,watch } from 'vue'
 import { useRoute,useRouter } from 'vue-router'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -7,7 +7,7 @@ import '@xterm/xterm/css/xterm.css'
 import { auth,remu,request } from '../api'
 const id=useRoute().params.id
 const router=useRouter()
-const vm=ref(null),error=ref(''),notice=ref(''),loading=ref(true),busy=ref(false),tab=ref('overview'),consoleHost=ref(null),screenCanvas=ref(null),screenHost=ref(null),screenReady=ref(false),screenWaiting=ref(true),input=ref(''),offset=ref(0),snapshotId=ref(''),snapshot=ref(null),snapshots=ref([]),isoImages=ref([]),isoName=ref('')
+const vm=ref(null),error=ref(''),notice=ref(''),loading=ref(true),busy=ref(false),tab=ref('overview'),consoleHost=ref(null),screenCanvas=ref(null),screenHost=ref(null),screenReady=ref(false),screenWaiting=ref(true),screenFullscreen=ref(false),input=ref(''),offset=ref(0),snapshotId=ref(''),snapshot=ref(null),snapshots=ref([]),isoImages=ref([]),isoName=ref('')
 let timer,screenReconnect,screenWs,screenGeneration=0,screenRender=Promise.resolve(),terminal,fitAddon,consoleReading=false,consoleGeneration=0,sendQueue=Promise.resolve(),firstLoad=true,mouseButtons=0
 const pressedKeys=new Set()
 let snapshotTicks=0
@@ -79,6 +79,17 @@ function screenVisibility(){
     if(document.pointerLockElement===screenHost.value)document.exitPointerLock()
   }
   else connectScreen()
+}
+function screenFullscreenChanged(){screenFullscreen.value=Boolean(screenHost.value&&document.fullscreenElement===screenHost.value)}
+async function exitScreenFullscreen(){
+  if(!screenHost.value||document.fullscreenElement!==screenHost.value)return
+  try{await document.exitFullscreen()}catch(e){error.value='전체 화면을 종료할 수 없습니다.'}
+}
+async function toggleScreenFullscreen(){
+  const host=screenHost.value
+  if(!host)return
+  if(document.fullscreenElement===host){await exitScreenFullscreen();return}
+  try{await host.requestFullscreen();host.focus()}catch(e){error.value='전체 화면을 열 수 없습니다.'}
 }
 function sendGraphic(payload){
   if(vm.value?.state!=='running'||auth.user?.role==='viewer')return Promise.resolve()
@@ -169,7 +180,7 @@ watch(tab,async value=>{
   if(value==='console'){await nextTick();mountConsole();readConsole()}
   else if(terminal){consoleGeneration++;terminal.dispose();terminal=null;fitAddon=null;offset.value=0}
   if(value==='screen'){await nextTick();connectScreen()}
-  else{stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock()}
+  else{exitScreenFullscreen();stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock()}
 })
 async function action(name){if(name==='stop'&&!confirm('VM을 중지하시겠습니까?'))return;busy.value=true;try{await remu('vms/'+encodeURIComponent(id)+'/'+name,{method:'POST',body:{}});notice.value='요청을 보냈습니다. 상태가 바뀔 때까지 기다려 주세요.';await load()}catch(e){error.value=e.message}finally{busy.value=false}}
 async function removeVm(){
@@ -190,8 +201,9 @@ async function changeIso(mount){busy.value=true;error.value='';notice.value='';t
   await load()
 }catch(e){error.value=e.message}finally{busy.value=false}}
 function snapshotDate(value){return value?new Date(value).toLocaleString('ko-KR'):'기록 없음'}
-onMounted(async()=>{await load();await loadIso();window.addEventListener('resize',resizeConsole);document.addEventListener('pointerlockchange',graphicLockChanged);document.addEventListener('visibilitychange',screenVisibility);timer=setInterval(()=>{load();readConsole();if(snapshotId.value&&snapshot.value?.state==='saving')checkSnapshot();if(tab.value==='snapshots'&&++snapshotTicks%5===0)loadSnapshots()},2000);connectScreen()})
-onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock();document.removeEventListener('pointerlockchange',graphicLockChanged);document.removeEventListener('visibilitychange',screenVisibility);window.removeEventListener('resize',resizeConsole);consoleGeneration++;terminal?.dispose();terminal=null;fitAddon=null})
+onMounted(async()=>{window.addEventListener('resize',resizeConsole);document.addEventListener('pointerlockchange',graphicLockChanged);document.addEventListener('fullscreenchange',screenFullscreenChanged);document.addEventListener('visibilitychange',screenVisibility);await load();await loadIso();timer=setInterval(()=>{load();readConsole();if(snapshotId.value&&snapshot.value?.state==='saving')checkSnapshot();if(tab.value==='snapshots'&&++snapshotTicks%5===0)loadSnapshots()},2000);connectScreen()})
+onBeforeUnmount(()=>{exitScreenFullscreen()})
+onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock();document.removeEventListener('pointerlockchange',graphicLockChanged);document.removeEventListener('fullscreenchange',screenFullscreenChanged);document.removeEventListener('visibilitychange',screenVisibility);window.removeEventListener('resize',resizeConsole);consoleGeneration++;terminal?.dispose();terminal=null;fitAddon=null})
 </script>
 <template>
   <div class="page-head"><div><div class="eyebrow">VIRTUAL MACHINE</div><h1>{{vm?.name||id}}</h1><p class="mono">{{id}}</p></div><RouterLink class="button" to="/vms">← VM 목록</RouterLink></div>
@@ -200,7 +212,7 @@ onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(docum
     <div v-if="auth.user.role!=='viewer'" class="actions vm-actions"><button class="button" :disabled="busy||vm.state!=='running'" @click="action('pause')">Ⅱ 일시 정지</button><button class="button" :disabled="busy||vm.state!=='paused'" @click="action('resume')">▶ 재개</button><button class="danger" :disabled="busy||['stopped','failed','stopping'].includes(vm.state)" @click="action('stop')">■ 중지</button><button class="danger" :disabled="busy||vm.unreachable||!['stopped','failed'].includes(vm.state)" @click="removeVm">VM 삭제</button></div>
     <div class="tabs"><button v-for="t in [['overview','개요'],...(vm.graphics?[['screen','화면·입력']]:[]),['console','시리얼 콘솔'],['snapshots','스냅샷']]" :key="t[0]" :class="{active:tab===t[0]}" @click="tab=t[0];if(t[0]==='snapshots')loadSnapshots()">{{t[1]}}</button></div>
     <div v-if="tab==='overview'" class="grid-two"><section class="panel padded"><div class="eyebrow">COMPUTE</div><h2>자원 상태</h2><div class="kv"><div v-for="[key,value] in [['상태',vm.state],['vCPU',vm.cpus],['CPU 사용률',vm.cpu_percent==null?'—':vm.cpu_percent.toFixed(1)+'%'],['메모리',vm.memory_mib+' MiB'],['메모리 사용률',vm.memory_percent==null?'—':vm.memory_percent.toFixed(1)+'%'],['디스크 크기',vm.disk_bytes==null?'—':(vm.disk_bytes/1073741824).toFixed(1)+' GiB'] ]" :key="key" class="kv-row"><span>{{key}}</span><strong>{{value}}</strong></div></div></section><section class="panel padded"><div class="eyebrow">NETWORK</div><h2>네트워크</h2><div class="kv"><div v-for="l in (vm.lans?.length?vm.lans:vm.lan?[vm.lan]:[])" :key="l.name" class="kv-row"><span>{{l.name||l.lan||'LAN'}}</span><strong>{{l.address||'—'}}</strong></div><div class="kv-row"><span>RX</span><strong>{{vm.network_stats?.rx_bytes??0}} bytes</strong></div><div class="kv-row"><span>TX</span><strong>{{vm.network_stats?.tx_bytes??0}} bytes</strong></div></div><p v-if="vm.error" class="error-banner">{{vm.error}}</p></section><section class="panel padded"><div class="eyebrow">OPTICAL DRIVE</div><h2>CD-ROM 미디어</h2><p class="mono">{{vm.cdrom||'비어 있음'}}</p><div v-if="auth.user.role!=='viewer'" class="actions"><select v-model="isoName" :disabled="busy || !['running','paused'].includes(vm.state)"><option value="">ISO 선택</option><option v-for="image in isoImages" :key="image.name" :value="image.name">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB</option></select><button class="primary" :disabled="busy || !isoName || !['running','paused'].includes(vm.state)" @click="changeIso(true)">연결</button><button class="button" :disabled="busy || !vm.cdrom || !['running','paused'].includes(vm.state)" @click="changeIso(false)">분리</button></div><p class="muted">실행 중이거나 일시 정지된 VM의 미디어를 바꿀 수 있습니다.</p></section></div>
-    <section v-else-if="tab==='screen'" class="panel padded"><div class="panel-head"><div><div class="eyebrow">GRAPHICAL CONSOLE</div><h2>VM 화면</h2></div><div class="actions"><button class="button" @click="refreshScreen">화면 새로고침</button><button v-if="auth.user.role!=='viewer'" class="button" :disabled="vm.state!=='running'" @click="ctrlAltDel">Ctrl+Alt+Del</button></div></div><div ref="screenHost" class="vm-screen" :class="{'vm-screen-locked':auth.user.role!=='viewer'&&vm.state==='running'}" tabindex="0" @click="graphicClick" @keydown.stop="graphicKey($event,true)" @keyup.stop="graphicKey($event,false)" @blur="releaseGraphicKeys" @mousemove="graphicMove" @mousedown="graphicButton" @mouseup="graphicButton" @contextmenu.prevent><canvas ref="screenCanvas" v-show="screenReady" aria-label="VM 그래픽 화면"></canvas><div v-if="!screenReady" class="vm-screen-placeholder">{{screenWaiting?'VM 화면이 준비되는 중…':'화면을 읽을 수 없습니다.'}}</div></div><p class="muted">변경된 화면 영역과 키보드·마우스 입력을 WebSocket으로 전송합니다. 화면을 클릭하면 입력이 VM에 연결되고 Esc로 마우스를 놓을 수 있습니다.</p></section>
+    <section v-else-if="tab==='screen'" class="panel padded"><div class="panel-head"><div><div class="eyebrow">GRAPHICAL CONSOLE</div><h2>VM 화면</h2></div><div class="actions"><button class="button" @click="refreshScreen">화면 새로고침</button><button class="button" @click="toggleScreenFullscreen">{{screenFullscreen?'전체 화면 종료':'전체 화면'}}</button><button v-if="auth.user.role!=='viewer'" class="button" :disabled="vm.state!=='running'" @click="ctrlAltDel">Ctrl+Alt+Del</button></div></div><div ref="screenHost" class="vm-screen" :class="{'vm-screen-locked':auth.user.role!=='viewer'&&vm.state==='running'}" tabindex="0" @click="graphicClick" @keydown.stop="graphicKey($event,true)" @keyup.stop="graphicKey($event,false)" @blur="releaseGraphicKeys" @mousemove="graphicMove" @mousedown="graphicButton" @mouseup="graphicButton" @contextmenu.prevent><button v-if="screenFullscreen" type="button" class="button vm-screen-exit" @click.stop="exitScreenFullscreen" @mousedown.stop @mouseup.stop @keydown.stop @keyup.stop>전체 화면 종료</button><canvas ref="screenCanvas" v-show="screenReady" aria-label="VM 그래픽 화면"></canvas><div v-if="!screenReady" class="vm-screen-placeholder">{{screenWaiting?'VM 화면이 준비되는 중…':'화면을 읽을 수 없습니다.'}}</div></div><p class="muted">변경된 화면 영역과 키보드·마우스 입력을 WebSocket으로 전송합니다. 화면을 클릭하면 입력이 VM에 연결되고 Esc로 마우스를 놓을 수 있습니다.</p></section>
     <section v-else-if="tab==='console'" class="panel padded"><div class="panel-head"><div><div class="eyebrow">SERIAL / TTY S0</div><h2>시리얼 콘솔</h2></div><button class="button" @click="reloadConsole">로그 다시 읽기</button></div><div ref="consoleHost" class="terminal xterm-host"></div><form v-if="auth.user.role!=='viewer'" class="console-input" @submit.prevent="send"><input v-model="input" placeholder="텍스트 입력 후 Enter" :disabled="vm.state!=='running'"><button class="primary" :disabled="vm.state!=='running'">전송</button></form><p class="muted">터미널을 클릭하면 방향키·Enter 등 키 입력을 VM으로 보낼 수 있습니다. 화면 출력은 2초마다 갱신됩니다.</p></section>
     <section v-else class="panel padded">
       <div class="panel-head"><div><div class="eyebrow">SNAPSHOTS</div><h2>스냅샷</h2></div><div class="actions"><RouterLink class="button" :to="{path:'/snapshots',query:{vm:vm.id}}">전체 관리</RouterLink><button v-if="auth.user.role!=='viewer'" class="button" :disabled="busy||!vm.can_snapshot" @click="makeSnapshot('full')">전체 생성</button><button v-if="auth.user.role!=='viewer'" class="button" :disabled="busy||!vm.can_snapshot||!vm.snapshot_base" @click="makeSnapshot('incremental')">증분 생성</button></div></div>
