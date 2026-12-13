@@ -5,6 +5,7 @@ pub(crate) mod iso;
 mod node;
 mod overlay;
 mod routers;
+mod screen_delta;
 mod snapshot_admin;
 mod snapshots;
 mod storage;
@@ -243,6 +244,7 @@ pub async fn serve(
         .route("/v1/vms/{vm}/stop", post(stop))
         .route("/v1/vms/{vm}/console", get(console).post(send))
         .route("/v1/vms/{vm}/screen", get(screen))
+        .route("/v1/vms/{vm}/screen/delta", post(screen_delta_stream))
         .route("/v1/vms/{vm}/input", post(graphic_input))
         .route("/v1/vms/{vm}/snapshots", post(snapshot))
         .route("/v1/vms/{vm}/snapshots/{id}", get(snapshot_status))
@@ -872,6 +874,44 @@ async fn screen(
     Ok((
         [
             (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn screen_delta_stream(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+    data: Bytes,
+) -> Http<Response> {
+    let previous = screen_delta::parse_request(&data).map_err(bad)?;
+    let entry = app.guest(&headers, &vm)?;
+    let frame = {
+        let mut state = entry.state.lock().unwrap();
+        if !state.info.graphics {
+            return Err(missing("VM has no graphical display"));
+        }
+        state.frame_requested = true;
+        let frame = state.frame.clone();
+        entry.notify();
+        frame
+    };
+    let Some(frame) = frame else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    let bytes = tokio::task::spawn_blocking(move || screen_delta::render(&frame, &previous))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    let Some(bytes) = bytes else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
             (header::CACHE_CONTROL, "no-store"),
         ],
         bytes,

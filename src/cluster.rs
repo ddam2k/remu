@@ -395,10 +395,14 @@ impl Controller {
             let mut response = match method {
                 Method::GET => agent.get(url).header("Authorization", auth).call()?,
                 Method::POST => {
-                    let mut request = agent
-                        .post(url)
-                        .header("Authorization", auth)
-                        .header("Content-Type", "application/json");
+                    let mut request = agent.post(url).header("Authorization", auth).header(
+                        "Content-Type",
+                        if path.ends_with("/screen/delta") {
+                            "application/octet-stream"
+                        } else {
+                            "application/json"
+                        },
+                    );
                     if let Some((id, instance)) = identity {
                         request = request
                             .header(VM_ID_HEADER, id)

@@ -128,6 +128,10 @@ pub(super) fn router(controller: Controller) -> Router {
             "/v1/vms/{vm}/{action}",
             get(proxy_action).post(proxy_action),
         )
+        .route(
+            "/v1/vms/{vm}/screen/delta",
+            axum::routing::post(proxy_screen_delta),
+        )
         .route("/v1/vms/{vm}/snapshots/{id}", get(proxy_snapshot))
         .route(
             "/v1/vms/{vm}/cdrom",
@@ -2603,6 +2607,19 @@ async fn proxy_snapshot(
         Bytes::new(),
     )
     .await
+}
+
+async fn proxy_screen_delta(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(vm): Path<String>,
+    body: Bytes,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    if body.len() > 10 + 570 * 8 {
+        return Err(bad("screen delta request too large"));
+    }
+    proxy(&controller, &vm, Method::POST, "screen/delta", body).await
 }
 
 async fn proxy(
