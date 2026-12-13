@@ -205,6 +205,9 @@ func TestGraphicalScreenBlobAllowedByCSP(t *testing.T) {
 	if !strings.Contains(csp, "img-src 'self' data: blob:") {
 		t.Fatalf("graphical VM screen blob blocked by CSP: %s", csp)
 	}
+	if !strings.Contains(csp, "connect-src 'self' ws://example.com") {
+		t.Fatalf("graphical VM WebSocket blocked by CSP: %s", csp)
+	}
 }
 
 func TestISOBootEndpointRemoved(t *testing.T) {

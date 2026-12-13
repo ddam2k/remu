@@ -3,6 +3,7 @@ module remu/admin-ui/server
 go 1.25.0
 
 require (
+	github.com/gorilla/websocket v1.5.3
 	golang.org/x/crypto v0.48.0
 	modernc.org/sqlite v1.56.0
 )

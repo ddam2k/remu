@@ -260,7 +260,11 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'")
+		wsScheme := "ws://"
+		if r.TLS != nil {
+			wsScheme = "wss://"
+		}
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' "+wsScheme+r.Host+"; frame-ancestors 'none'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -355,6 +359,9 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 		return
 	case r.URL.Path == "/api/capabilities" && r.Method == "GET":
 		writeJSON(w, 200, map[string]any{"mode": "cluster", "role": s.User.Role})
+		return
+	case strings.HasPrefix(r.URL.Path, "/api/remu/vms/") && strings.HasSuffix(r.URL.Path, "/screen/ws") && r.Method == "GET":
+		a.screenWebSocket(w, r)
 		return
 	case r.URL.Path == "/api/users" || strings.HasPrefix(r.URL.Path, "/api/users/"):
 		a.users(w, r, s)
