@@ -1,9 +1,15 @@
 <script setup>
 import { computed,onMounted,onUnmounted,ref } from 'vue'
 import { auth,remu } from '../api'
-const vms=ref([]),error=ref(''),loading=ref(true),search=ref(''),state=ref(''),node=ref('')
+const vms=ref([]),error=ref(''),loading=ref(true),busy=ref(false),search=ref(''),state=ref(''),node=ref('')
 let timer
 async function load(){try{vms.value=await remu('vms');error.value=''}catch(e){error.value=e.message}finally{loading.value=false}}
+async function removeVm(vm){
+  if(!confirm(`${vm.name||vm.id} VM을 삭제할까요? 연결된 RAW·RBD 디스크와 ISO 파일은 보존됩니다.`))return
+  busy.value=true;error.value=''
+  try{await remu('vms/'+encodeURIComponent(vm.id),{method:'DELETE'});await load()}
+  catch(e){error.value=e.message}finally{busy.value=false}
+}
 onMounted(()=>{load();timer=setInterval(load,10000)})
 onUnmounted(()=>clearInterval(timer))
 const nodes=computed(()=>[...new Set(vms.value.map(v=>v.node).filter(Boolean))].sort())
@@ -14,6 +20,6 @@ const filtered=computed(()=>vms.value.filter(v=>(!state.value||v.state===state.v
   <p v-if="error" class="error-banner">{{error}}</p>
   <section class="panel"><div class="toolbar multi"><input v-model="search" placeholder="VM 이름 또는 ID 검색"><select v-model="state"><option value="">모든 상태</option><option v-for="x in ['starting','running','pausing','paused','resuming','stopping','stopped','failed']" :key="x">{{x}}</option></select><select v-model="node"><option value="">모든 노드</option><option v-for="x in nodes" :key="x">{{x}}</option></select><span class="muted">{{filtered.length}}개 VM</span></div>
     <div v-if="loading" class="empty">불러오는 중…</div><div v-else-if="!filtered.length" class="empty">조건에 맞는 VM이 없습니다.</div>
-    <div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>상태</th><th>노드</th><th>vCPU</th><th>메모리</th><th>네트워크 RX / TX</th></tr></thead><tbody><tr v-for="v in filtered" :key="v.id" @click="$router.push('/vms/'+v.id)"><td><strong>{{v.name}}</strong><small>{{v.id}}</small></td><td><span :class="['badge',v.state==='running'?'good':v.state==='failed'?'bad':'neutral']">{{v.state}}</span><span v-if="v.unreachable" class="badge bad">연결 끊김</span></td><td>{{v.node||'—'}}</td><td>{{v.cpus??'—'}}</td><td>{{v.memory_mib??'—'}} MiB</td><td>{{Math.round((v.network_stats?.rx_bytes||0)/1024)}} / {{Math.round((v.network_stats?.tx_bytes||0)/1024)}} KiB</td></tr></tbody></table></div>
+    <div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>상태</th><th>노드</th><th>vCPU</th><th>메모리</th><th>네트워크 RX / TX</th><th v-if="auth.user.role!=='viewer'">작업</th></tr></thead><tbody><tr v-for="v in filtered" :key="v.id" @click="$router.push('/vms/'+v.id)"><td><strong>{{v.name}}</strong><small>{{v.id}}</small></td><td><span :class="['badge',v.state==='running'?'good':v.state==='failed'?'bad':'neutral']">{{v.state}}</span><span v-if="v.unreachable" class="badge bad">연결 끊김</span></td><td>{{v.node||'—'}}</td><td>{{v.cpus??'—'}}</td><td>{{v.memory_mib??'—'}} MiB</td><td>{{Math.round((v.network_stats?.rx_bytes||0)/1024)}} / {{Math.round((v.network_stats?.tx_bytes||0)/1024)}} KiB</td><td v-if="auth.user.role!=='viewer'"><button class="danger small" :disabled="busy||v.unreachable||!['stopped','failed'].includes(v.state)" @click.stop="removeVm(v)">삭제</button></td></tr></tbody></table></div>
   </section>
 </template>

@@ -145,6 +145,38 @@ func TestSnapshotAllowlist(t *testing.T) {
 	}
 }
 
+func TestVMDeleteProxy(t *testing.T) {
+	a, calls := testApp(t)
+	adminCookie, csrf := loginTest(t, a, "admin", "admin-password-123")
+	viewerCookie, viewerCSRF := loginTest(t, a, "viewer", "viewer-password-123")
+	path := "/api/remu/vms/vm-0123456789abcdef0123456789abcdef"
+	call := func(cookie *http.Cookie, token string) int {
+		r := httptest.NewRequest("DELETE", path, nil)
+		r.AddCookie(cookie)
+		if token != "" {
+			r.Header.Set("X-CSRF-Token", token)
+		}
+		w := httptest.NewRecorder()
+		a.api(w, r)
+		return w.Code
+	}
+	if got := call(viewerCookie, viewerCSRF); got != 403 {
+		t.Fatalf("viewer delete: %d", got)
+	}
+	if got := call(adminCookie, ""); got != 403 {
+		t.Fatalf("delete without CSRF: %d", got)
+	}
+	if got := call(adminCookie, csrf); got != 200 {
+		t.Fatalf("admin delete: %d", got)
+	}
+	if *calls != 1 {
+		t.Fatalf("upstream calls=%d, want 1", *calls)
+	}
+	if allowedRemu("DELETE", []string{"vms", "../token"}) {
+		t.Fatal("unsafe VM path accepted")
+	}
+}
+
 func TestISOChunkProxyAndLimits(t *testing.T) {
 	a, _ := testApp(t)
 	cookie, csrf := loginTest(t, a, "admin", "admin-password-123")
