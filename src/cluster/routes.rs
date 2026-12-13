@@ -132,6 +132,10 @@ pub(super) fn router(controller: Controller) -> Router {
         .route("/v1/vms/{vm}", get(vm_status).delete(vm_delete))
         .route("/v1/vms/{vm}/start", axum::routing::post(vm_restart))
         .route(
+            "/v1/vms/{vm}/compute",
+            axum::routing::put(vm_compute_update),
+        )
+        .route(
             "/v1/vms/{vm}/display",
             axum::routing::put(vm_display_update),
         )
@@ -2416,6 +2420,71 @@ async fn vm_display_update(
     guest.vram_mib = Some(update.vram_mib);
     guest.max_width = Some(update.max_width);
     guest.max_height = Some(update.max_height);
+    tx.execute(
+        "UPDATE remu_cluster_vm SET request=$3,guest=$4,desired='stopped',request_key=NULL WHERE cluster=$1 AND id=$2",
+        &[&controller.0.name, &vm, &serde_json::to_value(&request).map_err(internal)?,
+          &serde_json::to_value(&guest).map_err(internal)?],
+    ).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(Json(guest))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComputeUpdate {
+    cpus: u8,
+    memory_mib: u32,
+}
+
+async fn vm_compute_update(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(vm): Path<String>,
+    Json(update): Json<ComputeUpdate>,
+) -> Http<Json<Guest>> {
+    auth(&controller, &headers)?;
+    if !(1..=16).contains(&update.cpus) || !(256..=65536).contains(&update.memory_mib) {
+        return Err(bad("CPU must be 1–16 and memory must be 256–65536 MiB"));
+    }
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    let row = tx.query_opt(
+        "SELECT request,guest,observed FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE",
+        &[&controller.0.name, &vm],
+    ).await.map_err(internal)?.ok_or_else(|| missing("VM not found"))?;
+    let mut request: Request = serde_json::from_value(row.get(0)).map_err(internal)?;
+    let mut guest: Guest = serde_json::from_value(row.get(1)).map_err(internal)?;
+    if !row.get::<_, bool>(2) || !guest.state.finished() {
+        return Err(conflict("stop the VM before changing its CPU and memory"));
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 LIMIT 1",
+            &[&controller.0.name, &vm],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict(
+            "service group VM compute settings are managed by the group",
+        ));
+    }
+    let boot = request
+        .boot
+        .as_mut()
+        .ok_or_else(|| conflict("snapshot VM has no editable boot settings"))?;
+    boot.cpus = update.cpus;
+    boot.memory_mib = update.memory_mib;
+    boot::validate(boot).map_err(|error| bad(error.to_string()))?;
+    guest.cpus = Some(update.cpus);
+    guest.memory_mib = Some(update.memory_mib);
     tx.execute(
         "UPDATE remu_cluster_vm SET request=$3,guest=$4,desired='stopped',request_key=NULL WHERE cluster=$1 AND id=$2",
         &[&controller.0.name, &vm, &serde_json::to_value(&request).map_err(internal)?,
