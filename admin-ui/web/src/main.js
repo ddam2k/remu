@@ -9,6 +9,7 @@ import VMCreate from './pages/VMCreate.vue'
 import Users from './pages/Users.vue'
 import Audit from './pages/Audit.vue'
 import Storage from './pages/Storage.vue'
+import Snapshots from './pages/Snapshots.vue'
 import { auth, checkSession } from './api'
 import './style.css'
 
@@ -21,6 +22,7 @@ const router = createRouter({
     { path: '/vms/new', component: VMCreate },
     { path: '/vms/:id', component: VMDetail },
     { path: '/storage', component: Storage },
+    { path: '/snapshots', component: Snapshots },
     { path: '/:resource(nodes|networks|routers|network-forwards|service-groups)', component: Resources },
     { path: '/:resource(nodes|networks|routers|network-forwards|service-groups)/:id', component: Resources },
     { path: '/settings/users', component: Users },

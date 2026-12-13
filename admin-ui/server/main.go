@@ -609,11 +609,27 @@ func validRBDName(s string) bool {
 	}
 	return true
 }
+func validSnapshotID(s string) bool {
+	if len(s) != 37 || !strings.HasPrefix(s, "snap-") {
+		return false
+	}
+	for _, c := range s[5:] {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
 func allowedRemu(method string, p []string) bool {
 	if len(p) == 0 {
 		return false
 	}
 	switch p[0] {
+	case "snapshots":
+		if len(p) == 1 {
+			return method == "GET"
+		}
+		return len(p) == 2 && validSnapshotID(p[1]) && (method == "GET" || method == "DELETE")
 	case "storage":
 		if len(p) < 2 {
 			return false

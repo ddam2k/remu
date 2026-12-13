@@ -6,7 +6,7 @@ import { auth, request } from './api'
 const route = useRoute(), router = useRouter()
 const username = ref(''), password = ref(''), error = ref(''), busy = ref(false)
 const nav = [
-  ['/', '대시보드', '◫'], ['/vms', '가상 머신', '▣'], ['/storage', '스토리지', '▥'], ['/nodes', '노드', '◇'],
+  ['/', '대시보드', '◫'], ['/vms', '가상 머신', '▣'], ['/snapshots', '스냅샷', '◩'], ['/storage', '스토리지', '▥'], ['/nodes', '노드', '◇'],
   ['/networks', '네트워크', '◎'], ['/network-forwards', '포트 포워딩', '⇄'],
   ['/routers', '라우터', '⬡'], ['/service-groups', '서비스 그룹', '▤']
 ]

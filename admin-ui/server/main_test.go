@@ -123,6 +123,27 @@ func TestAccessControlAndProxy(t *testing.T) {
 	}
 }
 
+func TestSnapshotAllowlist(t *testing.T) {
+	id := "snap-0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		method string
+		parts  []string
+		want   bool
+	}{
+		{"GET", []string{"snapshots"}, true},
+		{"POST", []string{"snapshots"}, false},
+		{"GET", []string{"snapshots", id}, true},
+		{"DELETE", []string{"snapshots", id}, true},
+		{"PUT", []string{"snapshots", id}, false},
+		{"DELETE", []string{"snapshots", "snap-bad"}, false},
+		{"DELETE", []string{"snapshots", "../token"}, false},
+	} {
+		if got := allowedRemu(tc.method, tc.parts); got != tc.want {
+			t.Fatalf("%s %v = %v, want %v", tc.method, tc.parts, got, tc.want)
+		}
+	}
+}
+
 func TestLastAdminAndPasswordReset(t *testing.T) {
 	a, _ := testApp(t)
 	cookie, csrf := loginTest(t, a, "admin", "admin-password-123")

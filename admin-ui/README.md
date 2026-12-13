@@ -30,7 +30,7 @@ cd admin-ui/server
 
 ## 화면
 
-- 대시보드, VM 목록·생성·상세·콘솔·스냅샷 작업, RAW·RBD·CephFS 스토리지 관리, 노드, LAN, 포트 포워딩, 라우터, 서비스 그룹
+- 대시보드, VM 목록·생성·상세·콘솔, 전체·증분 스냅샷 생성과 목록·상세·삭제, RAW·RBD·CephFS 스토리지 관리, 노드, LAN, 포트 포워딩, 라우터, 서비스 그룹
 - 관리자 계정 생성·역할 변경·비활성화·암호 재설정·세션 폐기, 감사 기록
 - `admin`, `operator`, `viewer` 역할. 모든 쓰기 권한은 Go 서버에서 검사한다.
 
@@ -47,4 +47,4 @@ systemctl --user restart remu-admin.service
 
 소스 수정 후 `npm run build`와 `go build`를 다시 실행하고, 웹 산출물을 `/home/mgkim/.local/share/remu-admin/web/`, 서버 바이너리를 `/home/mgkim/.local/bin/remu-admin`에 설치한 다음 서비스를 재시작한다. 데이터베이스와 TLS 키는 `/home/mgkim/.local/state/remu-admin/`에 보관한다. 초기 비밀번호는 저장소와 서비스 설정에 기록하지 않는다.
 
-스토리지 API 변경은 두 노드의 root 소유 `/usr/local/bin/remud` 교체와 systemd 재시작이 필요하다. 빌드 산출물을 대기 위치에 복사한 뒤 `admin-ui/deploy-storage.sh`를 node-a의 대화형 터미널에서 실행한다. 스크립트는 활성 VM이 없는지 검사하고 node-b, node-a 순서로 remud를 적용한 다음 Go 서버와 웹 파일을 적용하며 새 스토리지 API를 조회해 확인한다. 각 노드의 이전 실행 파일은 `/usr/local/bin/remud.pre-storage`에 보관한다. 로컬과 원격 노드에서 각각 sudo 인증이 필요하다.
+remud 관리 API 변경은 두 노드의 root 소유 `/usr/local/bin/remud` 교체와 systemd 재시작이 필요하다. 빌드 산출물을 대기 위치에 복사한 뒤 `admin-ui/deploy-storage.sh`를 node-a의 대화형 터미널에서 실행한다. 스크립트는 활성 VM이 없는지 검사하고 node-b, node-a 순서로 remud를 적용한 다음 Go 서버와 웹 파일을 적용하며 스토리지·스냅샷 API를 조회해 확인한다. 각 노드의 이전 실행 파일은 `/usr/local/bin/remud.pre-storage`에 보관한다. 로컬과 원격 노드에서 각각 sudo 인증이 필요하다.
