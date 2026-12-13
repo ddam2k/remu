@@ -1,0 +1,172 @@
+[
+  {
+    "backend": "kernel",
+    "round": 1,
+    "count": 50,
+    "ms": {
+      "create_open": 810.365,
+      "write": 102.065,
+      "fsync": 2105.058,
+      "write_close": 0.444,
+      "create_total": 3018.614,
+      "read_open": 15.123,
+      "read": 0.303,
+      "read_close": 0.168,
+      "unlink": 767.398,
+      "read_delete_total": 783.301
+    }
+  },
+  {
+    "backend": "libcephfs",
+    "round": 1,
+    "count": 50,
+    "ms": {
+      "create_open": 2289.128,
+      "write": 119.328,
+      "fsync": 1238.021,
+      "write_close": 0.87,
+      "create_total": 3647.995,
+      "read_open": 17.197,
+      "read": 2.997,
+      "read_close": 0.522,
+      "unlink": 779.871,
+      "read_delete_total": 801.016
+    }
+  },
+  {
+    "backend": "libcephfs",
+    "round": 2,
+    "count": 50,
+    "ms": {
+      "create_open": 2257.524,
+      "write": 4.746,
+      "fsync": 1271.27,
+      "write_close": 0.91,
+      "create_total": 3535.112,
+      "read_open": 3.106,
+      "read": 3.032,
+      "read_close": 0.437,
+      "unlink": 792.112,
+      "read_delete_total": 799.164
+    }
+  },
+  {
+    "backend": "kernel",
+    "round": 2,
+    "count": 50,
+    "ms": {
+      "create_open": 752.939,
+      "write": 1.277,
+      "fsync": 2114.749,
+      "write_close": 0.417,
+      "create_total": 2869.981,
+      "read_open": 0.996,
+      "read": 0.289,
+      "read_close": 0.166,
+      "unlink": 761.081,
+      "read_delete_total": 762.826
+    }
+  },
+  {
+    "backend": "kernel",
+    "round": 3,
+    "count": 50,
+    "ms": {
+      "create_open": 784.181,
+      "write": 1.257,
+      "fsync": 2211.791,
+      "write_close": 0.486,
+      "create_total": 2998.345,
+      "read_open": 1.013,
+      "read": 0.301,
+      "read_close": 0.166,
+      "unlink": 770.475,
+      "read_delete_total": 772.262
+    }
+  },
+  {
+    "backend": "libcephfs",
+    "round": 3,
+    "count": 50,
+    "ms": {
+      "create_open": 2273.719,
+      "write": 4.523,
+      "fsync": 1281.141,
+      "write_close": 1.139,
+      "create_total": 3561.208,
+      "read_open": 2.995,
+      "read": 2.982,
+      "read_close": 0.456,
+      "unlink": 791.312,
+      "read_delete_total": 798.205
+    }
+  },
+  {
+    "backend": "libcephfs",
+    "round": 4,
+    "count": 50,
+    "ms": {
+      "create_open": 2295.855,
+      "write": 4.846,
+      "fsync": 1294.024,
+      "write_close": 0.902,
+      "create_total": 3596.277,
+      "read_open": 3.288,
+      "read": 3.125,
+      "read_close": 0.43,
+      "unlink": 806.392,
+      "read_delete_total": 813.707
+    }
+  },
+  {
+    "backend": "kernel",
+    "round": 4,
+    "count": 50,
+    "ms": {
+      "create_open": 769.148,
+      "write": 1.231,
+      "fsync": 2128.302,
+      "write_close": 0.451,
+      "create_total": 2899.772,
+      "read_open": 1.066,
+      "read": 0.284,
+      "read_close": 0.161,
+      "unlink": 798.257,
+      "read_delete_total": 800.077
+    }
+  },
+  {
+    "backend": "kernel",
+    "round": 5,
+    "count": 50,
+    "ms": {
+      "create_open": 760.641,
+      "write": 1.151,
+      "fsync": 2145.087,
+      "write_close": 0.415,
+      "create_total": 2907.852,
+      "read_open": 1.103,
+      "read": 0.309,
+      "read_close": 0.187,
+      "unlink": 829.278,
+      "read_delete_total": 831.246
+    }
+  },
+  {
+    "backend": "libcephfs",
+    "round": 5,
+    "count": 50,
+    "ms": {
+      "create_open": 2251.427,
+      "write": 4.764,
+      "fsync": 1257.88,
+      "write_close": 1.13,
+      "create_total": 3515.887,
+      "read_open": 2.812,
+      "read": 2.767,
+      "read_close": 0.408,
+      "unlink": 761.188,
+      "read_delete_total": 767.588
+    }
+  }
+]

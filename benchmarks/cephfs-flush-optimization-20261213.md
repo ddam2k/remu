@@ -1,5 +1,7 @@
 # 내장 CephFS `FLUSH` 동기화 제거 — 2026-12-13
 
+남은 읽기·삭제 지연의 요청별 분석과 일관성 검사 결과는 [후속 분석](cephfs-metadata-analysis-20261213.md)에 있다.
+
 ## 원인과 변경
 
 기존 내장 CephFS 백엔드는 VirtIO-fs `FLUSH` 요청마다 `ceph_ll_fsync`를 호출했다. 게스트는 파일을 닫을 때도 `FLUSH`를 보내므로, 작은 파일을 쓰고 `sync`한 뒤 닫는 작업에서 명시적인 동기화 다음에 원격 동기화가 다시 일어났다. QEMU 비교 대상의 `virtiofsd` 1.10.0은 `FLUSH`에서 파일 디스크립터를 복제하고 닫으며, `FSYNC`에서만 `fsync`/`fdatasync`를 호출한다.
