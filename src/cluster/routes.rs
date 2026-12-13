@@ -107,6 +107,11 @@ pub(super) fn router(controller: Controller) -> Router {
             "/v1/storage/cephfs/{name}",
             get(cephfs_item).delete(cephfs_item),
         )
+        .route("/v1/snapshots", get(snapshot_list))
+        .route(
+            "/v1/snapshots/{id}",
+            get(snapshot_show).delete(snapshot_delete),
+        )
         .route("/v1/vms", get(vm_list).post(vm_start))
         .route("/v1/vms/{vm}", get(vm_status))
         .route(
@@ -116,6 +121,142 @@ pub(super) fn router(controller: Controller) -> Router {
         .route("/v1/vms/{vm}/snapshots/{id}", get(proxy_snapshot))
         .layer(DefaultBodyLimit::max(64 << 10))
         .with_state(controller)
+}
+
+async fn all_snapshots(controller: &Controller) -> Http<Vec<api::Snapshot>> {
+    let (nodes, _) = controller.inventory().await.map_err(internal)?;
+    let mut snapshots = Vec::new();
+    for node in nodes {
+        if !node.fresh {
+            return Err(unavailable(format!(
+                "node {} is unreachable; snapshot list would be incomplete",
+                node.endpoint.name
+            )));
+        }
+        let reply = controller
+            .node_request(
+                node.endpoint.clone(),
+                Method::GET,
+                "/v1/node/snapshots".into(),
+                Bytes::new(),
+                None,
+            )
+            .await
+            .map_err(internal)?;
+        if !reply.status.is_success() {
+            return Err(unavailable(format!(
+                "node {} could not list snapshots",
+                node.endpoint.name
+            )));
+        }
+        let mut items: Vec<api::Snapshot> =
+            serde_json::from_slice(&reply.body).map_err(internal)?;
+        for item in &mut items {
+            item.node = node.endpoint.name.clone();
+        }
+        snapshots.extend(items);
+    }
+    snapshots.sort_by(|a, b| {
+        b.created_at_unix_ms
+            .cmp(&a.created_at_unix_ms)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    Ok(snapshots)
+}
+
+async fn snapshot_list(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+) -> Http<Json<Vec<api::Snapshot>>> {
+    auth(&controller, &headers)?;
+    Ok(Json(all_snapshots(&controller).await?))
+}
+
+async fn snapshot_show(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Http<Json<api::Snapshot>> {
+    auth(&controller, &headers)?;
+    if !api::valid_snapshot_id(&id) {
+        return Err(bad("invalid snapshot ID"));
+    }
+    let item = all_snapshots(&controller)
+        .await?
+        .into_iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| missing("snapshot not found"))?;
+    Ok(Json(item))
+}
+
+async fn snapshot_delete(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Http<StatusCode> {
+    auth(&controller, &headers)?;
+    if !api::valid_snapshot_id(&id) {
+        return Err(bad("invalid snapshot ID"));
+    }
+    let item = all_snapshots(&controller)
+        .await?
+        .into_iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| missing("snapshot not found"))?;
+    let slot = controller.db().await.map_err(internal)?;
+    let in_group = slot
+        .as_ref()
+        .unwrap()
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_service_group
+             WHERE cluster=$1 AND config->>'snapshot_id'=$2 AND NOT deleting LIMIT 1",
+            &[&controller.0.name, &id],
+        )
+        .await
+        .map_err(internal)?
+        .is_some();
+    if in_group {
+        return Err(conflict("snapshot is used by a service group"));
+    }
+    let in_clone = slot
+        .as_ref()
+        .unwrap()
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_vm
+             WHERE cluster=$1 AND desired='running' AND NOT observed
+               AND request->>'snapshot_template_id'=$2 LIMIT 1",
+            &[&controller.0.name, &id],
+        )
+        .await
+        .map_err(internal)?
+        .is_some();
+    if in_clone {
+        return Err(conflict("snapshot is being copied to a new VM"));
+    }
+    drop(slot);
+    let (nodes, _) = controller.inventory().await.map_err(internal)?;
+    let node = nodes
+        .into_iter()
+        .find(|node| node.endpoint.name == item.node && node.fresh)
+        .ok_or_else(|| unavailable("snapshot node unavailable"))?;
+    let reply = controller
+        .node_request(
+            node.endpoint,
+            Method::DELETE,
+            format!("/v1/node/snapshots/{id}"),
+            Bytes::new(),
+            None,
+        )
+        .await
+        .map_err(internal)?;
+    if reply.status != StatusCode::NO_CONTENT {
+        let message = serde_json::from_slice::<serde_json::Value>(&reply.body)
+            .ok()
+            .and_then(|body| body.get("error")?.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "snapshot deletion failed".into());
+        return Err(Error(reply.status, message));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(serde::Deserialize)]

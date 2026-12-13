@@ -439,6 +439,16 @@ pub struct Snapshot {
     pub error: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delta: Option<Delta>,
+    #[serde(default)]
+    pub vm_id: String,
+    #[serde(default)]
+    pub vm_name: String,
+    #[serde(default)]
+    pub node: String,
+    #[serde(default)]
+    pub created_at_unix_ms: u64,
+    #[serde(default)]
+    pub stored_bytes: u64,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Delta {

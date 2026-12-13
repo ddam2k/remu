@@ -526,11 +526,21 @@ Location: /v1/vms/vm-0123456789abcdef0123456789abcdef/snapshots/snap-0123456789a
 }
 ```
 
-현재 1차 클러스터는 스냅샷 작업을 소유 노드에 전달한다. 스냅샷에서 새 VM을 만드는 클러스터 복원 API는 제공하지 않는다.
+클러스터는 스냅샷 작업을 소유 노드에 전달한다. 완료한 스냅샷의 디스크를 새 VM의 부팅 템플릿으로 복사할 수 있다. RAM·CPU 실행 상태를 다른 노드에 복원하는 API는 제공하지 않는다.
+
+### GET /v1/snapshots, GET /v1/snapshots/{id}
+
+모든 준비된 노드에서 저장된 스냅샷과 진행 중·실패한 작업을 모아 조회한다. 노드가 연결되지 않으면 불완전한 목록을 반환하지 않고 `503`을 반환한다. 항목은 생성 시각 내림차순이다. 각 항목에는 기존 `Snapshot` 필드와 `vm_id`, `vm_name`, `node`, `created_at_unix_ms`, `stored_bytes`가 있다. `stored_bytes`는 파일이 실제 할당한 블록의 합계다.
+
+새로 생성한 스냅샷의 소유 VM 정보는 스냅샷 디렉터리의 `catalog.json`에 저장되므로 remud 재시작 후에도 목록과 상세 조회가 가능하다. 이전 형식에 `catalog.json`이 없으면 `manifest.json`과 파일 형식에서 종류·부모를 읽는다. 이 경우 소유 VM 정보는 빈 문자열이다.
+
+### DELETE /v1/snapshots/{id}
+
+완료된 스냅샷의 저장 파일 또는 실패한 작업 기록을 삭제하고 `204`를 반환한다. 증분 스냅샷의 부모, 활성 VM의 현재 스냅샷, 저장 중인 작업, 서비스 그룹·자동 확장 그룹이 사용하는 스냅샷, 새 VM으로 복사 중인 스냅샷은 `409`로 거절한다. 삭제는 되돌릴 수 없다.
 
 ### GET /v1/vms/{vm}/snapshots/{id}
 
-해당 VM의 스냅샷 작업 상태를 조회한다. `state`는 작업 중 `saving`, 완료 후 `complete`, 실패 시 `failed`로 바뀐다.
+해당 VM의 스냅샷 작업 상태를 조회한다. `state`는 작업 중 `saving`, 완료 후 `complete`, 실패 시 `failed`로 바뀐다. 새 형식의 완료한 스냅샷은 remud 재시작 후에도 소유 VM ID로 조회할 수 있다.
 
 ```http
 GET /v1/vms/vm-0123456789abcdef0123456789abcdef/snapshots/snap-0123456789abcdef0123456789abcdef HTTP/1.1

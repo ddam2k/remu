@@ -4,6 +4,7 @@ mod forwards;
 mod node;
 mod overlay;
 mod routers;
+mod snapshot_admin;
 mod snapshots;
 mod storage;
 
@@ -205,6 +206,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         .merge(autoscale::routes())
         .merge(routers::routes())
         .merge(storage::routes())
+        .merge(snapshot_admin::routes())
         .route("/v1/node/resources", get(node::resources))
         .route("/v1/node/inspect", post(node::inspect))
         .route("/v1/node/vms/{vm}/tcp-probe", post(node::tcp_probe))
@@ -791,7 +793,7 @@ async fn snapshot(
     } else {
         serde_json::from_slice(&body).map_err(bad)?
     };
-    let job = queue_snapshot(&entry, request.kind)?;
+    let job = queue_snapshot(&app.0.store, &entry, request.kind)?;
     let id = &entry.state.lock().unwrap().info.id;
     Ok((
         StatusCode::ACCEPTED,
@@ -804,7 +806,8 @@ async fn snapshot(
         .into_response())
 }
 
-fn queue_snapshot(entry: &Entry, kind: SnapshotKind) -> Http<Snapshot> {
+fn queue_snapshot(store: &Store, entry: &Entry, kind: SnapshotKind) -> Http<Snapshot> {
+    let _management = store.management.lock().unwrap();
     let mut state = entry.state.lock().unwrap();
     if !state.info.can_snapshot
         || state.pending.is_some()
@@ -828,6 +831,14 @@ fn queue_snapshot(entry: &Entry, kind: SnapshotKind) -> Http<Snapshot> {
         error: String::new(),
         pause_ms: 0,
         delta: None,
+        vm_id: state.info.id.clone(),
+        vm_name: state.info.name.clone(),
+        node: String::new(),
+        created_at_unix_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(internal)?
+            .as_millis() as u64,
+        stored_bytes: 0,
     };
     state.snapshots.insert(job.id.clone(), job.clone());
     state.pending = Some(job.id.clone());
@@ -839,15 +850,29 @@ async fn snapshot_status(
     headers: HeaderMap,
     UrlPath((vm, id)): UrlPath<(String, String)>,
 ) -> Http<Json<Snapshot>> {
-    let entry = app.guest(&headers, &vm)?;
-    let state = entry.state.lock().unwrap();
-    Ok(Json(
-        state
-            .snapshots
-            .get(&id)
-            .ok_or_else(|| missing("snapshot request not found"))?
-            .clone(),
-    ))
+    app.auth(&headers)?;
+    if !api::valid_snapshot_id(&id) {
+        return Err(bad("invalid snapshot ID"));
+    }
+    let entry = app.guest(&headers, &vm).ok();
+    if let Some(entry) = &entry
+        && let Some(job) = entry.state.lock().unwrap().snapshots.get(&id)
+    {
+        return Ok(Json(job.clone()));
+    }
+    let snapshot = app
+        .0
+        .store
+        .saved(&id)
+        .map_err(|_| missing("snapshot request not found"))?;
+    let owner = entry
+        .as_ref()
+        .map(|entry| entry.state.lock().unwrap().info.id.clone())
+        .unwrap_or(vm);
+    if snapshot.vm_id != owner {
+        return Err(missing("snapshot request not found"));
+    }
+    Ok(Json(snapshot))
 }
 
 fn reserve_boot(
@@ -1037,15 +1062,25 @@ fn work(
                 let job = state.snapshots.get_mut(&job.id).unwrap();
                 job.pause_ms = start.elapsed().as_millis() as u64;
                 match result {
-                    Ok(delta) => {
+                    Ok((delta, stored_bytes)) => {
                         job.state = SnapshotState::Complete;
                         job.delta = delta;
-                        state.info.snapshot_base = job.id.clone();
+                        job.stored_bytes = stored_bytes;
                     }
                     Err(error) => {
                         job.state = SnapshotState::Failed;
                         job.error = format!("{error:#}");
                     }
+                }
+                let completed = (job.state == SnapshotState::Complete).then(|| job.clone());
+                if let Some(completed) = &completed {
+                    state.info.snapshot_base = completed.id.clone();
+                }
+                drop(state);
+                if let Some(completed) = completed
+                    && let Err(error) = inner.store.update_catalog(&completed)
+                {
+                    eprintln!("persist snapshot catalog: {error:#}");
                 }
                 continue;
             }

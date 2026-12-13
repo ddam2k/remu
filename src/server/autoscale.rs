@@ -685,7 +685,7 @@ impl Controller {
                 .find(|member| member.state == State::Running && member.ready)
             {
                 if now >= self.next_capture {
-                    match queue_snapshot(&member.entry, SnapshotKind::Full) {
+                    match queue_snapshot(&self.app.0.store, &member.entry, SnapshotKind::Full) {
                         Ok(job) => self.capture = Some((member.entry.clone(), job.id)),
                         Err(error) => {
                             self.error = error.1;

@@ -1,5 +1,5 @@
 use crate::{
-    api::{Boot, Delta, LanLease, Snapshot, SnapshotKind, valid_snapshot_id},
+    api::{Boot, Delta, LanLease, Snapshot, SnapshotKind, SnapshotState, valid_snapshot_id},
     disk::{self, Disk},
     kvm::{Saved, Vm},
     machine::Devices,
@@ -14,6 +14,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
+    time::UNIX_EPOCH,
 };
 
 #[derive(Deserialize)]
@@ -60,13 +61,118 @@ pub struct Images {
 pub struct Store {
     pub root: PathBuf,
     cache: Mutex<HashMap<String, Weak<Images>>>,
+    pub management: Mutex<()>,
 }
 impl Store {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
             cache: Mutex::new(HashMap::new()),
+            management: Mutex::new(()),
         }
+    }
+
+    pub fn list_saved(&self) -> Result<Vec<Snapshot>> {
+        let mut snapshots = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !valid_snapshot_id(&name) || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            snapshots.push(self.saved(&name)?);
+        }
+        snapshots.sort_by(|a, b| {
+            b.created_at_unix_ms
+                .cmp(&a.created_at_unix_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(snapshots)
+    }
+
+    pub fn saved(&self, id: &str) -> Result<Snapshot> {
+        ensure!(valid_snapshot_id(id), "invalid snapshot ID");
+        let dir = self.root.join(id);
+        let catalog = dir.join("catalog.json");
+        let mut snapshot = if catalog.exists() {
+            let file = File::open(&catalog)?;
+            ensure!(
+                file.metadata()?.len() <= 64 << 10,
+                "snapshot catalog too large"
+            );
+            serde_json::from_reader::<_, Snapshot>(BufReader::new(file))?
+        } else {
+            #[derive(Deserialize)]
+            struct Legacy {
+                parent: String,
+            }
+            let file = File::open(dir.join("manifest.json"))?;
+            ensure!(
+                file.metadata()?.len() <= 32 << 20,
+                "snapshot manifest too large"
+            );
+            let manifest: Legacy = serde_json::from_reader(BufReader::new(file))?;
+            Snapshot {
+                id: id.into(),
+                state: SnapshotState::Complete,
+                kind: if dir.join("disk.delta").is_file() {
+                    SnapshotKind::Incremental
+                } else {
+                    SnapshotKind::Full
+                },
+                parent: manifest.parent,
+                pause_ms: 0,
+                error: String::new(),
+                delta: None,
+                vm_id: String::new(),
+                vm_name: String::new(),
+                node: String::new(),
+                created_at_unix_ms: fs::metadata(&dir)?
+                    .modified()?
+                    .duration_since(UNIX_EPOCH)?
+                    .as_millis() as u64,
+                stored_bytes: 0,
+            }
+        };
+        ensure!(snapshot.id == id, "snapshot catalog ID mismatch");
+        ensure!(
+            snapshot.parent.is_empty() || valid_snapshot_id(&snapshot.parent),
+            "invalid snapshot parent"
+        );
+        snapshot.stored_bytes = allocated_bytes(&dir)?;
+        Ok(snapshot)
+    }
+
+    pub fn delete_saved(&self, id: &str) -> Result<()> {
+        ensure!(valid_snapshot_id(id), "invalid snapshot ID");
+        let dir = self.root.join(id);
+        ensure!(
+            fs::symlink_metadata(&dir)?.file_type().is_dir(),
+            "invalid snapshot directory"
+        );
+        fs::remove_dir_all(dir)?;
+        File::open(&self.root)?.sync_all()?;
+        self.cache.lock().unwrap().remove(id);
+        Ok(())
+    }
+
+    pub fn image_in_use(&self, id: &str) -> bool {
+        self.cache
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|image| image.strong_count() != 0)
+    }
+
+    pub fn update_catalog(&self, snapshot: &Snapshot) -> Result<()> {
+        let dir = self.root.join(&snapshot.id);
+        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(&mut temp, snapshot)?;
+        temp.flush()?;
+        temp.as_file().sync_all()?;
+        temp.persist(dir.join("catalog.json"))?;
+        File::open(dir)?.sync_all()?;
+        Ok(())
     }
     pub fn manifest(&self, id: &str) -> Result<Manifest> {
         ensure!(valid_snapshot_id(id), "invalid snapshot ID");
@@ -153,7 +259,7 @@ impl Store {
         config: &Boot,
         network: &str,
         vm: &mut Vm,
-    ) -> Result<Option<Delta>> {
+    ) -> Result<(Option<Delta>, u64)> {
         vm.prepare_snapshot(job.kind == SnapshotKind::Incremental)?;
         let saved = vm.capture()?;
         let machine = vm.board.get_mut().unwrap();
@@ -210,13 +316,35 @@ impl Store {
         serde_json::to_writer(&mut out, &manifest)?;
         out.flush()?;
         out.get_ref().sync_all()?;
+        let stored_bytes = allocated_bytes(path)?;
+        let mut completed = job.clone();
+        completed.state = SnapshotState::Complete;
+        completed.delta = delta.clone();
+        completed.stored_bytes = stored_bytes;
+        let mut catalog = BufWriter::new(File::create(path.join("catalog.json"))?);
+        serde_json::to_writer(&mut catalog, &completed)?;
+        catalog.flush()?;
+        catalog.get_ref().sync_all()?;
         File::open(path)?.sync_all()?;
         fs::rename(path, self.root.join(&job.id))?;
         File::open(&self.root)?.sync_all()?;
         machine.memory.dirty.clear();
         disk.dirty.clear();
-        Ok(delta)
+        Ok((delta, stored_bytes))
     }
+}
+
+fn allocated_bytes(dir: &Path) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let mut total = 0u64;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        if metadata.is_file() {
+            total = total.saturating_add(metadata.blocks().saturating_mul(512));
+        }
+    }
+    Ok(total)
 }
 
 fn full_ram(path: &Path, memory: &crate::memory::Memory) -> Result<()> {
@@ -249,4 +377,60 @@ fn full_ram(path: &Path, memory: &crate::memory::Memory) -> Result<()> {
 
 pub fn restored_disk(images: &Images) -> Result<Disk> {
     Disk::private(images.disk.try_clone()?)
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    fn id(suffix: char) -> String {
+        format!("snap-{}", suffix.to_string().repeat(32))
+    }
+
+    #[test]
+    fn persisted_and_legacy_snapshots_can_be_listed_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let current = id('a');
+        let legacy = id('b');
+        for id in [&current, &legacy] {
+            fs::create_dir(root.path().join(id)).unwrap();
+            fs::write(root.path().join(id).join("disk.raw"), [0u8; 4096]).unwrap();
+        }
+        let snapshot = Snapshot {
+            id: current.clone(),
+            state: SnapshotState::Complete,
+            kind: SnapshotKind::Full,
+            parent: String::new(),
+            pause_ms: 12,
+            error: String::new(),
+            delta: None,
+            vm_id: format!("vm-{}", "c".repeat(32)),
+            vm_name: "test-vm".into(),
+            node: String::new(),
+            created_at_unix_ms: 1234,
+            stored_bytes: 0,
+        };
+        fs::write(
+            root.path().join(&current).join("catalog.json"),
+            serde_json::to_vec(&snapshot).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join(&legacy).join("manifest.json"),
+            format!(r#"{{"parent":"{current}"}}"#),
+        )
+        .unwrap();
+        fs::write(root.path().join(&legacy).join("disk.delta"), [0u8; 512]).unwrap();
+        let store = Store::new(root.path().into());
+        let listed = store.list_saved().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(store.saved(&current).unwrap().vm_name, "test-vm");
+        assert!(store.saved(&current).unwrap().stored_bytes > 0);
+        let old = store.saved(&legacy).unwrap();
+        assert_eq!(old.parent, current);
+        assert_eq!(old.kind, SnapshotKind::Incremental);
+        assert!(old.vm_id.is_empty());
+        store.delete_saved(&legacy).unwrap();
+        assert_eq!(store.list_saved().unwrap().len(), 1);
+    }
 }
