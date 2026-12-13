@@ -177,6 +177,22 @@ func TestVMDeleteProxy(t *testing.T) {
 	}
 }
 
+func TestISOBootAllowlist(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		parts  []string
+		want   bool
+	}{
+		{"POST", []string{"storage", "iso", "ubuntu", "boot"}, true},
+		{"GET", []string{"storage", "iso", "ubuntu", "boot"}, false},
+		{"POST", []string{"storage", "iso", "../token", "boot"}, false},
+	} {
+		if got := allowedRemu(tc.method, tc.parts); got != tc.want {
+			t.Fatalf("%s %v = %v, want %v", tc.method, tc.parts, got, tc.want)
+		}
+	}
+}
+
 func TestISOChunkProxyAndLimits(t *testing.T) {
 	a, _ := testApp(t)
 	cookie, csrf := loginTest(t, a, "admin", "admin-password-123")

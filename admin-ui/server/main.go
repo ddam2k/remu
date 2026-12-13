@@ -642,6 +642,9 @@ func allowedRemu(method string, p []string) bool {
 			if len(p) == 3 && validName(p[2]) {
 				return method == "GET" || method == "DELETE"
 			}
+			if len(p) == 4 && validName(p[2]) && p[3] == "boot" {
+				return method == "POST"
+			}
 			if len(p) == 4 && validName(p[2]) && p[3] == "complete" {
 				return method == "POST"
 			}

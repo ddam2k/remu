@@ -4,7 +4,6 @@ import App from './App.vue'
 import Dashboard from './pages/Dashboard.vue'
 import Resources from './pages/Resources.vue'
 import VMs from './pages/VMs.vue'
-import VMDetail from './pages/VMDetail.vue'
 import VMCreate from './pages/VMCreate.vue'
 import Users from './pages/Users.vue'
 import Audit from './pages/Audit.vue'
@@ -20,7 +19,7 @@ const router = createRouter({
     { path: '/', component: Dashboard },
     { path: '/vms', component: VMs },
     { path: '/vms/new', component: VMCreate },
-    { path: '/vms/:id', component: VMDetail },
+    { path: '/vms/:id', component: () => import('./pages/VMDetail.vue') },
     { path: '/storage', component: Storage },
     { path: '/snapshots', component: Snapshots },
     { path: '/:resource(nodes|networks|routers|network-forwards|service-groups)', component: Resources },
