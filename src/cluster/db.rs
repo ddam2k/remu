@@ -681,6 +681,9 @@ impl Controller {
             state: State::Starting,
             can_snapshot: false,
             graphics: boot.graphics,
+            vram_mib: boot.graphics.then_some(boot.vram_mib),
+            max_width: boot.graphics.then_some(boot.max_width),
+            max_height: boot.graphics.then_some(boot.max_height),
             cdrom: request
                 .boot
                 .as_ref()

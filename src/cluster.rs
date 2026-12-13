@@ -424,7 +424,13 @@ impl Controller {
                 body: response
                     .body_mut()
                     .with_config()
-                    .limit(16 << 20)
+                    .limit(
+                        if path.ends_with("/screen") || path.ends_with("/screen/delta") {
+                            40 << 20
+                        } else {
+                            16 << 20
+                        },
+                    )
                     .read_to_vec()?,
             })
         })

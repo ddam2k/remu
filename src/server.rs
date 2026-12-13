@@ -631,6 +631,15 @@ fn start_guest(
         state: State::Starting,
         can_snapshot: false,
         graphics: config.is_some_and(|boot| boot.graphics),
+        vram_mib: config
+            .filter(|boot| boot.graphics)
+            .map(|boot| boot.vram_mib),
+        max_width: config
+            .filter(|boot| boot.graphics)
+            .map(|boot| boot.max_width),
+        max_height: config
+            .filter(|boot| boot.graphics)
+            .map(|boot| boot.max_height),
         cdrom: config.map_or(String::new(), |boot| boot.cdrom.clone()),
         node: None,
         unreachable: false,

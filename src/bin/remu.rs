@@ -889,6 +889,7 @@ impl Client {
                     memory_stats: start.memory_stats,
                     debug_firmware: start.debug_firmware,
                     graphics: false,
+                    ..Boot::default()
                 });
                 request.source_node = start.source_node.unwrap_or_default();
                 if let Some(snapshot) = start.snapshot_template {

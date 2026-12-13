@@ -21,6 +21,10 @@ const CMDLINE: usize = 0x20000;
 
 pub fn validate(b: &Boot) -> Result<()> {
     ensure!(
+        crate::machine::video::valid_display(b.vram_mib, b.max_width, b.max_height),
+        "display requires 16/32/64 MiB VRAM and a supported maximum resolution"
+    );
+    ensure!(
         b.shared_folder.is_empty() || crate::cephfs::CephFs::valid_export(&b.shared_folder),
         "shared_folder must be remu-share or remu-share/NAME"
     );

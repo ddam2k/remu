@@ -24,6 +24,8 @@ pub(super) async fn upgrade(
         return Err(missing("VM has no graphical display"));
     }
     Ok(ws
+        .max_frame_size(40 << 20)
+        .max_message_size(40 << 20)
         .on_upgrade(move |socket| stream(entry, socket))
         .into_response())
 }

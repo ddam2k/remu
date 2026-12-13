@@ -15,8 +15,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Message as NodeMessage, client::IntoClientRequest},
+    connect_async_with_config,
+    tungstenite::{Message as NodeMessage, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
 struct Error(StatusCode, String);
@@ -2623,7 +2623,7 @@ async fn proxy_screen_delta(
     body: Bytes,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
-    if body.len() > 10 + 570 * 8 {
+    if body.len() > 10 + 2040 * 8 {
         return Err(bad("screen delta request too large"));
     }
     proxy(&controller, &vm, Method::POST, "screen/delta", body).await
@@ -2660,11 +2660,19 @@ async fn proxy_screen_ws(
             .parse()
             .map_err(internal)?,
     );
-    let (node_socket, _) = tokio::time::timeout(Duration::from_secs(5), connect_async(request))
-        .await
-        .map_err(|_| unavailable("node WebSocket timeout"))?
-        .map_err(|_| unavailable("node WebSocket unavailable"))?;
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(40 << 20))
+        .max_message_size(Some(40 << 20));
+    let (node_socket, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_async_with_config(request, Some(config), false),
+    )
+    .await
+    .map_err(|_| unavailable("node WebSocket timeout"))?
+    .map_err(|_| unavailable("node WebSocket unavailable"))?;
     Ok(ws
+        .max_frame_size(40 << 20)
+        .max_message_size(40 << 20)
         .on_upgrade(move |browser| relay_screen_ws(browser, node_socket))
         .into_response())
 }

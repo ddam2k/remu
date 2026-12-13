@@ -2,7 +2,7 @@ use crate::machine::video::Frame;
 use anyhow::{Result, ensure};
 
 const TILE: usize = 64;
-const MAX_TILES: usize = 570; // ceil(1920/64) * ceil(1200/64)
+const MAX_TILES: usize = 2040; // ceil(3840/64) * ceil(2160/64)
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 
@@ -32,7 +32,7 @@ pub(super) fn parse_request(data: &[u8]) -> Result<Manifest> {
         );
     } else {
         ensure!(
-            (64..=1920).contains(&width) && (64..=1200).contains(&height),
+            (64..=3840).contains(&width) && (64..=2160).contains(&height),
             "invalid screen dimensions"
         );
         let expected = (usize::from(width).div_ceil(TILE)) * (usize::from(height).div_ceil(TILE));
@@ -134,7 +134,7 @@ pub(super) fn render_packet(
     let width = frame.width as usize;
     let height = frame.height as usize;
     ensure!(
-        (64..=1920).contains(&width) && (64..=1200).contains(&height),
+        (64..=3840).contains(&width) && (64..=2160).contains(&height),
         "invalid frame dimensions"
     );
     ensure!(
@@ -174,8 +174,8 @@ pub(super) fn render_frame_packet(
     let width = frame.width as usize;
     let height = frame.height as usize;
     ensure!(
-        (64..=1920).contains(&width)
-            && (64..=1200).contains(&height)
+        (64..=3840).contains(&width)
+            && (64..=2160).contains(&height)
             && frame.rgba.len() == width * height * 4,
         "invalid frame buffer"
     );
@@ -295,6 +295,17 @@ mod tests {
         ] {
             assert!(parse_request(request).is_err());
         }
+    }
+
+    #[test]
+    fn full_frame_supports_configured_4k_limit() {
+        let frame = Frame {
+            width: 3840,
+            height: 2160,
+            rgba: vec![0; 3840 * 2160 * 4],
+        };
+        let packet = render_frame_packet(&frame, None).unwrap().unwrap();
+        assert_eq!(&packet[..9], b"RSD1\0\x0f\x00\x08\x70");
     }
 
     #[test]

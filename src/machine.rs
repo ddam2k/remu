@@ -197,7 +197,7 @@ impl Machine {
         };
         let video = cfg
             .graphics
-            .then(|| video::Memory::new(video_rom.as_deref()))
+            .then(|| video::Memory::new(video_rom.as_deref(), usize::from(cfg.vram_mib) << 20))
             .transpose()?;
         let ide_disk = disk.is_some() && cfg.disk_controller == "ide";
         let virt_disk = disk.is_some() && !ide_disk;
@@ -311,7 +311,7 @@ impl Machine {
                 s as u8,
             ]);
         }
-        let devices = devices.unwrap_or(Devices {
+        let mut devices = devices.unwrap_or(Devices {
             pci,
             pci_addr: 0,
             cmos,
@@ -334,8 +334,13 @@ impl Machine {
                 .collect(),
             extra_blocks: (0..extra_disks.len()).map(|_| Virtio::default()).collect(),
             virtiofs: virtiofs.is_some(),
-            video: video.as_ref().map(|_| video::Registers::default()),
+            video: video
+                .as_ref()
+                .map(|_| video::Registers::new(cfg.vram_mib, cfg.max_width, cfg.max_height)),
         });
+        if let Some(regs) = devices.video.as_mut() {
+            regs.configure(cfg.vram_mib, cfg.max_width, cfg.max_height);
+        }
         anyhow::ensure!(
             devices.extra_nics.len() == extra_networks.len()
                 && devices.extra_blocks.len() == extra_disks.len()
@@ -417,7 +422,7 @@ impl Machine {
         if page_size <= 0 {
             anyhow::bail!("video dirty log page size unavailable");
         }
-        let dirty = vm.get_dirty_log(10, video::VRAM_SIZE)?;
+        let dirty = vm.get_dirty_log(10, self.video.as_ref().unwrap().size())?;
         Ok(mode_changed || video::visible_pages_dirty(&dirty, mode, page_size as usize))
     }
 
@@ -441,7 +446,7 @@ impl Machine {
                     0
                 },
                 guest_phys_addr: base,
-                memory_size: video::VRAM_SIZE as u64,
+                memory_size: video.size() as u64,
                 userspace_addr: video.host(),
             };
             if let Err(error) = unsafe { vm.set_user_memory_region(region) } {
@@ -474,9 +479,11 @@ impl Machine {
         };
         let slot = DEVS.len() + self.devices.extra_nics.len() + self.devices.extra_blocks.len();
         let pci = &self.devices.pci[slot];
-        let base = u64::from(le32(pci, 0x10) & 0xff00_0000);
+        let bar_mask = !((video.size() as u32) - 1);
+        let base = u64::from(le32(pci, 0x10) & bar_mask);
         let wanted =
-            (pci[4] & 2 != 0 && (0x8000_0000..=0xfd00_0000).contains(&base)).then_some(base);
+            (pci[4] & 2 != 0 && base >= 0x8000_0000 && base + video.size() as u64 <= 0xfd00_0000)
+                .then_some(base);
         if self.video_mapped != wanted {
             if let Some(old) = self.video_mapped.take() {
                 unsafe {
@@ -498,7 +505,7 @@ impl Machine {
                         0
                     },
                     guest_phys_addr: base,
-                    memory_size: video::VRAM_SIZE as u64,
+                    memory_size: video.size() as u64,
                     userspace_addr: video.host(),
                 };
                 unsafe {
@@ -1412,7 +1419,11 @@ fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> 
             _ => 0,
         };
         config[offset] = match offset {
-            0x10..=0x13 if video => value & ((0xff00_0008u32 >> (8 * (offset - 0x10))) as u8),
+            0x10..=0x13 if video => {
+                let video_size = d.video.as_ref().map_or(video::VRAM_SIZE, |v| v.vram_size());
+                let mask = !((video_size as u32) - 1) | 8;
+                value & ((mask >> (8 * (offset - 0x10))) as u8)
+            }
             0x18..=0x1b if video => value & ((0xffff_f000u32 >> (8 * (offset - 0x18))) as u8),
             0x30..=0x33 if video => value & ((0xffff_0001u32 >> (8 * (offset - 0x30))) as u8),
             4 => match slot {

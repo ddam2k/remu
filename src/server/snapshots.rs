@@ -183,7 +183,14 @@ impl Store {
             file.metadata()?.len() <= 32 << 20,
             "snapshot manifest is too large"
         );
-        let manifest: Manifest = serde_json::from_reader(BufReader::new(file))?;
+        let mut value: serde_json::Value = serde_json::from_reader(BufReader::new(file))?;
+        if let Some(boot) = value.get_mut("boot").and_then(|boot| boot.as_object_mut()) {
+            // Old snapshots could use 1920x1200. Keep their original display limit.
+            if !boot.contains_key("max_width") && !boot.contains_key("max_height") {
+                boot.insert("max_height".into(), 1200.into());
+            }
+        }
+        let manifest: Manifest = serde_json::from_value(value)?;
         ensure!(manifest.version == 1, "unsupported remu snapshot format");
         manifest.devices.validate()?;
         let leases = manifest.lan_leases();

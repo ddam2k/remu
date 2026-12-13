@@ -35,6 +35,9 @@ pub struct Boot {
     pub debug_firmware: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub graphics: bool,
+    pub vram_mib: u16,
+    pub max_width: u16,
+    pub max_height: u16,
 }
 
 impl Default for Boot {
@@ -62,6 +65,9 @@ impl Default for Boot {
             memory_stats: false,
             debug_firmware: false,
             graphics: false,
+            vram_mib: 16,
+            max_width: 1920,
+            max_height: 1080,
         }
     }
 }
@@ -389,6 +395,12 @@ pub struct Guest {
     pub can_snapshot: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub graphics: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_mib: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u16>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cdrom: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
