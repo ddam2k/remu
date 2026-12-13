@@ -107,17 +107,14 @@ pub(super) fn router(controller: Controller) -> Router {
             "/v1/storage/cephfs/{name}",
             get(cephfs_item).delete(cephfs_item),
         )
-        .route("/v1/storage/iso/{node}", get(iso_collection))
+        .route("/v1/storage/iso", get(iso_collection))
+        .route("/v1/storage/iso/{name}", get(iso_item).delete(iso_item))
         .route(
-            "/v1/storage/iso/{node}/{name}",
-            get(iso_item).delete(iso_item),
-        )
-        .route(
-            "/v1/storage/iso/{node}/{name}/chunks/{offset}",
+            "/v1/storage/iso/{name}/chunks/{offset}",
             axum::routing::put(iso_chunk),
         )
         .route(
-            "/v1/storage/iso/{node}/{name}/complete",
+            "/v1/storage/iso/{name}/complete",
             axum::routing::post(iso_complete),
         )
         .route("/v1/snapshots", get(snapshot_list))
@@ -559,29 +556,28 @@ async fn cephfs_proxy(
 async fn iso_collection(
     State(controller): State<Controller>,
     headers: HeaderMap,
-    Path(node): Path<String>,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
-    iso_proxy(&controller, &node, None, "", Method::GET, Bytes::new()).await
+    iso_proxy(&controller, None, "", Method::GET, Bytes::new()).await
 }
 
 async fn iso_item(
     State(controller): State<Controller>,
     headers: HeaderMap,
-    Path((node, name)): Path<(String, String)>,
+    Path(name): Path<String>,
     method: Method,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
     if !matches!(method, Method::GET | Method::DELETE) {
         return Err(bad("unsupported ISO action"));
     }
-    iso_proxy(&controller, &node, Some(&name), "", method, Bytes::new()).await
+    iso_proxy(&controller, Some(&name), "", method, Bytes::new()).await
 }
 
 async fn iso_chunk(
     State(controller): State<Controller>,
     headers: HeaderMap,
-    Path((node, name, offset)): Path<(String, String, u64)>,
+    Path((name, offset)): Path<(String, u64)>,
     body: Bytes,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
@@ -593,7 +589,6 @@ async fn iso_chunk(
     }
     iso_proxy(
         &controller,
-        &node,
         Some(&name),
         &format!("/chunks/{offset}"),
         Method::PUT,
@@ -605,37 +600,28 @@ async fn iso_chunk(
 async fn iso_complete(
     State(controller): State<Controller>,
     headers: HeaderMap,
-    Path((node, name)): Path<(String, String)>,
+    Path(name): Path<String>,
     body: Bytes,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
-    iso_proxy(
-        &controller,
-        &node,
-        Some(&name),
-        "/complete",
-        Method::POST,
-        body,
-    )
-    .await
+    iso_proxy(&controller, Some(&name), "/complete", Method::POST, body).await
 }
 
 async fn iso_proxy(
     controller: &Controller,
-    node: &str,
     name: Option<&str>,
     tail: &str,
     method: Method,
     body: Bytes,
 ) -> Http<Response> {
-    if !valid_name(node) || name.is_some_and(|name| !crate::server::iso::valid_name(name)) {
-        return Err(bad("invalid node or ISO name"));
+    if name.is_some_and(|name| !crate::server::iso::valid_name(name)) {
+        return Err(bad("invalid ISO name"));
     }
-    let (nodes, _) = controller.inventory().await.map_err(internal)?;
+    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
     let selected = nodes
-        .into_iter()
-        .find(|entry| entry.endpoint.name == node && entry.fresh)
-        .ok_or_else(|| unavailable("ISO node unavailable"))?;
+        .iter()
+        .find(|entry| entry.fresh)
+        .ok_or_else(|| unavailable("ISO storage unavailable"))?;
     let path = format!(
         "/v1/node/storage/iso{}{}",
         name.map(|name| format!("/{name}")).unwrap_or_default(),
@@ -658,6 +644,19 @@ async fn iso_proxy(
                 .get("path")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| unavailable("node returned no ISO path"))?;
+            let mounted = nodes.iter().any(|node| {
+                node.sample.as_ref().is_some_and(|sample| {
+                    sample
+                        .guests
+                        .iter()
+                        .any(|guest| !guest.state.finished() && guest.cdrom == file)
+                })
+            }) || tracked
+                .iter()
+                .any(|vm| !vm.guest.state.finished() && vm.guest.cdrom == file);
+            if mounted {
+                return Err(conflict("ISO is mounted by an active VM"));
+            }
             let slot = controller.db().await.map_err(internal)?;
             let in_use = slot
                 .as_ref()
@@ -678,7 +677,7 @@ async fn iso_proxy(
         }
     }
     let reply = controller
-        .node_request(selected.endpoint, method, path, body, None)
+        .node_request(selected.endpoint.clone(), method, path, body, None)
         .await
         .map_err(internal)?;
     let mut response = (reply.status, reply.body).into_response();

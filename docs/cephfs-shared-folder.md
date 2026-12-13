@@ -34,16 +34,22 @@ chmod 0600 /etc/ceph/ceph.client.remu_virtiofs_a.keyring
 
 node-b에는 `client.remu_virtiofs_b` 키만 안전하게 전송해 `/etc/ceph/ceph.client.remu_virtiofs_b.keyring`에 `mkkim:mkkim`, `0600`으로 설치한다. 양쪽 노드에 `/etc/ceph/ceph.conf`와 `libcephfs.so.2`가 필요하다. `remud` 서비스 계정이 자기 노드의 전용 키링을 읽을 수 있어야 한다. 관리자 키와 기존 호스트 마운트용 키는 서비스 계정에 공개하지 않는다.
 
-소스 빌드에는 Rust와 `libseccomp-dev`, `libcap-ng-dev`가 필요하다. 실행 시에는 `libcephfs2`, `libseccomp2`, `libcap-ng0`이 필요하다. 외부 `virtiofsd` 실행 파일과 호스트 CephFS 마운트는 사용하지 않는다.
+소스 빌드에는 Rust와 `libseccomp-dev`, `libcap-ng-dev`가 필요하다. 실행 시에는 `libcephfs2`, `libseccomp2`, `libcap-ng0`이 필요하다. 게스트 공유 폴더에는 외부 `virtiofsd` 실행 파일이나 호스트 마운트를 사용하지 않는다. ISO 전용 CephFS 볼륨은 호스트에 별도로 마운트한다.
 
 ## 이전 호스트 마운트 구성 제거
 
-공유 폴더 VM을 모두 종료한 후, 각 노드의 `/etc/fstab`에서 `/var/lib/remu/cephfs/remu-share` CephFS 항목을 제거하고 기존 마운트를 해제한다. 독립 `virtiofsd` 패키지는 remu 실행에 더 이상 필요하지 않다. 이전 호스트 마운트용 `client.remu_share_a/b` 키는 다른 사용처가 없음을 확인한 다음 별도로 폐기할 수 있다.
+공유 폴더 VM을 모두 종료한 후, 각 노드의 `/etc/fstab`에서 `/var/lib/remu/cephfs/remu-share` CephFS 항목을 제거하고 기존 마운트를 해제한다. 독립 `virtiofsd` 패키지는 remu 실행에 더 이상 필요하지 않다. `client.remu_share_a/b` 키는 현재 ISO 전용 CephFS 마운트에 사용하므로 폐기하지 않는다.
 
 ```sh
 findmnt /var/lib/remu/cephfs/remu-share
 umount /var/lib/remu/cephfs/remu-share
 ```
+
+## 공유 ISO 저장소
+
+CephFS `remu-share`에 게스트 공유 폴더 `/vm-shared`와 분리된 `remu-iso` 하위 볼륨을 둔다. node-a와 node-b가 이 볼륨을 각자의 `/var/lib/remu/iso`에 마운트한다. 각 remud 서비스는 `--iso-root /var/lib/remu/iso`로 실행한다. ISO API는 이 경로가 CephFS가 아니면 `503`을 반환해 로컬 디렉터리에 잘못 저장하지 않는다. 마운트는 `/etc/fstab`의 `_netdev,nofail` 항목과 `remud.service`의 `Wants`·`After` 설정으로 시작한다.
+
+운영 볼륨 경로는 `ceph fs subvolume getpath remu-share remu-iso`로 확인한다. 두 노드의 마운트 경로는 반드시 같아야 한다. 현재는 기존 호스트 마운트용 `client.remu_share_a/b` 키를 ISO 마운트에 사용한다. 새 노드에는 CephFS 볼륨 접근 권한을 가진 별도 키와 루트 전용 secret 파일을 설정한다. 게스트 공유 폴더용 `client.remu_virtiofs_a/b` 키와 ISO 볼륨은 분리되어 있다.
 
 ## VM 연결과 게스트 마운트
 

@@ -23,6 +23,8 @@ struct Options {
     listen: SocketAddr,
     #[arg(long,default_value=api::ROOT)]
     snapshots: PathBuf,
+    #[arg(long, env = "REMU_ISO_ROOT")]
+    iso_root: Option<PathBuf>,
     #[arg(long)]
     token_file: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "combined")]
@@ -46,7 +48,13 @@ struct Options {
 async fn main() -> Result<()> {
     let options = Options::parse();
     if matches!(options.role, Role::Node | Role::Standalone) {
-        return server::serve(options.listen, options.snapshots, options.token_file).await;
+        return server::serve(
+            options.listen,
+            options.snapshots,
+            options.token_file,
+            options.iso_root,
+        )
+        .await;
     }
     let database = options
         .database_url
@@ -97,7 +105,12 @@ async fn main() -> Result<()> {
         underlay_ip: options.underlay_ip,
     };
     tokio::try_join!(
-        server::serve(options.node_listen, options.snapshots, Some(node_token)),
+        server::serve(
+            options.node_listen,
+            options.snapshots,
+            Some(node_token),
+            options.iso_root
+        ),
         cluster::serve(
             options.listen,
             token,

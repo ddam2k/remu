@@ -12,6 +12,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     os::{
         fd::AsRawFd,
+        unix::ffi::OsStrExt,
         unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path as FsPath, PathBuf},
@@ -57,6 +58,15 @@ pub(crate) fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 fn root(app: &App) -> Http<PathBuf> {
+    if let Some(path) = &app.0.iso_root {
+        if !ceph_mounted(path).unwrap_or(false) {
+            return Err(super::ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shared ISO CephFS mount is unavailable".into(),
+            ));
+        }
+        return Ok(path.clone());
+    }
     let root = app.0.store.root.join("iso");
     fs::DirBuilder::new()
         .recursive(true)
@@ -64,6 +74,15 @@ fn root(app: &App) -> Http<PathBuf> {
         .create(&root)
         .map_err(internal)?;
     Ok(root)
+}
+pub(super) fn ceph_mounted(path: &FsPath) -> std::io::Result<bool> {
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(name.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() }.f_type as u64 == 0x00c36400)
 }
 fn paths(root: &FsPath, name: &str) -> Http<(PathBuf, PathBuf)> {
     if !valid_name(name) {

@@ -61,6 +61,7 @@ struct Inner {
     instance: String,
     token: String,
     store: Store,
+    iso_root: Option<PathBuf>,
     guests: Mutex<HashMap<String, Arc<Entry>>>,
     autoscale: Mutex<HashMap<String, Arc<autoscale::Group>>>,
     router_services: Mutex<HashMap<(String, String), Arc<routers::ManagedService>>>,
@@ -181,7 +182,12 @@ impl EntryState {
     }
 }
 
-pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) -> Result<()> {
+pub async fn serve(
+    listen: SocketAddr,
+    root: PathBuf,
+    token: Option<PathBuf>,
+    iso_root: Option<PathBuf>,
+) -> Result<()> {
     ensure!(
         listen.ip().is_loopback(),
         "REST listener must use a loopback IP"
@@ -203,6 +209,7 @@ pub async fn serve(listen: SocketAddr, root: PathBuf, token: Option<PathBuf>) ->
         instance: api::random_id()?,
         token,
         store: Store::new(root),
+        iso_root,
         guests: Mutex::new(HashMap::new()),
         autoscale: Mutex::new(HashMap::new()),
         router_services: Mutex::new(HashMap::new()),
