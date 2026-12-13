@@ -177,6 +177,25 @@ func TestVMDeleteProxy(t *testing.T) {
 	}
 }
 
+func TestGraphicalConsoleAllowlist(t *testing.T) {
+	id := "vm-0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		method string
+		parts  []string
+		want   bool
+	}{
+		{"GET", []string{"vms", id, "screen"}, true},
+		{"POST", []string{"vms", id, "screen"}, false},
+		{"POST", []string{"vms", id, "input"}, true},
+		{"GET", []string{"vms", id, "input"}, false},
+		{"POST", []string{"vms", "../token", "input"}, false},
+	} {
+		if got := allowedRemu(tc.method, tc.parts); got != tc.want {
+			t.Fatalf("%s %v = %v, want %v", tc.method, tc.parts, got, tc.want)
+		}
+	}
+}
+
 func TestISOBootEndpointRemoved(t *testing.T) {
 	for _, tc := range []struct {
 		method string

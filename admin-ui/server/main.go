@@ -686,6 +686,12 @@ func allowedRemu(method string, p []string) bool {
 			if p[2] == "console" {
 				return method == "GET" || method == "POST"
 			}
+			if p[2] == "screen" {
+				return method == "GET"
+			}
+			if p[2] == "input" {
+				return method == "POST"
+			}
 			if p[2] == "snapshots" {
 				return method == "POST"
 			}
@@ -821,8 +827,13 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		}
 		a.audit(&s.User, r.Method, up.Path, result)
 	}
+	limit := int64(2 << 20)
+	if len(parts) == 3 && parts[0] == "vms" && parts[2] == "screen" {
+		limit = 16 << 20
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, 2<<20))
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, limit))
 }
 func (a *App) web(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" && r.Method != "HEAD" {
