@@ -109,6 +109,7 @@ pub(super) fn router(controller: Controller) -> Router {
         )
         .route("/v1/storage/iso", get(iso_collection))
         .route("/v1/storage/iso/{name}", get(iso_item).delete(iso_item))
+        .route("/v1/storage/iso/{name}/boot", axum::routing::post(iso_boot))
         .route(
             "/v1/storage/iso/{name}/chunks/{offset}",
             axum::routing::put(iso_chunk),
@@ -605,6 +606,22 @@ async fn iso_complete(
 ) -> Http<Response> {
     auth(&controller, &headers)?;
     iso_proxy(&controller, Some(&name), "/complete", Method::POST, body).await
+}
+
+async fn iso_boot(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    iso_proxy(
+        &controller,
+        Some(&name),
+        "/boot",
+        Method::POST,
+        Bytes::new(),
+    )
+    .await
 }
 
 async fn iso_proxy(

@@ -29,7 +29,7 @@ VM 응답의 `cdrom`은 현재 연결된 ISO 경로다. 비어 있으면 필드�
 | 호스트 RAW | `GET/POST /v1/storage/raw/{node}` | `GET/PUT/DELETE /v1/storage/raw/{node}/{name}` | `{name,path,size_bytes,allocated_bytes}`. 노드의 `<snapshots>/volumes/{name}.raw`에 희소 파일 생성 |
 | Ceph RBD | `GET/POST /v1/storage/rbd` | `GET/PUT/DELETE /v1/storage/rbd/{name}` | `{name,uri,size_bytes}`. `remu-vm` 풀만 관리 |
 | CephFS 공유 | `GET/POST /v1/storage/cephfs` | `GET/DELETE /v1/storage/cephfs/{name}` | `{name,export}`. 기존 `remu-share` 파일시스템의 `/vm-shared/{name}` 디렉터리 |
-| ISO 이미지 | `GET /v1/storage/iso` | `GET/DELETE /v1/storage/iso/{name}` | `{name,path,size_bytes}`. 모든 노드가 공유하는 CephFS ISO 볼륨에 저장 |
+| ISO 이미지 | `GET /v1/storage/iso` | `GET/DELETE /v1/storage/iso/{name}`, `POST /v1/storage/iso/{name}/boot` | `{name,path,size_bytes}`. 모든 노드가 공유하는 CephFS ISO 볼륨에 저장 |
 
 RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`, CephFS 생성 본문은 `{"name":"team-01"}`이다. 크기 변경은 `{"size_gib":16}`을 PUT으로 전송한다. 생성은 `201`, 목록·상세·변경은 `200`, 삭제는 `204`를 반환한다. 사용 중인 RAW 파일과 RBD 이미지는 삭제할 수 없고, RBD 사용 중에는 확장도 거부한다. RAW의 파일 잠금은 사용 중 확장·삭제를 거부한다. CephFS는 빈 공유 폴더만 삭제할 수 있으며 활성 VM이 연결한 폴더는 삭제할 수 없다. 노드에 접근할 수 없으면 호스트 RAW 작업은 `503`을 반환한다.
 
@@ -38,6 +38,8 @@ VM에 할당할 때 RAW 응답의 `path`를 `boot.disk`에 넣고 해당 노드�
 컨트롤러는 RAW와 CephFS 요청을 인증된 노드 API에 전달하고 RBD는 librbd로 직접 처리한다. 내부 노드 API는 `/v1/node/storage/raw[/{name}]`, `/v1/node/storage/cephfs[/{name}]`이며 브라우저에 직접 노출하지 않는다.
 
 ISO 이름은 영숫자·`-`·`_` 1~48자다. `PUT /v1/storage/iso/{name}/chunks/{offset}`에 `application/octet-stream`으로 최대 1 MiB씩 순서대로 올린다. offset은 1 MiB 배수이며 0부터 시작한다. 같은 청크의 재전송은 바이트가 같을 때만 허용한다. 완료 후 `POST /v1/storage/iso/{name}/complete`에 `{"size_bytes":65536}`을 보내 등록한다. ISO 9660 헤더, 2048바이트 정렬, 최대 16 GiB를 검사한다. 업로드 중인 파일도 같은 DELETE 경로로 취소할 수 있다. 사용 중인 ISO는 삭제할 수 없다. `--iso-root`를 지정한 노드는 이 경로가 CephFS가 아니면 ISO 작업에 `503`을 반환한다.
+
+Ubuntu Server ISO를 시리얼 콘솔로 부팅하려면 `POST /v1/storage/iso/{name}/boot`를 호출한다. 노드의 `isoinfo`가 ISO의 `/casper/vmlinuz`와 `/casper/initrd`를 공유 CephFS의 `.boot/{name}/`에 준비하고 `{"cdrom":"...iso","kernel":".../vmlinuz","initrd":".../initrd","append":"---","order":"disk"}`를 반환한다. VM 요청에는 이 값들과 `firmware:"bios"`를 `boot`에 넣는다. 커널 직접 부팅 경로는 `console=ttyS0,115200n8`을 자동으로 추가하며 ISO는 CD-ROM으로 계속 연결된다. 이 방식에서는 EFI 환경이 없으므로 설치 완료 후 같은 디스크로 새 VM을 만들 때도 BIOS 부팅을 선택한다. 해당 casper 파일이 없는 ISO는 `409`로 거부한다. ISO 삭제 시 준비된 부팅 파일도 삭제한다. 일반 ISO 부팅의 `boot.append`는 ISO 내부 GRUB에 전달되지 않는다. UEFI 설치를 유지하려면 일반 ISO 부팅을 선택하고 시리얼 GRUB 메뉴에서 `e`로 `linux` 줄에 콘솔 인수를 추가한 뒤 Ctrl+X로 부팅한다.
 
 VM 생성 시 ISO 응답의 `path`를 `boot.cdrom`에 넣는다. 모든 노드에서 동일한 경로로 읽을 수 있으므로 ISO만을 위해 대상 노드를 고정할 필요는 없다. 설치 미디어로 부팅하려면 `boot.order`를 `cdrom`으로 설정한다. 실행 중 또는 일시 정지된 VM에는 `PUT /v1/vms/{vm}/cdrom` 본문 `{"name":"installer"}`로 공유 ISO를 연결하고, `DELETE /v1/vms/{vm}/cdrom`으로 분리한다. 응답은 갱신된 `Guest`다. 게스트에는 항상 빈 광학 드라이브가 노출되어 동작 중 미디어 연결을 감지할 수 있다. 서비스 그룹 소유 VM과 스냅샷 작업 중인 VM의 미디어 변경은 거부한다.
 
