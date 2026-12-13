@@ -18,7 +18,7 @@ Go 서버는 `combined` 또는 `controller` 역할의 **클러스터 관리 API*
 | --- | --- | --- | --- |
 | 대시보드 | 클러스터명, 노드·VM 수, 가용 CPU/RAM/디스크, 장애 요약 | `GET /v1/cluster/status`, `/v1/nodes`, `/v1/vms` | 1노드에서도 같은 집계 사용. 시계열 통계는 현재 없음 |
 | 노드 | 목록에서 CPU·메모리·호스트 디스크의 사용·예약량/배치 가용량과 VM·비정상 VM 수 확인, 상세·도달성, 등록·해제, 수신 IP 수정 | `GET/POST /v1/nodes`, `GET/PUT/DELETE /v1/nodes/{node}`, `GET /v1/vms` | VM 수에는 중지된 기록 포함. 비정상은 실패 또는 활성 상태에서 노드 연결 끊김. 등록 토큰은 입력 시만 취급. 노드가 활성 VM을 가지면 제거 불가 |
-| VM | 목록·검색·상태, 상세·리소스·LAN·트래픽, 중지 후 시작·일시 정지·재개·중지 | `GET/POST /v1/vms`, `GET /v1/vms/{vm}`, `POST /v1/vms/{vm}/{start,pause,resume,stop}` | 일시 정지의 재개와 중지 후 시작을 구분. 중지 후 시작은 기존 노드와 VM ID를 사용 |
+| VM | 목록·검색·상태, 상세·리소스·LAN·트래픽, 중지 후 CPU·메모리 변경과 시작·일시 정지·재개·중지 | `GET/POST /v1/vms`, `GET /v1/vms/{vm}`, `PUT /v1/vms/{vm}/compute`, `POST /v1/vms/{vm}/{start,pause,resume,stop}` | 일시 정지의 재개와 중지 후 시작을 구분. CPU·메모리 변경은 다음 시작에 적용하며 기존 노드의 가용 자원을 확인 |
 | VM 생성 | RAW/RBD 부트·데이터 디스크, CephFS 공유 폴더, ISO/seed, BIOS/UEFI, 직접 커널 부팅, CPU/RAM, NIC, 빠른 부팅, 페이지 회수, 메모리 통계, 네트워크 선택 | `POST /v1/vms`; `Request`·`Boot` | 대상/원본 노드, 멱등 키, 스냅샷 디스크 템플릿 지원. VM별 `hostfwd`와 NAT는 클러스터 생성에서 거절됨 |
 | 콘솔 | 부팅 화면·전체 화면 보기·키보드·마우스, 시리얼 출력 읽기·입력, 로그 저장 | `GET /api/remu/vms/{vm}/screen/ws`, `GET /v1/vms/{vm}/screen/ws`, `GET/POST /v1/vms/{vm}/console` | 브라우저↔Go 관리 서버↔컨트롤러↔remud를 지속 WebSocket으로 연결한다. remud가 약 50ms 간격으로 KVM 비디오 메모리 더티 페이지와 화면 모드 변경을 확인해 변화가 없으면 캡처를 생략하고, 변화가 있으면 이전 프레임의 픽셀을 64×64 타일 단위로 직접 비교해 변경분을 이진 `RSD1` 메시지로 전송하고, 키·마우스 입력은 같은 연결의 JSON 텍스트 메시지로 즉시 전달한다. 연결 해제 시 노드가 눌린 키·버튼을 해제한다. 시리얼 출력은 offset 기반 폴링이며 최근 256 KiB만 유지 |
 
@@ -95,7 +95,7 @@ UI 전용 저장소는 1노드 설치에도 동작하도록 SQLite를 기본으�
 | `GET/POST /api/users`, `PATCH /api/users/{id}`, `POST /api/users/{id}/password`, `POST /api/users/{id}/revoke-sessions` | 사용자 관리; 관리자 전용 |
 | `GET /api/capabilities` | 연결된 클러스터 모드와 사용자 역할 |
 | `GET /api/remu/cluster/status` | 대시보드 집계; 화면은 노드·VM 목록도 병합 조회 |
-| `GET/POST /api/remu/vms`, `GET /api/remu/vms/{id}`, `POST /api/remu/vms/{id}/{start,pause,resume,stop}`, `PUT /api/remu/vms/{id}/display` | VM 조회·생성·조작, 중지 후 시작과 그래픽 설정 변경 |
+| `GET/POST /api/remu/vms`, `GET /api/remu/vms/{id}`, `POST /api/remu/vms/{id}/{start,pause,resume,stop}`, `PUT /api/remu/vms/{id}/{compute,display}` | VM 조회·생성·조작, 중지 후 CPU·메모리·그래픽 설정 변경 |
 | `GET/POST /api/remu/vms/{id}/console`, `POST /api/remu/vms/{id}/snapshots`, `GET /api/remu/vms/{id}/snapshots/{snapshot}` | 콘솔·스냅샷 중계 |
 | `GET /api/remu/snapshots`, `GET/DELETE /api/remu/snapshots/{id}` | 저장된 스냅샷 목록·상세·삭제 |
 | `/api/remu/nodes`, `/api/remu/networks`, `/api/remu/network-forwards`, `/api/remu/routers`, `/api/remu/service-groups` | 각 리소스에 허용된 메서드와 경로만 중계 |
