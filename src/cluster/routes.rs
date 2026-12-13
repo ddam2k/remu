@@ -130,6 +130,11 @@ pub(super) fn router(controller: Controller) -> Router {
         )
         .route("/v1/vms", get(vm_list).post(vm_start))
         .route("/v1/vms/{vm}", get(vm_status).delete(vm_delete))
+        .route("/v1/vms/{vm}/start", axum::routing::post(vm_restart))
+        .route(
+            "/v1/vms/{vm}/display",
+            axum::routing::put(vm_display_update),
+        )
         .route(
             "/v1/vms/{vm}/{action}",
             get(proxy_action).post(proxy_action),
@@ -674,7 +679,7 @@ async fn iso_proxy(
                 .unwrap()
                 .query_opt(
                     "SELECT 1 FROM remu_cluster_vm
-                 WHERE cluster=$1 AND desired='running' AND request->'boot'->>'cdrom'=$2 LIMIT 1",
+                 WHERE cluster=$1 AND request->'boot'->>'cdrom'=$2 LIMIT 1",
                     &[&controller.0.name, &file],
                 )
                 .await
@@ -711,7 +716,134 @@ async fn proxy_cdrom(
     if !matches!(method, Method::PUT | Method::DELETE) {
         return Err(bad("unsupported CD-ROM action"));
     }
-    proxy(&controller, &vm, method, "cdrom", body).await
+    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+    let guest = lookup(guests(&nodes, &tracked), &vm)?;
+    let node = nodes
+        .into_iter()
+        .find(|node| Some(&node.endpoint.name) == guest.node.as_ref() && node.fresh)
+        .ok_or_else(|| unavailable("VM node is unavailable"))?;
+    let path = if method == Method::PUT {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Mount {
+            name: String,
+        }
+        let mount: Mount =
+            serde_json::from_slice(&body).map_err(|_| bad("invalid ISO selection"))?;
+        if !crate::server::iso::valid_name(&mount.name) {
+            return Err(bad("invalid ISO name"));
+        }
+        let reply = controller
+            .node_request(
+                node.endpoint.clone(),
+                Method::GET,
+                format!("/v1/node/storage/iso/{}", mount.name),
+                Bytes::new(),
+                None,
+            )
+            .await
+            .map_err(|_| unavailable("ISO storage unavailable"))?;
+        if !reply.status.is_success() {
+            return Err(conflict("ISO is unavailable"));
+        }
+        let item: serde_json::Value = serde_json::from_slice(&reply.body).map_err(internal)?;
+        item.get("path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| unavailable("node returned no ISO path"))?
+            .to_owned()
+    } else {
+        String::new()
+    };
+    if guest.state.finished() {
+        let mut slot = controller.db().await.map_err(internal)?;
+        let tx = slot
+            .as_mut()
+            .unwrap()
+            .transaction()
+            .await
+            .map_err(internal)?;
+        controller.lock(&tx).await.map_err(internal)?;
+        let row = tx.query_opt(
+            "SELECT request,guest,observed FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE",
+            &[&controller.0.name, &guest.id],
+        ).await.map_err(internal)?.ok_or_else(|| missing("VM not found"))?;
+        let mut saved: Guest = serde_json::from_value(row.get(1)).map_err(internal)?;
+        if !row.get::<_, bool>(2) || !saved.state.finished() {
+            return Err(conflict("VM state changed; retry the ISO selection"));
+        }
+        if tx
+            .query_opt(
+                "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 LIMIT 1",
+                &[&controller.0.name, &guest.id],
+            )
+            .await
+            .map_err(internal)?
+            .is_some()
+        {
+            return Err(conflict("service group VM media is managed by the group"));
+        }
+        let mut request: Request = serde_json::from_value(row.get(0)).map_err(internal)?;
+        let boot = request
+            .boot
+            .as_mut()
+            .ok_or_else(|| conflict("snapshot VM has no editable boot settings"))?;
+        boot.cdrom = path.clone();
+        saved.cdrom = path;
+        saved.node = guest.node;
+        tx.execute(
+            "UPDATE remu_cluster_vm SET request=$3,guest=$4,desired='stopped',request_key=NULL WHERE cluster=$1 AND id=$2",
+            &[&controller.0.name, &saved.id, &serde_json::to_value(&request).map_err(internal)?,
+              &serde_json::to_value(&saved).map_err(internal)?],
+        ).await.map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        return Ok(Json(saved).into_response());
+    }
+    let reply = controller
+        .node_request(
+            node.endpoint,
+            method,
+            format!("/v1/vms/{}/cdrom", guest.id),
+            body,
+            None,
+        )
+        .await
+        .map_err(|_| unavailable("node CD-ROM change failed"))?;
+    if !reply.status.is_success() {
+        return Ok((reply.status, reply.body).into_response());
+    }
+    let changed: Guest = serde_json::from_slice(&reply.body).map_err(internal)?;
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    let row = tx
+        .query_opt(
+            "SELECT request FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE",
+            &[&controller.0.name, &guest.id],
+        )
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| missing("VM not found"))?;
+    let mut request: Request = serde_json::from_value(row.get(0)).map_err(internal)?;
+    if let Some(boot) = request.boot.as_mut() {
+        boot.cdrom = changed.cdrom.clone();
+    }
+    tx.execute(
+        "UPDATE remu_cluster_vm SET request=$3,request_key=NULL WHERE cluster=$1 AND id=$2",
+        &[
+            &controller.0.name,
+            &guest.id,
+            &serde_json::to_value(&request).map_err(internal)?,
+        ],
+    )
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(Json(changed).into_response())
 }
 
 async fn validated_router(
@@ -2222,6 +2354,198 @@ async fn vm_status(
     Ok(Json(lookup(list, &vm)?))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisplayUpdate {
+    vram_mib: u16,
+    max_width: u16,
+    max_height: u16,
+}
+
+async fn vm_display_update(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(vm): Path<String>,
+    Json(update): Json<DisplayUpdate>,
+) -> Http<Json<Guest>> {
+    auth(&controller, &headers)?;
+    if !crate::machine::video::valid_display(update.vram_mib, update.max_width, update.max_height) {
+        return Err(bad("invalid VRAM and maximum resolution combination"));
+    }
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    let row = tx.query_opt(
+        "SELECT request,guest,observed FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE",
+        &[&controller.0.name, &vm],
+    ).await.map_err(internal)?.ok_or_else(|| missing("VM not found"))?;
+    let mut request: Request = serde_json::from_value(row.get(0)).map_err(internal)?;
+    let mut guest: Guest = serde_json::from_value(row.get(1)).map_err(internal)?;
+    if !row.get::<_, bool>(2) || !guest.state.finished() {
+        return Err(conflict("stop the VM before changing its display"));
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 LIMIT 1",
+            &[&controller.0.name, &vm],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict(
+            "service group VM display settings are managed by the group",
+        ));
+    }
+    let boot = request
+        .boot
+        .as_mut()
+        .ok_or_else(|| conflict("snapshot VM has no editable boot settings"))?;
+    if !boot.graphics {
+        return Err(conflict("VM has no graphical display"));
+    }
+    boot.vram_mib = update.vram_mib;
+    boot.max_width = update.max_width;
+    boot.max_height = update.max_height;
+    boot::validate(boot).map_err(|error| bad(error.to_string()))?;
+    guest.vram_mib = Some(update.vram_mib);
+    guest.max_width = Some(update.max_width);
+    guest.max_height = Some(update.max_height);
+    tx.execute(
+        "UPDATE remu_cluster_vm SET request=$3,guest=$4,desired='stopped',request_key=NULL WHERE cluster=$1 AND id=$2",
+        &[&controller.0.name, &vm, &serde_json::to_value(&request).map_err(internal)?,
+          &serde_json::to_value(&guest).map_err(internal)?],
+    ).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(Json(guest))
+}
+
+async fn vm_restart(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(vm): Path<String>,
+) -> Http<(StatusCode, Json<Guest>)> {
+    auth(&controller, &headers)?;
+    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+    let guest = lookup(guests(&nodes, &tracked), &vm)?;
+    if !guest.state.finished() {
+        return Err(conflict("stop the VM before starting it again"));
+    }
+    let node = nodes
+        .into_iter()
+        .find(|node| Some(&node.endpoint.name) == guest.node.as_ref() && node.fresh)
+        .ok_or_else(|| unavailable("VM node is unavailable"))?;
+    let slot = controller.db().await.map_err(internal)?;
+    let row = slot
+        .as_ref()
+        .unwrap()
+        .query_opt(
+            "SELECT request,guest,observed FROM remu_cluster_vm WHERE cluster=$1 AND id=$2",
+            &[&controller.0.name, &guest.id],
+        )
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| missing("VM not found"))?;
+    if !row.get::<_, bool>(2) {
+        return Err(conflict("VM start has not yet been observed"));
+    }
+    let old: Guest = serde_json::from_value(row.get(1)).map_err(internal)?;
+    if !old.state.finished() {
+        return Err(conflict("VM is still active"));
+    }
+    if slot
+        .as_ref()
+        .unwrap()
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 LIMIT 1",
+            &[&controller.0.name, &guest.id],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict(
+            "service group VM lifecycle is managed by the group",
+        ));
+    }
+    let mut request: Request = serde_json::from_value(row.get(0)).map_err(internal)?;
+    drop(slot);
+    let boot = request
+        .boot
+        .as_mut()
+        .ok_or_else(|| conflict("snapshot VM cannot cold start from its saved state"))?;
+    if boot.graphics && old.max_height.is_none() {
+        boot.max_height = 1200; // preserved limit of VMs created before display settings existed
+    }
+    boot.create_disk_gib = 0; // never create the original RAW disk twice
+    boot::validate(boot).map_err(|error| bad(error.to_string()))?;
+    request.cluster_leases.clear();
+    let inspected = controller
+        .node_request(
+            node.endpoint.clone(),
+            Method::POST,
+            "/v1/node/inspect".into(),
+            Bytes::from(serde_json::to_vec(boot).map_err(internal)?),
+            None,
+        )
+        .await
+        .map_err(|_| unavailable("VM boot files could not be inspected"))?;
+    if !inspected.status.is_success() {
+        return Err(conflict("VM boot disk or ISO is unavailable on its node"));
+    }
+    let demand: DiskDemand = serde_json::from_slice(&inspected.body).map_err(internal)?;
+    let removed = controller
+        .node_request(
+            node.endpoint.clone(),
+            Method::DELETE,
+            format!("/v1/vms/{}", guest.id),
+            Bytes::new(),
+            None,
+        )
+        .await
+        .map_err(|_| unavailable("old VM process could not be cleared"))?;
+    if !matches!(
+        removed.status,
+        StatusCode::NO_CONTENT | StatusCode::NOT_FOUND
+    ) {
+        return Err(conflict("old VM process is still active"));
+    }
+    let instance = node
+        .sample
+        .as_ref()
+        .map(|sample| sample.instance.clone())
+        .unwrap_or_default();
+    let candidate = [(node.endpoint.name.clone(), instance, demand)];
+    let restarted = match controller
+        .reserve(
+            request,
+            &candidate,
+            None,
+            Some(&node.endpoint.name),
+            None,
+            None,
+            Some(&guest.id),
+        )
+        .await
+        .map_err(internal)?
+    {
+        Reservation::Guest(guest) => guest,
+        Reservation::Unavailable => return Err(conflict("VM resources or node are unavailable")),
+        Reservation::KeyConflict => return Err(conflict("VM request key conflict")),
+        Reservation::InvalidNetwork(message) => return Err(bad(message)),
+        Reservation::NetworkUnavailable(message) => return Err(conflict(message)),
+        Reservation::DiskInUse(uri) => {
+            return Err(conflict(format!("RBD image is already attached: {uri}")));
+        }
+    };
+    Ok((StatusCode::ACCEPTED, Json(restarted)))
+}
+
 async fn vm_delete(
     State(controller): State<Controller>,
     headers: HeaderMap,
@@ -2475,6 +2799,7 @@ async fn vm_start(
                     target,
                     None,
                     Some(&request),
+                    None,
                 )
                 .await
                 .map_err(internal)?
@@ -2540,7 +2865,7 @@ async fn vm_start(
         }
     }
     let guest = match controller
-        .reserve(request, &candidates, request_key, target, None, None)
+        .reserve(request, &candidates, request_key, target, None, None, None)
         .await
         .map_err(internal)?
     {

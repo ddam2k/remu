@@ -459,7 +459,9 @@ impl Controller {
         if updated != 0 {
             for guest in &sample.guests {
                 let updated_vm = tx.execute(
-                    "UPDATE remu_cluster_vm SET guest=$4,observed=true WHERE cluster=$1 AND node=$2 AND id=$3 AND instance=$5",
+                    "UPDATE remu_cluster_vm SET guest=$4,observed=true WHERE cluster=$1 AND node=$2 AND id=$3 AND instance=$5
+                     AND NOT (desired='stopped' AND guest->>'state' IN ('stopped','failed'))
+                     AND (observed OR $4::jsonb->>'state' NOT IN ('stopped','failed'))",
                     &[&self.0.name, &endpoint.name, &guest.id, &serde_json::to_value(guest)?, &sample.instance],
                 ).await?;
                 if updated_vm != 0 && guest.state.finished() {
@@ -539,6 +541,7 @@ impl Controller {
         target: Option<&str>,
         group: Option<(&str, i64)>,
         original: Option<&Request>,
+        restart_id: Option<&str>,
     ) -> Result<Reservation> {
         let boot = request.boot.as_ref().context("missing boot settings")?;
         let payload = serde_json::to_value(original.unwrap_or(&request))?;
@@ -550,6 +553,19 @@ impl Controller {
         let mut slot = self.db().await?;
         let tx = slot.as_mut().unwrap().transaction().await?;
         self.lock(&tx).await?;
+        let restart_node = if let Some(id) = restart_id {
+            let Some(row) = tx.query_opt(
+                "SELECT node,guest,observed FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE",
+                &[&self.0.name, &id],
+            ).await? else { return Ok(Reservation::Unavailable) };
+            let guest: Guest = serde_json::from_value(row.get(1))?;
+            if !guest.state.finished() || !row.get::<_, bool>(2) {
+                return Ok(Reservation::Unavailable);
+            }
+            Some(row.get::<_, String>(0))
+        } else {
+            None
+        };
         if let Some((name, _)) = group {
             if tx
                 .query_opt(
@@ -581,15 +597,16 @@ impl Controller {
             .filter(|uri| crate::rbd::is_uri(uri))
             .collect();
         for uri in &rbd_disks {
-            if tx
+            if let Some(row) = tx
                 .query_opt(
                     "SELECT vm_id FROM remu_cluster_disk_lease WHERE cluster=$1 AND uri=$2",
                     &[&self.0.name, uri],
                 )
                 .await?
-                .is_some()
             {
-                return Ok(Reservation::DiskInUse((*uri).clone()));
+                if restart_id != Some(row.get::<_, &str>(0)) {
+                    return Ok(Reservation::DiskInUse((*uri).clone()));
+                }
             }
         }
         let mut networks = Vec::new();
@@ -647,6 +664,9 @@ impl Controller {
                 })?;
                 let available = node.status(&tracked).available;
                 if !node.fresh
+                    || restart_node
+                        .as_ref()
+                        .is_some_and(|name| name != &node.endpoint.name)
                     || networks.iter().any(|(name, _, _, _)| {
                         !ready_networks.contains(&(node.endpoint.name.clone(), name.clone()))
                     })
@@ -676,7 +696,10 @@ impl Controller {
             return Ok(Reservation::Unavailable);
         };
         let mut guest = Guest {
-            id: format!("vm-{}", api::random_id()?),
+            id: match restart_id {
+                Some(id) => id.to_owned(),
+                None => format!("vm-{}", api::random_id()?),
+            },
             name: request.name.clone(),
             state: State::Starting,
             can_snapshot: false,
@@ -704,7 +727,7 @@ impl Controller {
         };
         for uri in &rbd_disks {
             tx.execute(
-                "INSERT INTO remu_cluster_disk_lease(cluster,uri,vm_id) VALUES($1,$2,$3)",
+                "INSERT INTO remu_cluster_disk_lease(cluster,uri,vm_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
                 &[&self.0.name, uri, &guest.id],
             )
             .await?;
@@ -714,8 +737,31 @@ impl Controller {
         dispatch_request.lan_cidr.clear();
         dispatch_request.lan_nat = false;
         dispatch_request.lans.clear();
+        dispatch_request.cluster_leases.clear();
         dispatch_request.source_node.clear();
         for (index, (name, cidr, nat, mtu)) in networks.iter().enumerate() {
+            if restart_id.is_some() {
+                if let Some(row) = tx.query_opt(
+                    "SELECT network,host(address) FROM remu_cluster_network_lease WHERE cluster=$1 AND vm_id=$2 AND nic_index=$3 FOR UPDATE",
+                    &[&self.0.name, &guest.id, &(index as i32)],
+                ).await? {
+                    if row.get::<_, String>(0) != *name {
+                        return Ok(Reservation::InvalidNetwork("held LAN lease does not match VM network".into()));
+                    }
+                    let address: Ipv4Addr = row.get::<_, String>(1).parse()?;
+                    tx.execute(
+                        "UPDATE remu_cluster_network_lease SET state='reserved' WHERE cluster=$1 AND vm_id=$2 AND nic_index=$3",
+                        &[&self.0.name, &guest.id, &(index as i32)],
+                    ).await?;
+                    dispatch_request.lans.push(crate::api::LanAttachment {
+                        name: name.clone(), cidr: cidr.clone(), nat: *nat,
+                    });
+                    dispatch_request.cluster_leases.push(crate::api::LanLease {
+                        name: name.clone(), cidr: cidr.clone(), address, nat: *nat, mtu: Some(*mtu),
+                    });
+                    continue;
+                }
+            }
             let (_, first, end) = crate::net::network_range(cidr)?;
             let rows = tx.query(
                 "SELECT host(address) FROM remu_cluster_network_lease WHERE cluster=$1 AND network=$2",
@@ -763,7 +809,14 @@ impl Controller {
         }
         guest.lan = dispatch_request.cluster_leases.first().cloned();
         guest.lans = dispatch_request.cluster_leases.clone();
-        tx.execute(
+        if restart_id.is_some() {
+            tx.execute(
+                "UPDATE remu_cluster_vm SET request=$3,guest=$4,reserve_bytes=$5,instance=$6,desired='running',observed=false,next_attempt=clock_timestamp(),request_key=NULL,source_request=$7 WHERE cluster=$1 AND id=$2",
+                &[&self.0.name, &guest.id, &serde_json::to_value(&dispatch_request)?,
+                  &serde_json::to_value(&guest)?, &(disk.reserve_bytes as i64), &sample.instance, &payload],
+            ).await?;
+        } else {
+            tx.execute(
             "INSERT INTO remu_cluster_vm(cluster,id,node,name,request,guest,reserve_bytes,instance,request_key,requested_node,source_request)
              VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
             &[
@@ -781,6 +834,7 @@ impl Controller {
             ],
         )
         .await?;
+        }
         if let Some((name, index)) = group {
             tx.execute(
                 "INSERT INTO remu_cluster_service_member
@@ -955,6 +1009,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await?
         {
@@ -966,6 +1021,7 @@ mod tests {
                 request.clone(),
                 &candidates,
                 Some("retry"),
+                None,
                 None,
                 None,
                 None,
@@ -983,6 +1039,7 @@ mod tests {
                     ..request
                 },
                 &candidates,
+                None,
                 None,
                 None,
                 None,
