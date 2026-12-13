@@ -635,6 +635,21 @@ func allowedRemu(method string, p []string) bool {
 			return false
 		}
 		switch p[1] {
+		case "iso":
+			if len(p) == 3 && validName(p[2]) {
+				return method == "GET"
+			}
+			if len(p) == 4 && validName(p[2]) && validName(p[3]) {
+				return method == "GET" || method == "DELETE"
+			}
+			if len(p) == 5 && validName(p[2]) && validName(p[3]) && p[4] == "complete" {
+				return method == "POST"
+			}
+			if len(p) == 6 && validName(p[2]) && validName(p[3]) && p[4] == "chunks" && method == "PUT" {
+				offset, err := strconv.ParseUint(p[5], 10, 64)
+				return err == nil && offset%(1<<20) == 0 && offset <= 16<<30
+			}
+			return false
 		case "raw":
 			if len(p) == 3 && validName(p[2]) {
 				return method == "GET" || method == "POST"
@@ -665,6 +680,9 @@ func allowedRemu(method string, p []string) bool {
 			return method == "GET"
 		}
 		if len(p) == 3 {
+			if p[2] == "cdrom" {
+				return method == "PUT" || method == "DELETE"
+			}
 			if p[2] == "console" {
 				return method == "GET" || method == "POST"
 			}
@@ -728,6 +746,10 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	var body io.Reader
 	if r.Method != "GET" {
 		limit := int64(64 << 10)
+		isoChunk := len(parts) == 6 && parts[0] == "storage" && parts[1] == "iso" && parts[4] == "chunks"
+		if isoChunk {
+			limit = 1 << 20
+		}
 		if len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" {
 			limit = 4096
 		}
@@ -736,7 +758,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 			fail(w, 413, "request too large")
 			return
 		}
-		if r.Method == "POST" || r.Method == "PUT" {
+		if (r.Method == "POST" || r.Method == "PUT") && !isoChunk {
 			if len(parts) == 3 && parts[2] == "console" {
 				if len(b) == 0 {
 					fail(w, 400, "empty console input")

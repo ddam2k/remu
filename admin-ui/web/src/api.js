@@ -4,7 +4,7 @@ export const auth = reactive({ user: null, csrf: '', ready: false })
 
 export async function request(path, options = {}) {
   const headers = { ...(options.headers || {}) }
-  if (options.body !== undefined && typeof options.body !== 'string') {
+  if (options.body !== undefined && typeof options.body !== 'string' && !(options.body instanceof Blob) && !(options.body instanceof ArrayBuffer)) {
     options.body = JSON.stringify(options.body)
     headers['Content-Type'] = 'application/json'
   }

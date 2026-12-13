@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -141,6 +142,47 @@ func TestSnapshotAllowlist(t *testing.T) {
 		if got := allowedRemu(tc.method, tc.parts); got != tc.want {
 			t.Fatalf("%s %v = %v, want %v", tc.method, tc.parts, got, tc.want)
 		}
+	}
+}
+
+func TestISOChunkProxyAndLimits(t *testing.T) {
+	a, _ := testApp(t)
+	cookie, csrf := loginTest(t, a, "admin", "admin-password-123")
+	var received []byte
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/storage/iso/node-a/install/chunks/0" || r.Method != "PUT" {
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Content-Type") != "application/octet-stream" {
+			t.Errorf("unexpected content type: %s", r.Header.Get("Content-Type"))
+		}
+		received, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"offset":1048576}`))
+	}))
+	defer up.Close()
+	a.upstream, _ = url.Parse(up.URL)
+	data := bytes.Repeat([]byte{0xa5}, 1<<20)
+	call := func(body []byte, path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("PUT", path, bytes.NewReader(body))
+		r.AddCookie(cookie)
+		r.Header.Set("X-CSRF-Token", csrf)
+		r.Header.Set("Content-Type", "application/octet-stream")
+		w := httptest.NewRecorder()
+		a.api(w, r)
+		return w
+	}
+	if got := call(data, "/api/remu/storage/iso/node-a/install/chunks/0"); got.Code != 200 {
+		t.Fatalf("ISO chunk upload: %d %s", got.Code, got.Body.String())
+	}
+	if !bytes.Equal(received, data) {
+		t.Fatal("ISO bytes changed in proxy")
+	}
+	if got := call(append(data, 0), "/api/remu/storage/iso/node-a/install/chunks/0"); got.Code != 413 {
+		t.Fatalf("oversized ISO chunk: %d", got.Code)
+	}
+	if got := call([]byte{1}, "/api/remu/storage/iso/node-a/install/chunks/1"); got.Code != 404 {
+		t.Fatalf("unaligned ISO chunk: %d", got.Code)
 	}
 }
 
