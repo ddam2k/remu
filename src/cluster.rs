@@ -443,7 +443,7 @@ pub async fn serve(
     token_file: PathBuf,
     database: String,
     name: String,
-    local: Option<RegisterNode>,
+    local: Option<(RegisterNode, SocketAddr)>,
     default_network_mtu: u32,
 ) -> Result<()> {
     ensure!(
@@ -484,8 +484,8 @@ pub async fn serve(
         .await
         .context("initialize cluster database")?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    if let Some(local) = local {
-        routes::register_local(&controller, local).await?;
+    if let Some((local, listen)) = local {
+        routes::register_local(&controller, local, listen).await?;
     }
     let monitor = tokio::spawn(controller.clone().monitor());
     let dispatch = tokio::spawn(controller.clone().dispatch());

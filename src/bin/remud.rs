@@ -3,7 +3,7 @@ use clap::{Parser, ValueEnum};
 use remu::{api, cluster, server};
 use std::{
     fs,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
 };
@@ -19,8 +19,11 @@ enum Role {
 #[derive(Parser)]
 #[command(version, about = "Manage Linux KVM virtual machines over REST")]
 struct Options {
-    #[arg(long,default_value=api::LISTEN)]
-    listen: SocketAddr,
+    #[arg(
+        long,
+        help = "API listener (node default: 0.0.0.0:8080; otherwise: 127.0.0.1:8080)"
+    )]
+    listen: Option<SocketAddr>,
     #[arg(long,default_value=api::ROOT)]
     snapshots: PathBuf,
     #[arg(long, env = "REMU_ISO_ROOT")]
@@ -33,7 +36,11 @@ struct Options {
     database_url: Option<String>,
     #[arg(long, default_value = "default")]
     cluster: String,
-    #[arg(long, default_value = "127.0.0.1:8081")]
+    #[arg(
+        long,
+        default_value = "0.0.0.0:8081",
+        help = "Node API listener in combined mode"
+    )]
     node_listen: SocketAddr,
     #[arg(long)]
     node_name: Option<String>,
@@ -47,9 +54,23 @@ struct Options {
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
+    let listen = options.listen.unwrap_or_else(|| {
+        match options.role {
+            Role::Node => "0.0.0.0:8080",
+            _ => api::LISTEN,
+        }
+        .parse()
+        .expect("valid default listener")
+    });
     if matches!(options.role, Role::Node | Role::Standalone) {
+        if matches!(options.role, Role::Standalone) {
+            ensure!(
+                listen.ip().is_loopback(),
+                "REST listener must use a loopback IP"
+            );
+        }
         return server::serve(
-            options.listen,
+            listen,
             options.snapshots,
             options.token_file,
             options.iso_root,
@@ -68,7 +89,7 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| options.snapshots.join("api.token"));
     if matches!(options.role, Role::Controller) {
         return cluster::serve(
-            options.listen,
+            listen,
             token,
             database,
             options.cluster,
@@ -77,8 +98,11 @@ async fn main() -> Result<()> {
         )
         .await;
     }
+    let node_listen = options.node_listen;
+    let overlapping_listeners = node_listen.port() == listen.port()
+        && (node_listen.ip() == listen.ip() || node_listen.ip().is_unspecified());
     ensure!(
-        options.node_listen != options.listen && options.node_listen.port() != 0,
+        node_listen.port() != 0 && !overlapping_listeners,
         "combined mode requires a separate, fixed node listener"
     );
     let node_name = match options.node_name {
@@ -100,25 +124,34 @@ async fn main() -> Result<()> {
         name: node_name,
         url: options
             .node_url
-            .unwrap_or_else(|| format!("http://{}", options.node_listen)),
+            .unwrap_or_else(|| format!("http://{}", local_node_address(node_listen))),
         token: server::token_at(&node_token)?,
         underlay_ip: options.underlay_ip,
     };
     tokio::try_join!(
         server::serve(
-            options.node_listen,
+            node_listen,
             options.snapshots,
             Some(node_token),
             options.iso_root
         ),
         cluster::serve(
-            options.listen,
+            listen,
             token,
             database,
             options.cluster,
-            Some(local),
+            Some((local, node_listen)),
             options.default_network_mtu,
         ),
     )?;
     Ok(())
+}
+
+fn local_node_address(mut listen: SocketAddr) -> SocketAddr {
+    match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => listen.set_ip(Ipv4Addr::LOCALHOST.into()),
+        IpAddr::V6(ip) if ip.is_unspecified() => listen.set_ip(Ipv6Addr::LOCALHOST.into()),
+        _ => {}
+    }
+    listen
 }

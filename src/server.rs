@@ -206,10 +206,6 @@ pub async fn serve(
     token: Option<PathBuf>,
     iso_root: Option<PathBuf>,
 ) -> Result<()> {
-    ensure!(
-        listen.ip().is_loopback(),
-        "REST listener must use a loopback IP"
-    );
     kvm::open()?;
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()

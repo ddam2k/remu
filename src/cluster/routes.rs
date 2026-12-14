@@ -1898,7 +1898,7 @@ async fn network_show(
         .ok_or_else(|| missing("network not found"))
 }
 
-fn endpoint(body: RegisterNode) -> Http<Endpoint> {
+fn endpoint(body: RegisterNode, local_listen: Option<SocketAddr>) -> Http<Endpoint> {
     let url: Uri = body.url.parse().map_err(|_| bad("invalid node URL"))?;
     let loopback = url
         .host()
@@ -1908,6 +1908,10 @@ fn endpoint(body: RegisterNode) -> Http<Endpoint> {
                 .ok()
         })
         .is_some_and(|ip| ip.is_loopback());
+    let local_listener = local_listen.is_some_and(|listen| {
+        !listen.ip().is_unspecified()
+            && url.authority().and_then(|a| a.as_str().parse().ok()) == Some(listen)
+    });
     if !valid_name(&body.name)
         || body.token.is_empty()
         || body.token.len() > 4096
@@ -1918,7 +1922,8 @@ fn endpoint(body: RegisterNode) -> Http<Endpoint> {
     if body.underlay_ip.is_some_and(|ip| !ip.is_private()) {
         return Err(bad("underlay IP must be a private IPv4 address"));
     }
-    if !matches!(url.scheme_str(), Some("https")) && !(url.scheme_str() == Some("http") && loopback)
+    if !matches!(url.scheme_str(), Some("https"))
+        && !(url.scheme_str() == Some("http") && (loopback || local_listener))
         || url
             .authority()
             .is_none_or(|authority| authority.as_str().contains('@'))
@@ -2030,8 +2035,12 @@ async fn register(controller: &Controller, endpoint: Endpoint) -> Http<NodeStatu
     .status(&[]))
 }
 
-pub(super) async fn register_local(controller: &Controller, body: RegisterNode) -> Result<()> {
-    let endpoint = endpoint(body).map_err(|error| anyhow::anyhow!(error.1))?;
+pub(super) async fn register_local(
+    controller: &Controller,
+    body: RegisterNode,
+    listen: SocketAddr,
+) -> Result<()> {
+    let endpoint = endpoint(body, Some(listen)).map_err(|error| anyhow::anyhow!(error.1))?;
     register(controller, endpoint)
         .await
         .map_err(|error| anyhow::anyhow!(error.1))?;
@@ -2045,7 +2054,7 @@ async fn node_add(
     Json(body): Json<RegisterNode>,
 ) -> Http<(StatusCode, Json<NodeStatus>)> {
     auth(&controller, &headers)?;
-    let endpoint = endpoint(body)?;
+    let endpoint = endpoint(body, None)?;
     let response = controller
         .node_request(
             endpoint.clone(),
