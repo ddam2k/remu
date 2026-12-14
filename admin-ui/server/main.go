@@ -33,6 +33,7 @@ const cookieName = "remu_admin_session"
 
 type Config struct {
 	Listen, RemuURL, TokenFile, DBPath, WebDir string
+	DatabaseURL                                string
 	TLSCert, TLSKey                            string
 	SecureCookie                               bool
 }
@@ -69,7 +70,7 @@ func main() {
 	flag.StringVar(&cfg.Listen, "listen", "127.0.0.1:3300", "web listener")
 	flag.StringVar(&cfg.RemuURL, "remu-url", "http://127.0.0.1:8080", "cluster controller URL")
 	flag.StringVar(&cfg.TokenFile, "token-file", "/var/lib/remu/api.token", "cluster controller token file")
-	flag.StringVar(&cfg.DBPath, "db", "remu-admin.db", "UI database path")
+	flag.StringVar(&cfg.DBPath, "db", "remu-admin.db", "SQLite database path or import source")
 	flag.StringVar(&cfg.WebDir, "web-dir", "../web/dist", "built Vue files")
 	flag.StringVar(&cfg.TLSCert, "tls-cert", "", "HTTPS certificate PEM")
 	flag.StringVar(&cfg.TLSKey, "tls-key", "", "HTTPS private key PEM")
@@ -80,27 +81,21 @@ func main() {
 	if flag.NArg() > 0 {
 		command = flag.Arg(0)
 	}
-	if err := os.MkdirAll(filepath.Dir(cfg.DBPath), 0700); err != nil {
-		log.Fatal(err)
+	cfg.DatabaseURL = strings.TrimSpace(os.Getenv("REMU_DATABASE_URL"))
+	if command == "import-sqlite" && cfg.DatabaseURL == "" {
+		log.Fatal("import-sqlite requires REMU_DATABASE_URL")
 	}
-	f, err := os.OpenFile(cfg.DBPath, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		log.Fatal(err)
-	}
-	if err := os.Chmod(cfg.DBPath, 0600); err != nil {
-		log.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", cfg.DBPath)
+	db, err := openDatabase(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer db.Close()
-	db.SetMaxOpenConns(1)
-	if err := migrate(db); err != nil {
-		log.Fatal(err)
+	if command == "import-sqlite" {
+		if err := importSQLite(cfg.DBPath, db); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("imported SQLite users, sessions and audit records")
+		return
 	}
 	if command == "create-admin" {
 		if username == "" {
@@ -148,24 +143,6 @@ func main() {
 		log.Fatal(server.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey))
 	}
 	log.Fatal(server.ListenAndServe())
-}
-
-func migrate(db *sql.DB) error {
-	_, err := db.Exec(`PRAGMA journal_mode=WAL;
-CREATE TABLE IF NOT EXISTS users (
- id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
- password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','operator','viewer')),
- active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, last_login TEXT
-);
-CREATE TABLE IF NOT EXISTS sessions (
- token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
- csrf TEXT NOT NULL, expires_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS audit (
- id INTEGER PRIMARY KEY, at TEXT NOT NULL, user_id INTEGER, username TEXT,
- action TEXT NOT NULL, resource TEXT NOT NULL, result TEXT NOT NULL
-);`)
-	return err
 }
 
 func randomToken() (string, error) {
@@ -219,7 +196,7 @@ func createUser(db *sql.DB, username, displayName, role, password string) error 
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec(`INSERT INTO users(username,display_name,password_hash,role,active,created_at) VALUES(?,?,?,?,1,?)`, username, displayName, hash, role, time.Now().UTC().Format(time.RFC3339))
+	_, err = db.Exec(`INSERT INTO users(username,display_name,password_hash,role,active,created_at) VALUES($1,$2,$3,$4,1,$5)`, username, displayName, hash, role, time.Now().UTC().Format(time.RFC3339))
 	return err
 }
 func validRole(s string) bool { return s == "admin" || s == "operator" || s == "viewer" }
@@ -300,7 +277,7 @@ func (a *App) session(r *http.Request) (*Session, error) {
 	var s Session
 	var active int
 	var expires int64
-	err = a.db.QueryRow(`SELECT u.id,u.username,u.display_name,u.role,u.active,u.created_at,COALESCE(u.last_login,''),s.csrf,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?`, hash).Scan(&s.User.ID, &s.User.Username, &s.User.DisplayName, &s.User.Role, &active, &s.User.CreatedAt, &s.User.LastLogin, &s.CSRF, &expires)
+	err = a.db.QueryRow(`SELECT u.id,u.username,u.display_name,u.role,u.active,u.created_at,COALESCE(u.last_login,''),s.csrf,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1`, hash).Scan(&s.User.ID, &s.User.Username, &s.User.DisplayName, &s.User.Role, &active, &s.User.CreatedAt, &s.User.LastLogin, &s.CSRF, &expires)
 	if err != nil || active != 1 || expires <= time.Now().Unix() {
 		return nil, errors.New("session expired")
 	}
@@ -315,7 +292,7 @@ func (a *App) audit(user *User, action, resource, result string) {
 		id = user.ID
 		username = user.Username
 	}
-	_, err := a.db.Exec(`INSERT INTO audit(at,user_id,username,action,resource,result) VALUES(?,?,?,?,?,?)`, time.Now().UTC().Format(time.RFC3339), id, username, action, resource, result)
+	_, err := a.db.Exec(`INSERT INTO audit(at,user_id,username,action,resource,result) VALUES($1,$2,$3,$4,$5,$6)`, time.Now().UTC().Format(time.RFC3339), id, username, action, resource, result)
 	if err != nil {
 		log.Print("audit insert: ", err)
 	}
@@ -353,7 +330,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"user": s.User, "csrf": s.CSRF})
 		return
 	case r.URL.Path == "/api/auth/logout" && r.Method == "POST":
-		_, _ = a.db.Exec(`DELETE FROM sessions WHERE token_hash=?`, s.Hash)
+		_, _ = a.db.Exec(`DELETE FROM sessions WHERE token_hash=$1`, s.Hash)
 		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: a.cfg.SecureCookie, SameSite: http.SameSiteLaxMode})
 		w.WriteHeader(204)
 		return
@@ -410,7 +387,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	var u User
 	var hash string
 	var active int
-	err := a.db.QueryRow(`SELECT id,username,display_name,role,active,created_at,COALESCE(last_login,''),password_hash FROM users WHERE username=?`, body.Username).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &active, &u.CreatedAt, &u.LastLogin, &hash)
+	err := a.db.QueryRow(`SELECT id,username,display_name,role,active,created_at,COALESCE(last_login,''),password_hash FROM users WHERE username=$1`, body.Username).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &active, &u.CreatedAt, &u.LastLogin, &hash)
 	if err != nil || active != 1 || !verifyPassword(hash, body.Password) {
 		a.loginMu.Lock()
 		a.loginFails[ip] = append(a.loginFails[ip], time.Now())
@@ -429,11 +406,26 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "session error")
 		return
 	}
-	if _, err = a.db.Exec(`INSERT INTO sessions(token_hash,user_id,csrf,expires_at) VALUES(?,?,?,?)`, hashToken(secret), u.ID, csrf, time.Now().Add(12*time.Hour).Unix()); err != nil {
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
 		fail(w, 500, "session error")
 		return
 	}
-	_, _ = a.db.Exec(`UPDATE users SET last_login=? WHERE id=?`, time.Now().UTC().Format(time.RFC3339), u.ID)
+	defer tx.Rollback()
+	now := time.Now()
+	err = tx.QueryRow(`UPDATE users SET last_login=$1 WHERE id=$2 AND active=1 AND password_hash=$3 RETURNING role,last_login`,
+		now.UTC().Format(time.RFC3339), u.ID, hash).Scan(&u.Role, &u.LastLogin)
+	if err == sql.ErrNoRows {
+		fail(w, 401, "invalid credentials")
+		return
+	}
+	if err == nil {
+		_, err = tx.Exec(`INSERT INTO sessions(token_hash,user_id,csrf,expires_at) VALUES($1,$2,$3,$4)`, hashToken(secret), u.ID, csrf, now.Add(12*time.Hour).Unix())
+	}
+	if err != nil || tx.Commit() != nil {
+		fail(w, 500, "session error")
+		return
+	}
 	u.Active = true
 	a.audit(&u, "login", "session", "ok")
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: secret, Path: "/", HttpOnly: true, Secure: a.cfg.SecureCookie, SameSite: http.SameSiteLaxMode, MaxAge: 12 * 3600})
@@ -491,12 +483,6 @@ func (a *App) users(w http.ResponseWriter, r *http.Request, s *Session) {
 		fail(w, 404, "user not found")
 		return
 	}
-	var role string
-	var active int
-	if err = a.db.QueryRow(`SELECT role,active FROM users WHERE id=?`, id).Scan(&role, &active); err != nil {
-		fail(w, 404, "user not found")
-		return
-	}
 	if len(parts) == 1 && r.Method == "PATCH" {
 		var b struct {
 			DisplayName string `json:"display_name"`
@@ -507,9 +493,34 @@ func (a *App) users(w http.ResponseWriter, r *http.Request, s *Session) {
 			fail(w, 400, "invalid user")
 			return
 		}
-		if role == "admin" && (!b.Active || b.Role != "admin") && a.adminCount() <= 1 {
-			fail(w, 409, "last admin cannot be disabled")
+		tx, err := a.db.BeginTx(r.Context(), nil)
+		if err != nil {
+			fail(w, 500, "database error")
 			return
+		}
+		defer tx.Rollback()
+		// Serialize role changes across PostgreSQL-backed UI instances.
+		if a.cfg.DatabaseURL != "" {
+			if _, err := tx.Exec(`LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+				fail(w, 500, "database error")
+				return
+			}
+		}
+		var role string
+		if err := tx.QueryRow(`SELECT role FROM users WHERE id=$1`, id).Scan(&role); err != nil {
+			fail(w, 404, "user not found")
+			return
+		}
+		if role == "admin" && (!b.Active || b.Role != "admin") {
+			var adminCount int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE active=1 AND role='admin'`).Scan(&adminCount); err != nil {
+				fail(w, 500, "database error")
+				return
+			}
+			if adminCount <= 1 {
+				fail(w, 409, "last admin cannot be disabled")
+				return
+			}
 		}
 		if id == s.User.ID && (!b.Active || b.Role != "admin") {
 			fail(w, 409, "cannot remove own admin access")
@@ -519,19 +530,24 @@ func (a *App) users(w http.ResponseWriter, r *http.Request, s *Session) {
 		if b.Active {
 			v = 1
 		}
-		_, err = a.db.Exec(`UPDATE users SET display_name=?,role=?,active=? WHERE id=?`, b.DisplayName, b.Role, v, id)
-		if err != nil {
+		_, err = tx.Exec(`UPDATE users SET display_name=$1,role=$2,active=$3 WHERE id=$4`, b.DisplayName, b.Role, v, id)
+		if err == nil && (!b.Active || b.Role != role) {
+			_, err = tx.Exec(`DELETE FROM sessions WHERE user_id=$1`, id)
+		}
+		if err != nil || tx.Commit() != nil {
 			fail(w, 500, "database error")
 			return
-		}
-		if !b.Active || b.Role != role {
-			_, _ = a.db.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
 		}
 		a.audit(&s.User, "update_user", parts[0], "ok")
 		w.WriteHeader(204)
 		return
 	}
 	if len(parts) == 2 && r.Method == "POST" {
+		var exists int
+		if err := a.db.QueryRow(`SELECT 1 FROM users WHERE id=$1`, id).Scan(&exists); err != nil {
+			fail(w, 404, "user not found")
+			return
+		}
 		switch parts[1] {
 		case "password":
 			var b struct {
@@ -546,28 +562,34 @@ func (a *App) users(w http.ResponseWriter, r *http.Request, s *Session) {
 				fail(w, 400, err.Error())
 				return
 			}
-			_, err = a.db.Exec(`UPDATE users SET password_hash=? WHERE id=?`, hash, id)
+			tx, err := a.db.BeginTx(r.Context(), nil)
 			if err != nil {
 				fail(w, 500, "database error")
 				return
 			}
-			_, _ = a.db.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
+			defer tx.Rollback()
+			_, err = tx.Exec(`UPDATE users SET password_hash=$1 WHERE id=$2`, hash, id)
+			if err == nil {
+				_, err = tx.Exec(`DELETE FROM sessions WHERE user_id=$1`, id)
+			}
+			if err != nil || tx.Commit() != nil {
+				fail(w, 500, "database error")
+				return
+			}
 			a.audit(&s.User, "reset_password", parts[0], "ok")
 			w.WriteHeader(204)
 			return
 		case "revoke-sessions":
-			_, _ = a.db.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
+			if _, err := a.db.Exec(`DELETE FROM sessions WHERE user_id=$1`, id); err != nil {
+				fail(w, 500, "database error")
+				return
+			}
 			a.audit(&s.User, "revoke_sessions", parts[0], "ok")
 			w.WriteHeader(204)
 			return
 		}
 	}
 	fail(w, 404, "not found")
-}
-func (a *App) adminCount() int {
-	var n int
-	_ = a.db.QueryRow(`SELECT COUNT(*) FROM users WHERE active=1 AND role='admin'`).Scan(&n)
-	return n
 }
 func (a *App) auditList(w http.ResponseWriter) {
 	rows, err := a.db.Query(`SELECT id,at,COALESCE(username,''),action,resource,result FROM audit ORDER BY id DESC LIMIT 300`)

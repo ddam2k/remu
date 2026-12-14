@@ -14,7 +14,17 @@ go build -o remu-admin .
 
 ## 초기 계정과 실행
 
-Go 서버는 클러스터 컨트롤러와 같은 호스트에서 실행하고 `/var/lib/remu/api.token`을 읽을 수 있어야 한다. 첫 관리자는 비밀번호를 표준 입력으로 전달해 만든다.
+Go 서버에는 컨트롤러 API 접속 주소와 컨트롤러 API 토큰 파일이 필요하다. 같은 노드와 VM을 표시할 UI들은 같은 클러스터를 서비스하는 컨트롤러에 연결한다.
+
+UI 인스턴스 사이에 계정·세션·감사 기록을 공유하려면 각 Go 서버에 컨트롤러와 같은 `REMU_DATABASE_URL`을 설정한다. UI는 해당 PostgreSQL의 `remu_admin` 스키마에 자체 테이블을 생성한다. DB 연결 문자열은 서비스의 권한 제한 환경 파일에서 제공한다. 환경 변수를 생략하면 `--db` 경로의 로컬 SQLite를 사용한다.
+
+이미 계정이 있는 SQLite 배포를 전환하려면 기존 UI를 중지하고, 같은 환경 변수와 아래 명령으로 PostgreSQL에 가져온다. 대상 UI 저장소가 비어 있을 때 한 번 실행하며, 여러 SQLite 배포가 있었다면 계정 원본으로 사용할 DB에서 실행한다.
+
+```sh
+./remu-admin --db /path/to/remu-admin.db import-sqlite
+```
+
+새 저장소라면 비밀번호를 표준 입력으로 전달해 첫 관리자를 만든다. 아래 명령은 `REMU_DATABASE_URL`이 설정되어 있으면 PostgreSQL을 사용한다.
 
 ```sh
 cd admin-ui/server
