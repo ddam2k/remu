@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -8,11 +9,15 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const screenFrameLimit = 40 << 20
+const (
+	screenFrameLimit      = 40 << 20
+	screenSessionInterval = time.Second
+	screenSessionTimeout  = 500 * time.Millisecond
+)
 
 // RSD1: magic(4), kind(1), width(2), height(2), then either a full PNG
 // (kind 0) or count(2) and [x,y,w,h (2 each), png length(4), PNG] patches.
-func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request) {
+func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request, session *Session) {
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/remu/"), "/")
 	if len(parts) != 4 || parts[0] != "vms" || parts[2] != "screen" || parts[3] != "ws" || !validName(parts[1]) || r.URL.RawQuery != "" {
 		fail(w, http.StatusNotFound, "unknown VM screen")
@@ -59,6 +64,34 @@ func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer browser.Close()
 	browser.SetReadLimit(256)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	sessionDone := make(chan struct{})
+	go func() {
+		defer close(sessionDone)
+		ticker := time.NewTicker(screenSessionInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			check, stopCheck := context.WithTimeout(ctx, screenSessionTimeout)
+			current, err := a.session(r.WithContext(check))
+			stopCheck()
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil || current.User.ID != session.User.ID || current.User.Role != session.User.Role {
+				cancel()
+				closeGraphicConnection(browser, websocket.ClosePolicyViolation, "input permission denied")
+				_ = browser.Close()
+				_ = backend.Close()
+				return
+			}
+		}
+	}()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -66,15 +99,14 @@ func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request) {
 		audited := false
 		for {
 			kind, raw, err := browser.ReadMessage()
-			if err != nil {
+			if err != nil || ctx.Err() != nil {
 				return
 			}
 			if kind != websocket.TextMessage {
 				closeGraphicConnection(browser, websocket.CloseUnsupportedData, "input must be JSON text")
 				return
 			}
-			session, err := a.session(r)
-			if err != nil || session.User.Role == "viewer" {
+			if session.User.Role == "viewer" || session.ExpiresAt <= time.Now().Unix() {
 				closeGraphicConnection(browser, websocket.ClosePolicyViolation, "input permission denied")
 				return
 			}
@@ -106,6 +138,8 @@ func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+	cancel()
 	_ = browser.Close()
 	<-done
+	<-sessionDone
 }

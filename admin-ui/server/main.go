@@ -58,9 +58,10 @@ type User struct {
 }
 
 type Session struct {
-	User User
-	CSRF string
-	Hash string
+	User      User
+	CSRF      string
+	Hash      string
+	ExpiresAt int64
 }
 
 func main() {
@@ -276,9 +277,8 @@ func (a *App) session(r *http.Request) (*Session, error) {
 	hash := hashToken(c.Value)
 	var s Session
 	var active int
-	var expires int64
-	err = a.db.QueryRow(`SELECT u.id,u.username,u.display_name,u.role,u.active,u.created_at,COALESCE(u.last_login,''),s.csrf,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1`, hash).Scan(&s.User.ID, &s.User.Username, &s.User.DisplayName, &s.User.Role, &active, &s.User.CreatedAt, &s.User.LastLogin, &s.CSRF, &expires)
-	if err != nil || active != 1 || expires <= time.Now().Unix() {
+	err = a.db.QueryRowContext(r.Context(), `SELECT u.id,u.username,u.display_name,u.role,u.active,u.created_at,COALESCE(u.last_login,''),s.csrf,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1`, hash).Scan(&s.User.ID, &s.User.Username, &s.User.DisplayName, &s.User.Role, &active, &s.User.CreatedAt, &s.User.LastLogin, &s.CSRF, &s.ExpiresAt)
+	if err != nil || active != 1 || s.ExpiresAt <= time.Now().Unix() {
 		return nil, errors.New("session expired")
 	}
 	s.User.Active = true
@@ -338,7 +338,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"mode": "cluster", "role": s.User.Role})
 		return
 	case strings.HasPrefix(r.URL.Path, "/api/remu/vms/") && strings.HasSuffix(r.URL.Path, "/screen/ws") && r.Method == "GET":
-		a.screenWebSocket(w, r)
+		a.screenWebSocket(w, r, s)
 		return
 	case r.URL.Path == "/api/users" || strings.HasPrefix(r.URL.Path, "/api/users/"):
 		a.users(w, r, s)

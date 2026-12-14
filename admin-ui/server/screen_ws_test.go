@@ -1,14 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
-	"github.com/gorilla/websocket"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 const testVM = "vm-0123456789abcdef0123456789abcdef"
@@ -57,7 +59,7 @@ func TestScreenWebSocketRelaysVideoAndInput(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(a.api))
 	defer server.Close()
 	endpoint := "ws" + server.URL[4:] + "/api/remu/vms/" + testVM + "/screen/ws"
-	cookie, _ := loginTest(t, a, "admin", "admin-password-123")
+	cookie, csrf := loginTest(t, a, "admin", "admin-password-123")
 	dial := func(origin string, auth bool) (*websocket.Conn, *http.Response, error) {
 		header := http.Header{"Origin": []string{origin}}
 		if auth {
@@ -87,6 +89,12 @@ func TestScreenWebSocketRelaysVideoAndInput(t *testing.T) {
 	if err != nil || kind != websocket.BinaryMessage || string(got) != string(packet) {
 		t.Fatalf("video relay: %v %v", kind, err)
 	}
+	// Hold the only database connection while the first input is relayed.
+	dbConn, err := a.db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbConn.Close()
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"key","code":"KeyA","down":true}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -96,8 +104,9 @@ func TestScreenWebSocketRelaysVideoAndInput(t *testing.T) {
 			t.Fatalf("key: %+v", event)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("key not relayed")
+		t.Fatal("key relay waited for the database")
 	}
+	dbConn.Close()
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"mouse","dx":3,"dy":-2,"buttons":1}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -132,5 +141,18 @@ func TestScreenWebSocketRelaysVideoAndInput(t *testing.T) {
 	}
 	if httpRequests.Load() != 0 || wsRequests.Load() != 2 {
 		t.Fatalf("upstream requests HTTP=%d WS=%d", httpRequests.Load(), wsRequests.Load())
+	}
+
+	logout := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	logout.AddCookie(cookie)
+	logout.Header.Set("X-CSRF-Token", csrf)
+	result := httptest.NewRecorder()
+	a.api(result, logout)
+	if result.Code != http.StatusNoContent {
+		t.Fatalf("logout failed: %d %s", result.Code, result.Body.String())
+	}
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, _, err := conn.ReadMessage(); !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+		t.Fatalf("idle WebSocket did not close after session revocation: %v", err)
 	}
 }
