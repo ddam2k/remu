@@ -80,6 +80,8 @@ PostgreSQL과 KVM 통합 동작은 `python3 tests/cluster.py --bin target/releas
 
 ## 부팅 및 장치
 
+VM 한 대가 KVM에서 실행되는 과정은 [remu의 KVM 실행 루프](docs/kvm-run-loop.md)에 있습니다.
+
 | 기능 | 옵션 |
 | --- | --- |
 | vCPU 및 RAM | `--cpus 1..16`, `--mem 256..65536` MiB |
