@@ -280,9 +280,14 @@ func TestQCOW2Transfers(t *testing.T) {
 	admin, csrf := loginTest(t, a, "admin", "admin-password-123")
 	viewer, viewerCSRF := loginTest(t, a, "viewer", "viewer-password-123")
 	const path = "/storage/raw/node-a/root/qcow2"
+	const capabilities = "/storage/raw/node-a/qcow2/capabilities"
 	const attachment = `attachment; filename="root.qcow2"`
 	data := bytes.Repeat([]byte{0xa5}, 3<<20)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1"+capabilities && r.Method == http.MethodGet {
+			writeJSON(w, http.StatusOK, map[string]bool{"supported": false})
+			return
+		}
 		if r.URL.Path != "/v1"+path {
 			t.Errorf("unexpected upstream path %s", r.URL.Path)
 		}
@@ -301,6 +306,13 @@ func TestQCOW2Transfers(t *testing.T) {
 	}))
 	defer up.Close()
 	a.upstream, _ = url.Parse(up.URL)
+	capabilityRequest := httptest.NewRequest(http.MethodGet, "/api/remu"+capabilities, nil)
+	capabilityRequest.AddCookie(admin)
+	capabilityResponse := httptest.NewRecorder()
+	a.api(capabilityResponse, capabilityRequest)
+	if capabilityResponse.Code != 200 || !strings.Contains(capabilityResponse.Body.String(), `"supported":false`) {
+		t.Fatalf("QCOW2 capability check: %d %s", capabilityResponse.Code, capabilityResponse.Body.String())
+	}
 	call := func(method string, user *http.Cookie, token string, size int64) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, "/api/remu"+path, nil)
 		r.AddCookie(user)

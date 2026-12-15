@@ -687,6 +687,9 @@ func allowedRemu(method string, p []string) bool {
 			if len(p) == 3 && validName(p[2]) {
 				return method == "GET" || method == "POST"
 			}
+			if len(p) == 5 && validName(p[2]) && p[3] == "qcow2" && p[4] == "capabilities" {
+				return method == "GET"
+			}
 			if rawQCOW2Path(p) {
 				return method == "GET" || method == "POST"
 			}

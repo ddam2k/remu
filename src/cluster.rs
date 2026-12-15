@@ -407,6 +407,7 @@ impl Controller {
             let auth = format!("Bearer {}", node.token);
             let mut response = match method {
                 Method::GET => agent.get(url).header("Authorization", auth).call()?,
+                Method::OPTIONS => agent.options(url).header("Authorization", auth).call()?,
                 Method::POST => {
                     let mut request = agent.post(url).header("Authorization", auth).header(
                         "Content-Type",

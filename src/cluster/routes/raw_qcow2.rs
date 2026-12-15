@@ -1,8 +1,11 @@
-use super::{Controller, Endpoint, Http, auth, bad, internal, raw_node, unavailable, valid_name};
+use super::{
+    Controller, Endpoint, Error, Http, auth, bad, internal, raw_node, unavailable, valid_name,
+};
 use axum::{
+    Json,
     body::{Body, Bytes},
     extract::{Path, State},
-    http::{HeaderMap, header},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use futures_util::{TryStreamExt, stream};
@@ -14,6 +17,54 @@ use tokio::sync::mpsc;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
+
+pub(super) async fn capabilities(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(node): Path<String>,
+) -> Http<Json<serde_json::Value>> {
+    auth(&controller, &headers)?;
+    let node = raw_node(&controller, &node).await?;
+    let supported = supports_qcow2(&controller, &node).await?;
+    Ok(Json(serde_json::json!({ "supported": supported })))
+}
+
+async fn supports_qcow2(controller: &Controller, node: &Endpoint) -> Http<bool> {
+    // Axum advertises the route's methods without opening an image. A worker
+    // from before QCOW2 support instead returns 404 for the same request.
+    let reply = controller
+        .node_request(
+            node.clone(),
+            Method::OPTIONS,
+            "/v1/node/storage/raw/qcow2-probe/qcow2".into(),
+            Bytes::new(),
+            None,
+        )
+        .await
+        .map_err(|_| unavailable("node QCOW2 capabilities unavailable"))?;
+    match reply.status {
+        StatusCode::NOT_FOUND => Ok(false),
+        StatusCode::METHOD_NOT_ALLOWED => {
+            Ok(reply.headers.get_all(header::ALLOW).iter().any(|value| {
+                value
+                    .to_str()
+                    .is_ok_and(|methods| methods.split(',').any(|method| method.trim() == "POST"))
+            }))
+        }
+        _ => Err(unavailable("node QCOW2 capabilities unavailable")),
+    }
+}
+
+async fn check_qcow2(controller: &Controller, node: &Endpoint) -> Http<()> {
+    if supports_qcow2(controller, node).await? {
+        Ok(())
+    } else {
+        Err(Error(
+            StatusCode::NOT_IMPLEMENTED,
+            "selected RAW storage node does not support QCOW2 transfers".into(),
+        ))
+    }
+}
 
 fn node_url(node: &Endpoint, name: &str) -> Http<String> {
     if !valid_name(name) {
@@ -31,6 +82,7 @@ pub(super) async fn import(
     auth(&controller, &headers)?;
     let node = raw_node(&controller, &node).await?;
     let url = node_url(&node, &name)?;
+    check_qcow2(&controller, &node).await?;
     let agent = controller.0.artifact_agent.clone();
     let stream = body.into_data_stream().map_err(io::Error::other);
     let mut upload = SyncIoBridge::new(StreamReader::new(stream));
@@ -59,6 +111,7 @@ pub(super) async fn export(
     auth(&controller, &headers)?;
     let node = raw_node(&controller, &node).await?;
     let url = node_url(&node, &name)?;
+    check_qcow2(&controller, &node).await?;
     let agent = controller.0.artifact_agent.clone();
     let reply = tokio::task::spawn_blocking(move || {
         agent

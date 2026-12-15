@@ -107,6 +107,10 @@ pub(super) fn router(controller: Controller) -> Router {
             "/v1/storage/raw/{node}/{name}/qcow2",
             get(raw_qcow2::export).post(raw_qcow2::import),
         )
+        .route(
+            "/v1/storage/raw/{node}/qcow2/capabilities",
+            get(raw_qcow2::capabilities),
+        )
         .route("/v1/storage/rbd", get(rbd_list).post(rbd_create))
         .route(
             "/v1/storage/rbd/{name}",

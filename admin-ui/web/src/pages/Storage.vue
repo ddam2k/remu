@@ -14,6 +14,7 @@ const rawName = ref(''), rawSize = ref(8), rbdName = ref(''), rbdSize = ref(8), 
 const resizing = ref(null), newSize = ref(8)
 const isoFile = ref(null), isoName = ref(''), isoFileInput = ref(null)
 const qcow2File = ref(null), qcow2Name = ref(''), qcow2Input = ref(null)
+const qcow2Supported = ref(null), qcow2CheckError = ref('')
 const canEdit = computed(() => auth.user?.role !== 'viewer')
 const gib = bytes => bytes == null ? '—' : (bytes / 1073741824).toFixed(1) + ' GiB'
 const vmLink = query => ({ path: '/vms/new', query })
@@ -50,7 +51,19 @@ async function loadIso() {
   try { iso.value = await remu('storage/iso') }
   catch (e) { iso.value = []; listErrors.value.iso = e.message }
 }
-watch(node, () => { raw.value = []; loadRaw() }, { immediate: true })
+async function loadQCOW2Support() {
+  const selected = node.value
+  qcow2Supported.value = null
+  qcow2CheckError.value = ''
+  if (!selected || !canEdit.value) return
+  try {
+    const status = await remu(`storage/raw/${encodeURIComponent(selected)}/qcow2/capabilities`)
+    if (node.value === selected) qcow2Supported.value = status.supported === true
+  } catch (e) {
+    if (node.value === selected) qcow2CheckError.value = e.message
+  }
+}
+watch(node, () => { raw.value = []; loadRaw(); loadQCOW2Support() }, { immediate: true })
 watch(() => isoUpload.value?.phase, phase => { if (phase === 'complete') loadIso() })
 watch(() => qcow2Import.value?.phase, phase => {
   if (phase === 'complete' && qcow2Import.value.node === node.value) loadRaw()
@@ -88,7 +101,7 @@ function selectQCOW2(event) {
 }
 async function importQCOW2() {
   const file = qcow2File.value, name = qcow2Name.value
-  if (!file || !node.value || busy.value || qcow2ImportBusy.value) return
+  if (!file || !node.value || busy.value || qcow2ImportBusy.value || !qcow2Supported.value) return
   error.value = ''; notice.value = ''
   if (raw.value.some(image => image.name === name)) {
     error.value = `${name} RAW 이미지가 이미 있습니다.`
@@ -122,7 +135,7 @@ function removeIso(item) {
 </script>
 
 <template>
-  <div class="page-head"><div><div class="eyebrow">STORAGE</div><h1>디스크 및 공유 스토리지</h1><p>RAW, RBD, CephFS, ISO 자원을 만들고 VM에 할당합니다.</p></div><button class="button" :disabled="busy" @click="load();loadRaw();loadIso()">↻ 새로고침</button></div>
+  <div class="page-head"><div><div class="eyebrow">STORAGE</div><h1>디스크 및 공유 스토리지</h1><p>RAW, RBD, CephFS, ISO 자원을 만들고 VM에 할당합니다.</p></div><button class="button" :disabled="busy" @click="load();loadRaw();loadIso();loadQCOW2Support()">↻ 새로고침</button></div>
   <p v-if="error" class="error-banner">{{ error }}</p><p v-if="notice" class="success-banner">{{ notice }}</p>
   <div v-if="loading" class="empty">불러오는 중…</div>
   <template v-else>
@@ -141,11 +154,16 @@ function removeIso(item) {
     <section v-show="tab === 'raw'" class="panel"><div class="panel-head"><div><div class="eyebrow">HOST STORAGE</div><h2>RAW 호스트 디스크</h2></div><label class="storage-node">노드<select v-model="node" :disabled="busy"><option v-for="n in nodes" :key="n.name" :value="n.name">{{ n.name }} · {{ n.state }}</option></select></label></div>
       <p class="storage-description">선택한 노드의 관리 디렉터리에 희소 RAW 이미지를 만듭니다. VM은 해당 노드에 배치됩니다.</p>
       <form v-if="canEdit" class="storage-create" @submit.prevent="create('raw')"><label>이름<input v-model.trim="rawName" required pattern="[A-Za-z0-9_-]{1,48}" placeholder="root-01"></label><label>크기 (GiB)<input v-model.number="rawSize" type="number" min="1" max="128" required></label><button class="primary" :disabled="busy || !node">RAW 생성</button></form>
-      <form v-if="canEdit" class="storage-create" :aria-busy="qcow2ImportBusy" @submit.prevent="importQCOW2">
+      <form v-if="canEdit && qcow2Supported" class="storage-create" :aria-busy="qcow2ImportBusy" @submit.prevent="importQCOW2">
         <label>QCOW2 파일<input ref="qcow2Input" type="file" accept=".qcow2,.img" required :disabled="busy || qcow2ImportBusy" @change="selectQCOW2"></label>
         <label>새 RAW 이름<input v-model.trim="qcow2Name" required pattern="[A-Za-z0-9_\-]{1,48}" :disabled="busy || qcow2ImportBusy"></label>
         <button class="primary" :disabled="busy || qcow2ImportBusy || !node || !qcow2File">QCOW2 가져오기</button>
       </form>
+      <p v-else-if="canEdit && node" class="storage-description" role="status">
+        <template v-if="qcow2CheckError">QCOW2 지원 여부를 확인할 수 없습니다. {{ qcow2CheckError }}</template>
+        <template v-else-if="qcow2Supported === false">{{ node }}에서는 QCOW2를 사용할 수 없습니다. 다른 노드를 선택하세요.</template>
+        <template v-else>QCOW2 지원 여부를 확인하는 중…</template>
+      </p>
       <div v-if="!raw.length" class="empty">관리형 RAW 이미지가 없습니다.</div>
       <div v-else class="table-scroll">
         <table>
@@ -156,7 +174,7 @@ function removeIso(item) {
               <td>{{ gib(item.allocated_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td>
               <td><div v-if="canEdit" class="actions">
                 <RouterLink class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node})">VM 부트로 사용</RouterLink>
-                <a class="button small" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
+                <a v-if="qcow2Supported" class="button small" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
                   target="_blank" rel="noopener" title="VM에서 사용 중이지 않은 RAW 디스크를 다운로드합니다.">QCOW2 내보내기</a>
                 <button class="button small" :disabled="busy" @click="beginResize('raw',item)">확장</button>
                 <button class="danger small" :disabled="busy" @click="remove('raw',item)">삭제</button>
