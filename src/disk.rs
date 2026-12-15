@@ -33,6 +33,7 @@ pub fn create(path: &Path, gib: u16) -> Result<()> {
 
 pub struct Disk {
     base: Option<File>,
+    base_len: u64,
     rbd: Option<crate::rbd::Image>,
     overlay: Option<File>,
     persistent_map: Option<overlay::AllocationMap>,
@@ -52,6 +53,7 @@ impl Disk {
         Ok(Self {
             len: image.len,
             base: None,
+            base_len: 0,
             rbd: Some(image),
             overlay: None,
             persistent_map: None,
@@ -125,13 +127,22 @@ impl Disk {
 
     fn new(base: File, overlay: Option<File>) -> Result<Self> {
         let metadata = base.metadata()?;
-        let len = metadata.len();
+        let base_len = metadata.len();
         ensure!(
-            metadata.is_file() && (512..=MAX_DISK).contains(&len) && len % 512 == 0,
+            metadata.is_file() && (512..=MAX_DISK).contains(&base_len) && base_len % 512 == 0,
             "invalid RAW disk size"
+        );
+        let len = match &overlay {
+            Some(overlay) => overlay.metadata()?.len(),
+            None => base_len,
+        };
+        ensure!(
+            (base_len..=MAX_DISK).contains(&len) && len % 512 == 0,
+            "invalid overlay size"
         );
         Ok(Self {
             base: Some(base),
+            base_len,
             rbd: None,
             overlay,
             persistent_map: None,
@@ -156,15 +167,23 @@ impl Disk {
         while !rest.is_empty() {
             let page = position / BLOCK as u64;
             let size = (BLOCK - position as usize % BLOCK).min(rest.len());
-            let file = self
-                .overlay
-                .as_ref()
-                .filter(|_| self.has_page(page))
-                .unwrap_or(base);
-            file.read_exact_at(&mut rest[..size], position)?;
+            if let Some(file) = self.overlay.as_ref().filter(|_| self.has_page(page)) {
+                file.read_exact_at(&mut rest[..size], position)?;
+            } else {
+                self.read_base(base, position, &mut rest[..size])?;
+            }
             position += size as u64;
             rest = &mut rest[size..];
         }
+        Ok(())
+    }
+
+    fn read_base(&self, base: &File, offset: u64, data: &mut [u8]) -> io::Result<()> {
+        let count = self.base_len.saturating_sub(offset).min(data.len() as u64) as usize;
+        if count != 0 {
+            base.read_exact_at(&mut data[..count], offset)?;
+        }
+        data[count..].fill(0);
         Ok(())
     }
 
@@ -192,7 +211,7 @@ impl Disk {
                 let size = (BLOCK - start).min(rest.len());
                 if !self.has_page(page) {
                     let count = ((self.len - page_start) as usize).min(BLOCK);
-                    base.read_exact_at(&mut buffer[..count], page_start)?;
+                    self.read_base(base, page_start, &mut buffer[..count])?;
                     buffer[start..start + size].copy_from_slice(&rest[..size]);
                     overlay.write_all_at(&buffer[..count], page_start)?;
                     if let Some(map) = &mut self.persistent_map {
@@ -332,6 +351,9 @@ impl Disk {
     pub fn full_image(&self, out: &File) -> Result<()> {
         ensure!(self.rbd.is_none(), "RBD snapshots are not supported");
         sparse_copy(self.base.as_ref().unwrap(), out)?;
+        if self.len != self.base_len {
+            out.set_len(self.len)?;
+        }
         let mut data = [0; BLOCK];
         let pages: Box<dyn Iterator<Item = u64> + '_> = match &self.persistent_map {
             Some(map) => Box::new(map.pages()),

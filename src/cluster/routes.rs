@@ -2647,6 +2647,7 @@ async fn vm_restart(
     }
     boot.create_disk_gib = 0; // never create the original RAW disk twice
     boot.overlay_base.clear();
+    boot.overlay_size_bytes = None;
     boot::validate(boot).map_err(|error| bad(error.to_string()))?;
     request.cluster_leases.clear();
     let inspected = controller

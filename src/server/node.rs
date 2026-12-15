@@ -190,11 +190,16 @@ pub(super) async fn inspect(
     if !boot.overlay_base.is_empty() || crate::disk::overlay::is_overlay(&volumes, path) {
         if boot.fast_boot || boot.create_disk_gib != 0 {
             return Err(bad(
-                "overlays require firmware or explicit kernel boot and inherit the base size",
+                "overlays require firmware or explicit kernel boot and use the overlay size field",
             ));
         }
-        let (bytes, allocated) = crate::disk::overlay::inspect(&volumes, path, &boot.overlay_base)
-            .map_err(|error| conflict(&format!("{error:#}")))?;
+        let (bytes, allocated) = crate::disk::overlay::inspect(
+            &volumes,
+            path,
+            &boot.overlay_base,
+            boot.overlay_size_bytes,
+        )
+        .map_err(|error| conflict(&format!("{error:#}")))?;
         return Ok(Json(DiskDemand {
             bytes,
             reserve_bytes: bytes.saturating_sub(allocated),

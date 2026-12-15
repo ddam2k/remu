@@ -41,7 +41,7 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`, CephFS 생성 본�
 
 VM에 할당할 때 RAW 응답의 `path`를 `boot.disk`에 넣고 해당 노드를 `X-Remu-Target-Node`로 지정한다. RBD 응답의 `uri`는 `boot.disk` 또는 `boot.data_disks`에 넣는다. 데이터 디스크는 RBD 부트 디스크를 쓰는 VM에 최대 7개까지 연결할 수 있다. CephFS 응답의 `export`는 `boot.shared_folder`에 넣는다. 이 값은 `remu-share/{name}`이고, 게스트의 VirtIO-fs 마운트 태그는 항상 `remu-share`다. 할당은 VM 생성 시 적용되며 실행 중 핫플러그는 지원하지 않는다.
 
-VM을 만들면서 영구 오버레이를 생성하려면 `boot.disk`에 같은 노드의 관리형 RAW 디렉터리 안에 있는 새 `{name}.raw` 경로를, `boot.overlay_base`에 기존 관리형 RAW의 이름을 지정한다. `X-Remu-Target-Node`는 원본이 있는 노드로 지정한다. 오버레이는 원본의 가상 용량을 상속하며 펌웨어 부팅 또는 명시한 커널로 부팅한다. RAW 목록은 오버레이의 `overlay_base`와 변경분의 실제 할당량을 반환한다. VM을 재시작하거나 삭제해도 오버레이는 RAW 목록에 남는다. 다른 VM에 연결할 때는 기존 오버레이의 `path`만 `boot.disk`에 지정한다. 오버레이가 참조하는 원본 RAW는 쓰기 연결, 확장, 삭제가 제한된다. QCOW2 내보내기는 원본과 변경분을 합친 디스크를 반환한다.
+VM을 만들면서 영구 오버레이를 생성하려면 `boot.disk`에 같은 노드의 관리형 RAW 디렉터리 안에 있는 새 `{name}.raw` 경로를, `boot.overlay_base`에 기존 관리형 RAW의 이름을 지정한다. `X-Remu-Target-Node`는 원본이 있는 노드로 지정한다. `boot.overlay_size_bytes`를 생략하면 원본 용량을 사용한다. 지정 시 원본 용량부터 128 GiB까지 512바이트의 배수로 입력한다. 원본 범위를 넘어선 영역은 VM이 처음 기록하기 전까지 0으로 읽힌다. 오버레이는 펌웨어 부팅 또는 명시한 커널로 부팅한다. RAW 목록은 오버레이의 `overlay_base`와 변경분의 실제 할당량을 반환한다. VM을 재시작하거나 삭제해도 오버레이는 RAW 목록에 남는다. 다른 VM에 연결할 때는 기존 오버레이의 `path`만 `boot.disk`에 지정한다. 오버레이가 참조하는 원본 RAW는 쓰기 연결, 확장, 삭제가 제한된다. QCOW2 내보내기는 원본과 변경분을 합친 디스크를 반환한다.
 
 컨트롤러는 RAW와 CephFS 요청을 인증된 노드 API에 전달하고 RBD는 librbd로 직접 처리한다. 내부 노드 API는 `/v1/node/storage/raw[/{name}]`, `/v1/node/storage/cephfs[/{name}]`이며 브라우저에 직접 노출하지 않는다.
 

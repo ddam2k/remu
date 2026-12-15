@@ -27,6 +27,8 @@ pub struct Boot {
     pub disk: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub overlay_base: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlay_size_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub data_disks: Vec<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -62,6 +64,7 @@ impl Default for Boot {
         Self {
             disk: String::new(),
             overlay_base: String::new(),
+            overlay_size_bytes: None,
             data_disks: Vec::new(),
             shared_folder: String::new(),
             disk_controller: "ide".into(),

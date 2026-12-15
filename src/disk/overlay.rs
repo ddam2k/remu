@@ -24,7 +24,15 @@ struct Manifest {
     base: String,
     owner: String,
     size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_size: Option<u64>,
     modified: (i64, i64),
+}
+
+impl Manifest {
+    fn base_size(&self) -> u64 {
+        self.base_size.unwrap_or(self.size)
+    }
 }
 
 pub(crate) struct Info {
@@ -128,7 +136,9 @@ fn manifest(path: &Path) -> Result<Manifest> {
             && crate::cluster::valid_name(&info.base)
             && crate::cluster::valid_vm_id(&info.owner)
             && (512..=MAX_DISK).contains(&info.size)
-            && info.size % 512 == 0,
+            && info.size % 512 == 0
+            && (512..=info.size).contains(&info.base_size())
+            && info.base_size() % 512 == 0,
         "invalid overlay manifest"
     );
     Ok(info)
@@ -203,13 +213,31 @@ fn base_size(base: &File) -> Result<u64> {
     Ok(size)
 }
 
-pub(crate) fn inspect(volumes: &Path, path: &Path, base: &str) -> Result<(u64, u64)> {
+fn virtual_size(base: u64, requested: Option<u64>) -> Result<u64> {
+    let size = requested.unwrap_or(base);
+    ensure!(
+        (base..=MAX_DISK).contains(&size) && size % 512 == 0,
+        "overlay size must be a multiple of 512 bytes, at least the base size ({base} bytes) and at most 128 GiB"
+    );
+    Ok(size)
+}
+
+pub(crate) fn inspect(
+    volumes: &Path,
+    path: &Path,
+    base: &str,
+    size: Option<u64>,
+) -> Result<(u64, u64)> {
     let name = managed_name(volumes, path).context("overlay must be a managed RAW disk")?;
     if is_overlay(volumes, path) {
         let overlay = info(path)?;
         ensure!(
             base.is_empty() || base == overlay.base,
             "overlay already exists with another base"
+        );
+        ensure!(
+            size.is_none_or(|size| size == overlay.size),
+            "overlay already exists with a different size"
         );
         return Ok((overlay.size, overlay.allocated));
     }
@@ -225,10 +253,10 @@ pub(crate) fn inspect(volumes: &Path, path: &Path, base: &str) -> Result<(u64, u
     }
     let base = file(&base_path(volumes, base)?, false)?;
     lock(&base, libc::LOCK_SH, "overlay base")?;
-    Ok((base_size(&base)?, 0))
+    Ok((virtual_size(base_size(&base)?, size)?, 0))
 }
 
-fn create(volumes: &Path, path: &Path, name: &str, owner: &str) -> Result<()> {
+fn create(volumes: &Path, path: &Path, name: &str, size: Option<u64>, owner: &str) -> Result<()> {
     let base_path = base_path(volumes, name)?;
     ensure!(
         base_path != path,
@@ -236,7 +264,8 @@ fn create(volumes: &Path, path: &Path, name: &str, owner: &str) -> Result<()> {
     );
     let base = file(&base_path, false)?;
     lock(&base, libc::LOCK_SH, "overlay base")?;
-    let size = base_size(&base)?;
+    let base_size = base_size(&base)?;
+    let size = virtual_size(base_size, size)?;
     let metadata = base.metadata()?;
     let temporary = tempfile::Builder::new()
         .prefix(".creating-overlay-")
@@ -257,6 +286,7 @@ fn create(volumes: &Path, path: &Path, name: &str, owner: &str) -> Result<()> {
             base: name.to_owned(),
             owner: owner.to_owned(),
             size,
+            base_size: (size != base_size).then_some(base_size),
             modified: (metadata.mtime(), metadata.mtime_nsec()),
         },
     )?;
@@ -272,14 +302,20 @@ fn create(volumes: &Path, path: &Path, name: &str, owner: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn open(volumes: &Path, path: &Path, new_base: &str, owner: &str) -> Result<Disk> {
+pub(crate) fn open(
+    volumes: &Path,
+    path: &Path,
+    new_base: &str,
+    size: Option<u64>,
+    owner: &str,
+) -> Result<Disk> {
     ensure!(
         managed_name(volumes, path).is_some(),
         "overlay must be a managed RAW disk"
     );
     if !new_base.is_empty() && !is_overlay(volumes, path) {
-        inspect(volumes, path, new_base)?;
-        create(volumes, path, new_base, owner)?;
+        inspect(volumes, path, new_base, size)?;
+        create(volumes, path, new_base, size, owner)?;
     }
     ensure!(
         is_overlay(volumes, path),
@@ -292,12 +328,16 @@ pub(crate) fn open(volumes: &Path, path: &Path, new_base: &str, owner: &str) -> 
         new_base.is_empty() || (new_base == info.base && owner == info.owner),
         "overlay disk name already exists"
     );
+    ensure!(
+        new_base.is_empty() || size.unwrap_or(info.base_size()) == info.size,
+        "overlay already exists with a different size"
+    );
     let base = file(&path.join(BASE), false)?;
     lock(&base, libc::LOCK_SH, "overlay base")?;
     let metadata = base.metadata()?;
     ensure!(
         data.metadata()?.len() == info.size
-            && metadata.len() == info.size
+            && metadata.len() == info.base_size()
             && (metadata.mtime(), metadata.mtime_nsec()) == info.modified,
         "overlay base or disk was modified outside REmu"
     );
@@ -365,20 +405,20 @@ mod tests {
         super::super::create(&base, 1)?;
         let source = file(&base, true)?;
         source.write_all_at(&[0x9a; BLOCK * 2], 0)?;
-        let mut disk = open(root, &first, "base", FIRST)?;
-        let sibling = open(root, &second, "base", SECOND)?;
-        assert!(open(root, &first, "", FIRST).is_err());
+        let mut disk = open(root, &first, "base", None, FIRST)?;
+        let sibling = open(root, &second, "base", None, SECOND)?;
+        assert!(open(root, &first, "", None, FIRST).is_err());
         disk.write(0, &[0; BLOCK])?;
         disk.write(BLOCK as u64, &[5])?;
         disk.flush()?;
         drop(disk);
         drop(sibling);
         assert!(ensure_unreferenced(root, &source).is_err());
-        assert!(open(root, &first, "base", SECOND).is_err());
-        assert!(open(root, &root.join("nested.raw"), "first", FIRST).is_err());
+        assert!(open(root, &first, "base", None, SECOND).is_err());
+        assert!(open(root, &root.join("nested.raw"), "first", None, FIRST).is_err());
 
-        let disk = open(root, &first, "", FIRST)?;
-        let sibling = open(root, &second, "", SECOND)?;
+        let disk = open(root, &first, "", None, FIRST)?;
+        let sibling = open(root, &second, "", None, SECOND)?;
         let mut bytes = [0; BLOCK + 2];
         disk.read(0, &mut bytes)?;
         assert_eq!(&bytes[..BLOCK], &[0; BLOCK]);
@@ -400,6 +440,55 @@ mod tests {
         ensure_unreferenced(root, &source)?;
         source.read_exact_at(&mut bytes, 0)?;
         assert_eq!(bytes, [0x9a; BLOCK + 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn expanded_overlay_keeps_base_bytes_and_persists_writes_in_zero_filled_space() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let base = root.join("base.raw");
+        let expanded = root.join("expanded.raw");
+        let source = create_file(&base)?;
+        let base_size = BLOCK as u64 + 512;
+        let size = (1 << 30) + 512;
+        source.set_len(base_size)?;
+        source.write_all_at(&[0x2a; 512], BLOCK as u64)?;
+
+        assert!(inspect(root, &expanded, "base", Some(base_size - 512)).is_err());
+        assert!(inspect(root, &expanded, "base", Some(MAX_DISK + 512)).is_err());
+        assert!(inspect(root, &expanded, "base", Some(base_size + 1)).is_err());
+        assert_eq!(inspect(root, &expanded, "base", Some(size))?, (size, 0));
+
+        let mut disk = open(root, &expanded, "base", Some(size), FIRST)?;
+        let mut bytes = [0xff; 6];
+        disk.read(base_size - 2, &mut bytes)?;
+        assert_eq!(bytes, [0x2a, 0x2a, 0, 0, 0, 0]);
+        disk.write(base_size - 1, &[0, 0xb4])?;
+        disk.write(size - 1, &[0xc7])?;
+        disk.flush()?;
+        drop(disk);
+
+        assert!(open(root, &expanded, "base", Some(size + 512), FIRST).is_err());
+        let disk = open(root, &expanded, "", None, FIRST)?;
+        assert_eq!(disk.len, size);
+        disk.read(base_size - 2, &mut bytes)?;
+        assert_eq!(bytes, [0x2a, 0, 0xb4, 0, 0, 0]);
+        disk.read(size - 6, &mut bytes)?;
+        assert_eq!(bytes, [0, 0, 0, 0, 0, 0xc7]);
+        assert_eq!(info(&expanded)?.size, size);
+        assert!(info(&expanded)?.allocated < 1 << 20);
+
+        let flat = tempfile::tempfile_in(root)?;
+        disk.full_image(&flat)?;
+        assert_eq!(flat.metadata()?.len(), size);
+        flat.read_exact_at(&mut bytes, base_size - 2)?;
+        assert_eq!(bytes, [0x2a, 0, 0xb4, 0, 0, 0]);
+        flat.read_exact_at(&mut bytes, size - 6)?;
+        assert_eq!(bytes, [0, 0, 0, 0, 0, 0xc7]);
+        assert_eq!(source.metadata()?.len(), base_size);
+        source.read_exact_at(&mut bytes, base_size - 6)?;
+        assert_eq!(bytes, [0x2a; 6]);
         Ok(())
     }
 }

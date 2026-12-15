@@ -110,7 +110,7 @@ pub(super) async fn export(
             let lock = locked(&path)?;
             format::export(&lock, &output).map_err(internal)?;
         } else {
-            let disk = disk::overlay::open(&directory, &path, "", "")
+            let disk = disk::overlay::open(&directory, &path, "", None, "")
                 .map_err(|error| conflict(&format!("{error:#}")))?;
             let raw = tempfile::tempfile_in(&directory).map_err(internal)?;
             disk.full_image(&raw).map_err(internal)?;

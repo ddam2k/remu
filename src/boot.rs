@@ -71,6 +71,16 @@ pub fn validate(b: &Boot) -> Result<()> {
                 && !b.fast_boot),
         "an overlay requires a managed RAW base, a new RAW path and firmware or explicit kernel boot"
     );
+    if let Some(size) = b.overlay_size_bytes {
+        ensure!(
+            !b.overlay_base.is_empty(),
+            "overlay size requires an overlay base"
+        );
+        ensure!(
+            (512..=crate::disk::MAX_DISK).contains(&size) && size % 512 == 0,
+            "overlay size must be a multiple of 512 bytes and at most 128 GiB"
+        );
+    }
     ensure!(
         matches!(b.firmware.as_str(), "bios" | "uefi"),
         "firmware must be bios or uefi"

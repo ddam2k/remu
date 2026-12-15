@@ -1257,6 +1257,7 @@ fn work(
                         &volumes,
                         Path::new(&active.disk),
                         &active.overlay_base,
+                        active.overlay_size_bytes,
                         &vm_id,
                     )?)
                 }

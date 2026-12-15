@@ -11,6 +11,8 @@ const availableResolutions=computed(()=>resolutionOptions.filter(([,minimum])=>m
 watch(vram,()=>{if(!availableResolutions.value.some(([size])=>size===maxResolution.value))maxResolution.value='1920x1080'})
 const diskSuffix=crypto.randomUUID().slice(0,8)
 const overlayEnabled=ref(false), overlayBase=ref(''), overlayImages=ref([]), loadingBases=ref(false), baseError=ref('')
+const overlaySizeGiB=ref('')
+const bytesPerGiB=2**30
 const usingOverlay=computed(()=>source.value==='disk' && (overlayEnabled.value || (
   route.query.rawOverlay === '1' && disk.value === route.query.rawPath
 )))
@@ -21,6 +23,10 @@ const diskFilename=computed(()=>{
 })
 const suggestedDiskPath=computed(()=>`/var/lib/remu/volumes/${diskFilename.value}`)
 const selectedBase=computed(()=>overlayImages.value.find(image=>image.name===overlayBase.value))
+const baseSizeGiB=computed(()=>(selectedBase.value?.size_bytes??0)/bytesPerGiB)
+const overlaySizeBytes=computed(()=>typeof overlaySizeGiB.value==='number'
+  ? Math.ceil(overlaySizeGiB.value*bytesPerGiB/512)*512 : undefined)
+watch(selectedBase, base=>{overlaySizeGiB.value=base ? base.size_bytes/bytesPerGiB : ''})
 const bootDisk=computed(()=>{
   if (overlayEnabled.value) return selectedBase.value?.path.replace(/[^/]+$/,diskFilename.value) ?? ''
   return creatingDisk.value ? (newDiskPath.value.trim()||suggestedDiskPath.value) : disk.value.trim()
@@ -63,14 +69,21 @@ const payload=computed(()=>{
   if(sourceNode.value&&(source.value==='snapshot'||(!creatingDisk.value&&!usingOverlay.value)))request.source_node=sourceNode.value
   if(source.value==='snapshot'){request.snapshot_template_id=template.value;return request}
   request.boot={disk:bootDisk.value,data_disks:usingOverlay.value?[]:dataDisks.value.split('\n').map(s=>s.trim()).filter(Boolean),shared_folder:shared.value?shareExport.value:'',disk_controller:diskController.value,create_disk_gib:creatingDisk.value?Number(createDisk.value):0,cdrom:cdrom.value,seed:seed.value,order:order.value,firmware:firmware.value,bios:'',kernel:kernel.value,initrd:initrd.value,append:append.value,fast_boot:fastBoot.value&&!usingOverlay.value,memory_mib:Number(memory.value),cpus:Number(cpus.value),nic:nic.value,no_network:noNetwork.value,free_page_reporting:freePages.value,memory_stats:memoryStats.value,debug_firmware:debugFirmware.value,graphics:graphics.value,vram_mib:Number(vram.value),max_width:Number(maxResolution.value.split('x')[0]),max_height:Number(maxResolution.value.split('x')[1])}
-  if(overlayEnabled.value)request.boot.overlay_base=overlayBase.value
+  if(overlayEnabled.value){
+    request.boot.overlay_base=overlayBase.value
+    if(overlaySizeBytes.value!==selectedBase.value?.size_bytes)request.boot.overlay_size_bytes=overlaySizeBytes.value
+  }
   return request
 })
 watch(advanced,on=>{if(on)raw.value=JSON.stringify(payload.value,null,2)})
 async function submit(){busy.value=true;error.value='';try{
   const body=advanced.value?JSON.parse(raw.value):payload.value
   if(!body.name?.trim())throw new Error('VM 이름을 입력하세요.')
-  if(!advanced.value&&source.value==='disk'&&overlayEnabled.value&&(!targetNode.value||!selectedBase.value))throw new Error('원본 RAW가 있는 노드와 디스크를 선택하세요.')
+  if(!advanced.value&&source.value==='disk'&&overlayEnabled.value){
+    if(!targetNode.value||!selectedBase.value)throw new Error('원본 RAW가 있는 노드와 디스크를 선택하세요.')
+    if(!Number.isFinite(overlaySizeGiB.value)||overlaySizeGiB.value<baseSizeGiB.value||overlaySizeGiB.value>128)
+      throw new Error('가상 디스크 용량은 원본 용량부터 128 GiB까지 입력하세요.')
+  }
   if(body.snapshot_template_id&&!body.source_node)throw new Error('스냅샷 템플릿에는 원본 노드가 필요합니다.')
   if((body.boot?.initrd||body.boot?.append)&&!body.boot?.kernel)throw new Error('initrd와 커널 인수는 직접 부팅 커널을 지정한 경우에만 사용할 수 있습니다. ISO 부팅 인수는 여기서 전달되지 않습니다.')
   if(body.boot?.create_disk_gib){
@@ -104,10 +117,14 @@ async function submit(){busy.value=true;error.value='';try{
               <option value="">디스크 선택</option>
               <option v-for="image in overlayImages" :key="image.name" :value="image.name">{{image.name}} · {{(image.size_bytes/1073741824).toFixed(1)}} GiB</option>
             </select></label>
+            <label v-if="selectedBase">가상 디스크 용량 (GiB)
+              <input v-model.number="overlaySizeGiB" type="number" :min="baseSizeGiB" max="128" step="any" required>
+              <small>원본 용량부터 128 GiB까지 지정할 수 있습니다.</small>
+            </label>
             <p v-if="baseError" class="error wide" role="alert">{{baseError}}</p>
             <p v-else-if="loadingBases" class="muted wide" role="status">원본 RAW 디스크를 불러오는 중…</p>
             <p v-else-if="targetNode&&!overlayImages.length" class="muted wide">이 노드에 원본으로 사용할 RAW 이미지가 없습니다.</p>
-            <p class="muted wide">선택한 원본의 용량을 그대로 사용합니다. VM이 변경한 블록만 별도 디스크에 저장하며 중지 후에도 보존됩니다.</p>
+            <p class="muted wide">VM이 변경한 블록만 별도 디스크에 저장하며 중지 후에도 보존됩니다.</p>
           </template>
           <label v-if="!overlayEnabled&&!creatingDisk">부트 디스크 경로 또는 RBD URI<input v-model="disk" placeholder="/srv/remu/alpine.img 또는 rbd:pool/image"></label>
           <label v-if="!overlayEnabled&&!creatingDisk">관리형 RBD 부트 이미지<select v-model="disk"><option value="">직접 입력 / 선택 안 함</option><option v-for="image in rbdImages" :key="image.uri" :value="image.uri">{{image.name}} · {{(image.size_bytes/1073741824).toFixed(1)}} GiB</option></select></label>
