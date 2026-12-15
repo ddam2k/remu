@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { auth, request } from './api'
 import { cancelIsoUpload, dismissIsoUpload, isoUpload, isoUploadBusy } from './isoUpload'
+import { dismissQCOW2Import, qcow2Import, qcow2ImportBusy } from './qcow2Import'
 
 const route = useRoute(), router = useRouter()
 const username = ref(''), password = ref(''), error = ref(''), busy = ref(false)
@@ -15,6 +16,12 @@ const uploadMessage = computed(() => {
     'cancel-failed': '임시 파일 정리 실패',
   }[upload.phase]
 })
+const qcow2Message = computed(() => ({
+  uploading: 'QCOW2 업로드 중',
+  converting: 'RAW 변환 중',
+  complete: 'RAW 이미지 가져오기 완료',
+  failed: 'QCOW2 가져오기 실패',
+})[qcow2Import.value?.phase])
 const nav = [
   ['/', '대시보드', '◫'], ['/vms', '가상 머신', '▣'], ['/snapshots', '스냅샷', '◩'], ['/storage', '스토리지', '▥'], ['/nodes', '노드', '◇'],
   ['/networks', '네트워크', '◎'], ['/network-forwards', '포트 포워딩', '⇄'],
@@ -53,21 +60,42 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
     <main class="main">
       <div class="topbar"><div class="breadcrumb">REMU <span>/</span> {{ route.path === '/' ? '대시보드' : route.path.split('/').filter(Boolean).join(' / ') }}</div><div class="top-right"><span class="live-dot"></span> 클러스터 관리 API</div></div>
       <div class="content">
-        <section v-if="isoUpload" class="panel iso-transfer" aria-label="ISO 업로드 상태">
-          <div class="iso-transfer-status">
-            <strong>{{ isoUpload.name }}</strong>
-            <span role="status" :class="isoUpload.error ? 'error' : 'muted'">{{ uploadMessage }}<template v-if="isoUpload.error"> · {{ isoUpload.error }}</template></span>
-          </div>
-          <div v-if="isoUploadBusy" class="iso-transfer-progress">
-            <progress :value="isoUpload.progress" max="100" aria-label="ISO 업로드 진행률"></progress>
-            <span>{{ isoUpload.progress }}%</span>
-          </div>
-          <div class="actions iso-transfer-actions">
-            <button v-if="isoUpload.phase === 'uploading'" type="button" class="danger small" @click="cancelIsoUpload">업로드 취소</button>
-            <button v-else-if="isoUpload.phase === 'failed' || isoUpload.phase === 'cancel-failed'" type="button" class="danger small" @click="cancelIsoUpload">임시 파일 정리</button>
-            <button v-if="!isoUploadBusy" type="button" class="button small" @click="dismissIsoUpload">닫기</button>
-          </div>
-        </section>
+        <div v-if="isoUpload || qcow2Import" class="storage-transfers">
+          <section v-if="isoUpload" class="panel storage-transfer" aria-label="ISO 업로드 상태">
+            <div class="storage-transfer-status">
+              <strong>{{ isoUpload.name }}</strong>
+              <span role="status" :class="isoUpload.error ? 'error' : 'muted'">{{ uploadMessage }}<template v-if="isoUpload.error"> · {{ isoUpload.error }}</template></span>
+            </div>
+            <div v-if="isoUploadBusy" class="storage-transfer-progress">
+              <progress :value="isoUpload.progress" max="100" aria-label="ISO 업로드 진행률"></progress>
+              <span>{{ isoUpload.progress }}%</span>
+            </div>
+            <div class="actions storage-transfer-actions">
+              <button v-if="isoUpload.phase === 'uploading'" type="button" class="danger small" @click="cancelIsoUpload">업로드 취소</button>
+              <button v-else-if="isoUpload.phase === 'failed' || isoUpload.phase === 'cancel-failed'" type="button" class="danger small" @click="cancelIsoUpload">임시 파일 정리</button>
+              <button v-if="!isoUploadBusy" type="button" class="button small" @click="dismissIsoUpload">닫기</button>
+            </div>
+          </section>
+          <section v-if="qcow2Import" class="panel storage-transfer" aria-label="QCOW2 가져오기 상태">
+            <div class="storage-transfer-status">
+              <strong>{{ qcow2Import.name }} · {{ qcow2Import.node }}</strong>
+              <span role="status" :class="qcow2Import.error ? 'error' : 'muted'">
+                {{ qcow2Message }}<template v-if="qcow2Import.error"> · {{ qcow2Import.error }}</template>
+              </span>
+            </div>
+            <div v-if="qcow2ImportBusy" class="storage-transfer-progress">
+              <template v-if="qcow2Import.phase === 'uploading'">
+                <progress :value="qcow2Import.progress" max="100" aria-label="QCOW2 업로드 진행률"></progress>
+                <span>{{ qcow2Import.progress }}%</span>
+              </template>
+              <progress v-else aria-label="RAW 변환 중"></progress>
+            </div>
+            <div v-if="route.path !== '/storage' || !qcow2ImportBusy" class="actions storage-transfer-actions">
+              <RouterLink v-if="route.path !== '/storage'" class="button small" to="/storage">RAW 스토리지</RouterLink>
+              <button v-if="!qcow2ImportBusy" type="button" class="button small" @click="dismissQCOW2Import">닫기</button>
+            </div>
+          </section>
+        </div>
         <RouterView :key="route.path" />
       </div>
     </main>

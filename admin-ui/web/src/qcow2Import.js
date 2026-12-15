@@ -1,0 +1,61 @@
+import { computed, reactive, readonly, shallowRef, watch } from 'vue'
+import { auth } from './api.js'
+
+const current = shallowRef(null)
+
+export const qcow2Import = readonly(current)
+export const qcow2ImportBusy = computed(() => ['uploading', 'converting'].includes(current.value?.phase))
+
+watch(() => auth.user?.id, () => { current.value = null }, { flush: 'sync' })
+
+function uploadFile(file, job) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', `/api/remu/storage/raw/${encodeURIComponent(job.node)}/${encodeURIComponent(job.name)}/qcow2`)
+    xhr.responseType = 'json'
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+    if (auth.csrf) xhr.setRequestHeader('X-CSRF-Token', auth.csrf)
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable && event.total > 0) job.progress = Math.floor(event.loaded / event.total * 100)
+    }
+    xhr.upload.onload = () => { job.phase = 'converting' }
+    xhr.onload = () => {
+      if (xhr.status === 201) {
+        resolve()
+        return
+      }
+      if (xhr.status === 401 && current.value === job) {
+        auth.user = null
+        auth.csrf = ''
+      }
+      reject(new Error(xhr.response?.error || `HTTP ${xhr.status}`))
+    }
+    xhr.onerror = () => reject(new Error('QCOW2 업로드 연결이 끊겼습니다.'))
+    xhr.send(file)
+  })
+}
+
+export async function startQCOW2Import(file, name, node) {
+  if (qcow2ImportBusy.value) return false
+  if (!file || !node || !/^[A-Za-z0-9_-]{1,48}$/.test(name)) {
+    throw new Error('노드와 QCOW2 파일을 선택하고 올바른 RAW 이름을 입력하세요.')
+  }
+  const job = reactive({ name, node, phase: 'uploading', progress: 0, error: '' })
+  current.value = job
+  try {
+    await uploadFile(file, job)
+    if (current.value !== job) return false
+    job.phase = 'complete'
+    return true
+  } catch (error) {
+    if (current.value === job) {
+      job.phase = 'failed'
+      job.error = error.message
+    }
+    return false
+  }
+}
+
+export function dismissQCOW2Import() {
+  if (!qcow2ImportBusy.value) current.value = null
+}

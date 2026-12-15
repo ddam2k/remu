@@ -2,8 +2,9 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { auth, remu } from '../api'
 import { isoUpload, isoUploadBusy, uploadIso } from '../isoUpload'
+import { qcow2Import, qcow2ImportBusy, startQCOW2Import } from '../qcow2Import'
 
-const nodes = ref([]), status = ref(null), node = ref('')
+const nodes = ref([]), status = ref(null), node = ref(qcow2Import.value?.node ?? '')
 const raw = ref([]), rbd = ref([]), shares = ref([]), iso = ref([])
 const error = ref(''), notice = ref(''), busy = ref(false), loading = ref(true)
 const listErrors = ref({})
@@ -12,7 +13,7 @@ const storageTabs = [['raw', 'RAW'], ['rbd', 'RBD'], ['cephfs', 'CephFS'], ['iso
 const rawName = ref(''), rawSize = ref(8), rbdName = ref(''), rbdSize = ref(8), shareName = ref('')
 const resizing = ref(null), newSize = ref(8)
 const isoFile = ref(null), isoName = ref(''), isoFileInput = ref(null)
-const qcow2File = ref(null), qcow2Name = ref(''), qcow2Input = ref(null), importingQCOW2 = ref(false)
+const qcow2File = ref(null), qcow2Name = ref(''), qcow2Input = ref(null)
 const canEdit = computed(() => auth.user?.role !== 'viewer')
 const gib = bytes => bytes == null ? '—' : (bytes / 1073741824).toFixed(1) + ' GiB'
 const vmLink = query => ({ path: '/vms/new', query })
@@ -49,8 +50,11 @@ async function loadIso() {
   try { iso.value = await remu('storage/iso') }
   catch (e) { iso.value = []; listErrors.value.iso = e.message }
 }
-watch(node, () => { raw.value = []; loadRaw() })
+watch(node, () => { raw.value = []; loadRaw() }, { immediate: true })
 watch(() => isoUpload.value?.phase, phase => { if (phase === 'complete') loadIso() })
+watch(() => qcow2Import.value?.phase, phase => {
+  if (phase === 'complete' && qcow2Import.value.node === node.value) loadRaw()
+})
 onMounted(async () => { await load(); await loadIso() })
 async function change(action, success) {
   busy.value = true; error.value = ''; notice.value = ''
@@ -84,25 +88,19 @@ function selectQCOW2(event) {
 }
 async function importQCOW2() {
   const file = qcow2File.value, name = qcow2Name.value
-  if (!file || !node.value || busy.value) return
+  if (!file || !node.value || busy.value || qcow2ImportBusy.value) return
+  error.value = ''; notice.value = ''
   if (raw.value.some(image => image.name === name)) {
     error.value = `${name} RAW 이미지가 이미 있습니다.`
-    notice.value = ''
     return
   }
-  importingQCOW2.value = true
   try {
-    await change(async () => {
-      await remu(`${path('raw', name)}/qcow2`, {
-        method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' },
-      })
+    if (await startQCOW2Import(file, name, node.value)) {
       qcow2File.value = null
       qcow2Name.value = ''
       if (qcow2Input.value) qcow2Input.value.value = ''
-    }, `${name} RAW 이미지 가져오기 완료`)
-  } finally {
-    importingQCOW2.value = false
-  }
+    }
+  } catch (e) { error.value = e.message }
 }
 function selectIso(event) {
   isoFile.value = event.target.files?.[0] || null
@@ -143,11 +141,10 @@ function removeIso(item) {
     <section v-show="tab === 'raw'" class="panel"><div class="panel-head"><div><div class="eyebrow">HOST STORAGE</div><h2>RAW 호스트 디스크</h2></div><label class="storage-node">노드<select v-model="node" :disabled="busy"><option v-for="n in nodes" :key="n.name" :value="n.name">{{ n.name }} · {{ n.state }}</option></select></label></div>
       <p class="storage-description">선택한 노드의 관리 디렉터리에 희소 RAW 이미지를 만듭니다. VM은 해당 노드에 배치됩니다.</p>
       <form v-if="canEdit" class="storage-create" @submit.prevent="create('raw')"><label>이름<input v-model.trim="rawName" required pattern="[A-Za-z0-9_-]{1,48}" placeholder="root-01"></label><label>크기 (GiB)<input v-model.number="rawSize" type="number" min="1" max="128" required></label><button class="primary" :disabled="busy || !node">RAW 생성</button></form>
-      <form v-if="canEdit" class="storage-create" :aria-busy="importingQCOW2" @submit.prevent="importQCOW2">
-        <label>QCOW2 파일<input ref="qcow2Input" type="file" accept=".qcow2,.img" required :disabled="busy" @change="selectQCOW2"></label>
-        <label>새 RAW 이름<input v-model.trim="qcow2Name" required pattern="[A-Za-z0-9_-]{1,48}" :disabled="busy"></label>
-        <button class="primary" :disabled="busy || !node || !qcow2File">QCOW2 가져오기</button>
-        <span v-if="importingQCOW2" class="muted" role="status">선택한 노드에 업로드하고 RAW로 변환하는 중…</span>
+      <form v-if="canEdit" class="storage-create" :aria-busy="qcow2ImportBusy" @submit.prevent="importQCOW2">
+        <label>QCOW2 파일<input ref="qcow2Input" type="file" accept=".qcow2,.img" required :disabled="busy || qcow2ImportBusy" @change="selectQCOW2"></label>
+        <label>새 RAW 이름<input v-model.trim="qcow2Name" required pattern="[A-Za-z0-9_\-]{1,48}" :disabled="busy || qcow2ImportBusy"></label>
+        <button class="primary" :disabled="busy || qcow2ImportBusy || !node || !qcow2File">QCOW2 가져오기</button>
       </form>
       <div v-if="!raw.length" class="empty">관리형 RAW 이미지가 없습니다.</div>
       <div v-else class="table-scroll">
