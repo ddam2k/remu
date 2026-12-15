@@ -198,37 +198,78 @@ fn packet_for_changes(
 ) -> Result<Vec<u8>> {
     let width = frame.width as usize;
     let height = frame.height as usize;
-    let tile_count = width.div_ceil(TILE) * height.div_ceil(TILE);
-    let packet = if changed_dimensions || changed.len() > tile_count / 3 {
-        full_packet(frame)?
-    } else {
-        let mut packet = Vec::new();
-        packet.extend_from_slice(b"RSD1");
-        packet.push(1);
-        packet.extend_from_slice(&(frame.width as u16).to_be_bytes());
-        packet.extend_from_slice(&(frame.height as u16).to_be_bytes());
-        packet.extend_from_slice(&(changed.len() as u16).to_be_bytes());
-        let columns = width.div_ceil(TILE);
-        for &i in changed {
-            let x = (i % columns) * TILE;
-            let y = (i / columns) * TILE;
-            let tw = TILE.min(width - x);
-            let th = TILE.min(height - y);
-            let mut rgba = Vec::with_capacity(tw * th * 4);
-            for row in y..y + th {
-                rgba.extend_from_slice(
-                    &frame.rgba[(row * width + x) * 4..(row * width + x + tw) * 4],
-                );
-            }
-            let image = png(tw as u32, th as u32, &rgba)?;
-            for value in [x, y, tw, th] {
-                packet.extend_from_slice(&(value as u16).to_be_bytes());
-            }
-            packet.extend_from_slice(&(image.len() as u32).to_be_bytes());
-            packet.extend_from_slice(&image);
+    let columns = width.div_ceil(TILE);
+    if changed_dimensions || changed.len() > columns * height.div_ceil(TILE) / 3 {
+        return full_packet(frame);
+    }
+    patch_packet(frame, &patch_rectangles(changed, columns))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TileRectangle {
+    column: usize,
+    row: usize,
+    columns: usize,
+    rows: usize,
+}
+
+fn patch_rectangles(changed: &[usize], columns: usize) -> Vec<TileRectangle> {
+    // Both change detectors return tiles in row-major order.
+    let mut tiles = changed.iter().copied().peekable();
+    let mut rectangles = Vec::<TileRectangle>::new();
+    let mut last_at_column = vec![None::<usize>; columns];
+    while let Some(tile) = tiles.next() {
+        let column = tile % columns;
+        let row = tile / columns;
+        let mut span = 1;
+        while column + span < columns && tiles.next_if_eq(&(tile + span)).is_some() {
+            span += 1;
         }
-        packet
-    };
+        // An equal span on the next row extends the rectangle without adding unchanged tiles.
+        if let Some(index) = last_at_column[column]
+            && rectangles[index].row + rectangles[index].rows == row
+            && rectangles[index].columns == span
+        {
+            rectangles[index].rows += 1;
+        } else {
+            last_at_column[column] = Some(rectangles.len());
+            rectangles.push(TileRectangle {
+                column,
+                row,
+                columns: span,
+                rows: 1,
+            });
+        }
+    }
+    rectangles
+}
+
+fn patch_packet(frame: &Frame, rectangles: &[TileRectangle]) -> Result<Vec<u8>> {
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let mut packet = Vec::new();
+    packet.extend_from_slice(b"RSD1");
+    packet.push(1);
+    packet.extend_from_slice(&(frame.width as u16).to_be_bytes());
+    packet.extend_from_slice(&(frame.height as u16).to_be_bytes());
+    packet.extend_from_slice(&(rectangles.len() as u16).to_be_bytes());
+    for rectangle in rectangles {
+        let x = rectangle.column * TILE;
+        let y = rectangle.row * TILE;
+        let patch_width = (rectangle.columns * TILE).min(width - x);
+        let patch_height = (rectangle.rows * TILE).min(height - y);
+        let mut rgba = Vec::with_capacity(patch_width * patch_height * 4);
+        for row in y..y + patch_height {
+            let start = (row * width + x) * 4;
+            rgba.extend_from_slice(&frame.rgba[start..start + patch_width * 4]);
+        }
+        let image = png(patch_width as u32, patch_height as u32, &rgba)?;
+        for value in [x, y, patch_width, patch_height] {
+            packet.extend_from_slice(&(value as u16).to_be_bytes());
+        }
+        packet.extend_from_slice(&(image.len() as u32).to_be_bytes());
+        packet.extend_from_slice(&image);
+    }
     Ok(packet)
 }
 
@@ -284,6 +325,139 @@ mod tests {
         assert_eq!((output.width, output.height), (64, 64));
         assert_eq!(&pixels[..4], &image.rgba[..4]);
         assert_eq!(render(&image, &next).unwrap(), None);
+    }
+
+    #[test]
+    fn merged_and_distant_patches_reconstruct_the_frame() {
+        let width = 321;
+        let height = 257;
+        let previous = Frame {
+            width,
+            height,
+            rgba: (0..width * height * 4).map(|i| (i >> 3) as u8).collect(),
+        };
+        let mut current = previous.clone();
+        for (x, y) in [(0, 0), (256, 192), (320, 192), (256, 256), (320, 256)] {
+            current.rgba[((y * width + x) * 4) as usize] ^= 255;
+        }
+
+        let packet = render_frame_packet(&current, Some(&previous))
+            .unwrap()
+            .unwrap();
+        let manifest = Manifest {
+            width: width as u16,
+            height: height as u16,
+            hashes: tile_hashes(&previous),
+        };
+        assert_eq!(
+            packet,
+            render_packet(&current, &manifest).unwrap().unwrap().1
+        );
+        assert_eq!(&packet[..5], b"RSD1\x01");
+        assert_eq!(u16::from_be_bytes(packet[9..11].try_into().unwrap()), 2);
+
+        let mut reconstructed = previous.rgba;
+        let mut at = 11;
+        for expected in [(0, 0, 64, 64), (256, 192, 65, 65)] {
+            let mut coordinates = packet[at..at + 8]
+                .chunks_exact(2)
+                .map(|field| u16::from_be_bytes(field.try_into().unwrap()) as usize);
+            let x = coordinates.next().unwrap();
+            let y = coordinates.next().unwrap();
+            let w = coordinates.next().unwrap();
+            let h = coordinates.next().unwrap();
+            assert_eq!((x, y, w, h), expected);
+            let size = u32::from_be_bytes(packet[at + 8..at + 12].try_into().unwrap()) as usize;
+            at += 12;
+            let decoder = png::Decoder::new(Cursor::new(&packet[at..at + size]));
+            let mut reader = decoder.read_info().unwrap();
+            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+            let output = reader.next_frame(&mut pixels).unwrap();
+            assert_eq!((output.width as usize, output.height as usize), (w, h));
+            for (row, data) in pixels.chunks_exact(w * 4).enumerate() {
+                let start = ((y + row) * width as usize + x) * 4;
+                reconstructed[start..start + data.len()].copy_from_slice(data);
+            }
+            at += size;
+        }
+        assert_eq!(at, packet.len());
+        assert_eq!(reconstructed, current.rgba);
+    }
+
+    #[test]
+    fn runs_do_not_wrap_rows_or_fill_gaps() {
+        let rectangles = patch_rectangles(&[3, 4, 5, 9, 13, 21], 4);
+        let geometry: Vec<_> = rectangles
+            .iter()
+            .map(|rect| (rect.column, rect.row, rect.columns, rect.rows))
+            .collect();
+        assert_eq!(
+            geometry,
+            [(3, 0, 1, 1), (0, 1, 2, 1), (1, 2, 1, 2), (1, 5, 1, 1)]
+        );
+    }
+
+    #[test]
+    fn merging_a_four_by_four_block_reduces_packet_size() {
+        let width = 1920usize;
+        let height = 1200usize;
+        let previous = Frame {
+            width: width as u32,
+            height: height as u32,
+            rgba: vec![0; width * height * 4],
+        };
+        let mut current = previous.clone();
+        for y in 384..640 {
+            for x in 640..896 {
+                let start = (y * width + x) * 4;
+                current.rgba[start..start + 4].copy_from_slice(&[28, 56, 91, 255]);
+            }
+        }
+        let changed = changed_pixels(&current, &previous);
+        assert_eq!(changed.len(), 16);
+        let columns = width.div_ceil(TILE);
+        let individual: Vec<_> = changed
+            .iter()
+            .map(|&tile| TileRectangle {
+                column: tile % columns,
+                row: tile / columns,
+                columns: 1,
+                rows: 1,
+            })
+            .collect();
+        let separate = patch_packet(&current, &individual).unwrap();
+        let merged = render_frame_packet(&current, Some(&previous))
+            .unwrap()
+            .unwrap();
+        assert_eq!(u16::from_be_bytes(merged[9..11].try_into().unwrap()), 1);
+        assert!(merged.len() < separate.len());
+        println!(
+            "4x4 tiles: 16 PNGs, {} bytes -> 1 PNG, {} bytes",
+            separate.len(),
+            merged.len()
+        );
+    }
+
+    #[test]
+    fn full_frame_threshold_uses_unmerged_tile_count() {
+        let previous = Frame {
+            width: 384,
+            height: 192,
+            rgba: vec![0; 384 * 192 * 4],
+        };
+        let mut current = previous.clone();
+        for x in (0..384).step_by(TILE) {
+            current.rgba[x * 4] = 255;
+        }
+        let exactly_one_third = render_frame_packet(&current, Some(&previous))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&exactly_one_third[..5], b"RSD1\x01");
+        current.rgba[64 * 384 * 4] = 255;
+        let above_one_third = render_frame_packet(&current, Some(&previous))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&above_one_third[..5], b"RSD1\0");
     }
 
     #[test]
