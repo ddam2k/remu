@@ -19,6 +19,8 @@ use tokio_tungstenite::{
     tungstenite::{Message as NodeMessage, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
+mod boot_settings;
+
 struct Error(StatusCode, String);
 type Http<T> = std::result::Result<T, Error>;
 
@@ -131,6 +133,10 @@ pub(super) fn router(controller: Controller) -> Router {
         .route("/v1/vms", get(vm_list).post(vm_start))
         .route("/v1/vms/{vm}", get(vm_status).delete(vm_delete))
         .route("/v1/vms/{vm}/start", axum::routing::post(vm_restart))
+        .route(
+            "/v1/vms/{vm}/boot",
+            get(boot_settings::get_settings).put(boot_settings::update),
+        )
         .route(
             "/v1/vms/{vm}/compute",
             axum::routing::put(vm_compute_update),
@@ -2557,7 +2563,8 @@ async fn vm_restart(
             "service group VM lifecycle is managed by the group",
         ));
     }
-    let mut request: Request = serde_json::from_value(row.get(0)).map_err(internal)?;
+    let stored_request: serde_json::Value = row.get(0);
+    let mut request: Request = serde_json::from_value(stored_request.clone()).map_err(internal)?;
     drop(slot);
     let boot = request
         .boot
@@ -2613,7 +2620,7 @@ async fn vm_restart(
             Some(&node.endpoint.name),
             None,
             None,
-            Some(&guest.id),
+            Some((&guest.id, &stored_request)),
         )
         .await
         .map_err(internal)?

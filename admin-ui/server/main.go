@@ -718,6 +718,9 @@ func allowedRemu(method string, p []string) bool {
 			if p[2] == "compute" {
 				return method == "PUT"
 			}
+			if p[2] == "boot" {
+				return method == "GET" || method == "PUT"
+			}
 			if p[2] == "cdrom" {
 				return method == "PUT" || method == "DELETE"
 			}

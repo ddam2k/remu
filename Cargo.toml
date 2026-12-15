@@ -43,6 +43,7 @@ virtio-queue = "=0.11.0"
 virtio-bindings = "=0.2.4"
 vm-memory = { version = "=0.14.0", features = ["backend-mmap", "backend-atomic"] }
 vmm-sys-util-legacy = { package = "vmm-sys-util", version = "=0.12.1" }
+ext4-view = { version = "1.0.0", features = ["std"] }
 
 [profile.dev.package.sha2]
 opt-level = 3

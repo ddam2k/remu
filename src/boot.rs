@@ -11,6 +11,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) mod offline;
+
 pub const OVMF: &[u8] = include_bytes!("../firmware/edk2-x86_64-code.fd");
 pub const VARS: &[u8] = include_bytes!("../firmware/edk2-i386-vars.fd");
 pub const OVMF_LICENSES: &str = include_str!("../firmware/edk2-licenses.txt");
@@ -144,7 +146,7 @@ struct Profile {
 }
 
 pub fn profile(b: &Boot) -> Result<Boot> {
-    let path = PathBuf::from(format!("{}.boot.json", b.disk));
+    let path = offline::profile_path(Path::new(&b.disk));
     let profile: Profile = serde_json::from_slice(&image(&path, 64 << 10)?)?;
     ensure!(
         !profile.kernel.is_empty() && !profile.initrd.is_empty() && !profile.args.trim().is_empty(),
@@ -234,6 +236,25 @@ pub fn linux(memory: &mut Memory, config: &Boot) -> Result<(u64, u64)> {
     linux_with_nics(memory, config, 0)
 }
 
+fn linux_cmdline(kernel: &[u8], append: &str) -> Result<String> {
+    ensure!(
+        kernel.len() >= 0x268
+            && le16(kernel, 0x1fe) == 0xaa55
+            && &kernel[0x202..0x206] == b"HdrS"
+            && le16(kernel, 0x206) >= 0x20c
+            && kernel[0x211] & 1 != 0
+            && le16(kernel, 0x236) & 1 != 0,
+        "expected a 64-bit Linux bzImage"
+    );
+    let args = format!("console=ttyS0,115200n8 {}\0", append.trim());
+    ensure!(
+        !append.contains('\0')
+            && args.len() <= (le32(kernel, 0x238) as usize).min(PARAMS - CMDLINE),
+        "invalid kernel command line"
+    );
+    Ok(args)
+}
+
 pub(crate) fn linux_with_nics(
     memory: &mut Memory,
     config: &Boot,
@@ -246,21 +267,7 @@ pub(crate) fn linux_with_nics(
     } else {
         image(Path::new(&config.initrd), max)?
     };
-    ensure!(
-        kernel.len() >= 0x268
-            && le16(&kernel, 0x1fe) == 0xaa55
-            && &kernel[0x202..0x206] == b"HdrS"
-            && le16(&kernel, 0x206) >= 0x20c
-            && kernel[0x211] & 1 != 0
-            && le16(&kernel, 0x236) & 1 != 0,
-        "expected a 64-bit Linux bzImage"
-    );
-    let args = format!("console=ttyS0,115200n8 {}\0", config.append.trim());
-    ensure!(
-        !config.append.contains('\0')
-            && args.len() <= (le32(&kernel, 0x238) as usize).min(PARAMS - CMDLINE),
-        "invalid kernel command line"
-    );
+    let args = linux_cmdline(&kernel, &config.append)?;
     let setup = if kernel[0x1f1] == 0 {
         4
     } else {

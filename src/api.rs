@@ -7,6 +7,20 @@ pub const TOKEN: &str = "remu-snapshots/api.token";
 pub const CONSOLE_OFFSET: &str = "X-Remu-Console-Offset";
 pub(crate) const SCREEN_WHEEL_HEADER: &str = "x-remu-screen-wheel";
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BootProfileRequest {
+    pub disk: String,
+    pub extract: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct BootProfileResult {
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Boot {

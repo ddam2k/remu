@@ -11,6 +11,9 @@ const router=useRouter()
 const vm=ref(null),error=ref(''),notice=ref(''),loading=ref(true),busy=ref(false),tab=ref('overview'),consoleHost=ref(null),screenCanvas=ref(null),screenHost=ref(null),screenReady=ref(false),screenWaiting=ref(true),screenFullscreen=ref(false),input=ref(''),offset=ref(0),snapshotId=ref(''),snapshot=ref(null),snapshots=ref([]),isoImages=ref([]),isoName=ref('')
 const displayVram=ref(16),displayResolution=ref('1920x1080')
 const computeCpus=ref(1),computeMemory=ref(2048),computeMemoryStats=ref(false)
+const bootSettings=ref(null),bootError=ref(''),bootNotice=ref(''),bootAction=ref(null)
+const stopped=computed(()=>['stopped','failed'].includes(vm.value?.state))
+const bootPath='vms/'+encodeURIComponent(id)+'/boot'
 const resolutionOptions=[['1024x768',16],['1280x720',16],['1600x900',16],['1920x1080',16],['1920x1200',16],['2560x1440',32],['2560x1600',32],['3840x2160',64]]
 const availableResolutions=computed(()=>resolutionOptions.filter(([,minimum])=>minimum<=Number(displayVram.value)))
 watch(displayVram,()=>{if(!availableResolutions.value.some(([size])=>size===displayResolution.value))displayResolution.value='1920x1080'})
@@ -203,6 +206,37 @@ watch(tab,async value=>{
   else{exitScreenFullscreen();stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock()}
 })
 async function action(name){if(name==='stop'&&!confirm('VM을 중지하시겠습니까?'))return;busy.value=true;try{await remu('vms/'+encodeURIComponent(id)+'/'+name,{method:'POST',body:{}});notice.value='요청을 보냈습니다. 상태가 바뀔 때까지 기다려 주세요.';await load()}catch(e){error.value=e.message}finally{busy.value=false}}
+watch(stopped,async value=>{
+  bootSettings.value=null
+  bootError.value=''
+  bootNotice.value=''
+  if(!value)return
+  try {
+    const settings=await remu(bootPath)
+    if(stopped.value)bootSettings.value=settings
+  } catch(e) {
+    if(stopped.value)bootError.value=e.message
+  }
+})
+async function updateBoot(action) {
+  busy.value=true
+  bootAction.value=action
+  bootError.value=''
+  bootNotice.value=''
+  try {
+    const settings=await remu(bootPath,{method:'PUT',body:{action}})
+    if(!stopped.value)return
+    bootSettings.value=settings
+    if(settings.error)bootError.value='추출에 실패해 펌웨어 부팅을 선택했습니다. '+settings.error
+    else if(action==='extract')bootNotice.value='부팅 정보를 추출했습니다. 다음 시작부터 직접 부팅합니다.'
+    else bootNotice.value='부팅 방식을 저장했습니다. 다음 시작에 적용됩니다.'
+  } catch(e) {
+    bootError.value=e.message
+  } finally {
+    busy.value=false
+    bootAction.value=null
+  }
+}
 async function saveDisplay(){busy.value=true;error.value='';try{const [max_width,max_height]=displayResolution.value.split('x').map(Number);vm.value=await remu(`vms/${encodeURIComponent(id)}/display`,{method:'PUT',body:{vram_mib:Number(displayVram.value),max_width,max_height}});notice.value='그래픽 설정을 저장했습니다. 다음 시작에 적용됩니다.';await load()}catch(e){error.value=e.message}finally{busy.value=false}}
 async function saveCompute(){
   const cpus=Number(computeCpus.value),memory_mib=Number(computeMemory.value)
@@ -249,6 +283,27 @@ onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(docum
         <label class="inline-check"><input v-model="computeMemoryStats" type="checkbox" :disabled="busy || auth.user.role==='viewer' || vm.unreachable || !['stopped','failed'].includes(vm.state)"> 게스트 메모리 사용량 계측</label>
         <div v-if="auth.user.role!=='viewer'" class="actions"><button class="primary" :disabled="busy || vm.unreachable || !['stopped','failed'].includes(vm.state)" @click="saveCompute">설정 저장</button></div>
         <p class="muted">중지된 VM에서 변경할 수 있습니다. 다음 시작에 적용되며 노드 자원이 부족하면 시작이 거부됩니다.</p>
+      </section>
+      <section v-if="stopped" class="panel padded">
+        <h2>부팅 방식</h2>
+        <template v-if="bootSettings">
+          <p v-if="bootSettings.firmware">
+            다음 시작 · <strong>{{bootSettings.direct?'직접 부팅':`펌웨어 부팅 (${bootSettings.firmware.toUpperCase()})`}}</strong>
+          </p>
+          <div v-if="bootSettings.editable && auth.user.role!=='viewer'" class="actions">
+            <button class="primary" :disabled="busy || vm.unreachable" @click="updateBoot('extract')">
+              {{bootAction==='extract'?'부팅 정보 추출 중…':'부팅 정보 추출'}}
+            </button>
+            <button class="button" :disabled="busy || !bootSettings.profile_available || bootSettings.direct" @click="updateBoot('direct')">직접 부팅 선택</button>
+            <button class="button" :disabled="busy || !bootSettings.direct" @click="updateBoot('firmware')">
+              {{bootSettings.firmware.toUpperCase()}} 부팅 선택
+            </button>
+          </div>
+          <p v-if="!bootSettings.editable" class="muted">부팅 정보 추출은 RAW 디스크로 부팅하는 일반 VM에서 사용할 수 있습니다.</p>
+        </template>
+        <p v-else-if="!bootError" class="muted">부팅 설정을 불러오는 중…</p>
+        <p v-if="bootNotice" class="success-banner" role="status">{{bootNotice}}</p>
+        <p v-if="bootError" class="error-banner" role="alert">{{bootError}}</p>
       </section>
       <section v-if="vm.graphics" class="panel padded"><div class="eyebrow">DISPLAY</div><h2>그래픽 설정</h2><div class="field-grid"><label>VRAM (MiB)<select v-model.number="displayVram" :disabled="busy || !['stopped','failed'].includes(vm.state)"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select></label><label>최대 해상도<select v-model="displayResolution" :disabled="busy || !['stopped','failed'].includes(vm.state)"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select></label></div><div v-if="auth.user.role!=='viewer'" class="actions"><button class="primary" :disabled="busy || vm.unreachable || !['stopped','failed'].includes(vm.state)" @click="saveDisplay">설정 저장</button></div><p class="muted">변경한 값은 다음 시작에 적용됩니다. 실제 해상도는 게스트 OS가 선택합니다.</p></section></div>
     <section v-else-if="tab==='screen'" class="panel padded"><div class="panel-head"><div><div class="eyebrow">GRAPHICAL CONSOLE</div><h2>VM 화면</h2></div><div class="actions"><button class="button" @click="refreshScreen">화면 새로고침</button><button class="button" @click="toggleScreenFullscreen">{{screenFullscreen?'전체 화면 종료':'전체 화면'}}</button><button v-if="auth.user.role!=='viewer'" class="button" :disabled="vm.state!=='running'" @click="ctrlAltDel">Ctrl+Alt+Del</button></div></div><div ref="screenHost" class="vm-screen" :class="{'vm-screen-locked':auth.user.role!=='viewer'&&vm.state==='running'}" tabindex="0" @click="graphicClick" @keydown.stop="graphicKey($event,true)" @keyup.stop="graphicKey($event,false)" @blur="releaseGraphicKeys" @mousemove="graphicMove" @wheel="graphicWheel" @mousedown="graphicButton" @mouseup="graphicButton" @contextmenu.prevent><button v-if="screenFullscreen" type="button" class="button vm-screen-exit" @click.stop="exitScreenFullscreen" @mousedown.stop @mouseup.stop @keydown.stop @keyup.stop>전체 화면 종료</button><canvas ref="screenCanvas" v-show="screenReady" aria-label="VM 그래픽 화면"></canvas><div v-if="!screenReady" class="vm-screen-placeholder">{{screenWaiting?'VM 화면이 준비되는 중…':'화면을 읽을 수 없습니다.'}}</div></div><p class="muted">변경된 화면 영역과 키보드·마우스 입력을 WebSocket으로 전송합니다. 화면을 클릭하면 입력이 VM에 연결되고 Esc로 마우스를 놓을 수 있습니다.</p></section>

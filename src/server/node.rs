@@ -108,6 +108,30 @@ pub(super) async fn resources(
     }))
 }
 
+pub(super) async fn boot_profile(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(request): Json<crate::api::BootProfileRequest>,
+) -> Http<Json<crate::api::BootProfileResult>> {
+    app.auth(&headers)?;
+    if request.disk.is_empty() || crate::rbd::is_uri(&request.disk) {
+        return Err(bad("boot profiles require a stopped RAW disk"));
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        if request.extract {
+            boot::offline::extract(Path::new(&request.disk))
+        } else {
+            boot::offline::ready(&request.disk)
+        }
+    })
+    .await
+    .map_err(internal)?;
+    Ok(Json(crate::api::BootProfileResult {
+        available: result.is_ok(),
+        error: result.err().map(|error| format!("{error:#}")),
+    }))
+}
+
 pub(super) async fn inspect(
     State(app): State<App>,
     headers: HeaderMap,

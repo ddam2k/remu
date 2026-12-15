@@ -243,6 +243,7 @@ pub async fn serve(
         .merge(snapshot_admin::routes())
         .route("/v1/node/resources", get(node::resources))
         .route("/v1/node/inspect", post(node::inspect))
+        .route("/v1/node/boot-profile", post(node::boot_profile))
         .route("/v1/node/vms/{vm}/tcp-probe", post(node::tcp_probe))
         .route("/v1/node/networks/apply", post(overlay::apply))
         .route("/v1/node/network-forwards/apply", post(forwards::apply))

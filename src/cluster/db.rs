@@ -541,7 +541,7 @@ impl Controller {
         target: Option<&str>,
         group: Option<(&str, i64)>,
         original: Option<&Request>,
-        restart_id: Option<&str>,
+        restart: Option<(&str, &Value)>,
     ) -> Result<Reservation> {
         let boot = request.boot.as_ref().context("missing boot settings")?;
         let payload = serde_json::to_value(original.unwrap_or(&request))?;
@@ -553,13 +553,17 @@ impl Controller {
         let mut slot = self.db().await?;
         let tx = slot.as_mut().unwrap().transaction().await?;
         self.lock(&tx).await?;
-        let restart_node = if let Some(id) = restart_id {
+        let restart_id = restart.map(|(id, _)| id);
+        let restart_node = if let Some((id, expected_request)) = restart {
             let Some(row) = tx.query_opt(
-                "SELECT node,guest,observed FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE",
+                "SELECT node,guest,observed,request FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE",
                 &[&self.0.name, &id],
             ).await? else { return Ok(Reservation::Unavailable) };
             let guest: Guest = serde_json::from_value(row.get(1))?;
-            if !guest.state.finished() || !row.get::<_, bool>(2) {
+            if !guest.state.finished()
+                || !row.get::<_, bool>(2)
+                || &row.get::<_, Value>(3) != expected_request
+            {
                 return Ok(Reservation::Unavailable);
             }
             Some(row.get::<_, String>(0))

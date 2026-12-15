@@ -47,6 +47,10 @@ VM 생성 시 ISO 응답의 `path`를 `boot.cdrom`에 넣는다. 모든 노드�
 
 중지·실패한 일반 VM은 `POST /v1/vms/{vm}/start`로 같은 VM ID와 디스크를 사용해 다시 시작한다. 응답은 `202 Accepted`와 `starting` 상태의 `Guest`다. VM은 기존 노드에서 재시작하며, 호스트 디스크와 ISO가 존재하고 자원과 네트워크가 준비되어 있어야 한다. VM 생성 때 지정한 디스크 생성 요청은 다시 실행하지 않는다. 일시 정지 상태의 `resume`과 중지 상태의 `start`는 별개다. 서비스 그룹 VM과 디스크 템플릿 기반 VM은 이 경로로 시작할 수 없다.
 
+정지된 일반 RAW 디스크 VM의 부팅 방식은 `GET /v1/vms/{vm}/boot`로 확인하고, `PUT /v1/vms/{vm}/boot`에 `{"action":"extract"}`를 보내 부팅 정보를 추출한다. 노드는 `sfdisk`로 파티션을 확인하고 ext4의 GRUB 기본 항목에서 커널, initrd, 인수를 읽기 전용으로 추출한다. 추출이 완료되면 다음 시작의 직접 부팅이 활성화된다. 추출이 실패하면 응답의 `error`에 원인이 표시되고 VM에 설정된 UEFI 또는 BIOS를 사용한다.
+
+`{"action":"firmware"}`로 기존 펌웨어 부팅을 선택할 수 있다. 유효한 프로필이 있으면 `{"action":"direct"}`로 직접 부팅을 다시 선택한다. 현재 방식은 `direct`, 프로필 사용 가능 여부는 `profile_available`에 표시된다.
+
 중지·실패한 일반 VM의 CPU·메모리는 `PUT /v1/vms/{vm}/compute`에 `{"cpus":4,"memory_mib":4096,"memory_stats":true}`를 보내 변경한다. `memory_stats`는 선택 필드이며 생략하면 기존 설정을 유지한다. CPU는 1–16개, 메모리는 256–65536 MiB이며 응답은 변경된 `Guest`다. 새 값은 다음 시작에 적용되고, 시작 시 기존 노드의 가용 자원을 다시 확인한다. 실행 중 VM과 서비스 그룹 VM의 CPU·메모리는 이 경로로 변경할 수 없다.
 
 ### GET /v1/cluster/status
