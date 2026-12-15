@@ -5,6 +5,11 @@
 .node-list-table{min-width:1000px}.node-list-table td{vertical-align:middle}.node-resource{white-space:nowrap;line-height:1.6}.node-resource span,.node-resource strong,.node-resource small{display:block}.node-resource strong{font-size:12px}.node-resource small,.node-list-note{color:#8a98a9;font-size:11px}.node-list-note{margin:0;padding:12px 20px;border-top:1px solid #edf0f4}
 .storage-description{margin:18px 24px;color:#708096;font-size:12px;line-height:1.6}.storage-create{display:flex;align-items:end;gap:12px;padding:0 24px 22px;flex-wrap:wrap}.storage-create label{min-width:180px;margin:0}.storage-create button{margin-bottom:1px}.storage-node{margin:0;min-width:190px}.storage-node select{margin-top:5px}.storage-path{max-width:290px;overflow-wrap:anywhere}.storage-resize-modal{width:min(450px,100%)}.storage-share-label{margin-top:18px;max-width:360px}.storage-create .primary{white-space:nowrap}
 .storage-id-button{border:0;background:none;color:#3465c5;font-size:11px;padding:0;text-align:left}.storage-id-button:hover{text-decoration:underline}
+.iso-transfer{position:sticky;top:8px;z-index:3;display:flex;align-items:center;gap:12px 20px;flex-wrap:wrap;padding:14px 18px}
+.iso-transfer-status{display:grid;gap:4px;flex:1 1 12rem;min-width:0;overflow-wrap:anywhere;font-size:13px}
+.iso-transfer-progress{display:flex;align-items:center;gap:10px;flex:1 1 12rem;color:#40536b;font-size:12px;font-variant-numeric:tabular-nums}
+.iso-transfer-progress progress{flex:1;width:100%;height:10px;accent-color:#4777e7}
+.iso-transfer-actions{margin-left:auto}
 .xterm-host{overflow:hidden;white-space:normal;padding:14px}.xterm-host .xterm{height:100%}
 .vm-screen{width:100%;min-height:480px;background:#090b10;border-radius:8px;display:flex;align-items:center;justify-content:center;overflow:hidden;outline:none}.vm-screen:focus-visible{box-shadow:0 0 0 3px #4777e7}.vm-screen canvas{max-width:100%;height:auto;display:block;user-select:none}.vm-screen-locked{cursor:crosshair}.vm-screen-placeholder{color:#b9c4d5;padding:50px;text-align:center}
 .vm-screen{position:relative}

@@ -231,7 +231,7 @@ func TestISOChunkProxyAndLimits(t *testing.T) {
 	cookie, csrf := loginTest(t, a, "admin", "admin-password-123")
 	var received []byte
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/storage/iso/install/chunks/0" || r.Method != "PUT" {
+		if !strings.HasPrefix(r.URL.Path, "/v1/storage/iso/install/chunks/") || r.Method != "PUT" {
 			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
 		}
 		if r.Header.Get("Content-Type") != "application/octet-stream" {
@@ -243,7 +243,7 @@ func TestISOChunkProxyAndLimits(t *testing.T) {
 	}))
 	defer up.Close()
 	a.upstream, _ = url.Parse(up.URL)
-	data := bytes.Repeat([]byte{0xa5}, 1<<20)
+	data := bytes.Repeat([]byte{0xa5}, isoChunkLimit)
 	call := func(body []byte, path string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("PUT", path, bytes.NewReader(body))
 		r.AddCookie(cookie)
@@ -264,6 +264,45 @@ func TestISOChunkProxyAndLimits(t *testing.T) {
 	}
 	if got := call([]byte{1}, "/api/remu/storage/iso/install/chunks/1"); got.Code != 404 {
 		t.Fatalf("unaligned ISO chunk: %d", got.Code)
+	}
+	if got := call([]byte{1}, "/api/remu/storage/iso/install/chunks/8388608"); got.Code != 200 {
+		t.Fatalf("subsequent ISO chunk: %d %s", got.Code, got.Body.String())
+	}
+	var audited int
+	if err := a.db.QueryRow("SELECT count(*) FROM audit WHERE resource LIKE '/v1/storage/iso/install/chunks/%'").Scan(&audited); err != nil || audited != 1 {
+		t.Fatalf("expected one successful upload start audit, got %d (%v)", audited, err)
+	}
+}
+
+func TestISOUploadCancellationProxy(t *testing.T) {
+	a, _ := testApp(t)
+	admin, adminCSRF := loginTest(t, a, "admin", "admin-password-123")
+	viewer, viewerCSRF := loginTest(t, a, "viewer", "viewer-password-123")
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete || r.URL.Path != "/v1/storage/iso/install/upload" {
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer up.Close()
+	a.upstream, _ = url.Parse(up.URL)
+	for _, test := range []struct {
+		cookie *http.Cookie
+		csrf   string
+		status int
+	}{
+		{admin, adminCSRF, http.StatusNoContent},
+		{admin, "", http.StatusForbidden},
+		{viewer, viewerCSRF, http.StatusForbidden},
+	} {
+		r := httptest.NewRequest(http.MethodDelete, "/api/remu/storage/iso/install/upload", nil)
+		r.AddCookie(test.cookie)
+		r.Header.Set("X-CSRF-Token", test.csrf)
+		w := httptest.NewRecorder()
+		a.api(w, r)
+		if w.Code != test.status {
+			t.Errorf("ISO cancellation status = %d, want %d", w.Code, test.status)
+		}
 	}
 }
 

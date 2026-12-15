@@ -3,7 +3,7 @@ use clap::{Parser, ValueEnum};
 use remu::{api, cluster, server};
 use std::{
     fs,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
 };
@@ -124,9 +124,14 @@ async fn main() -> Result<()> {
         name: node_name,
         url: options
             .node_url
-            .unwrap_or_else(|| format!("http://{}", local_node_address(node_listen))),
+            .unwrap_or_else(|| format!("http://{}", cluster::local_node_address(node_listen))),
         token: server::token_at(&node_token)?,
         underlay_ip: options.underlay_ip,
+    };
+    let local = cluster::LocalNode {
+        registration: local,
+        listen: node_listen,
+        shared_iso: options.iso_root.is_some(),
     };
     tokio::try_join!(
         server::serve(
@@ -140,18 +145,9 @@ async fn main() -> Result<()> {
             token,
             database,
             options.cluster,
-            Some((local, node_listen)),
+            Some(local),
             options.default_network_mtu,
         ),
     )?;
     Ok(())
-}
-
-fn local_node_address(mut listen: SocketAddr) -> SocketAddr {
-    match listen.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => listen.set_ip(Ipv4Addr::LOCALHOST.into()),
-        IpAddr::V6(ip) if ip.is_unspecified() => listen.set_ip(Ipv6Addr::LOCALHOST.into()),
-        _ => {}
-    }
-    listen
 }

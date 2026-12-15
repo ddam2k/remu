@@ -15,7 +15,9 @@ export async function request(path, options = {}) {
   const data = type.includes('application/json') ? await response.json() : await response.text()
   if (!response.ok) {
     if (response.status === 401 && path !== '/auth/login') { auth.user = null; auth.csrf = '' }
-    throw new Error(data?.error || `${response.status} ${response.statusText}`)
+    const error = new Error(data?.error || `${response.status} ${response.statusText}`)
+    error.status = response.status
+    throw error
   }
   return data
 }

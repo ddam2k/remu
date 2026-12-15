@@ -359,12 +359,19 @@ struct Endpoint {
 #[derive(Clone)]
 struct Controller(Arc<Inner>);
 
+pub struct LocalNode {
+    pub registration: RegisterNode,
+    pub listen: SocketAddr,
+    pub shared_iso: bool,
+}
+
 struct Inner {
     name: String,
     default_network_mtu: u32,
     token: String,
     database: Config,
     client: Mutex<Option<Client>>,
+    local_iso_node: Option<Endpoint>,
     agent: ureq::Agent,
     artifact_agent: ureq::Agent,
 }
@@ -384,7 +391,13 @@ impl Controller {
         body: Bytes,
         identity: Option<(String, String)>,
     ) -> Result<NodeReply> {
-        let agent = if path.starts_with("/v1/node/artifacts/") || path == "/v1/node/boot-profile" {
+        let iso_path = path.starts_with("/v1/node/storage/iso/");
+        let iso_chunk = method == Method::PUT && iso_path;
+        let agent = if (iso_path
+            && (iso_chunk || method == Method::POST || path.ends_with("/upload")))
+            || path.starts_with("/v1/node/artifacts/")
+            || path == "/v1/node/boot-profile"
+        {
             self.0.artifact_agent.clone()
         } else {
             self.0.agent.clone()
@@ -413,7 +426,14 @@ impl Controller {
                 Method::PUT => agent
                     .put(url)
                     .header("Authorization", auth)
-                    .header("Content-Type", "application/json")
+                    .header(
+                        "Content-Type",
+                        if iso_chunk {
+                            "application/octet-stream"
+                        } else {
+                            "application/json"
+                        },
+                    )
                     .send(body.as_ref())?,
                 Method::DELETE => agent.delete(url).header("Authorization", auth).call()?,
                 _ => anyhow::bail!("unsupported node method"),
@@ -443,7 +463,7 @@ pub async fn serve(
     token_file: PathBuf,
     database: String,
     name: String,
-    local: Option<(RegisterNode, SocketAddr)>,
+    local: Option<LocalNode>,
     default_network_mtu: u32,
 ) -> Result<()> {
     ensure!(
@@ -458,12 +478,22 @@ pub async fn serve(
     let database: Config = database
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid PostgreSQL connection configuration"))?;
+    let local_iso_node = local
+        .as_ref()
+        .filter(|node| node.shared_iso)
+        .map(|node| Endpoint {
+            name: node.registration.name.clone(),
+            url: format!("http://{}", local_node_address(node.listen)),
+            token: node.registration.token.clone(),
+            underlay_ip: node.registration.underlay_ip,
+        });
     let controller = Controller(Arc::new(Inner {
         token: crate::server::token_at(&token_file)?,
         database,
         name,
         default_network_mtu,
         client: Mutex::new(None),
+        local_iso_node,
         agent: ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(3)))
@@ -484,8 +514,8 @@ pub async fn serve(
         .await
         .context("initialize cluster database")?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    if let Some((local, listen)) = local {
-        routes::register_local(&controller, local, listen).await?;
+    if let Some(local) = local {
+        routes::register_local(&controller, local.registration, local.listen).await?;
     }
     let monitor = tokio::spawn(controller.clone().monitor());
     let dispatch = tokio::spawn(controller.clone().dispatch());
@@ -509,4 +539,14 @@ pub async fn serve(
     forwards.abort();
     result?;
     Ok(())
+}
+
+pub fn local_node_address(mut listen: SocketAddr) -> SocketAddr {
+    use std::net::{IpAddr, Ipv6Addr};
+    match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => listen.set_ip(Ipv4Addr::LOCALHOST.into()),
+        IpAddr::V6(ip) if ip.is_unspecified() => listen.set_ip(Ipv6Addr::LOCALHOST.into()),
+        _ => {}
+    }
+    listen
 }

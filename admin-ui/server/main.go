@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -30,6 +31,7 @@ import (
 )
 
 const cookieName = "remu_admin_session"
+const isoChunkLimit = 8 << 20
 
 type Config struct {
 	Listen, RemuURL, TokenFile, DBPath, WebDir string
@@ -671,8 +673,8 @@ func allowedRemu(method string, p []string) bool {
 			if len(p) == 3 && validName(p[2]) {
 				return method == "GET" || method == "DELETE"
 			}
-			if len(p) == 4 && validName(p[2]) && p[3] == "complete" {
-				return method == "POST"
+			if len(p) == 4 && validName(p[2]) {
+				return (p[3] == "complete" && method == "POST") || (p[3] == "upload" && method == "DELETE")
 			}
 			if len(p) == 5 && validName(p[2]) && p[3] == "chunks" && method == "PUT" {
 				offset, err := strconv.ParseUint(p[4], 10, 64)
@@ -791,11 +793,12 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		}
 	}
 	var body io.Reader
+	isoChunk := r.Method == "PUT" && len(parts) == 5 && parts[0] == "storage" && parts[1] == "iso" && parts[3] == "chunks"
 	if r.Method != "GET" {
 		limit := int64(64 << 10)
-		isoChunk := len(parts) == 5 && parts[0] == "storage" && parts[1] == "iso" && parts[3] == "chunks"
 		if isoChunk {
-			limit = 1 << 20
+			limit = isoChunkLimit
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(2 * time.Minute))
 		}
 		if len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" {
 			limit = 4096
@@ -816,7 +819,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 				return
 			}
 		}
-		body = strings.NewReader(string(b))
+		body = bytes.NewReader(b)
 	}
 	token, err := a.token()
 	if err != nil {
@@ -861,7 +864,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	if v := resp.Header.Get("Content-Type"); v != "" {
 		w.Header().Set("Content-Type", v)
 	}
-	if r.Method != "GET" {
+	if r.Method != "GET" && (!isoChunk || parts[4] == "0" || resp.StatusCode >= 400) {
 		result := "ok"
 		if resp.StatusCode >= 400 {
 			result = "HTTP " + strconv.Itoa(resp.StatusCode)

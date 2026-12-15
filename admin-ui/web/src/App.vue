@@ -1,10 +1,20 @@
 <script setup>
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { auth, request } from './api'
+import { cancelIsoUpload, dismissIsoUpload, isoUpload, isoUploadBusy } from './isoUpload'
 
 const route = useRoute(), router = useRouter()
 const username = ref(''), password = ref(''), error = ref(''), busy = ref(false)
+const uploadMessage = computed(() => {
+  const upload = isoUpload.value
+  if (!upload) return ''
+  return {
+    uploading: '업로드 중', cancelling: '업로드 취소 중', registering: 'ISO 등록 중',
+    complete: 'ISO 등록 완료', cancelled: '업로드 취소됨', failed: '업로드 실패',
+    'cancel-failed': '임시 파일 정리 실패',
+  }[upload.phase]
+})
 const nav = [
   ['/', '대시보드', '◫'], ['/vms', '가상 머신', '▣'], ['/snapshots', '스냅샷', '◩'], ['/storage', '스토리지', '▥'], ['/nodes', '노드', '◇'],
   ['/networks', '네트워크', '◎'], ['/network-forwards', '포트 포워딩', '⇄'],
@@ -40,6 +50,26 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
       <nav><RouterLink v-for="item in nav" :key="item[0]" :to="item[0]" :class="{ active: route.path === item[0] || (item[0] !== '/' && route.path.startsWith(item[0] + '/')) }"><span class="nav-icon">{{ item[2] }}</span>{{ item[1] }}</RouterLink></nav>
       <div class="sidebar-bottom"><div class="nav-label">SETTINGS</div><nav v-if="auth.user.role === 'admin'"><RouterLink to="/settings/users">사용자 관리</RouterLink><RouterLink to="/settings/audit">감사 기록</RouterLink></nav><div class="profile"><div class="avatar">{{ auth.user.display_name[0] }}</div><div><strong>{{ auth.user.display_name }}</strong><small>{{ auth.user.role }}</small></div><button class="text-button" title="로그아웃" @click="logout">↗</button></div></div>
     </aside>
-    <main class="main"><div class="topbar"><div class="breadcrumb">REMU <span>/</span> {{ route.path === '/' ? '대시보드' : route.path.split('/').filter(Boolean).join(' / ') }}</div><div class="top-right"><span class="live-dot"></span> 클러스터 관리 API</div></div><div class="content"><RouterView :key="route.path" /></div></main>
+    <main class="main">
+      <div class="topbar"><div class="breadcrumb">REMU <span>/</span> {{ route.path === '/' ? '대시보드' : route.path.split('/').filter(Boolean).join(' / ') }}</div><div class="top-right"><span class="live-dot"></span> 클러스터 관리 API</div></div>
+      <div class="content">
+        <section v-if="isoUpload" class="panel iso-transfer" aria-label="ISO 업로드 상태">
+          <div class="iso-transfer-status">
+            <strong>{{ isoUpload.name }}</strong>
+            <span role="status" :class="isoUpload.error ? 'error' : 'muted'">{{ uploadMessage }}<template v-if="isoUpload.error"> · {{ isoUpload.error }}</template></span>
+          </div>
+          <div v-if="isoUploadBusy" class="iso-transfer-progress">
+            <progress :value="isoUpload.progress" max="100" aria-label="ISO 업로드 진행률"></progress>
+            <span>{{ isoUpload.progress }}%</span>
+          </div>
+          <div class="actions iso-transfer-actions">
+            <button v-if="isoUpload.phase === 'uploading'" type="button" class="danger small" @click="cancelIsoUpload">업로드 취소</button>
+            <button v-else-if="isoUpload.phase === 'failed' || isoUpload.phase === 'cancel-failed'" type="button" class="danger small" @click="cancelIsoUpload">임시 파일 정리</button>
+            <button v-if="!isoUploadBusy" type="button" class="button small" @click="dismissIsoUpload">닫기</button>
+          </div>
+        </section>
+        <RouterView :key="route.path" />
+      </div>
+    </main>
   </div>
 </template>

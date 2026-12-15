@@ -119,11 +119,16 @@ pub(super) fn router(controller: Controller) -> Router {
         .route("/v1/storage/iso/{name}", get(iso_item).delete(iso_item))
         .route(
             "/v1/storage/iso/{name}/chunks/{offset}",
-            axum::routing::put(iso_chunk),
+            axum::routing::put(iso_chunk)
+                .layer(DefaultBodyLimit::max(crate::server::iso::MAX_CHUNK)),
         )
         .route(
             "/v1/storage/iso/{name}/complete",
             axum::routing::post(iso_complete),
+        )
+        .route(
+            "/v1/storage/iso/{name}/upload",
+            axum::routing::delete(iso_cancel),
         )
         .route("/v1/snapshots", get(snapshot_list))
         .route(
@@ -159,9 +164,7 @@ pub(super) fn router(controller: Controller) -> Router {
             "/v1/vms/{vm}/cdrom",
             axum::routing::put(proxy_cdrom).delete(proxy_cdrom),
         )
-        .layer(DefaultBodyLimit::max(
-            crate::server::iso::CHUNK + (64 << 10),
-        ))
+        .layer(DefaultBodyLimit::max((1 << 20) + (64 << 10)))
         .with_state(controller)
 }
 
@@ -608,8 +611,8 @@ async fn iso_chunk(
 ) -> Http<Response> {
     auth(&controller, &headers)?;
     if body.is_empty()
-        || body.len() > crate::server::iso::CHUNK
-        || offset % crate::server::iso::CHUNK as u64 != 0
+        || body.len() > crate::server::iso::MAX_CHUNK
+        || offset % crate::server::iso::CHUNK_ALIGNMENT != 0
     {
         return Err(bad("invalid ISO chunk"));
     }
@@ -633,6 +636,22 @@ async fn iso_complete(
     iso_proxy(&controller, Some(&name), "/complete", Method::POST, body).await
 }
 
+async fn iso_cancel(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    iso_proxy(
+        &controller,
+        Some(&name),
+        "/upload",
+        Method::DELETE,
+        Bytes::new(),
+    )
+    .await
+}
+
 async fn iso_proxy(
     controller: &Controller,
     name: Option<&str>,
@@ -643,17 +662,17 @@ async fn iso_proxy(
     if name.is_some_and(|name| !crate::server::iso::valid_name(name)) {
         return Err(bad("invalid ISO name"));
     }
-    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
-    let selected = nodes
-        .iter()
-        .find(|entry| entry.fresh)
-        .ok_or_else(|| unavailable("ISO storage unavailable"))?;
     let path = format!(
         "/v1/node/storage/iso{}{}",
         name.map(|name| format!("/{name}")).unwrap_or_default(),
         tail
     );
-    if method == Method::DELETE {
+    if method == Method::DELETE && tail.is_empty() {
+        let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+        let selected = nodes
+            .iter()
+            .find(|entry| entry.fresh)
+            .ok_or_else(|| unavailable("ISO storage unavailable"))?;
         let item = controller
             .node_request(
                 selected.endpoint.clone(),
@@ -701,18 +720,54 @@ async fn iso_proxy(
         } else if item.status != StatusCode::NOT_FOUND {
             return Ok((item.status, item.body).into_response());
         }
+        return controller
+            .node_request(selected.endpoint.clone(), method, path, body, None)
+            .await
+            .map(iso_response)
+            .map_err(internal);
     }
-    let reply = controller
-        .node_request(selected.endpoint.clone(), method, path, body, None)
+    let local = controller.0.local_iso_node.as_ref();
+    let mut local_unavailable = None;
+    if let Some(node) = local {
+        let reply = controller
+            .node_request(
+                node.clone(),
+                method.clone(),
+                path.clone(),
+                body.clone(),
+                None,
+            )
+            .await
+            .map_err(internal)?;
+        if reply.status != StatusCode::SERVICE_UNAVAILABLE {
+            return Ok(iso_response(reply));
+        }
+        local_unavailable = Some(reply);
+    }
+    let selected = controller
+        .iso_node(local.map(|node| node.name.as_str()))
         .await
         .map_err(internal)?;
+    if let Some(node) = selected {
+        return controller
+            .node_request(node, method, path, body, None)
+            .await
+            .map(iso_response)
+            .map_err(internal);
+    }
+    local_unavailable
+        .map(iso_response)
+        .ok_or_else(|| unavailable("ISO storage unavailable"))
+}
+
+fn iso_response(reply: NodeReply) -> Response {
     let mut response = (reply.status, reply.body).into_response();
     if let Some(value) = reply.headers.get(header::CONTENT_TYPE) {
         response
             .headers_mut()
             .insert(header::CONTENT_TYPE, value.clone());
     }
-    Ok(response)
+    response
 }
 
 async fn proxy_cdrom(

@@ -256,6 +256,21 @@ impl Controller {
         Ok((self.nodes(client).await?, self.tracked(client).await?))
     }
 
+    pub(super) async fn iso_node(&self, exclude: Option<&str>) -> Result<Option<Endpoint>> {
+        let slot = self.db().await?;
+        let row = slot.as_ref().unwrap().query_opt(
+            &format!("SELECT name,url,token FROM remu_cluster_node
+              WHERE cluster=$1 AND {FRESH} AND name IS DISTINCT FROM $2::text ORDER BY name LIMIT 1"),
+            &[&self.0.name, &exclude],
+        ).await?;
+        Ok(row.map(|row| Endpoint {
+            name: row.get(0),
+            url: row.get(1),
+            token: row.get(2),
+            underlay_ip: None,
+        }))
+    }
+
     async fn sample(&self, endpoint: Endpoint) -> Result<NodeSample> {
         let reply = self
             .node_request(
@@ -964,6 +979,7 @@ mod tests {
             token: "test".into(),
             database: database.parse()?,
             client: Mutex::new(None),
+            local_iso_node: None,
             agent: ureq::Agent::config_builder()
                 .proxy(None)
                 .build()

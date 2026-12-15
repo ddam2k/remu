@@ -1,13 +1,14 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import { auth, remu } from '../api'
+import { isoUpload, isoUploadBusy, uploadIso } from '../isoUpload'
 
 const nodes = ref([]), status = ref(null), node = ref('')
 const raw = ref([]), rbd = ref([]), shares = ref([]), iso = ref([])
 const error = ref(''), notice = ref(''), busy = ref(false), loading = ref(true)
 const rawName = ref(''), rawSize = ref(8), rbdName = ref(''), rbdSize = ref(8), shareName = ref('')
 const resizing = ref(null), newSize = ref(8)
-const isoFile = ref(null), isoName = ref(''), uploadProgress = ref(0)
+const isoFile = ref(null), isoName = ref(''), isoFileInput = ref(null)
 const canEdit = computed(() => auth.user?.role !== 'viewer')
 const gib = bytes => bytes == null ? '—' : (bytes / 1073741824).toFixed(1) + ' GiB'
 const vmLink = query => ({ path: '/vms/new', query })
@@ -37,6 +38,7 @@ async function loadIso() {
   catch (e) { iso.value = []; error.value = e.message }
 }
 watch(node, loadRaw)
+watch(() => isoUpload.value?.phase, phase => { if (phase === 'complete') loadIso() })
 onMounted(async () => { await load(); await loadIso() })
 async function change(action, success) {
   busy.value = true; error.value = ''; notice.value = ''
@@ -67,25 +69,15 @@ function remove(kind, item) {
 function selectIso(event) {
   isoFile.value = event.target.files?.[0] || null
   isoName.value = isoFile.value?.name.replace(/\.iso$/i, '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || ''
-  uploadProgress.value = 0
 }
-async function uploadIso() {
-  const file = isoFile.value, name = isoName.value
-  if (!file || !/^[A-Za-z0-9_-]{1,48}$/.test(name)) return
-  busy.value = true; error.value = ''; notice.value = ''
+async function submitIso() {
+  error.value = ''; notice.value = ''
   try {
-    if (file.size < 34816 || file.size > 16 * 1073741824 || file.size % 2048) throw new Error('ISO 크기는 34 KiB 이상, 16 GiB 이하이며 2048바이트 배수여야 합니다.')
-    const base = `storage/iso/${encodeURIComponent(name)}`
-    const chunk = 1 << 20
-    for (let offset = 0; offset < file.size; offset += chunk) {
-      await remu(`${base}/chunks/${offset}`, { method: 'PUT', body: file.slice(offset, offset + chunk), headers: { 'Content-Type': 'application/octet-stream' } })
-      uploadProgress.value = Math.min(100, Math.round((offset + chunk) / file.size * 100))
+    if (await uploadIso(isoFile.value, isoName.value)) {
+      isoFile.value = null
+      if (isoFileInput.value) isoFileInput.value.value = ''
     }
-    await remu(`${base}/complete`, { method: 'POST', body: { size_bytes: file.size } })
-    isoFile.value = null; uploadProgress.value = 0
-    await loadIso(); notice.value = `${name} ISO 등록 완료`
   } catch (e) { error.value = e.message }
-  finally { busy.value = false }
 }
 function removeIso(item) {
   if (!window.confirm(`${item.name} ISO를 삭제할까요?`)) return
@@ -112,7 +104,7 @@ function removeIso(item) {
 
     <section class="panel"><div class="panel-head"><div><div class="eyebrow">INSTALL MEDIA</div><h2>공유 ISO 이미지</h2></div></div>
       <p class="storage-description">CephFS에 ISO 파일을 한 번 올리면 모든 노드의 VM에서 사용할 수 있습니다. VM 생성 시 부팅 미디어로 지정하거나 실행 중인 VM에 연결할 수 있습니다.</p>
-      <form v-if="canEdit" class="storage-create" @submit.prevent="uploadIso"><label>ISO 파일<input type="file" accept=".iso,application/x-iso9660-image" required @change="selectIso"></label><label>관리 이름<input v-model.trim="isoName" required pattern="[A-Za-z0-9_-]{1,48}" placeholder="installer-01"></label><button class="primary" :disabled="busy || !isoFile">{{ busy && isoFile ? `업로드 ${uploadProgress}%` : 'ISO 업로드' }}</button></form>
+      <form v-if="canEdit" class="storage-create" @submit.prevent="submitIso"><label>ISO 파일<input ref="isoFileInput" type="file" accept=".iso,application/x-iso9660-image" required :disabled="isoUploadBusy" @change="selectIso"></label><label>관리 이름<input v-model.trim="isoName" required pattern="[A-Za-z0-9_-]{1,48}" placeholder="installer-01" :disabled="isoUploadBusy"></label><button class="primary" :disabled="busy || isoUploadBusy || !isoFile">ISO 업로드</button></form>
       <div v-if="!iso.length" class="empty">등록된 ISO가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>크기</th><th>경로</th><th>작업</th></tr></thead><tbody><tr v-for="item in iso" :key="item.name"><td><strong>{{ item.name }}</strong></td><td>{{ gib(item.size_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td><td><div class="actions"><RouterLink v-if="canEdit" class="button small" :to="vmLink({isoPath:item.path})">VM 부팅에 사용</RouterLink><button v-if="canEdit" class="danger small" :disabled="busy" @click="removeIso(item)">삭제</button></div></td></tr></tbody></table></div>
     </section>
 

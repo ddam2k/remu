@@ -2,7 +2,7 @@ use super::{App, Http, bad, conflict, internal, missing};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode},
     routing::get,
 };
@@ -13,12 +13,13 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::ffi::OsStrExt,
-        unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path as FsPath, PathBuf},
 };
 
-pub(crate) const CHUNK: usize = 1 << 20;
+pub(crate) const CHUNK_ALIGNMENT: u64 = 1 << 20;
+pub(crate) const MAX_CHUNK: usize = 8 << 20;
 const MAX_ISO: u64 = 16 << 30;
 
 #[derive(Serialize)]
@@ -43,11 +44,15 @@ pub(super) fn routes() -> Router<App> {
         .route("/v1/node/storage/iso/{name}", get(show).delete(remove))
         .route(
             "/v1/node/storage/iso/{name}/chunks/{offset}",
-            axum::routing::put(upload),
+            axum::routing::put(upload).layer(DefaultBodyLimit::max(MAX_CHUNK)),
         )
         .route(
             "/v1/node/storage/iso/{name}/complete",
             axum::routing::post(complete),
+        )
+        .route(
+            "/v1/node/storage/iso/{name}/upload",
+            axum::routing::delete(cancel_upload),
         )
 }
 
@@ -152,7 +157,7 @@ async fn upload(
     body: Bytes,
 ) -> Http<Json<Progress>> {
     app.auth(&headers)?;
-    if body.is_empty() || body.len() > CHUNK || offset % CHUNK as u64 != 0 {
+    if body.is_empty() || body.len() > MAX_CHUNK || offset % CHUNK_ALIGNMENT != 0 {
         return Err(bad("invalid ISO chunk"));
     }
     let (target, stage) = paths(&root(&app)?, &name)?;
@@ -167,30 +172,47 @@ async fn upload(
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(offset == 0)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(stage)
-            .map_err(internal)?;
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound && offset != 0 {
+                    conflict("ISO chunks must be uploaded in order")
+                } else {
+                    internal(error)
+                }
+            })?;
         lock(&file)?;
-        let size = file.metadata().map_err(internal)?.len();
-        if size == offset {
-            file.write_all_at(&body, offset).map_err(internal)?;
-            file.sync_data().map_err(internal)?;
-        } else if size >= next {
-            let mut old = vec![0; body.len()];
-            file.read_exact_at(&mut old, offset).map_err(internal)?;
-            if old != body {
-                return Err(conflict("retry chunk differs from staged ISO"));
-            }
-        } else {
-            return Err(conflict("ISO chunks must be uploaded in order"));
-        }
-        Ok(())
+        write_chunk(&file, offset, &body)
     })
     .await
     .map_err(internal)??;
     Ok(Json(Progress { offset: next }))
+}
+
+fn write_chunk(file: &File, offset: u64, body: &[u8]) -> Http<()> {
+    let metadata = file.metadata().map_err(internal)?;
+    if metadata.nlink() == 0 {
+        return Err(conflict("ISO upload was cancelled"));
+    }
+    let size = metadata.len();
+    if offset > size {
+        return Err(conflict("ISO chunks must be uploaded in order"));
+    }
+    let overlap = (size - offset).min(body.len() as u64) as usize;
+    if overlap != 0 {
+        let mut old = vec![0; overlap];
+        file.read_exact_at(&mut old, offset).map_err(internal)?;
+        if old != body[..overlap] {
+            return Err(conflict("retry chunk differs from staged ISO"));
+        }
+    }
+    if overlap < body.len() {
+        file.write_all_at(&body[overlap..], offset + overlap as u64)
+            .map_err(internal)?;
+    }
+    file.sync_data().map_err(internal)
 }
 async fn complete(
     State(app): State<App>,
@@ -216,7 +238,11 @@ async fn complete(
             .open(&stage)
             .map_err(|_| missing("ISO upload not found"))?;
         lock(&file)?;
-        if file.metadata().map_err(internal)?.len() != body.size_bytes {
+        let metadata = file.metadata().map_err(internal)?;
+        if metadata.nlink() == 0 {
+            return Err(conflict("ISO upload was cancelled"));
+        }
+        if metadata.len() != body.size_bytes {
             return Err(conflict("ISO upload size mismatch"));
         }
         file.seek(SeekFrom::Start(32769)).map_err(internal)?;
@@ -239,6 +265,44 @@ async fn complete(
     let (path, _) = paths(&root, &name)?;
     Ok((StatusCode::CREATED, Json(describe(&path, name)?)))
 }
+async fn cancel_upload(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<StatusCode> {
+    app.auth(&headers)?;
+    let (_, stage) = paths(&root(&app)?, &name)?;
+    tokio::task::spawn_blocking(move || cancel_stage(&stage))
+        .await
+        .map_err(internal)??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn cancel_stage(stage: &FsPath) -> Http<()> {
+    use std::io::ErrorKind::NotFound;
+
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(stage)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == NotFound => return Ok(()),
+        Err(error) => return Err(internal(error)),
+    };
+    lock(&file)?;
+    let opened = file.metadata().map_err(internal)?;
+    let current = match fs::symlink_metadata(stage) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == NotFound => return Ok(()),
+        Err(error) => return Err(internal(error)),
+    };
+    if (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
+        return Err(conflict("ISO upload changed"));
+    }
+    fs::remove_file(stage).map_err(internal)
+}
+
 async fn remove(
     State(app): State<App>,
     headers: HeaderMap,
@@ -260,4 +324,63 @@ async fn remove(
     .await
     .map_err(internal)??;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_removes_only_the_staged_image_and_rejects_stale_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let (published, stage) = paths(root.path(), "installer").ok().unwrap();
+        fs::write(&published, b"registered image").unwrap();
+        fs::write(&stage, b"staged data").unwrap();
+        let writer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&stage)
+            .unwrap();
+        lock(&writer).ok().unwrap();
+        assert_eq!(cancel_stage(&stage).err().unwrap().0, StatusCode::CONFLICT);
+        assert!(stage.exists());
+        drop(writer);
+
+        let stale = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&stage)
+            .unwrap();
+        assert!(cancel_stage(&stage).is_ok());
+        assert!(cancel_stage(&stage).is_ok());
+        assert!(!stage.exists());
+        assert_eq!(fs::read(published).unwrap(), b"registered image");
+        assert_eq!(
+            write_chunk(&stale, 0, b"staged data").err().unwrap().0,
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[test]
+    fn large_chunk_resumes_an_upload_written_with_smaller_chunks() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = temp.as_file();
+        let legacy = vec![42; CHUNK_ALIGNMENT as usize];
+        assert!(write_chunk(file, 0, &legacy).is_ok());
+        let mut batch = legacy;
+        batch.resize(MAX_CHUNK, 23);
+        assert!(write_chunk(file, MAX_CHUNK as u64, &batch).is_err());
+
+        batch[0] ^= 1;
+        assert!(write_chunk(file, 0, &batch).is_err());
+        assert_eq!(file.metadata().unwrap().len(), CHUNK_ALIGNMENT);
+        batch[0] ^= 1;
+
+        assert!(write_chunk(file, 0, &batch).is_ok());
+        assert!(write_chunk(file, 0, &batch).is_ok());
+        let mut saved = Vec::new();
+        let mut reader = file;
+        reader.read_to_end(&mut saved).unwrap();
+        assert_eq!(saved, batch);
+    }
 }

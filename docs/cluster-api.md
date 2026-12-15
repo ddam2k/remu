@@ -37,7 +37,7 @@ VM에 할당할 때 RAW 응답의 `path`를 `boot.disk`에 넣고 해당 노드�
 
 컨트롤러는 RAW와 CephFS 요청을 인증된 노드 API에 전달하고 RBD는 librbd로 직접 처리한다. 내부 노드 API는 `/v1/node/storage/raw[/{name}]`, `/v1/node/storage/cephfs[/{name}]`이며 브라우저에 직접 노출하지 않는다.
 
-ISO 이름은 영숫자·`-`·`_` 1~48자다. `PUT /v1/storage/iso/{name}/chunks/{offset}`에 `application/octet-stream`으로 최대 1 MiB씩 순서대로 올린다. offset은 1 MiB 배수이며 0부터 시작한다. 같은 청크의 재전송은 바이트가 같을 때만 허용한다. 완료 후 `POST /v1/storage/iso/{name}/complete`에 `{"size_bytes":65536}`을 보내 등록한다. ISO 9660 헤더, 2048바이트 정렬, 최대 16 GiB를 검사한다. 업로드 중인 파일도 같은 DELETE 경로로 취소할 수 있다. 사용 중인 ISO는 삭제할 수 없다. `--iso-root`를 지정한 노드는 이 경로가 CephFS가 아니면 ISO 작업에 `503`을 반환한다.
+ISO 이름은 영숫자·`-`·`_` 1~48자다. `PUT /v1/storage/iso/{name}/chunks/{offset}`에 `application/octet-stream`으로 최대 8 MiB씩 순서대로 올린다. offset은 1 MiB 배수이며 0부터 시작한다. 기존 1 MiB 청크도 사용할 수 있다. 재전송한 청크가 이미 저장된 구간과 겹치면 해당 바이트가 같은지 확인한 후 나머지를 기록한다. 공유 ISO 경로가 설정된 combined 컨트롤러는 로컬 노드를 먼저 사용한다. 완료 후 `POST /v1/storage/iso/{name}/complete`에 `{"size_bytes":65536}`을 보내 등록한다. ISO 9660 헤더, 2048바이트 정렬, 최대 16 GiB를 검사한다. 업로드만 취소하려면 `DELETE /v1/storage/iso/{name}/upload`를 호출한다. 임시 파일이 없어도 `204`를 반환하며, 등록된 ISO는 이 경로에서 삭제하지 않는다. 사용 중인 ISO는 삭제할 수 없다. `--iso-root`를 지정한 노드는 이 경로가 CephFS가 아니면 ISO 작업에 `503`을 반환한다.
 
 ISO는 CD-ROM에 연결해 부팅한다. `boot.append`는 직접 커널 부팅에만 적용되며 ISO 내부 부트로더에는 전달되지 않는다. VM 생성 시 `boot.graphics: true`를 지정하면 그래픽 화면과 PS/2 키보드·마우스를 사용할 수 있다. 기존 시리얼 전용 VM은 `graphics: false` 기본값을 유지한다.
 
