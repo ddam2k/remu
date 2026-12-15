@@ -84,21 +84,35 @@ fn tile_hashes(frame: &Frame) -> Vec<u64> {
 fn changed_pixels(frame: &Frame, previous: &Frame) -> Vec<usize> {
     let width = frame.width as usize;
     let height = frame.height as usize;
-    let mut changed = Vec::new();
+    let row_bytes = width * 4;
+    let tile_row_bytes = TILE * 4;
     let columns = width.div_ceil(TILE);
-    for y in (0..height).step_by(TILE) {
-        for x in (0..width).step_by(TILE) {
-            let end = (x + TILE).min(width);
-            if (y..(y + TILE).min(height)).any(|row| {
-                let start = (row * width + x) * 4;
-                let stop = (row * width + end) * 4;
-                frame.rgba[start..stop] != previous.rgba[start..stop]
-            }) {
-                changed.push(y / TILE * columns + x / TILE);
+    let mut changed = vec![false; columns * height.div_ceil(TILE)];
+    for (y, (current, previous)) in frame
+        .rgba
+        .chunks_exact(row_bytes)
+        .zip(previous.rgba.chunks_exact(row_bytes))
+        .enumerate()
+    {
+        if current == previous {
+            continue;
+        }
+        let first_tile = y / TILE * columns;
+        for ((tile, current), previous) in changed[first_tile..first_tile + columns]
+            .iter_mut()
+            .zip(current.chunks(tile_row_bytes))
+            .zip(previous.chunks(tile_row_bytes))
+        {
+            if !*tile && current != previous {
+                *tile = true;
             }
         }
     }
     changed
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, dirty)| dirty.then_some(index))
+        .collect()
 }
 
 fn full_packet(frame: &Frame) -> Result<Vec<u8>> {
@@ -199,7 +213,8 @@ fn packet_for_changes(
     let width = frame.width as usize;
     let height = frame.height as usize;
     let columns = width.div_ceil(TILE);
-    if changed_dimensions || changed.len() > columns * height.div_ceil(TILE) / 3 {
+    let tile_count = columns * height.div_ceil(TILE);
+    if changed_dimensions || changed.len() == tile_count {
         return full_packet(frame);
     }
     patch_packet(frame, &patch_rectangles(changed, columns))
@@ -439,25 +454,45 @@ mod tests {
     }
 
     #[test]
-    fn full_frame_threshold_uses_unmerged_tile_count() {
+    fn dense_changes_send_patches_until_every_tile_changes() {
         let previous = Frame {
             width: 384,
             height: 192,
             rgba: vec![0; 384 * 192 * 4],
         };
         let mut current = previous.clone();
-        for x in (0..384).step_by(TILE) {
-            current.rgba[x * 4] = 255;
+        for y in (0..192).step_by(TILE) {
+            for x in (0..384).step_by(TILE) {
+                current.rgba[(y * 384 + x) * 4] = 255;
+            }
         }
-        let exactly_one_third = render_frame_packet(&current, Some(&previous))
+        let last_tile = (128 * 384 + 320) * 4;
+        current.rgba[last_tile] = 0;
+        let patches = render_frame_packet(&current, Some(&previous))
             .unwrap()
             .unwrap();
-        assert_eq!(&exactly_one_third[..5], b"RSD1\x01");
-        current.rgba[64 * 384 * 4] = 255;
-        let above_one_third = render_frame_packet(&current, Some(&previous))
+        assert_eq!(&patches[..5], b"RSD1\x01");
+        assert_eq!(u16::from_be_bytes(patches[9..11].try_into().unwrap()), 2);
+
+        current.rgba[last_tile] = 255;
+        let full = render_frame_packet(&current, Some(&previous))
             .unwrap()
             .unwrap();
-        assert_eq!(&above_one_third[..5], b"RSD1\0");
+        assert_eq!(&full[..5], b"RSD1\0");
+    }
+
+    #[test]
+    fn changed_rows_report_each_tile_once_in_tile_order() {
+        let previous = Frame {
+            width: 129,
+            height: 65,
+            rgba: vec![0; 129 * 65 * 4],
+        };
+        let mut current = previous.clone();
+        for (x, y) in [(128, 0), (64, 12), (0, 13), (1, 17), (128, 63), (128, 64)] {
+            current.rgba[(y * 129 + x) * 4] = 255;
+        }
+        assert_eq!(changed_pixels(&current, &previous), [0, 1, 2, 5]);
     }
 
     #[test]
@@ -528,7 +563,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(direct, render_packet(&dense, &manifest).unwrap().unwrap().1);
-        assert_eq!(direct[4], 0);
+        assert_eq!(direct[4], 1);
 
         let mut edge = Frame {
             width: 96,

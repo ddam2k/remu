@@ -42,7 +42,7 @@ async fn stream(entry: Arc<Entry>, socket: WebSocket) {
     let (mut sender, receiver) = socket.split();
     let stop = Arc::new(Notify::new());
     let mut input_task = tokio::spawn(receive_inputs(entry.clone(), receiver, stop.clone()));
-    let mut ticker = tokio::time::interval(Duration::from_millis(50));
+    let mut ticker = tokio::time::interval(Duration::from_millis(33));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous: Option<Arc<crate::machine::video::Frame>> = None;
     let mut reader_finished = false;
