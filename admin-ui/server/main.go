@@ -32,6 +32,8 @@ import (
 
 const cookieName = "remu_admin_session"
 const isoChunkLimit = 8 << 20
+const qcow2UploadLimit = 129 << 30
+const qcow2TransferTimeout = 4 * time.Hour
 
 type Config struct {
 	Listen, RemuURL, TokenFile, DBPath, WebDir string
@@ -685,6 +687,9 @@ func allowedRemu(method string, p []string) bool {
 			if len(p) == 3 && validName(p[2]) {
 				return method == "GET" || method == "POST"
 			}
+			if rawQCOW2Path(p) {
+				return method == "GET" || method == "POST"
+			}
 			return len(p) == 4 && validName(p[2]) && validName(p[3]) && (method == "GET" || method == "PUT" || method == "DELETE")
 		case "rbd":
 			if len(p) == 2 {
@@ -772,13 +777,20 @@ func allowedRemu(method string, p []string) bool {
 	}
 	return false
 }
+
+func rawQCOW2Path(parts []string) bool {
+	return len(parts) == 5 && parts[0] == "storage" && parts[1] == "raw" &&
+		validName(parts[2]) && validName(parts[3]) && parts[4] == "qcow2"
+}
+
 func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/remu/"), "/")
 	if !allowedRemu(r.Method, parts) {
 		fail(w, 404, "unsupported cluster operation")
 		return
 	}
-	if r.Method != "GET" && s.User.Role == "viewer" {
+	qcow2 := rawQCOW2Path(parts)
+	if (r.Method != "GET" || qcow2) && s.User.Role == "viewer" {
 		fail(w, 403, "operator required")
 		return
 	}
@@ -794,7 +806,14 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	var body io.Reader
 	isoChunk := r.Method == "PUT" && len(parts) == 5 && parts[0] == "storage" && parts[1] == "iso" && parts[3] == "chunks"
-	if r.Method != "GET" {
+	if qcow2 && r.Method == "POST" {
+		if r.ContentLength > qcow2UploadLimit {
+			fail(w, 413, "QCOW2 upload exceeds 129 GiB")
+			return
+		}
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(qcow2TransferTimeout))
+		body = http.MaxBytesReader(w, r.Body, qcow2UploadLimit)
+	} else if r.Method != "GET" {
 		limit := int64(64 << 10)
 		if isoChunk {
 			limit = isoChunkLimit
@@ -838,6 +857,9 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	if r.Method != "GET" {
 		req.Header.Set("Content-Type", r.Header.Get("Content-Type"))
 	}
+	if qcow2 && r.Method == "POST" {
+		req.ContentLength = r.ContentLength
+	}
 	if parts[0] == "vms" && len(parts) == 1 && r.Method == "POST" {
 		for _, h := range []string{"Idempotency-Key", "X-Remu-Target-Node"} {
 			if v := r.Header.Get(h); v != "" {
@@ -849,10 +871,22 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 			}
 		}
 	}
-	resp, err := a.client.Do(req)
+	client := a.client
+	if qcow2 {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(qcow2TransferTimeout))
+		transferClient := *client
+		transferClient.Timeout = qcow2TransferTimeout
+		client = &transferClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
-		if r.Method != "GET" {
+		if r.Method != "GET" || qcow2 {
 			a.audit(&s.User, r.Method, up.Path, "upstream unavailable")
+		}
+		var tooLarge *http.MaxBytesError
+		if qcow2 && errors.As(err, &tooLarge) {
+			fail(w, 413, "QCOW2 upload exceeds 129 GiB")
+			return
 		}
 		fail(w, 503, "cluster API unavailable")
 		return
@@ -864,12 +898,22 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	if v := resp.Header.Get("Content-Type"); v != "" {
 		w.Header().Set("Content-Type", v)
 	}
-	if r.Method != "GET" && (!isoChunk || parts[4] == "0" || resp.StatusCode >= 400) {
+	if (r.Method != "GET" || qcow2) && (!isoChunk || parts[4] == "0" || resp.StatusCode >= 400) {
 		result := "ok"
 		if resp.StatusCode >= 400 {
 			result = "HTTP " + strconv.Itoa(resp.StatusCode)
 		}
 		a.audit(&s.User, r.Method, up.Path, result)
+	}
+	if qcow2 && r.Method == "GET" && resp.StatusCode == http.StatusOK {
+		for _, header := range []string{"Content-Disposition", "Content-Length", "Cache-Control"} {
+			if value := resp.Header.Get(header); value != "" {
+				w.Header().Set(header, value)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+		return
 	}
 	limit := int64(2 << 20)
 	if len(parts) == 3 && parts[0] == "vms" && parts[2] == "screen" {

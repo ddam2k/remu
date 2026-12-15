@@ -16,6 +16,8 @@ use std::{
     path::{Path as FsPath, PathBuf},
 };
 
+mod qcow2;
+
 #[derive(Serialize)]
 struct RawImage {
     name: String,
@@ -43,6 +45,10 @@ pub(super) fn routes() -> Router<App> {
         .route(
             "/v1/node/storage/raw/{name}",
             get(show).put(resize).delete(remove),
+        )
+        .route(
+            "/v1/node/storage/raw/{name}/qcow2",
+            get(qcow2::export).post(qcow2::import),
         )
         .route(
             "/v1/node/storage/cephfs",

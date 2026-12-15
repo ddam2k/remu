@@ -33,6 +33,10 @@ VM 응답의 `cdrom`은 현재 연결된 ISO 경로다. 비어 있으면 필드�
 
 RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`, CephFS 생성 본문은 `{"name":"team-01"}`이다. 크기 변경은 `{"size_gib":16}`을 PUT으로 전송한다. 생성은 `201`, 목록·상세·변경은 `200`, 삭제는 `204`를 반환한다. 사용 중인 RAW 파일과 RBD 이미지는 삭제할 수 없고, RBD 사용 중에는 확장도 거부한다. RAW의 파일 잠금은 사용 중 확장·삭제를 거부한다. CephFS는 빈 공유 폴더만 삭제할 수 있으며 활성 VM이 연결한 폴더는 삭제할 수 없다. 노드에 접근할 수 없으면 호스트 RAW 작업은 `503`을 반환한다.
 
+`POST /v1/storage/raw/{node}/{name}/qcow2`에 QCOW2 파일을 `application/octet-stream` 본문으로 전송하면 같은 이름의 새 희소 RAW 이미지가 생성되고 `201`과 RAW 메타데이터를 반환한다. 업로드는 최대 129 GiB이고, 가상 디스크 크기는 512바이트의 배수이면서 최대 128 GiB여야 한다. 독립형 비암호화 QCOW2 v2·v3의 현재 디스크 내용을 읽으며, 압축 클러스터(Deflate·Zstandard)와 확장 L2 항목을 처리한다. `GET`은 사용 중이지 않은 RAW 디스크를 희소 QCOW2 v3 첨부 파일로 반환한다. 이미 이름이 존재하거나 내보낼 디스크를 사용 중이면 `409`를 반환한다.
+
+변환은 공개 QCOW2 명세를 바탕으로 `remud`에 구현되어 있다. 압축 해제에는 `flate2`(`MIT OR Apache-2.0`)와 `ruzstd`(MIT)를 사용한다. `remud`를 재배포할 때는 [QCOW2 압축 라이선스 고지](qcow2-third-party-notices.txt)를 함께 제공한다.
+
 VM에 할당할 때 RAW 응답의 `path`를 `boot.disk`에 넣고 해당 노드를 `X-Remu-Target-Node`로 지정한다. RBD 응답의 `uri`는 `boot.disk` 또는 `boot.data_disks`에 넣는다. 데이터 디스크는 RBD 부트 디스크를 쓰는 VM에 최대 7개까지 연결할 수 있다. CephFS 응답의 `export`는 `boot.shared_folder`에 넣는다. 이 값은 `remu-share/{name}`이고, 게스트의 VirtIO-fs 마운트 태그는 항상 `remu-share`다. 할당은 VM 생성 시 적용되며 실행 중 핫플러그는 지원하지 않는다.
 
 컨트롤러는 RAW와 CephFS 요청을 인증된 노드 API에 전달하고 RBD는 librbd로 직접 처리한다. 내부 노드 API는 `/v1/node/storage/raw[/{name}]`, `/v1/node/storage/cephfs[/{name}]`이며 브라우저에 직접 노출하지 않는다.

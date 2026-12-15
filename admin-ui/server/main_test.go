@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -271,6 +272,65 @@ func TestISOChunkProxyAndLimits(t *testing.T) {
 	var audited int
 	if err := a.db.QueryRow("SELECT count(*) FROM audit WHERE resource LIKE '/v1/storage/iso/install/chunks/%'").Scan(&audited); err != nil || audited != 1 {
 		t.Fatalf("expected one successful upload start audit, got %d (%v)", audited, err)
+	}
+}
+
+func TestQCOW2Transfers(t *testing.T) {
+	a, _ := testApp(t)
+	admin, csrf := loginTest(t, a, "admin", "admin-password-123")
+	viewer, viewerCSRF := loginTest(t, a, "viewer", "viewer-password-123")
+	const path = "/storage/raw/node-a/root/qcow2"
+	const attachment = `attachment; filename="root.qcow2"`
+	data := bytes.Repeat([]byte{0xa5}, 3<<20)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1"+path {
+			t.Errorf("unexpected upstream path %s", r.URL.Path)
+		}
+		if r.Method == http.MethodPost {
+			received, err := io.ReadAll(r.Body)
+			if err != nil || !bytes.Equal(received, data) || r.Header.Get("Content-Type") != "application/octet-stream" {
+				t.Error("QCOW2 upload body or content type changed")
+			}
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", attachment)
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		_, _ = w.Write(data)
+	}))
+	defer up.Close()
+	a.upstream, _ = url.Parse(up.URL)
+	call := func(method string, user *http.Cookie, token string, size int64) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/api/remu"+path, nil)
+		r.AddCookie(user)
+		if method == http.MethodPost {
+			r.Header.Set("Content-Type", "application/octet-stream")
+			r.Header.Set("X-CSRF-Token", token)
+			r.Body = io.NopCloser(bytes.NewReader(data))
+			r.ContentLength = size
+		}
+		w := httptest.NewRecorder()
+		a.api(w, r)
+		return w
+	}
+
+	if got := call("POST", admin, csrf, int64(len(data))); got.Code != 201 {
+		t.Fatalf("QCOW2 upload: %d %s", got.Code, got.Body.String())
+	}
+	if got := call("POST", admin, csrf, qcow2UploadLimit+1); got.Code != 413 {
+		t.Fatalf("oversized QCOW2 upload: %d", got.Code)
+	}
+	got := call("GET", admin, "", 0)
+	if got.Code != 200 || got.Header().Get("Content-Disposition") != attachment ||
+		got.Header().Get("Content-Length") != strconv.Itoa(len(data)) || !bytes.Equal(got.Body.Bytes(), data) {
+		t.Fatal("QCOW2 download body or headers changed")
+	}
+	if got := call("GET", viewer, "", 0); got.Code != 403 {
+		t.Fatalf("viewer QCOW2 download: %d", got.Code)
+	}
+	if got := call("POST", viewer, viewerCSRF, int64(len(data))); got.Code != 403 {
+		t.Fatalf("viewer QCOW2 upload: %d", got.Code)
 	}
 }
 

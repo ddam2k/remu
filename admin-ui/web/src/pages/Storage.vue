@@ -6,9 +6,13 @@ import { isoUpload, isoUploadBusy, uploadIso } from '../isoUpload'
 const nodes = ref([]), status = ref(null), node = ref('')
 const raw = ref([]), rbd = ref([]), shares = ref([]), iso = ref([])
 const error = ref(''), notice = ref(''), busy = ref(false), loading = ref(true)
+const listErrors = ref({})
+const tab = ref('raw')
+const storageTabs = [['raw', 'RAW'], ['rbd', 'RBD'], ['cephfs', 'CephFS'], ['iso', 'ISO']]
 const rawName = ref(''), rawSize = ref(8), rbdName = ref(''), rbdSize = ref(8), shareName = ref('')
 const resizing = ref(null), newSize = ref(8)
 const isoFile = ref(null), isoName = ref(''), isoFileInput = ref(null)
+const qcow2File = ref(null), qcow2Name = ref(''), qcow2Input = ref(null), importingQCOW2 = ref(false)
 const canEdit = computed(() => auth.user?.role !== 'viewer')
 const gib = bytes => bytes == null ? '—' : (bytes / 1073741824).toFixed(1) + ' GiB'
 const vmLink = query => ({ path: '/vms/new', query })
@@ -24,20 +28,28 @@ async function load() {
     const results = await Promise.allSettled([remu('storage/rbd'), remu('storage/cephfs')])
     rbd.value = results[0].status === 'fulfilled' ? results[0].value : []
     shares.value = results[1].status === 'fulfilled' ? results[1].value : []
-    error.value = results.filter(result => result.status === 'rejected').map(result => result.reason.message).join(' · ')
+    listErrors.value.rbd = results[0].status === 'rejected' ? results[0].reason.message : ''
+    listErrors.value.cephfs = results[1].status === 'rejected' ? results[1].reason.message : ''
   } catch (e) { error.value = e.message }
   finally { loading.value = false }
 }
 async function loadRaw() {
-  if (!node.value) { raw.value = []; return }
-  try { raw.value = await remu(`storage/raw/${encodeURIComponent(node.value)}`) }
-  catch (e) { raw.value = []; error.value = e.message }
+  const selected = node.value
+  listErrors.value.raw = ''
+  if (!selected) { raw.value = []; return }
+  try {
+    const images = await remu(`storage/raw/${encodeURIComponent(selected)}`)
+    if (node.value === selected) raw.value = images
+  } catch (e) {
+    if (node.value === selected) { raw.value = []; listErrors.value.raw = e.message }
+  }
 }
 async function loadIso() {
+  listErrors.value.iso = ''
   try { iso.value = await remu('storage/iso') }
-  catch (e) { iso.value = []; error.value = e.message }
+  catch (e) { iso.value = []; listErrors.value.iso = e.message }
 }
-watch(node, loadRaw)
+watch(node, () => { raw.value = []; loadRaw() })
 watch(() => isoUpload.value?.phase, phase => { if (phase === 'complete') loadIso() })
 onMounted(async () => { await load(); await loadIso() })
 async function change(action, success) {
@@ -65,6 +77,32 @@ function resize() {
 function remove(kind, item) {
   if (!window.confirm(`${item.name}을(를) 삭제할까요? 저장된 데이터는 복구할 수 없습니다.`)) return
   change(() => remu(path(kind, item.name), { method: 'DELETE' }), `${item.name} 삭제 완료`)
+}
+function selectQCOW2(event) {
+  qcow2File.value = event.target.files?.[0] || null
+  qcow2Name.value = qcow2File.value?.name.replace(/\.(qcow2|img)$/i, '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || ''
+}
+async function importQCOW2() {
+  const file = qcow2File.value, name = qcow2Name.value
+  if (!file || !node.value || busy.value) return
+  if (raw.value.some(image => image.name === name)) {
+    error.value = `${name} RAW 이미지가 이미 있습니다.`
+    notice.value = ''
+    return
+  }
+  importingQCOW2.value = true
+  try {
+    await change(async () => {
+      await remu(`${path('raw', name)}/qcow2`, {
+        method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' },
+      })
+      qcow2File.value = null
+      qcow2Name.value = ''
+      if (qcow2Input.value) qcow2Input.value.value = ''
+    }, `${name} RAW 이미지 가져오기 완료`)
+  } finally {
+    importingQCOW2.value = false
+  }
 }
 function selectIso(event) {
   isoFile.value = event.target.files?.[0] || null
@@ -96,25 +134,55 @@ function removeIso(item) {
       <div class="metric"><span>관리형 이미지</span><strong>{{ raw.length + rbd.length }}</strong><small>선택한 노드의 RAW와 클러스터 RBD</small></div>
     </div>
 
-    <section class="panel"><div class="panel-head"><div><div class="eyebrow">HOST STORAGE</div><h2>RAW 호스트 디스크</h2></div><label class="storage-node">노드<select v-model="node"><option v-for="n in nodes" :key="n.name" :value="n.name">{{ n.name }} · {{ n.state }}</option></select></label></div>
+    <div class="tabs" role="group" aria-label="스토리지 종류">
+      <button v-for="[kind, label] in storageTabs" :key="kind" type="button"
+        :class="{ active: tab === kind }" :aria-pressed="tab === kind" @click="tab = kind">{{ label }}</button>
+    </div>
+    <p v-if="listErrors[tab]" class="error-banner" role="alert">{{ listErrors[tab] }}</p>
+
+    <section v-show="tab === 'raw'" class="panel"><div class="panel-head"><div><div class="eyebrow">HOST STORAGE</div><h2>RAW 호스트 디스크</h2></div><label class="storage-node">노드<select v-model="node" :disabled="busy"><option v-for="n in nodes" :key="n.name" :value="n.name">{{ n.name }} · {{ n.state }}</option></select></label></div>
       <p class="storage-description">선택한 노드의 관리 디렉터리에 희소 RAW 이미지를 만듭니다. VM은 해당 노드에 배치됩니다.</p>
       <form v-if="canEdit" class="storage-create" @submit.prevent="create('raw')"><label>이름<input v-model.trim="rawName" required pattern="[A-Za-z0-9_-]{1,48}" placeholder="root-01"></label><label>크기 (GiB)<input v-model.number="rawSize" type="number" min="1" max="128" required></label><button class="primary" :disabled="busy || !node">RAW 생성</button></form>
-      <div v-if="!raw.length" class="empty">관리형 RAW 이미지가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>크기</th><th>실제 사용량</th><th>경로</th><th>작업</th></tr></thead><tbody><tr v-for="item in raw" :key="item.name"><td><strong>{{ item.name }}</strong></td><td>{{ gib(item.size_bytes) }}</td><td>{{ gib(item.allocated_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td><td><div class="actions"><RouterLink v-if="canEdit" class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node})">VM 부트로 사용</RouterLink><button v-if="canEdit" class="button small" :disabled="busy" @click="beginResize('raw',item)">확장</button><button v-if="canEdit" class="danger small" :disabled="busy" @click="remove('raw',item)">삭제</button></div></td></tr></tbody></table></div>
+      <form v-if="canEdit" class="storage-create" :aria-busy="importingQCOW2" @submit.prevent="importQCOW2">
+        <label>QCOW2 파일<input ref="qcow2Input" type="file" accept=".qcow2,.img" required :disabled="busy" @change="selectQCOW2"></label>
+        <label>새 RAW 이름<input v-model.trim="qcow2Name" required pattern="[A-Za-z0-9_-]{1,48}" :disabled="busy"></label>
+        <button class="primary" :disabled="busy || !node || !qcow2File">QCOW2 가져오기</button>
+        <span v-if="importingQCOW2" class="muted" role="status">선택한 노드에 업로드하고 RAW로 변환하는 중…</span>
+      </form>
+      <div v-if="!raw.length" class="empty">관리형 RAW 이미지가 없습니다.</div>
+      <div v-else class="table-scroll">
+        <table>
+          <thead><tr><th>이름</th><th>크기</th><th>실제 사용량</th><th>경로</th><th>작업</th></tr></thead>
+          <tbody>
+            <tr v-for="item in raw" :key="item.name">
+              <td><strong>{{ item.name }}</strong></td><td>{{ gib(item.size_bytes) }}</td>
+              <td>{{ gib(item.allocated_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td>
+              <td><div v-if="canEdit" class="actions">
+                <RouterLink class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node})">VM 부트로 사용</RouterLink>
+                <a class="button small" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
+                  target="_blank" rel="noopener" title="VM에서 사용 중이지 않은 RAW 디스크를 다운로드합니다.">QCOW2 내보내기</a>
+                <button class="button small" :disabled="busy" @click="beginResize('raw',item)">확장</button>
+                <button class="danger small" :disabled="busy" @click="remove('raw',item)">삭제</button>
+              </div></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </section>
 
-    <section class="panel"><div class="panel-head"><div><div class="eyebrow">INSTALL MEDIA</div><h2>공유 ISO 이미지</h2></div></div>
+    <section v-show="tab === 'iso'" class="panel"><div class="panel-head"><div><div class="eyebrow">INSTALL MEDIA</div><h2>공유 ISO 이미지</h2></div></div>
       <p class="storage-description">CephFS에 ISO 파일을 한 번 올리면 모든 노드의 VM에서 사용할 수 있습니다. VM 생성 시 부팅 미디어로 지정하거나 실행 중인 VM에 연결할 수 있습니다.</p>
       <form v-if="canEdit" class="storage-create" @submit.prevent="submitIso"><label>ISO 파일<input ref="isoFileInput" type="file" accept=".iso,application/x-iso9660-image" required :disabled="isoUploadBusy" @change="selectIso"></label><label>관리 이름<input v-model.trim="isoName" required pattern="[A-Za-z0-9_-]{1,48}" placeholder="installer-01" :disabled="isoUploadBusy"></label><button class="primary" :disabled="busy || isoUploadBusy || !isoFile">ISO 업로드</button></form>
       <div v-if="!iso.length" class="empty">등록된 ISO가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>크기</th><th>경로</th><th>작업</th></tr></thead><tbody><tr v-for="item in iso" :key="item.name"><td><strong>{{ item.name }}</strong></td><td>{{ gib(item.size_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td><td><div class="actions"><RouterLink v-if="canEdit" class="button small" :to="vmLink({isoPath:item.path})">VM 부팅에 사용</RouterLink><button v-if="canEdit" class="danger small" :disabled="busy" @click="removeIso(item)">삭제</button></div></td></tr></tbody></table></div>
     </section>
 
-    <section class="panel"><div class="panel-head"><div><div class="eyebrow">CEPH BLOCK</div><h2>RBD 이미지</h2></div><RouterLink v-if="canEdit" class="button small" :to="vmLink({storage:'rbd'})">RBD VM 생성</RouterLink></div>
+    <section v-show="tab === 'rbd'" class="panel"><div class="panel-head"><div><div class="eyebrow">CEPH BLOCK</div><h2>RBD 이미지</h2></div><RouterLink v-if="canEdit" class="button small" :to="vmLink({storage:'rbd'})">RBD VM 생성</RouterLink></div>
       <p class="storage-description"><code>remu-vm</code> 풀의 이미지를 생성하고 VM 부트 또는 데이터 디스크로 할당합니다.</p>
       <form v-if="canEdit" class="storage-create" @submit.prevent="create('rbd')"><label>이름<input v-model.trim="rbdName" required pattern="[A-Za-z0-9._-]{1,128}" placeholder="root-01"></label><label>크기 (GiB)<input v-model.number="rbdSize" type="number" min="1" max="128" required></label><button class="primary" :disabled="busy">RBD 생성</button></form>
       <div v-if="!rbd.length" class="empty">관리형 RBD 이미지가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>크기</th><th>URI</th><th>작업</th></tr></thead><tbody><tr v-for="item in rbd" :key="item.name"><td><strong>{{ item.name }}</strong></td><td>{{ gib(item.size_bytes) }}</td><td class="mono">{{ item.uri }}</td><td><div class="actions"><RouterLink v-if="canEdit" class="button small" :to="vmLink({storage:'rbd',bootRbd:item.uri})">부트로 사용</RouterLink><RouterLink v-if="canEdit" class="button small" :to="vmLink({storage:'rbd',dataRbd:item.uri})">데이터로 사용</RouterLink><button v-if="canEdit" class="button small" :disabled="busy" @click="beginResize('rbd',item)">확장</button><button v-if="canEdit" class="danger small" :disabled="busy" @click="remove('rbd',item)">삭제</button></div></td></tr></tbody></table></div>
     </section>
 
-    <section class="panel"><div class="panel-head"><div><div class="eyebrow">CEPH FILESYSTEM</div><h2>CephFS 공유 폴더</h2></div><RouterLink v-if="canEdit" class="button small" :to="vmLink({storage:'cephfs'})">CephFS VM 생성</RouterLink></div>
+    <section v-show="tab === 'cephfs'" class="panel"><div class="panel-head"><div><div class="eyebrow">CEPH FILESYSTEM</div><h2>CephFS 공유 폴더</h2></div><RouterLink v-if="canEdit" class="button small" :to="vmLink({storage:'cephfs'})">CephFS VM 생성</RouterLink></div>
       <p class="storage-description"><code>remu-share</code> 파일시스템에 VM용 하위 폴더를 만듭니다. VM 내부의 VirtIO-fs 태그는 <code>remu-share</code>입니다.</p>
       <form v-if="canEdit" class="storage-create" @submit.prevent="create('cephfs')"><label>공유 폴더 이름<input v-model.trim="shareName" required pattern="[A-Za-z0-9_-]{1,48}" placeholder="team-01"></label><button class="primary" :disabled="busy">폴더 생성</button></form>
       <div v-if="!shares.length" class="empty">관리형 공유 폴더가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>VM 할당 값</th><th>작업</th></tr></thead><tbody><tr v-for="item in shares" :key="item.name"><td><strong>{{ item.name }}</strong></td><td class="mono">{{ item.export }}</td><td><div class="actions"><RouterLink v-if="canEdit" class="button small" :to="vmLink({storage:'cephfs',share:item.export})">VM에 연결</RouterLink><button v-if="canEdit" class="danger small" :disabled="busy" @click="remove('cephfs',item)">삭제</button></div></td></tr></tbody></table></div>

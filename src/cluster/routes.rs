@@ -20,6 +20,7 @@ use tokio_tungstenite::{
 };
 
 mod boot_settings;
+mod raw_qcow2;
 
 struct Error(StatusCode, String);
 type Http<T> = std::result::Result<T, Error>;
@@ -101,6 +102,10 @@ pub(super) fn router(controller: Controller) -> Router {
         .route(
             "/v1/storage/raw/{node}/{name}",
             get(raw_item).put(raw_item).delete(raw_item),
+        )
+        .route(
+            "/v1/storage/raw/{node}/{name}/qcow2",
+            get(raw_qcow2::export).post(raw_qcow2::import),
         )
         .route("/v1/storage/rbd", get(rbd_list).post(rbd_create))
         .route(
@@ -458,17 +463,10 @@ async fn raw_proxy(
     method: Method,
     body: Bytes,
 ) -> Http<Response> {
-    if !valid_name(node) || name.is_some_and(|name| !valid_name(name)) {
+    if name.is_some_and(|name| !valid_name(name)) {
         return Err(bad("invalid node or image name"));
     }
-    let (nodes, _) = controller.inventory().await.map_err(internal)?;
-    let selected = nodes
-        .into_iter()
-        .find(|entry| entry.endpoint.name == node)
-        .ok_or_else(|| missing("node not found"))?;
-    if !selected.fresh {
-        return Err(unavailable("node unreachable"));
-    }
+    let endpoint = raw_node(controller, node).await?;
     let path = format!(
         "/v1/node/storage/raw{}",
         name.map(|name| format!("/{name}")).unwrap_or_default()
@@ -476,7 +474,7 @@ async fn raw_proxy(
     if method == Method::DELETE {
         let item = controller
             .node_request(
-                selected.endpoint.clone(),
+                endpoint.clone(),
                 Method::GET,
                 path.clone(),
                 Bytes::new(),
@@ -502,7 +500,7 @@ async fn raw_proxy(
         }
     }
     let reply = controller
-        .node_request(selected.endpoint, method, path, body, None)
+        .node_request(endpoint, method, path, body, None)
         .await
         .map_err(internal)?;
     let mut response = (reply.status, reply.body).into_response();
@@ -512,6 +510,21 @@ async fn raw_proxy(
             .insert(header::CONTENT_TYPE, value.clone());
     }
     Ok(response)
+}
+
+async fn raw_node(controller: &Controller, node: &str) -> Http<Endpoint> {
+    if !valid_name(node) {
+        return Err(bad("invalid node name"));
+    }
+    let (nodes, _) = controller.inventory().await.map_err(internal)?;
+    let selected = nodes
+        .into_iter()
+        .find(|entry| entry.endpoint.name == node)
+        .ok_or_else(|| missing("node not found"))?;
+    if !selected.fresh {
+        return Err(unavailable("node unreachable"));
+    }
+    Ok(selected.endpoint)
 }
 
 async fn cephfs_collection(
