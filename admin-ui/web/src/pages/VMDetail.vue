@@ -16,6 +16,7 @@ const availableResolutions=computed(()=>resolutionOptions.filter(([,minimum])=>m
 watch(displayVram,()=>{if(!availableResolutions.value.some(([size])=>size===displayResolution.value))displayResolution.value='1920x1080'})
 let displayReady=false,computeReady=false
 let timer,screenReconnect,screenWs,screenGeneration=0,screenRender=Promise.resolve(),terminal,fitAddon,consoleReading=false,consoleGeneration=0,sendQueue=Promise.resolve(),firstLoad=true,mouseButtons=0
+let wheelRemainder=0
 const pressedKeys=new Set()
 let snapshotTicks=0
 async function load(){try{vm.value=await remu('vms/'+encodeURIComponent(id));if(firstLoad&&vm.value.graphics&&['running','paused'].includes(vm.value.state))tab.value='screen';if(vm.value.graphics&&!displayReady){displayVram.value=vm.value.vram_mib??16;displayResolution.value=`${vm.value.max_width??1920}x${vm.value.max_height??1200}`;displayReady=true}if(!computeReady){computeCpus.value=vm.value.cpus??1;computeMemory.value=vm.value.memory_mib??2048;computeMemoryStats.value=vm.value.memory_stats_enabled??false;computeReady=true}firstLoad=false;error.value=''}catch(e){error.value=e.message}finally{loading.value=false}}
@@ -57,6 +58,7 @@ function stopScreen(){
   clearTimeout(screenReconnect)
   screenReconnect=null
   const socket=screenWs;screenWs=null
+  wheelRemainder=0
   socket?.close()
 }
 function connectScreen(){
@@ -75,6 +77,7 @@ function connectScreen(){
     screenWs=null
     releaseGraphicKeys()
     mouseButtons=0
+    wheelRemainder=0
     if(event.reason&&event.reason.includes('input'))error.value=event.reason
     screenReconnect=setTimeout(connectScreen,1000)
   }
@@ -137,8 +140,18 @@ function graphicButton(event){
   mouseButtons=event.buttons&7
   sendGraphic({type:'mouse',dx:0,dy:0,buttons:mouseButtons})
 }
+function graphicWheel(event){
+  if(document.pointerLockElement!==screenHost.value||vm.value?.state!=='running'||auth.user?.role==='viewer')return
+  event.preventDefault()
+  if(!Number.isFinite(event.deltaY)||screenWs?.readyState!==WebSocket.OPEN)return
+  const unitsPerStep=event.deltaMode===1?3:event.deltaMode===2?1:100
+  wheelRemainder+=event.deltaY/unitsPerStep
+  const steps=Math.trunc(wheelRemainder)
+  wheelRemainder-=steps
+  if(steps)sendGraphic({type:'wheel',steps:Math.max(-128,Math.min(127,steps))})
+}
 function graphicLockChanged(){
-  if(document.pointerLockElement!==screenHost.value){mouseButtons=0;sendGraphic({type:'mouse',dx:0,dy:0,buttons:0});releaseGraphicKeys()}
+  if(document.pointerLockElement!==screenHost.value){mouseButtons=0;wheelRemainder=0;sendGraphic({type:'mouse',dx:0,dy:0,buttons:0});releaseGraphicKeys()}
 }
 function ctrlAltDel(){
   for(const code of ['ControlLeft','AltLeft','Delete'])sendGraphic({type:'key',code,down:true})
@@ -238,7 +251,7 @@ onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(docum
         <p class="muted">중지된 VM에서 변경할 수 있습니다. 다음 시작에 적용되며 노드 자원이 부족하면 시작이 거부됩니다.</p>
       </section>
       <section v-if="vm.graphics" class="panel padded"><div class="eyebrow">DISPLAY</div><h2>그래픽 설정</h2><div class="field-grid"><label>VRAM (MiB)<select v-model.number="displayVram" :disabled="busy || !['stopped','failed'].includes(vm.state)"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select></label><label>최대 해상도<select v-model="displayResolution" :disabled="busy || !['stopped','failed'].includes(vm.state)"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select></label></div><div v-if="auth.user.role!=='viewer'" class="actions"><button class="primary" :disabled="busy || vm.unreachable || !['stopped','failed'].includes(vm.state)" @click="saveDisplay">설정 저장</button></div><p class="muted">변경한 값은 다음 시작에 적용됩니다. 실제 해상도는 게스트 OS가 선택합니다.</p></section></div>
-    <section v-else-if="tab==='screen'" class="panel padded"><div class="panel-head"><div><div class="eyebrow">GRAPHICAL CONSOLE</div><h2>VM 화면</h2></div><div class="actions"><button class="button" @click="refreshScreen">화면 새로고침</button><button class="button" @click="toggleScreenFullscreen">{{screenFullscreen?'전체 화면 종료':'전체 화면'}}</button><button v-if="auth.user.role!=='viewer'" class="button" :disabled="vm.state!=='running'" @click="ctrlAltDel">Ctrl+Alt+Del</button></div></div><div ref="screenHost" class="vm-screen" :class="{'vm-screen-locked':auth.user.role!=='viewer'&&vm.state==='running'}" tabindex="0" @click="graphicClick" @keydown.stop="graphicKey($event,true)" @keyup.stop="graphicKey($event,false)" @blur="releaseGraphicKeys" @mousemove="graphicMove" @mousedown="graphicButton" @mouseup="graphicButton" @contextmenu.prevent><button v-if="screenFullscreen" type="button" class="button vm-screen-exit" @click.stop="exitScreenFullscreen" @mousedown.stop @mouseup.stop @keydown.stop @keyup.stop>전체 화면 종료</button><canvas ref="screenCanvas" v-show="screenReady" aria-label="VM 그래픽 화면"></canvas><div v-if="!screenReady" class="vm-screen-placeholder">{{screenWaiting?'VM 화면이 준비되는 중…':'화면을 읽을 수 없습니다.'}}</div></div><p class="muted">변경된 화면 영역과 키보드·마우스 입력을 WebSocket으로 전송합니다. 화면을 클릭하면 입력이 VM에 연결되고 Esc로 마우스를 놓을 수 있습니다.</p></section>
+    <section v-else-if="tab==='screen'" class="panel padded"><div class="panel-head"><div><div class="eyebrow">GRAPHICAL CONSOLE</div><h2>VM 화면</h2></div><div class="actions"><button class="button" @click="refreshScreen">화면 새로고침</button><button class="button" @click="toggleScreenFullscreen">{{screenFullscreen?'전체 화면 종료':'전체 화면'}}</button><button v-if="auth.user.role!=='viewer'" class="button" :disabled="vm.state!=='running'" @click="ctrlAltDel">Ctrl+Alt+Del</button></div></div><div ref="screenHost" class="vm-screen" :class="{'vm-screen-locked':auth.user.role!=='viewer'&&vm.state==='running'}" tabindex="0" @click="graphicClick" @keydown.stop="graphicKey($event,true)" @keyup.stop="graphicKey($event,false)" @blur="releaseGraphicKeys" @mousemove="graphicMove" @wheel="graphicWheel" @mousedown="graphicButton" @mouseup="graphicButton" @contextmenu.prevent><button v-if="screenFullscreen" type="button" class="button vm-screen-exit" @click.stop="exitScreenFullscreen" @mousedown.stop @mouseup.stop @keydown.stop @keyup.stop>전체 화면 종료</button><canvas ref="screenCanvas" v-show="screenReady" aria-label="VM 그래픽 화면"></canvas><div v-if="!screenReady" class="vm-screen-placeholder">{{screenWaiting?'VM 화면이 준비되는 중…':'화면을 읽을 수 없습니다.'}}</div></div><p class="muted">변경된 화면 영역과 키보드·마우스 입력을 WebSocket으로 전송합니다. 화면을 클릭하면 입력이 VM에 연결되고 Esc로 마우스를 놓을 수 있습니다.</p></section>
     <section v-else-if="tab==='console'" class="panel padded"><div class="panel-head"><div><div class="eyebrow">SERIAL / TTY S0</div><h2>시리얼 콘솔</h2></div><button class="button" @click="reloadConsole">로그 다시 읽기</button></div><div ref="consoleHost" class="terminal xterm-host"></div><form v-if="auth.user.role!=='viewer'" class="console-input" @submit.prevent="send"><input v-model="input" placeholder="텍스트 입력 후 Enter" :disabled="vm.state!=='running'"><button class="primary" :disabled="vm.state!=='running'">전송</button></form><p class="muted">터미널을 클릭하면 방향키·Enter 등 키 입력을 VM으로 보낼 수 있습니다. 화면 출력은 2초마다 갱신됩니다.</p></section>
     <section v-else class="panel padded">
       <div class="panel-head"><div><div class="eyebrow">SNAPSHOTS</div><h2>스냅샷</h2></div><div class="actions"><RouterLink class="button" :to="{path:'/snapshots',query:{vm:vm.id}}">전체 관리</RouterLink><button v-if="auth.user.role!=='viewer'" class="button" :disabled="busy||!vm.can_snapshot" @click="makeSnapshot('full')">전체 생성</button><button v-if="auth.user.role!=='viewer'" class="button" :disabled="busy||!vm.can_snapshot||!vm.snapshot_base" @click="makeSnapshot('incremental')">증분 생성</button></div></div>

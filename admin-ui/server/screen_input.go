@@ -17,6 +17,7 @@ type graphicEvent struct {
 	DX      *int   `json:"dx,omitempty"`
 	DY      *int   `json:"dy,omitempty"`
 	Buttons *int   `json:"buttons,omitempty"`
+	Steps   *int   `json:"steps,omitempty"`
 }
 
 func parseGraphicEvent(raw []byte) (graphicEvent, error) {
@@ -34,14 +35,20 @@ func parseGraphicEvent(raw []byte) (graphicEvent, error) {
 	}
 	switch event.Type {
 	case "key":
-		if len(event.Code) > 24 || !validName(event.Code) || event.Down == nil || event.DX != nil || event.DY != nil || event.Buttons != nil {
+		if len(event.Code) > 24 || !validName(event.Code) || event.Down == nil || event.DX != nil || event.DY != nil ||
+			event.Buttons != nil || event.Steps != nil {
 			return event, errors.New("invalid key input")
 		}
 	case "mouse":
-		if event.Code != "" || event.Down != nil || event.DX == nil || event.DY == nil || event.Buttons == nil ||
+		if event.Code != "" || event.Down != nil || event.DX == nil || event.DY == nil || event.Buttons == nil || event.Steps != nil ||
 			*event.DX < -1024 || *event.DX > 1024 || *event.DY < -1024 || *event.DY > 1024 ||
 			*event.Buttons < 0 || *event.Buttons > 7 {
 			return event, errors.New("invalid mouse input")
+		}
+	case "wheel":
+		if event.Code != "" || event.Down != nil || event.DX != nil || event.DY != nil || event.Buttons != nil ||
+			event.Steps == nil || *event.Steps < -128 || *event.Steps > 127 {
+			return event, errors.New("invalid wheel input")
 		}
 	default:
 		return event, errors.New("invalid input type")

@@ -11,6 +11,7 @@ import (
 
 const (
 	screenFrameLimit      = 40 << 20
+	screenWheelHeader     = "X-Remu-Screen-Wheel"
 	screenSessionInterval = time.Second
 	screenSessionTimeout  = 500 * time.Millisecond
 )
@@ -56,6 +57,7 @@ func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request, session *S
 	}
 	defer backend.Close()
 	backend.SetReadLimit(screenFrameLimit)
+	wheelSupported := response.Header.Get(screenWheelHeader) == "1"
 	browser, err := (&websocket.Upgrader{
 		ReadBufferSize: 1024, WriteBufferSize: 16 << 10, CheckOrigin: a.originOK,
 	}).Upgrade(w, r, nil)
@@ -110,9 +112,13 @@ func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request, session *S
 				closeGraphicConnection(browser, websocket.ClosePolicyViolation, "input permission denied")
 				return
 			}
-			if _, err := parseGraphicEvent(raw); err != nil {
+			event, err := parseGraphicEvent(raw)
+			if err != nil {
 				closeGraphicConnection(browser, websocket.CloseInvalidFramePayloadData, "invalid VM input")
 				return
+			}
+			if event.Type == "wheel" && !wheelSupported {
+				continue
 			}
 			if err := backend.WriteMessage(websocket.TextMessage, raw); err != nil {
 				return

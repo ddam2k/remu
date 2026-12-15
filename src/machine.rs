@@ -681,6 +681,10 @@ impl Machine {
                 self.devices.ps2.mouse(*dx, *dy, *buttons);
                 true
             }
+            ps2::Input::Wheel { steps } => {
+                self.devices.ps2.wheel(*steps);
+                true
+            }
         };
         self.refresh_irq();
         accepted

@@ -1,5 +1,8 @@
 use super::{App, Entry, Http, missing, screen_delta};
-use crate::{api::State, machine::ps2::Input};
+use crate::{
+    api::{SCREEN_WHEEL_HEADER, State},
+    machine::ps2::Input,
+};
 use axum::{
     extract::{
         Path as UrlPath, State as AxState,
@@ -23,10 +26,12 @@ pub(super) async fn upgrade(
     if !entry.state.lock().unwrap().info.graphics {
         return Err(missing("VM has no graphical display"));
     }
-    Ok(ws
-        .max_frame_size(40 << 20)
-        .max_message_size(40 << 20)
-        .on_upgrade(move |socket| stream(entry, socket))
+    Ok((
+        [(SCREEN_WHEEL_HEADER, "1")],
+        ws.max_frame_size(40 << 20)
+            .max_message_size(40 << 20)
+            .on_upgrade(move |socket| stream(entry, socket)),
+    )
         .into_response())
 }
 
@@ -146,6 +151,7 @@ async fn receive_inputs(
                 }
             }
             Input::Mouse { buttons: mask, .. } => buttons = *mask,
+            Input::Wheel { .. } => {}
         }
         state.graphic_input.push_back(input);
         entry.notify();

@@ -19,6 +19,8 @@ func TestScreenWebSocketRelaysVideoAndInput(t *testing.T) {
 	a, _ := testApp(t)
 	inputs := make(chan graphicEvent, 4)
 	var httpRequests, wsRequests atomic.Int32
+	var wheelAvailable atomic.Bool
+	wheelAvailable.Store(true)
 	packet := []byte{'R', 'S', 'D', '1', 0, 1, 0, 1, 0, 42}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/vms/"+testVM+"/screen/ws" || r.Header.Get("Authorization") != "Bearer test-token" {
@@ -31,7 +33,11 @@ func TestScreenWebSocketRelaysVideoAndInput(t *testing.T) {
 			return
 		}
 		wsRequests.Add(1)
-		conn, err := (&websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}).Upgrade(w, r, nil)
+		headers := http.Header{}
+		if wheelAvailable.Load() {
+			headers.Set(screenWheelHeader, "1")
+		}
+		conn, err := (&websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}).Upgrade(w, r, headers)
 		if err != nil {
 			return
 		}
@@ -118,6 +124,17 @@ func TestScreenWebSocketRelaysVideoAndInput(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("mouse not relayed")
 	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"wheel","steps":-3}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-inputs:
+		if event.Type != "wheel" || event.Steps == nil || *event.Steps != -3 {
+			t.Fatalf("wheel: %+v", event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("wheel not relayed")
+	}
 	viewerCookie, _ := loginTest(t, a, "viewer", "viewer-password-123")
 	viewer, _, err := websocket.DefaultDialer.Dial(endpoint, http.Header{"Origin": []string{server.URL}, "Cookie": []string{viewerCookie.String()}})
 	if err != nil {
@@ -139,7 +156,27 @@ func TestScreenWebSocketRelaysVideoAndInput(t *testing.T) {
 		t.Fatal("viewer input reached node")
 	case <-time.After(100 * time.Millisecond):
 	}
-	if httpRequests.Load() != 0 || wsRequests.Load() != 2 {
+	wheelAvailable.Store(false)
+	legacy, _, err := dial(server.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	if err := legacy.WriteMessage(websocket.TextMessage, []byte(`{"type":"wheel","steps":2}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.WriteMessage(websocket.TextMessage, []byte(`{"type":"mouse","dx":1,"dy":0,"buttons":0}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-inputs:
+		if event.Type != "mouse" {
+			t.Fatalf("legacy backend received unexpected input: %+v", event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("mouse was not relayed after wheel input to a legacy backend")
+	}
+	if httpRequests.Load() != 0 || wsRequests.Load() != 3 {
 		t.Fatalf("upstream requests HTTP=%d WS=%d", httpRequests.Load(), wsRequests.Load())
 	}
 

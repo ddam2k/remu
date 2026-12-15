@@ -1,11 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+const OUTPUT_LIMIT: usize = 512;
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Input {
     Key { code: String, down: bool },
     Mouse { dx: i16, dy: i16, buttons: u8 },
+    Wheel { steps: i8 },
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -39,6 +42,14 @@ pub struct Ps2 {
     mouse_reporting: bool,
     scan_set: u8,
     mouse_buttons: u8,
+    #[serde(default)]
+    mouse_wheel: bool,
+    #[serde(default = "default_mouse_sample_rates")]
+    mouse_sample_rates: [u8; 3],
+}
+
+fn default_mouse_sample_rates() -> [u8; 3] {
+    [0, 0, 100]
 }
 
 impl Default for Ps2 {
@@ -54,13 +65,15 @@ impl Default for Ps2 {
             mouse_reporting: false,
             scan_set: 2,
             mouse_buttons: 0,
+            mouse_wheel: false,
+            mouse_sample_rates: default_mouse_sample_rates(),
         }
     }
 }
 
 impl Ps2 {
     fn push(&mut self, value: u8, mouse: bool) {
-        if self.out.len() < 512 {
+        if self.out.len() < OUTPUT_LIMIT {
             self.out.push_back(Byte { value, mouse });
         }
     }
@@ -93,7 +106,7 @@ impl Ps2 {
             };
         }
         if port == 0x64 {
-            self.pending = Pending::None;
+            let pending = std::mem::take(&mut self.pending);
             match value {
                 0x20 => self.reply(self.command),
                 0x60 => self.pending = Pending::CommandByte,
@@ -119,7 +132,13 @@ impl Ps2 {
                 0xd1 => self.pending = Pending::OutputPort,
                 0xd2 => self.pending = Pending::KeyboardLoop,
                 0xd3 => self.pending = Pending::MouseLoop,
-                0xd4 => self.pending = Pending::Mouse,
+                0xd4 => {
+                    // The guest prefixes each mouse byte, including command parameters.
+                    self.pending = match pending {
+                        Pending::MouseParameter(_) => pending,
+                        _ => Pending::Mouse,
+                    };
+                }
                 _ => {}
             }
             return 0;
@@ -150,7 +169,14 @@ impl Ps2 {
                 }
                 self.reply(0xfa);
             }
-            Pending::MouseParameter(_) => self.mouse_reply(0xfa),
+            Pending::MouseParameter(cmd) => {
+                if cmd == 0xf3 {
+                    self.mouse_sample_rates.rotate_left(1);
+                    self.mouse_sample_rates[2] = value;
+                    self.mouse_wheel |= self.mouse_sample_rates == [200, 100, 80];
+                }
+                self.mouse_reply(0xfa);
+            }
             Pending::None => self.keyboard_command(value),
         }
         0
@@ -198,10 +224,12 @@ impl Ps2 {
                 self.mouse_reply(0xaa);
                 self.mouse_reply(0);
                 self.mouse_reporting = false;
+                self.mouse_wheel = false;
+                self.mouse_sample_rates = default_mouse_sample_rates();
             }
             0xf2 => {
                 self.mouse_reply(0xfa);
-                self.mouse_reply(0);
+                self.mouse_reply(if self.mouse_wheel { 3 } else { 0 });
             }
             0xf4 => {
                 self.mouse_reporting = true;
@@ -213,6 +241,7 @@ impl Ps2 {
             }
             0xf6 => {
                 self.mouse_reporting = false;
+                self.mouse_sample_rates = default_mouse_sample_rates();
                 self.mouse_reply(0xfa);
             }
             0xf3 | 0xe8 => {
@@ -224,11 +253,11 @@ impl Ps2 {
                 self.mouse_reply(0xfa);
                 self.mouse_reply(u8::from(self.mouse_reporting) << 5);
                 self.mouse_reply(2);
-                self.mouse_reply(100);
+                self.mouse_reply(self.mouse_sample_rates[2]);
             }
             0xeb => {
                 self.mouse_reply(0xfa);
-                self.mouse_packet(0, 0, self.mouse_buttons);
+                self.mouse_packet(0, 0, self.mouse_buttons, 0);
             }
             _ => self.mouse_reply(0xfa),
         }
@@ -255,12 +284,18 @@ impl Ps2 {
         true
     }
 
-    fn mouse_packet(&mut self, dx: i16, dy: i16, buttons: u8) {
+    fn mouse_packet(&mut self, dx: i16, dy: i16, buttons: u8, steps: i8) {
+        if self.out.len() + 3 + usize::from(self.mouse_wheel) > OUTPUT_LIMIT {
+            return;
+        }
         let x = dx.clamp(-255, 255);
         let y = (-dy).clamp(-255, 255);
         self.mouse_reply(8 | (buttons & 7) | (u8::from(x < 0) << 4) | (u8::from(y < 0) << 5));
         self.mouse_reply(x as u8);
         self.mouse_reply(y as u8);
+        if self.mouse_wheel {
+            self.mouse_reply(steps as u8);
+        }
     }
 
     pub fn mouse(&mut self, dx: i16, dy: i16, buttons: u8) {
@@ -272,7 +307,13 @@ impl Ps2 {
         if dx == 0 && dy == 0 && !changed {
             return;
         }
-        self.mouse_packet(dx, dy, buttons);
+        self.mouse_packet(dx, dy, buttons, 0);
+    }
+
+    pub fn wheel(&mut self, steps: i8) {
+        if self.mouse_wheel && self.mouse_reporting && !self.mouse_disabled && steps != 0 {
+            self.mouse_packet(0, 0, self.mouse_buttons, steps);
+        }
     }
 }
 
@@ -390,6 +431,66 @@ mod tests {
         assert_eq!(ps2.io(0x60, 0, false), 9);
         assert_eq!(ps2.io(0x60, 0, false), 10);
         assert_eq!(ps2.io(0x60, 0, false), 4);
+    }
+
+    #[test]
+    fn intellimouse_negotiates_and_reports_signed_wheel_steps() {
+        fn mouse_byte(ps2: &mut Ps2, byte: u8) {
+            ps2.io(0x64, 0xd4, true);
+            ps2.io(0x60, byte, true);
+            assert_eq!(ps2.io(0x60, 0, false), 0xfa);
+        }
+
+        let mut ps2 = Ps2::default();
+        mouse_byte(&mut ps2, 0xf2);
+        assert_eq!(ps2.io(0x60, 0, false), 0);
+        mouse_byte(&mut ps2, 0xf4);
+        ps2.wheel(1);
+        assert!(ps2.out.is_empty());
+
+        mouse_byte(&mut ps2, 0xf5);
+        for rate in [200, 100, 80] {
+            mouse_byte(&mut ps2, 0xf3);
+            mouse_byte(&mut ps2, rate);
+        }
+        mouse_byte(&mut ps2, 0xf2);
+        assert_eq!(ps2.io(0x60, 0, false), 3);
+        mouse_byte(&mut ps2, 0xf6);
+        mouse_byte(&mut ps2, 0xf4);
+        ps2.io(0x64, 0x60, true);
+        ps2.io(0x60, 2, true);
+
+        ps2.mouse(10, -4, 1);
+        ps2.wheel(-1);
+        ps2.wheel(3);
+        assert!(ps2.irq_mouse());
+        let state = serde_json::to_vec(&ps2).unwrap();
+        let mut restored: Ps2 = serde_json::from_slice(&state).unwrap();
+        restored.wheel(2);
+        let packets: Vec<_> = (0..16).map(|_| restored.io(0x60, 0, false)).collect();
+        assert_eq!(
+            packets,
+            [9, 10, 4, 0, 9, 0, 0, 0xff, 9, 0, 0, 3, 9, 0, 0, 2]
+        );
+        assert!(restored.out.is_empty());
+        mouse_byte(&mut restored, 0xff);
+        assert_eq!(restored.io(0x60, 0, false), 0xaa);
+        assert_eq!(restored.io(0x60, 0, false), 0);
+    }
+
+    #[test]
+    fn earlier_snapshots_restore_with_three_byte_mouse_packets() {
+        let mut data = serde_json::to_value(Ps2::default()).unwrap();
+        let fields = data.as_object_mut().unwrap();
+        fields.remove("mouse_wheel");
+        fields.remove("mouse_sample_rates");
+        let mut ps2: Ps2 = serde_json::from_value(data).unwrap();
+        ps2.mouse_reporting = true;
+        ps2.mouse(4, 0, 0);
+        ps2.wheel(1);
+        let bytes: Vec<_> = ps2.out.iter().map(|byte| byte.value).collect();
+        assert_eq!(bytes, [8, 4, 0]);
+        assert_eq!(ps2.mouse_sample_rates[2], 100);
     }
 
     #[test]

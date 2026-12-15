@@ -543,12 +543,13 @@ Bearer 토큰을 포함해 WebSocket으로 연결한다. 컨트롤러는 VM 소�
 
 ### POST /v1/vms/{vm}/input
 
-그래픽 VM에 키보드 또는 상대 좌표 마우스 입력을 전달한다. 키보드 코드는 브라우저 `KeyboardEvent.code` 형식이다. `down`은 누름·뗌 상태다. 마우스 `dx`와 `dy`는 이동량, `buttons`는 왼쪽 1·오른쪽 2·가운데 4 비트 조합이다. 성공하면 `204`를 반환한다. 실행 중인 그래픽 VM에서만 사용한다.
+그래픽 VM에 키보드 또는 상대 좌표 마우스 입력을 전달한다. 키보드 코드는 브라우저 `KeyboardEvent.code` 형식이다. `down`은 누름·뗌 상태다. 마우스 `dx`와 `dy`는 이동량, `buttons`는 왼쪽 1·오른쪽 2·가운데 4 비트 조합이다. 성공하면 `204`를 반환한다. 실행 중인 그래픽 VM에서만 사용한다. 세로 휠의 정수 `steps`는 위쪽이 음수, 아래쪽이 양수이며 범위는 -128~127이다. 노드가 휠 입력을 지원하면 화면 WebSocket 응답에 `X-Remu-Screen-Wheel: 1` 헤더를 보낸다.
 
 ```json
 {"type":"key","code":"Enter","down":true}
 {"type":"key","code":"Enter","down":false}
 {"type":"mouse","dx":12,"dy":-4,"buttons":1}
+{"type":"wheel","steps":1}
 ```
 
 그래픽 VM의 스냅샷에는 장치 레지스터와 비디오 RAM도 저장된다. BIOS 그래픽 부팅은 호스트에 `/usr/share/seabios/vgabios-bochs-display.bin`이 필요하다.

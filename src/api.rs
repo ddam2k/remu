@@ -5,6 +5,7 @@ pub const LISTEN: &str = "127.0.0.1:8080";
 pub const ROOT: &str = "remu-snapshots";
 pub const TOKEN: &str = "remu-snapshots/api.token";
 pub const CONSOLE_OFFSET: &str = "X-Remu-Console-Offset";
+pub(crate) const SCREEN_WHEEL_HEADER: &str = "x-remu-screen-wheel";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]

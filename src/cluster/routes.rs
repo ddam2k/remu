@@ -3072,18 +3072,24 @@ async fn proxy_screen_ws(
     let config = WebSocketConfig::default()
         .max_frame_size(Some(40 << 20))
         .max_message_size(Some(40 << 20));
-    let (node_socket, _) = tokio::time::timeout(
+    let (node_socket, node_response) = tokio::time::timeout(
         Duration::from_secs(5),
         connect_async_with_config(request, Some(config), false),
     )
     .await
     .map_err(|_| unavailable("node WebSocket timeout"))?
     .map_err(|_| unavailable("node WebSocket unavailable"))?;
-    Ok(ws
+    let mut response = ws
         .max_frame_size(40 << 20)
         .max_message_size(40 << 20)
         .on_upgrade(move |browser| relay_screen_ws(browser, node_socket))
-        .into_response())
+        .into_response();
+    if let Some(wheel) = node_response.headers().get(api::SCREEN_WHEEL_HEADER) {
+        response
+            .headers_mut()
+            .insert(api::SCREEN_WHEEL_HEADER, wheel.clone());
+    }
+    Ok(response)
 }
 
 async fn relay_screen_ws(
