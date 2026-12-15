@@ -1,0 +1,405 @@
+use super::{BLOCK, Disk, MAX_DISK};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    io,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    },
+    path::Path,
+    sync::Mutex,
+};
+
+const BASE: &str = "base.raw";
+const DATA: &str = "delta.raw";
+const MAP: &str = "allocation";
+const MANIFEST: &str = "overlay.json";
+
+#[derive(Deserialize, Serialize)]
+struct Manifest {
+    version: u32,
+    base: String,
+    owner: String,
+    size: u64,
+    modified: (i64, i64),
+}
+
+pub(crate) struct Info {
+    pub base: String,
+    pub size: u64,
+    pub allocated: u64,
+}
+
+pub(crate) struct AllocationMap {
+    file: File,
+    bits: Vec<u8>,
+    pending: Mutex<BTreeSet<usize>>,
+}
+
+impl AllocationMap {
+    fn open(file: File, size: u64) -> Result<Self> {
+        let pages = size.div_ceil(BLOCK as u64);
+        let mut bits = vec![0; pages.div_ceil(8) as usize];
+        ensure!(
+            file.metadata()?.len() == bits.len() as u64,
+            "invalid overlay allocation map size"
+        );
+        file.read_exact_at(&mut bits, 0)?;
+        if pages % 8 != 0 {
+            ensure!(
+                bits.last().unwrap() >> (pages % 8) == 0,
+                "invalid overlay allocation map"
+            );
+        }
+        Ok(Self {
+            file,
+            bits,
+            pending: Mutex::new(BTreeSet::new()),
+        })
+    }
+
+    pub(super) fn contains(&self, page: u64) -> bool {
+        self.bits[page as usize / 8] & (1 << (page % 8)) != 0
+    }
+
+    pub(super) fn allocate(&mut self, page: u64) {
+        let byte = page as usize / 8;
+        self.bits[byte] |= 1 << (page % 8);
+        self.pending.get_mut().unwrap().insert(byte / BLOCK * BLOCK);
+    }
+
+    pub(super) fn flush(&self) -> io::Result<()> {
+        // Disk::flush syncs the data first. A bitmap bit can only expose data
+        // that has already reached durable storage.
+        let mut pending = self.pending.lock().unwrap();
+        if !pending.is_empty() {
+            for &offset in &*pending {
+                self.file.write_all_at(
+                    &self.bits[offset..(offset + BLOCK).min(self.bits.len())],
+                    offset as u64,
+                )?;
+            }
+            self.file.sync_data()?;
+            pending.clear();
+        }
+        Ok(())
+    }
+
+    pub(super) fn blocks(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.blocks())
+    }
+
+    pub(super) fn pages(&self) -> impl Iterator<Item = u64> + '_ {
+        self.bits
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte != 0)
+            .flat_map(|(index, byte)| {
+                (0..8).filter_map(move |bit| {
+                    (byte & (1 << bit) != 0).then_some(index as u64 * 8 + bit)
+                })
+            })
+    }
+}
+
+fn managed_name<'a>(volumes: &Path, path: &'a Path) -> Option<&'a str> {
+    if path.parent() != Some(volumes) {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?.strip_suffix(".raw")?;
+    crate::cluster::valid_name(name).then_some(name)
+}
+
+pub(crate) fn is_overlay(volumes: &Path, path: &Path) -> bool {
+    managed_name(volumes, path).is_some()
+        && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+        && fs::symlink_metadata(path.join(MANIFEST)).is_ok_and(|meta| meta.is_file())
+}
+
+fn manifest(path: &Path) -> Result<Manifest> {
+    let file = file(path.join(MANIFEST).as_path(), false)?;
+    ensure!(file.metadata()?.len() <= 4096, "invalid overlay manifest");
+    let info: Manifest = serde_json::from_reader(file)?;
+    ensure!(
+        info.version == 1
+            && crate::cluster::valid_name(&info.base)
+            && crate::cluster::valid_vm_id(&info.owner)
+            && (512..=MAX_DISK).contains(&info.size)
+            && info.size % 512 == 0,
+        "invalid overlay manifest"
+    );
+    Ok(info)
+}
+
+pub(crate) fn info(path: &Path) -> Result<Info> {
+    let entry = manifest(path)?;
+    let data = fs::symlink_metadata(path.join(DATA))?;
+    let map = fs::symlink_metadata(path.join(MAP))?;
+    ensure!(
+        data.is_file()
+            && data.len() == entry.size
+            && map.is_file()
+            && map.len() == entry.size.div_ceil(BLOCK as u64).div_ceil(8),
+        "invalid overlay files"
+    );
+    Ok(Info {
+        base: entry.base,
+        size: entry.size,
+        allocated: data
+            .blocks()
+            .saturating_add(map.blocks())
+            .saturating_mul(512),
+    })
+}
+
+fn file(path: &Path, writable: bool) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(writable)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "{} must be a regular file",
+        path.display()
+    );
+    Ok(file)
+}
+
+fn create_file(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?)
+}
+
+fn lock(file: &File, mode: libc::c_int, what: &str) -> Result<()> {
+    if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error()).with_context(|| format!("{what} is in use"));
+    }
+    Ok(())
+}
+
+fn base_path(volumes: &Path, name: &str) -> Result<std::path::PathBuf> {
+    ensure!(
+        crate::cluster::valid_name(name),
+        "invalid overlay base name"
+    );
+    Ok(volumes.join(format!("{name}.raw")))
+}
+
+fn base_size(base: &File) -> Result<u64> {
+    let size = base.metadata()?.len();
+    ensure!(
+        (512..=MAX_DISK).contains(&size) && size % 512 == 0,
+        "invalid overlay base size"
+    );
+    Ok(size)
+}
+
+pub(crate) fn inspect(volumes: &Path, path: &Path, base: &str) -> Result<(u64, u64)> {
+    let name = managed_name(volumes, path).context("overlay must be a managed RAW disk")?;
+    if is_overlay(volumes, path) {
+        let overlay = info(path)?;
+        ensure!(
+            base.is_empty() || base == overlay.base,
+            "overlay already exists with another base"
+        );
+        return Ok((overlay.size, overlay.allocated));
+    }
+    ensure!(!base.is_empty(), "overlay disk is unavailable on this node");
+    ensure!(
+        name != base,
+        "overlay and its base must have different names"
+    );
+    match fs::symlink_metadata(path) {
+        Ok(_) => anyhow::bail!("overlay disk name already exists"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let base = file(&base_path(volumes, base)?, false)?;
+    lock(&base, libc::LOCK_SH, "overlay base")?;
+    Ok((base_size(&base)?, 0))
+}
+
+fn create(volumes: &Path, path: &Path, name: &str, owner: &str) -> Result<()> {
+    let base_path = base_path(volumes, name)?;
+    ensure!(
+        base_path != path,
+        "overlay and its base must have different names"
+    );
+    let base = file(&base_path, false)?;
+    lock(&base, libc::LOCK_SH, "overlay base")?;
+    let size = base_size(&base)?;
+    let metadata = base.metadata()?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".creating-overlay-")
+        .tempdir_in(volumes)?;
+    let dir = temporary.path();
+    fs::hard_link(&base_path, dir.join(BASE))?;
+    let data = create_file(&dir.join(DATA))?;
+    data.set_len(size)?;
+    data.sync_all()?;
+    let map = create_file(&dir.join(MAP))?;
+    map.set_len(size.div_ceil(BLOCK as u64).div_ceil(8))?;
+    map.sync_all()?;
+    let file = create_file(&dir.join(MANIFEST))?;
+    serde_json::to_writer(
+        &file,
+        &Manifest {
+            version: 1,
+            base: name.to_owned(),
+            owner: owner.to_owned(),
+            size,
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+        },
+    )?;
+    file.sync_all()?;
+    File::open(dir)?.sync_all()?;
+    match fs::rename(dir, path) {
+        Ok(()) => File::open(volumes)?.sync_all()?,
+        Err(error)
+            if is_overlay(volumes, path)
+                && matches!(error.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+pub(crate) fn open(volumes: &Path, path: &Path, new_base: &str, owner: &str) -> Result<Disk> {
+    ensure!(
+        managed_name(volumes, path).is_some(),
+        "overlay must be a managed RAW disk"
+    );
+    if !new_base.is_empty() && !is_overlay(volumes, path) {
+        inspect(volumes, path, new_base)?;
+        create(volumes, path, new_base, owner)?;
+    }
+    ensure!(
+        is_overlay(volumes, path),
+        "overlay disk is unavailable on this node"
+    );
+    let data = file(&path.join(DATA), true)?;
+    lock(&data, libc::LOCK_EX, "overlay disk")?;
+    let info = manifest(path)?;
+    ensure!(
+        new_base.is_empty() || (new_base == info.base && owner == info.owner),
+        "overlay disk name already exists"
+    );
+    let base = file(&path.join(BASE), false)?;
+    lock(&base, libc::LOCK_SH, "overlay base")?;
+    let metadata = base.metadata()?;
+    ensure!(
+        data.metadata()?.len() == info.size
+            && metadata.len() == info.size
+            && (metadata.mtime(), metadata.mtime_nsec()) == info.modified,
+        "overlay base or disk was modified outside REmu"
+    );
+    let map = AllocationMap::open(file(&path.join(MAP), true)?, info.size)?;
+    let mut disk = Disk::new(base, Some(data))?;
+    disk.persistent_map = Some(map);
+    Ok(disk)
+}
+
+pub(crate) fn ensure_unreferenced(volumes: &Path, base: &File) -> Result<()> {
+    let base = base.metadata()?;
+    if base.nlink() <= 1 {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(volumes) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if !is_overlay(volumes, &path) {
+            continue;
+        }
+        match fs::symlink_metadata(path.join(BASE)) {
+            Ok(link) => ensure!(
+                link.dev() != base.dev() || link.ino() != base.ino(),
+                "RAW image is the base of a persistent overlay"
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn remove(volumes: &Path, path: &Path) -> Result<()> {
+    ensure!(is_overlay(volumes, path), "invalid overlay path");
+    let data = file(&path.join(DATA), true)?;
+    lock(&data, libc::LOCK_EX, "overlay disk")?;
+    info(path)?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".deleting-overlay-")
+        .tempdir_in(volumes)?;
+    fs::rename(path, temporary.path().join("overlay"))?;
+    File::open(volumes)?.sync_all()?;
+    temporary.close()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIRST: &str = "vm-11111111111111111111111111111111";
+    const SECOND: &str = "vm-22222222222222222222222222222222";
+
+    #[test]
+    fn overlays_preserve_zero_writes_and_keep_the_base_protected_when_closed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let base = root.join("base.raw");
+        let first = root.join("first.raw");
+        let second = root.join("second.raw");
+        super::super::create(&base, 1)?;
+        let source = file(&base, true)?;
+        source.write_all_at(&[0x9a; BLOCK * 2], 0)?;
+        let mut disk = open(root, &first, "base", FIRST)?;
+        let sibling = open(root, &second, "base", SECOND)?;
+        assert!(open(root, &first, "", FIRST).is_err());
+        disk.write(0, &[0; BLOCK])?;
+        disk.write(BLOCK as u64, &[5])?;
+        disk.flush()?;
+        drop(disk);
+        drop(sibling);
+        assert!(ensure_unreferenced(root, &source).is_err());
+        assert!(open(root, &first, "base", SECOND).is_err());
+        assert!(open(root, &root.join("nested.raw"), "first", FIRST).is_err());
+
+        let disk = open(root, &first, "", FIRST)?;
+        let sibling = open(root, &second, "", SECOND)?;
+        let mut bytes = [0; BLOCK + 2];
+        disk.read(0, &mut bytes)?;
+        assert_eq!(&bytes[..BLOCK], &[0; BLOCK]);
+        assert_eq!(&bytes[BLOCK..], &[5, 0x9a]);
+        sibling.read(0, &mut bytes)?;
+        assert_eq!(bytes, [0x9a; BLOCK + 2]);
+        let merged = tempfile::tempfile_in(root)?;
+        disk.full_image(&merged)?;
+        merged.read_exact_at(&mut bytes, 0)?;
+        assert_eq!(&bytes[BLOCK - 1..], &[0, 5, 0x9a]);
+        assert!(info(&first)?.allocated < 1 << 20);
+        assert!(remove(root, &first).is_err());
+        drop(disk);
+        drop(sibling);
+
+        remove(root, &first)?;
+        assert!(ensure_unreferenced(root, &source).is_err());
+        remove(root, &second)?;
+        ensure_unreferenced(root, &source)?;
+        source.read_exact_at(&mut bytes, 0)?;
+        assert_eq!(bytes, [0x9a; BLOCK + 2]);
+        Ok(())
+    }
+}

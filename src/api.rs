@@ -25,6 +25,8 @@ pub(crate) struct BootProfileResult {
 #[serde(default, deny_unknown_fields)]
 pub struct Boot {
     pub disk: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub overlay_base: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub data_disks: Vec<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -59,6 +61,7 @@ impl Default for Boot {
     fn default() -> Self {
         Self {
             disk: String::new(),
+            overlay_base: String::new(),
             data_disks: Vec::new(),
             shared_folder: String::new(),
             disk_controller: "ide".into(),

@@ -24,6 +24,8 @@ struct RawImage {
     path: String,
     size_bytes: u64,
     allocated_bytes: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    overlay_base: String,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +171,16 @@ fn image_path(root: &FsPath, name: &str) -> Http<PathBuf> {
 
 fn describe(path: &FsPath, name: String) -> Http<RawImage> {
     let meta = fs::symlink_metadata(path).map_err(|_| missing("RAW image not found"))?;
+    if meta.is_dir() {
+        let overlay = disk::overlay::info(path).map_err(|error| conflict(&format!("{error:#}")))?;
+        return Ok(RawImage {
+            name,
+            path: path.to_string_lossy().into_owned(),
+            size_bytes: overlay.size,
+            allocated_bytes: overlay.allocated,
+            overlay_base: overlay.base,
+        });
+    }
     if !meta.is_file()
         || meta.file_type().is_symlink()
         || !(512..=disk::MAX_DISK).contains(&meta.len())
@@ -181,6 +193,7 @@ fn describe(path: &FsPath, name: String) -> Http<RawImage> {
         path: path.to_string_lossy().into_owned(),
         size_bytes: meta.len(),
         allocated_bytes: meta.blocks().saturating_mul(512),
+        overlay_base: String::new(),
     })
 }
 
@@ -245,8 +258,14 @@ async fn resize(
     if !(1..=128).contains(&body.size_gib) {
         return Err(bad("size_gib must be 1–128"));
     }
-    let path = image_path(&root(&app)?, &name)?;
+    let directory = root(&app)?;
+    let path = image_path(&directory, &name)?;
+    if disk::overlay::is_overlay(&directory, &path) {
+        return Err(conflict("overlay disks inherit their base size"));
+    }
     let file = locked(&path)?;
+    disk::overlay::ensure_unreferenced(&directory, &file)
+        .map_err(|error| conflict(&format!("{error:#}")))?;
     let old = describe(&path, name.clone())?;
     let next = u64::from(body.size_gib) << 30;
     if next < old.size_bytes {
@@ -264,8 +283,16 @@ async fn remove(
     Path(name): Path<String>,
 ) -> Http<StatusCode> {
     app.auth(&headers)?;
-    let path = image_path(&root(&app)?, &name)?;
-    let _file = locked(&path)?;
+    let directory = root(&app)?;
+    let path = image_path(&directory, &name)?;
+    if disk::overlay::is_overlay(&directory, &path) {
+        disk::overlay::remove(&directory, &path)
+            .map_err(|error| conflict(&format!("{error:#}")))?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let file = locked(&path)?;
+    disk::overlay::ensure_unreferenced(&directory, &file)
+        .map_err(|error| conflict(&format!("{error:#}")))?;
     describe(&path, name)?;
     fs::remove_file(path).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)

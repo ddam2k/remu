@@ -17,7 +17,7 @@ use crate::{
         SnapshotState, State,
     },
     boot,
-    disk::Disk,
+    disk::{self, Disk},
     kvm::{self, Vm},
     machine::{DEFAULT_MAC, Event, Machine},
     net,
@@ -1177,6 +1177,8 @@ fn work(
     runtime: &Handle,
 ) -> Result<()> {
     let network = net::mode(&request);
+    let volumes = inner.store.root.join("volumes");
+    let vm_id = entry.state.lock().unwrap().info.id.clone();
     let mut disk = None;
     let mut mac = if network == "lan" {
         lans.first().map_or(DEFAULT_MAC, |port| port.mac())
@@ -1241,10 +1243,31 @@ fn work(
                 Some(disk) => Some(disk),
                 None if active.disk.is_empty() => None,
                 None if crate::rbd::is_uri(&active.disk) => Some(Disk::open_rbd(&active.disk)?),
+                None if !active.overlay_base.is_empty()
+                    || disk::overlay::is_overlay(&volumes, Path::new(&active.disk)) =>
+                {
+                    ensure!(
+                        !entry.managed
+                            && !request.template_disk
+                            && !active.fast_boot
+                            && active.create_disk_gib == 0,
+                        "persistent overlays use regular VMs and firmware or explicit kernel boot"
+                    );
+                    Some(disk::overlay::open(
+                        &volumes,
+                        Path::new(&active.disk),
+                        &active.overlay_base,
+                        &vm_id,
+                    )?)
+                }
                 None if entry.managed || request.template_disk => {
                     Some(Disk::open_private(Path::new(&active.disk))?)
                 }
-                None => Some(Disk::open(Path::new(&active.disk), active.create_disk_gib)?),
+                None => {
+                    let disk = Disk::open(Path::new(&active.disk), active.create_disk_gib)?;
+                    disk.protect_writable_base(&volumes)?;
+                    Some(disk)
+                }
             };
             let mut ports = lans.iter();
             let network = if active.no_network {

@@ -103,11 +103,19 @@ pub(super) async fn export(
     app.auth(&headers)?;
     let directory = root(&app)?;
     let path = image_path(&directory, &name)?;
-    let lock = locked(&path)?;
-    describe(&path, name.clone())?;
+    let image = describe(&path, name.clone())?;
     let file = tokio::task::spawn_blocking(move || -> Http<_> {
-        let output = tempfile::tempfile_in(directory).map_err(internal)?;
-        format::export(&lock, &output).map_err(internal)?;
+        let output = tempfile::tempfile_in(&directory).map_err(internal)?;
+        if image.overlay_base.is_empty() {
+            let lock = locked(&path)?;
+            format::export(&lock, &output).map_err(internal)?;
+        } else {
+            let disk = disk::overlay::open(&directory, &path, "", "")
+                .map_err(|error| conflict(&format!("{error:#}")))?;
+            let raw = tempfile::tempfile_in(&directory).map_err(internal)?;
+            disk.full_image(&raw).map_err(internal)?;
+            format::export(&raw, &output).map_err(internal)?;
+        }
         Ok(output)
     })
     .await

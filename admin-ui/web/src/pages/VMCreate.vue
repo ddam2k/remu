@@ -10,12 +10,40 @@ const resolutionOptions=[['1024x768',16],['1280x720',16],['1600x900',16],['1920x
 const availableResolutions=computed(()=>resolutionOptions.filter(([,minimum])=>minimum<=Number(vram.value)))
 watch(vram,()=>{if(!availableResolutions.value.some(([size])=>size===maxResolution.value))maxResolution.value='1920x1080'})
 const diskSuffix=crypto.randomUUID().slice(0,8)
-const creatingDisk=computed(()=>Number(createDisk.value)>0)
-const suggestedDiskPath=computed(()=>{
+const overlayEnabled=ref(false), overlayBase=ref(''), overlayImages=ref([]), loadingBases=ref(false), baseError=ref('')
+const usingOverlay=computed(()=>source.value==='disk' && (overlayEnabled.value || (
+  route.query.rawOverlay === '1' && disk.value === route.query.rawPath
+)))
+const creatingDisk=computed(()=>!usingOverlay.value && Number(createDisk.value)>0)
+const diskFilename=computed(()=>{
   const label=name.value.trim().replace(/[^A-Za-z0-9_-]/g,'-').replace(/^-+|-+$/g,'').slice(0,32)||'vm'
-  return `/var/lib/remu/volumes/${label}-${diskSuffix}.raw`
+  return `${label}-${diskSuffix}.raw`
 })
-const bootDisk=computed(()=>creatingDisk.value?(newDiskPath.value.trim()||suggestedDiskPath.value):disk.value.trim())
+const suggestedDiskPath=computed(()=>`/var/lib/remu/volumes/${diskFilename.value}`)
+const selectedBase=computed(()=>overlayImages.value.find(image=>image.name===overlayBase.value))
+const bootDisk=computed(()=>{
+  if (overlayEnabled.value) return selectedBase.value?.path.replace(/[^/]+$/,diskFilename.value) ?? ''
+  return creatingDisk.value ? (newDiskPath.value.trim()||suggestedDiskPath.value) : disk.value.trim()
+})
+let baseRequest=0
+watch([overlayEnabled,targetNode],async ([enabled,node])=>{
+  const request=++baseRequest
+  const previous=overlayBase.value
+  overlayImages.value=[]
+  overlayBase.value=''
+  loadingBases.value=Boolean(enabled&&node)
+  baseError.value=''
+  if(!loadingBases.value)return
+  try{
+    const images=await remu(`storage/raw/${encodeURIComponent(node)}`)
+    if(request!==baseRequest)return
+    overlayImages.value=images.filter(image=>!image.overlay_base)
+    overlayBase.value=overlayImages.value.find(image=>image.name===previous)?.name
+      ?? overlayImages.value.find(image=>node===route.query.rawNode&&image.path===route.query.rawPath)?.name
+      ?? ''
+  }catch(e){if(request===baseRequest)baseError.value=e.message}
+  finally{if(request===baseRequest)loadingBases.value=false}
+})
 onMounted(async()=>{try{
   [nodes.value,networks.value]=await Promise.all([remu('nodes'),remu('networks')])
   const storage=await Promise.allSettled([remu('storage/rbd'),remu('storage/cephfs'),remu('storage/iso')])
@@ -32,15 +60,17 @@ onMounted(async()=>{try{
 }catch(e){error.value=e.message}})
 const payload=computed(()=>{
   const request={name:name.value,network:noNetwork.value?'':'lan',lan:noNetwork.value?'':lan.value}
-  if(sourceNode.value&&(source.value==='snapshot'||!creatingDisk.value))request.source_node=sourceNode.value
+  if(sourceNode.value&&(source.value==='snapshot'||(!creatingDisk.value&&!usingOverlay.value)))request.source_node=sourceNode.value
   if(source.value==='snapshot'){request.snapshot_template_id=template.value;return request}
-  request.boot={disk:bootDisk.value,data_disks:dataDisks.value.split('\n').map(s=>s.trim()).filter(Boolean),shared_folder:shared.value?shareExport.value:'',disk_controller:diskController.value,create_disk_gib:Number(createDisk.value),cdrom:cdrom.value,seed:seed.value,order:order.value,firmware:firmware.value,bios:'',kernel:kernel.value,initrd:initrd.value,append:append.value,fast_boot:fastBoot.value,memory_mib:Number(memory.value),cpus:Number(cpus.value),nic:nic.value,no_network:noNetwork.value,free_page_reporting:freePages.value,memory_stats:memoryStats.value,debug_firmware:debugFirmware.value,graphics:graphics.value,vram_mib:Number(vram.value),max_width:Number(maxResolution.value.split('x')[0]),max_height:Number(maxResolution.value.split('x')[1])}
+  request.boot={disk:bootDisk.value,data_disks:usingOverlay.value?[]:dataDisks.value.split('\n').map(s=>s.trim()).filter(Boolean),shared_folder:shared.value?shareExport.value:'',disk_controller:diskController.value,create_disk_gib:creatingDisk.value?Number(createDisk.value):0,cdrom:cdrom.value,seed:seed.value,order:order.value,firmware:firmware.value,bios:'',kernel:kernel.value,initrd:initrd.value,append:append.value,fast_boot:fastBoot.value&&!usingOverlay.value,memory_mib:Number(memory.value),cpus:Number(cpus.value),nic:nic.value,no_network:noNetwork.value,free_page_reporting:freePages.value,memory_stats:memoryStats.value,debug_firmware:debugFirmware.value,graphics:graphics.value,vram_mib:Number(vram.value),max_width:Number(maxResolution.value.split('x')[0]),max_height:Number(maxResolution.value.split('x')[1])}
+  if(overlayEnabled.value)request.boot.overlay_base=overlayBase.value
   return request
 })
 watch(advanced,on=>{if(on)raw.value=JSON.stringify(payload.value,null,2)})
 async function submit(){busy.value=true;error.value='';try{
   const body=advanced.value?JSON.parse(raw.value):payload.value
   if(!body.name?.trim())throw new Error('VM 이름을 입력하세요.')
+  if(!advanced.value&&source.value==='disk'&&overlayEnabled.value&&(!targetNode.value||!selectedBase.value))throw new Error('원본 RAW가 있는 노드와 디스크를 선택하세요.')
   if(body.snapshot_template_id&&!body.source_node)throw new Error('스냅샷 템플릿에는 원본 노드가 필요합니다.')
   if((body.boot?.initrd||body.boot?.append)&&!body.boot?.kernel)throw new Error('initrd와 커널 인수는 직접 부팅 커널을 지정한 경우에만 사용할 수 있습니다. ISO 부팅 인수는 여기서 전달되지 않습니다.')
   if(body.boot?.create_disk_gib){
@@ -64,15 +94,30 @@ async function submit(){busy.value=true;error.value='';try{
     <div class="form-main">
       <section class="panel padded"><div class="eyebrow">01 / SOURCE</div><h2>부팅 원본</h2><div class="field-grid"><label>VM 이름<input v-model="name" required placeholder="web-01"></label><label>원본 종류<select v-model="source"><option value="disk">디스크 / 미디어</option><option value="snapshot">스냅샷 디스크 템플릿</option></select></label></div>
         <div v-if="source==='disk'" class="field-grid">
-          <label v-if="!creatingDisk">부트 디스크 경로 또는 RBD URI<input v-model="disk" placeholder="/srv/remu/alpine.img 또는 rbd:pool/image"></label>
-          <label v-if="!creatingDisk">관리형 RBD 부트 이미지<select v-model="disk"><option value="">직접 입력 / 선택 안 함</option><option v-for="image in rbdImages" :key="image.uri" :value="image.uri">{{image.name}} · {{(image.size_bytes/1073741824).toFixed(1)}} GiB</option></select></label>
-          <label>새 RAW 디스크 용량 (GiB)<input v-model.number="createDisk" type="number" min="0" max="128"></label>
+          <label class="wide"><input v-model="overlayEnabled" type="checkbox"> 영구 RAW 오버레이 만들기</label>
+          <template v-if="overlayEnabled">
+            <label>원본 노드<select v-model="targetNode" required>
+              <option value="">노드 선택</option>
+              <option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option>
+            </select></label>
+            <label>원본 RAW 디스크<select v-model="overlayBase" required :disabled="!targetNode||loadingBases||!overlayImages.length">
+              <option value="">디스크 선택</option>
+              <option v-for="image in overlayImages" :key="image.name" :value="image.name">{{image.name}} · {{(image.size_bytes/1073741824).toFixed(1)}} GiB</option>
+            </select></label>
+            <p v-if="baseError" class="error wide" role="alert">{{baseError}}</p>
+            <p v-else-if="loadingBases" class="muted wide" role="status">원본 RAW 디스크를 불러오는 중…</p>
+            <p v-else-if="targetNode&&!overlayImages.length" class="muted wide">이 노드에 원본으로 사용할 RAW 이미지가 없습니다.</p>
+            <p class="muted wide">선택한 원본의 용량을 그대로 사용합니다. VM이 변경한 블록만 별도 디스크에 저장하며 중지 후에도 보존됩니다.</p>
+          </template>
+          <label v-if="!overlayEnabled&&!creatingDisk">부트 디스크 경로 또는 RBD URI<input v-model="disk" placeholder="/srv/remu/alpine.img 또는 rbd:pool/image"></label>
+          <label v-if="!overlayEnabled&&!creatingDisk">관리형 RBD 부트 이미지<select v-model="disk"><option value="">직접 입력 / 선택 안 함</option><option v-for="image in rbdImages" :key="image.uri" :value="image.uri">{{image.name}} · {{(image.size_bytes/1073741824).toFixed(1)}} GiB</option></select></label>
+          <label v-if="!usingOverlay">새 RAW 디스크 용량 (GiB)<input v-model.number="createDisk" type="number" min="0" max="128"></label>
           <label v-if="creatingDisk" class="wide">새 RAW 디스크 경로<input v-model.trim="newDiskPath" :placeholder="suggestedDiskPath"><small>비워두면 {{suggestedDiskPath}}에 생성합니다.</small></label>
-          <label>CD-ROM ISO 경로<input v-model="cdrom" placeholder="/var/lib/remu/iso/installer.iso"></label><label>공유 ISO<select v-model="cdrom"><option value="">없음 / 직접 입력</option><option v-for="image in isoImages" :key="image.name" :value="image.path">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB</option></select></label><label>Seed 이미지<input v-model="seed" placeholder="/srv/remu/seed.iso"></label><label class="wide">RBD 데이터 디스크 URI (줄마다 하나, 최대 7개)<textarea v-model="dataDisks" rows="2" placeholder="rbd:remu-vm/data-1"></textarea></label><p class="muted wide">공유 ISO는 모든 노드에서 사용할 수 있습니다. CD-ROM에서 설치하려면 부팅 순서를 CD-ROM으로 지정합니다.</p></div>
+          <label>CD-ROM ISO 경로<input v-model="cdrom" placeholder="/var/lib/remu/iso/installer.iso"></label><label>공유 ISO<select v-model="cdrom"><option value="">없음 / 직접 입력</option><option v-for="image in isoImages" :key="image.name" :value="image.path">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB</option></select></label><label>Seed 이미지<input v-model="seed" placeholder="/srv/remu/seed.iso"></label><label v-if="!usingOverlay" class="wide">RBD 데이터 디스크 URI (줄마다 하나, 최대 7개)<textarea v-model="dataDisks" rows="2" placeholder="rbd:remu-vm/data-1"></textarea></label><p class="muted wide">공유 ISO는 모든 노드에서 사용할 수 있습니다. CD-ROM에서 설치하려면 부팅 순서를 CD-ROM으로 지정합니다.</p></div>
         <div v-else class="field-grid"><label>스냅샷 ID<input v-model="template" placeholder="snap-..."></label><label>원본 노드<select v-model="sourceNode" required><option value="">선택</option><option v-for="n in nodes" :key="n.name">{{n.name}}</option></select></label></div>
       </section>
-      <section v-if="source==='disk'" class="panel padded"><div class="eyebrow">02 / COMPUTE</div><h2>컴퓨팅과 부팅</h2><div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" max="16"></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536"></label><label v-if="graphics">VRAM (MiB)<select v-model.number="vram"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select></label><label v-if="graphics">최대 해상도<select v-model="maxResolution"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select></label><label>펌웨어<select v-model="firmware"><option value="uefi">UEFI</option><option value="bios">BIOS</option></select></label><label>디스크 컨트롤러<select v-model="diskController"><option value="virtio-blk">VirtIO 블록</option><option value="ide">IDE</option></select></label><label>부팅 순서<select v-model="order"><option value="disk">디스크</option><option value="cdrom">CD-ROM</option></select></label><label>NIC<select v-model="nic"><option value="virtio-net">VirtIO 네트워크</option><option value="rtl8139">RTL8139</option></select></label><label>직접 부팅 커널<input v-model="kernel" placeholder="선택 사항"></label><label>initrd<input v-model="initrd" placeholder="선택 사항"></label><label class="wide">커널 인수<input v-model="append" placeholder="직접 커널 부팅에서만 사용"></label></div><div class="checks"><label><input v-model="graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label><label><input v-model="fastBoot" type="checkbox"> 빠른 부팅</label><label><input v-model="freePages" type="checkbox"> 빈 페이지 회수</label><label><input v-model="memoryStats" type="checkbox"> 메모리 통계</label><label><input v-model="debugFirmware" type="checkbox"> 펌웨어 디버그</label><label><input v-model="shared" type="checkbox"> CephFS 공유 폴더</label></div><p v-if="graphics" class="muted">최대 해상도는 VM이 사용할 수 있는 상한입니다. 실제 화면 크기는 게스트 OS가 선택합니다.</p><label v-if="shared" class="storage-share-label">CephFS 공유 폴더<select v-model="shareExport"><option value="remu-share">기존 공용 루트 (remu-share)</option><option v-for="item in shares" :key="item.export" :value="item.export">{{item.name}}</option></select></label></section>
-      <section class="panel padded"><div class="eyebrow">03 / NETWORK & PLACEMENT</div><h2>네트워크와 배치</h2><div class="field-grid"><label>LAN<select v-model="lan" :disabled="noNetwork"><option v-for="n in networks" :key="n.name" :value="n.name">{{n.name}} ({{n.cidr}})</option></select></label><label>배치 노드<select v-model="targetNode"><option value="">자동 배치</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label v-if="source==='disk'&&!creatingDisk">부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label></div><div class="checks"><label><input v-model="noNetwork" type="checkbox"> 네트워크 없음</label></div><p class="muted">외부 포트는 VM 생성 후 포트 포워딩 메뉴에서 설정합니다.</p></section>
+      <section v-if="source==='disk'" class="panel padded"><div class="eyebrow">02 / COMPUTE</div><h2>컴퓨팅과 부팅</h2><div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" max="16"></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536"></label><label v-if="graphics">VRAM (MiB)<select v-model.number="vram"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select></label><label v-if="graphics">최대 해상도<select v-model="maxResolution"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select></label><label>펌웨어<select v-model="firmware"><option value="uefi">UEFI</option><option value="bios">BIOS</option></select></label><label>디스크 컨트롤러<select v-model="diskController"><option value="virtio-blk">VirtIO 블록</option><option value="ide">IDE</option></select></label><label>부팅 순서<select v-model="order"><option value="disk">디스크</option><option value="cdrom">CD-ROM</option></select></label><label>NIC<select v-model="nic"><option value="virtio-net">VirtIO 네트워크</option><option value="rtl8139">RTL8139</option></select></label><label>직접 부팅 커널<input v-model="kernel" placeholder="선택 사항"></label><label>initrd<input v-model="initrd" placeholder="선택 사항"></label><label class="wide">커널 인수<input v-model="append" placeholder="직접 커널 부팅에서만 사용"></label></div><div class="checks"><label><input v-model="graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label><label v-if="!usingOverlay"><input v-model="fastBoot" type="checkbox"> 빠른 부팅</label><label><input v-model="freePages" type="checkbox"> 빈 페이지 회수</label><label><input v-model="memoryStats" type="checkbox"> 메모리 통계</label><label><input v-model="debugFirmware" type="checkbox"> 펌웨어 디버그</label><label><input v-model="shared" type="checkbox"> CephFS 공유 폴더</label></div><p v-if="graphics" class="muted">최대 해상도는 VM이 사용할 수 있는 상한입니다. 실제 화면 크기는 게스트 OS가 선택합니다.</p><label v-if="shared" class="storage-share-label">CephFS 공유 폴더<select v-model="shareExport"><option value="remu-share">기존 공용 루트 (remu-share)</option><option v-for="item in shares" :key="item.export" :value="item.export">{{item.name}}</option></select></label></section>
+      <section class="panel padded"><div class="eyebrow">03 / NETWORK & PLACEMENT</div><h2>네트워크와 배치</h2><div class="field-grid"><label>LAN<select v-model="lan" :disabled="noNetwork"><option v-for="n in networks" :key="n.name" :value="n.name">{{n.name}} ({{n.cidr}})</option></select></label><label v-if="!usingOverlay">배치 노드<select v-model="targetNode"><option value="">자동 배치</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label v-if="source==='disk'&&!creatingDisk&&!usingOverlay">부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label></div><div class="checks"><label><input v-model="noNetwork" type="checkbox"> 네트워크 없음</label></div><p class="muted">외부 포트는 VM 생성 후 포트 포워딩 메뉴에서 설정합니다.</p></section>
       <section class="panel padded"><div class="panel-head"><div><div class="eyebrow">04 / REVIEW</div><h2>요청 확인</h2></div><label class="inline-check"><input v-model="advanced" type="checkbox"> JSON 직접 편집</label></div><p class="muted">생성 요청은 멱등 키와 함께 전송됩니다. 파일 복사가 오래 걸릴 수 있습니다.</p><textarea v-if="advanced" v-model="raw" class="code-input" rows="18" spellcheck="false"></textarea><pre v-else class="json-view">{{JSON.stringify(payload,null,2)}}</pre></section>
     </div><aside class="form-side"><div class="panel padded sticky"><div class="eyebrow">READY TO CREATE</div><h2>{{name||'새 가상 머신'}}</h2><p class="muted">{{targetNode||'자동 배치'}} · {{source==='snapshot'?'스냅샷 템플릿':bootDisk||'부트 원본 입력 필요'}}</p><button class="primary full" :disabled="busy">{{busy?'생성 중…':'VM 생성'}}</button></div></aside>
   </form>

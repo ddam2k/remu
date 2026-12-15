@@ -63,6 +63,15 @@ pub fn validate(b: &Boot) -> Result<()> {
         "creating a disk requires a path and size of 1–128 GiB"
     );
     ensure!(
+        b.overlay_base.is_empty()
+            || (crate::cluster::valid_name(&b.overlay_base)
+                && Path::new(&b.disk).is_absolute()
+                && b.disk.ends_with(".raw")
+                && b.create_disk_gib == 0
+                && !b.fast_boot),
+        "an overlay requires a managed RAW base, a new RAW path and firmware or explicit kernel boot"
+    );
+    ensure!(
         matches!(b.firmware.as_str(), "bios" | "uefi"),
         "firmware must be bios or uefi"
     );
@@ -730,8 +739,14 @@ pub fn fast_boot_failure(data: &str) -> bool {
 }
 
 pub fn vars_path(b: &Boot) -> Option<PathBuf> {
-    (!b.disk.is_empty() && !crate::rbd::is_uri(&b.disk))
-        .then(|| PathBuf::from(format!("{}.uefi-vars.fd", b.disk)))
+    (!b.disk.is_empty() && !crate::rbd::is_uri(&b.disk)).then(|| {
+        let path = Path::new(&b.disk);
+        if path.is_dir() {
+            path.join("uefi-vars.fd")
+        } else {
+            PathBuf::from(format!("{}.uefi-vars.fd", b.disk))
+        }
+    })
 }
 
 pub fn read_vars(b: &Boot) -> Result<Vec<u8>> {

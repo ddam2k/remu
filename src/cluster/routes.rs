@@ -2646,6 +2646,7 @@ async fn vm_restart(
         boot.max_height = 1200; // preserved limit of VMs created before display settings existed
     }
     boot.create_disk_gib = 0; // never create the original RAW disk twice
+    boot.overlay_base.clear();
     boot::validate(boot).map_err(|error| bad(error.to_string()))?;
     request.cluster_leases.clear();
     let inspected = controller
@@ -2867,6 +2868,16 @@ async fn vm_start(
         .transpose()?;
     if target.is_some_and(|name| !valid_name(name)) {
         return Err(bad("invalid node name"));
+    }
+    if request
+        .boot
+        .as_ref()
+        .is_some_and(|boot| !boot.overlay_base.is_empty())
+        && (target.is_none() || !request.source_node.is_empty())
+    {
+        return Err(bad(
+            "overlay creation requires the base's target node and no separate source node",
+        ));
     }
     let request_key = headers
         .get("idempotency-key")

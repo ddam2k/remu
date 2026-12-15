@@ -170,13 +170,13 @@ function removeIso(item) {
           <thead><tr><th>이름</th><th>크기</th><th>실제 사용량</th><th>경로</th><th>작업</th></tr></thead>
           <tbody>
             <tr v-for="item in raw" :key="item.name">
-              <td><strong>{{ item.name }}</strong></td><td>{{ gib(item.size_bytes) }}</td>
+              <td><strong>{{ item.name }}</strong><small v-if="item.overlay_base">오버레이 · {{ item.overlay_base }}</small></td><td>{{ gib(item.size_bytes) }}</td>
               <td>{{ gib(item.allocated_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td>
               <td><div v-if="canEdit" class="actions">
-                <RouterLink class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node})">VM 부트로 사용</RouterLink>
+                <RouterLink class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node,rawOverlay:item.overlay_base?'1':undefined})">VM 부트로 사용</RouterLink>
                 <a v-if="qcow2Supported" class="button small" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
                   target="_blank" rel="noopener" title="VM에서 사용 중이지 않은 RAW 디스크를 다운로드합니다.">QCOW2 내보내기</a>
-                <button class="button small" :disabled="busy" @click="beginResize('raw',item)">확장</button>
+                <button v-if="!item.overlay_base" class="button small" :disabled="busy" @click="beginResize('raw',item)">확장</button>
                 <button class="danger small" :disabled="busy" @click="remove('raw',item)">삭제</button>
               </div></td>
             </tr>

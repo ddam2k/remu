@@ -7,6 +7,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+pub(crate) mod overlay;
+
 pub const BLOCK: usize = 4096;
 pub const MAX_DISK: u64 = 128 << 30;
 
@@ -33,6 +35,7 @@ pub struct Disk {
     base: Option<File>,
     rbd: Option<crate::rbd::Image>,
     overlay: Option<File>,
+    persistent_map: Option<overlay::AllocationMap>,
     allocated: BTreeSet<u64>,
     tracking: bool,
     pub dirty: BTreeSet<u64>,
@@ -51,6 +54,7 @@ impl Disk {
             base: None,
             rbd: Some(image),
             overlay: None,
+            persistent_map: None,
             allocated: BTreeSet::new(),
             tracking: false,
             dirty: BTreeSet::new(),
@@ -68,8 +72,14 @@ impl Disk {
             return Ok(None);
         };
         let mut blocks = base.metadata()?.blocks();
+        if self.persistent_map.is_some() {
+            blocks = 0; // The shared base is charged once, as its own RAW volume.
+        }
         if let Some(overlay) = &self.overlay {
             blocks = blocks.saturating_add(overlay.metadata()?.blocks());
+        }
+        if let Some(map) = &self.persistent_map {
+            blocks = blocks.saturating_add(map.blocks()?);
         }
         Ok(Some(blocks.saturating_mul(512)))
     }
@@ -103,6 +113,10 @@ impl Disk {
         Self::new(base, Some(overlay))
     }
 
+    pub(crate) fn protect_writable_base(&self, volumes: &Path) -> Result<()> {
+        overlay::ensure_unreferenced(volumes, self.base.as_ref().unwrap())
+    }
+
     pub fn private(base: File) -> Result<Self> {
         let file = tempfile::tempfile()?;
         file.set_len(base.metadata()?.len())?;
@@ -120,6 +134,7 @@ impl Disk {
             base: Some(base),
             rbd: None,
             overlay,
+            persistent_map: None,
             len,
             allocated: BTreeSet::new(),
             tracking: false,
@@ -144,7 +159,7 @@ impl Disk {
             let file = self
                 .overlay
                 .as_ref()
-                .filter(|_| self.allocated.contains(&page))
+                .filter(|_| self.has_page(page))
                 .unwrap_or(base);
             file.read_exact_at(&mut rest[..size], position)?;
             position += size as u64;
@@ -175,12 +190,16 @@ impl Disk {
                 let page_start = page * BLOCK as u64;
                 let start = (position - page_start) as usize;
                 let size = (BLOCK - start).min(rest.len());
-                if !self.allocated.contains(&page) {
+                if !self.has_page(page) {
                     let count = ((self.len - page_start) as usize).min(BLOCK);
                     base.read_exact_at(&mut buffer[..count], page_start)?;
                     buffer[start..start + size].copy_from_slice(&rest[..size]);
                     overlay.write_all_at(&buffer[..count], page_start)?;
-                    self.allocated.insert(page);
+                    if let Some(map) = &mut self.persistent_map {
+                        map.allocate(page);
+                    } else {
+                        self.allocated.insert(page);
+                    }
                 } else {
                     overlay.write_all_at(&rest[..size], position)?;
                 }
@@ -287,7 +306,17 @@ impl Disk {
             .as_ref()
             .or(self.base.as_ref())
             .unwrap()
-            .sync_data()
+            .sync_data()?;
+        if let Some(map) = &self.persistent_map {
+            map.flush()?;
+        }
+        Ok(())
+    }
+
+    fn has_page(&self, page: u64) -> bool {
+        self.persistent_map
+            .as_ref()
+            .map_or_else(|| self.allocated.contains(&page), |map| map.contains(page))
     }
 
     fn check(&self, offset: u64, len: usize) -> io::Result<()> {
@@ -304,7 +333,11 @@ impl Disk {
         ensure!(self.rbd.is_none(), "RBD snapshots are not supported");
         sparse_copy(self.base.as_ref().unwrap(), out)?;
         let mut data = [0; BLOCK];
-        for &page in &self.allocated {
+        let pages: Box<dyn Iterator<Item = u64> + '_> = match &self.persistent_map {
+            Some(map) => Box::new(map.pages()),
+            None => Box::new(self.allocated.iter().copied()),
+        };
+        for page in pages {
             let offset = page * BLOCK as u64;
             let len = BLOCK.min((self.len - offset) as usize);
             self.read(offset, &mut data[..len])?;

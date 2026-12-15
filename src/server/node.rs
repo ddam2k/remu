@@ -186,6 +186,20 @@ pub(super) async fn inspect(
         }));
     }
     let path = Path::new(&boot.disk);
+    let volumes = app.0.store.root.join("volumes");
+    if !boot.overlay_base.is_empty() || crate::disk::overlay::is_overlay(&volumes, path) {
+        if boot.fast_boot || boot.create_disk_gib != 0 {
+            return Err(bad(
+                "overlays require firmware or explicit kernel boot and inherit the base size",
+            ));
+        }
+        let (bytes, allocated) = crate::disk::overlay::inspect(&volumes, path, &boot.overlay_base)
+            .map_err(|error| conflict(&format!("{error:#}")))?;
+        return Ok(Json(DiskDemand {
+            bytes,
+            reserve_bytes: bytes.saturating_sub(allocated),
+        }));
+    }
     let disk = if boot.create_disk_gib == 0 {
         let metadata =
             fs::metadata(path).map_err(|_| conflict("disk is unavailable on this node"))?;

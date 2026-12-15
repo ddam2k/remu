@@ -224,6 +224,7 @@ async fn snapshot_template(
         let disk = import_open_file(&directory, images.disk.try_clone()?)?;
         let mut boot = manifest.boot;
         boot.disk = disk.path.clone();
+        boot.overlay_base.clear();
         boot.create_disk_gib = 0;
         Ok(SnapshotTemplate { boot, disk })
     })
