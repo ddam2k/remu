@@ -43,6 +43,8 @@ VM에 할당할 때 RAW 응답의 `path`를 `boot.disk`에 넣고 해당 노드�
 
 VM을 만들면서 영구 오버레이를 생성하려면 `boot.disk`에 같은 노드의 관리형 RAW 디렉터리 안에 있는 새 `{name}.raw` 경로를, `boot.overlay_base`에 기존 관리형 RAW의 이름을 지정한다. `X-Remu-Target-Node`는 원본이 있는 노드로 지정한다. `boot.overlay_size_bytes`를 생략하면 원본 용량을 사용한다. 지정 시 원본 용량부터 128 GiB까지 512바이트의 배수로 입력한다. 원본 범위를 넘어선 영역은 VM이 처음 기록하기 전까지 0으로 읽힌다. 오버레이는 펌웨어 부팅 또는 명시한 커널로 부팅한다. RAW 목록은 오버레이의 `overlay_base`와 변경분의 실제 할당량을 반환한다. VM을 재시작하거나 삭제해도 오버레이는 RAW 목록에 남는다. 다른 VM에 연결할 때는 기존 오버레이의 `path`만 `boot.disk`에 지정한다. 오버레이가 참조하는 원본 RAW는 쓰기 연결, 확장, 삭제가 제한된다. QCOW2 내보내기는 원본과 변경분을 합친 디스크를 반환한다.
 
+이미 생성된 영구 오버레이는 연결한 VM을 중지한 뒤 RAW 크기 변경 API로 128 GiB까지 확장할 수 있다. 새 용량은 오버레이에만 적용되며 기존 데이터와 원본 RAW는 유지된다. 확장한 공간은 VM을 다시 시작하면 사용할 수 있다.
+
 컨트롤러는 RAW와 CephFS 요청을 인증된 노드 API에 전달하고 RBD는 librbd로 직접 처리한다. 내부 노드 API는 `/v1/node/storage/raw[/{name}]`, `/v1/node/storage/cephfs[/{name}]`이며 브라우저에 직접 노출하지 않는다.
 
 ISO 이름은 영숫자·`-`·`_` 1~48자다. `PUT /v1/storage/iso/{name}/chunks/{offset}`에 `application/octet-stream`으로 최대 8 MiB씩 순서대로 올린다. offset은 1 MiB 배수이며 0부터 시작한다. 기존 1 MiB 청크도 사용할 수 있다. 재전송한 청크가 이미 저장된 구간과 겹치면 해당 바이트가 같은지 확인한 후 나머지를 기록한다. 공유 ISO 경로가 설정된 combined 컨트롤러는 로컬 노드를 먼저 사용한다. 완료 후 `POST /v1/storage/iso/{name}/complete`에 `{"size_bytes":65536}`을 보내 등록한다. ISO 9660 헤더, 2048바이트 정렬, 최대 16 GiB를 검사한다. 업로드만 취소하려면 `DELETE /v1/storage/iso/{name}/upload`를 호출한다. 임시 파일이 없어도 `204`를 반환하며, 등록된 ISO는 이 경로에서 삭제하지 않는다. 사용 중인 ISO는 삭제할 수 없다. `--iso-root`를 지정한 노드는 이 경로가 CephFS가 아니면 ISO 작업에 `503`을 반환한다.

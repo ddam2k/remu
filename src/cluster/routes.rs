@@ -475,7 +475,7 @@ async fn raw_proxy(
         "/v1/node/storage/raw{}",
         name.map(|name| format!("/{name}")).unwrap_or_default()
     );
-    if method == Method::DELETE {
+    if matches!(method, Method::PUT | Method::DELETE) {
         let item = controller
             .node_request(
                 endpoint.clone(),
@@ -487,33 +487,43 @@ async fn raw_proxy(
             .await
             .map_err(internal)?;
         if !item.status.is_success() {
-            return Ok((item.status, item.body).into_response());
+            return Ok(storage_response(item));
         }
         let item: serde_json::Value = serde_json::from_slice(&item.body).map_err(internal)?;
-        let path = item
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| unavailable("node returned no image path"))?;
-        let slot = controller.db().await.map_err(internal)?;
-        let in_use = slot.as_ref().unwrap().query_opt(
-            "SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND desired='running' AND request->'boot'->>'disk'=$2 LIMIT 1",
-            &[&controller.0.name, &path],
-        ).await.map_err(internal)?.is_some();
-        if in_use {
-            return Err(conflict("RAW image is assigned to an active VM"));
+        let is_overlay = item["overlay_base"]
+            .as_str()
+            .is_some_and(|base| !base.is_empty());
+        if method == Method::DELETE || is_overlay {
+            let disk = item["path"]
+                .as_str()
+                .ok_or_else(|| unavailable("node returned no image path"))?;
+            let slot = controller.db().await.map_err(internal)?;
+            let db = slot.as_ref().unwrap();
+            let active_vm = if method == Method::DELETE {
+                db.query_opt(
+                    "SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND desired='running' AND request->'boot'->>'disk'=$2 LIMIT 1",
+                    &[&controller.0.name, &disk],
+                )
+                .await
+            } else {
+                db.query_opt(
+                    "SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND node=$2 AND request->'boot'->>'disk'=$3
+                     AND (NOT observed OR guest->>'state' NOT IN ('stopped','failed')) LIMIT 1",
+                    &[&controller.0.name, &node, &disk],
+                )
+                .await
+            }
+            .map_err(internal)?;
+            if active_vm.is_some() {
+                return Err(conflict("RAW image is assigned to an active VM"));
+            }
         }
     }
-    let reply = controller
+    controller
         .node_request(endpoint, method, path, body, None)
         .await
-        .map_err(internal)?;
-    let mut response = (reply.status, reply.body).into_response();
-    if let Some(value) = reply.headers.get(header::CONTENT_TYPE) {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_TYPE, value.clone());
-    }
-    Ok(response)
+        .map(storage_response)
+        .map_err(internal)
 }
 
 async fn raw_node(controller: &Controller, node: &str) -> Http<Endpoint> {
@@ -740,7 +750,7 @@ async fn iso_proxy(
         return controller
             .node_request(selected.endpoint.clone(), method, path, body, None)
             .await
-            .map(iso_response)
+            .map(storage_response)
             .map_err(internal);
     }
     let local = controller.0.local_iso_node.as_ref();
@@ -757,7 +767,7 @@ async fn iso_proxy(
             .await
             .map_err(internal)?;
         if reply.status != StatusCode::SERVICE_UNAVAILABLE {
-            return Ok(iso_response(reply));
+            return Ok(storage_response(reply));
         }
         local_unavailable = Some(reply);
     }
@@ -769,15 +779,15 @@ async fn iso_proxy(
         return controller
             .node_request(node, method, path, body, None)
             .await
-            .map(iso_response)
+            .map(storage_response)
             .map_err(internal);
     }
     local_unavailable
-        .map(iso_response)
+        .map(storage_response)
         .ok_or_else(|| unavailable("ISO storage unavailable"))
 }
 
-fn iso_response(reply: NodeReply) -> Response {
+fn storage_response(reply: NodeReply) -> Response {
     let mut response = (reply.status, reply.body).into_response();
     if let Some(value) = reply.headers.get(header::CONTENT_TYPE) {
         response

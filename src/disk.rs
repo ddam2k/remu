@@ -98,7 +98,7 @@ impl Disk {
         if unsafe { libc::flock(base.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error()).context("lock writable disk");
         }
-        Self::new(base, None)
+        Self::new(base, None, None)
     }
 
     pub(crate) fn open_private(path: &Path) -> Result<Self> {
@@ -112,7 +112,7 @@ impl Disk {
             .context("disk template has no parent directory")?;
         let overlay = tempfile::tempfile_in(directory)?;
         overlay.set_len(base.metadata()?.len())?;
-        Self::new(base, Some(overlay))
+        Self::new(base, Some(overlay), None)
     }
 
     pub(crate) fn protect_writable_base(&self, volumes: &Path) -> Result<()> {
@@ -122,19 +122,20 @@ impl Disk {
     pub fn private(base: File) -> Result<Self> {
         let file = tempfile::tempfile()?;
         file.set_len(base.metadata()?.len())?;
-        Self::new(base, Some(file))
+        Self::new(base, Some(file), None)
     }
 
-    fn new(base: File, overlay: Option<File>) -> Result<Self> {
+    fn new(base: File, overlay: Option<File>, virtual_len: Option<u64>) -> Result<Self> {
         let metadata = base.metadata()?;
         let base_len = metadata.len();
         ensure!(
             metadata.is_file() && (512..=MAX_DISK).contains(&base_len) && base_len % 512 == 0,
             "invalid RAW disk size"
         );
-        let len = match &overlay {
-            Some(overlay) => overlay.metadata()?.len(),
-            None => base_len,
+        let len = match (virtual_len, &overlay) {
+            (Some(len), _) => len,
+            (None, Some(overlay)) => overlay.metadata()?.len(),
+            (None, None) => base_len,
         };
         ensure!(
             (base_len..=MAX_DISK).contains(&len) && len % 512 == 0,

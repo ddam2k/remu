@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     io,
     os::{
         fd::AsRawFd,
@@ -17,6 +17,10 @@ const BASE: &str = "base.raw";
 const DATA: &str = "delta.raw";
 const MAP: &str = "allocation";
 const MANIFEST: &str = "overlay.json";
+
+fn map_bytes(size: u64) -> u64 {
+    size.div_ceil(BLOCK as u64).div_ceil(8)
+}
 
 #[derive(Deserialize, Serialize)]
 struct Manifest {
@@ -50,11 +54,7 @@ pub(crate) struct AllocationMap {
 impl AllocationMap {
     fn open(file: File, size: u64) -> Result<Self> {
         let pages = size.div_ceil(BLOCK as u64);
-        let mut bits = vec![0; pages.div_ceil(8) as usize];
-        ensure!(
-            file.metadata()?.len() == bits.len() as u64,
-            "invalid overlay allocation map size"
-        );
+        let mut bits = vec![0; map_bytes(size) as usize];
         file.read_exact_at(&mut bits, 0)?;
         if pages % 8 != 0 {
             ensure!(
@@ -148,13 +148,7 @@ pub(crate) fn info(path: &Path) -> Result<Info> {
     let entry = manifest(path)?;
     let data = fs::symlink_metadata(path.join(DATA))?;
     let map = fs::symlink_metadata(path.join(MAP))?;
-    ensure!(
-        data.is_file()
-            && data.len() == entry.size
-            && map.is_file()
-            && map.len() == entry.size.div_ceil(BLOCK as u64).div_ceil(8),
-        "invalid overlay files"
-    );
+    validate_extents(entry.size, &data, &map)?;
     Ok(Info {
         base: entry.base,
         size: entry.size,
@@ -163,6 +157,20 @@ pub(crate) fn info(path: &Path) -> Result<Info> {
             .saturating_add(map.blocks())
             .saturating_mul(512),
     })
+}
+
+fn validate_extents(size: u64, data: &Metadata, map: &Metadata) -> Result<()> {
+    // A resize can leave a larger sparse tail if interrupted before the
+    // manifest is committed. Readers use only the committed size.
+    ensure!(
+        data.is_file()
+            && (size..=MAX_DISK).contains(&data.len())
+            && data.len() % 512 == 0
+            && map.is_file()
+            && (map_bytes(size)..=map_bytes(MAX_DISK)).contains(&map.len()),
+        "invalid overlay files"
+    );
+    Ok(())
 }
 
 fn file(path: &Path, writable: bool) -> Result<File> {
@@ -276,7 +284,7 @@ fn create(volumes: &Path, path: &Path, name: &str, size: Option<u64>, owner: &st
     data.set_len(size)?;
     data.sync_all()?;
     let map = create_file(&dir.join(MAP))?;
-    map.set_len(size.div_ceil(BLOCK as u64).div_ceil(8))?;
+    map.set_len(map_bytes(size))?;
     map.sync_all()?;
     let file = create_file(&dir.join(MANIFEST))?;
     serde_json::to_writer(
@@ -332,19 +340,54 @@ pub(crate) fn open(
         new_base.is_empty() || size.unwrap_or(info.base_size()) == info.size,
         "overlay already exists with a different size"
     );
+    let map = file(&path.join(MAP), true)?;
+    validate_extents(info.size, &data.metadata()?, &map.metadata()?)?;
     let base = file(&path.join(BASE), false)?;
     lock(&base, libc::LOCK_SH, "overlay base")?;
     let metadata = base.metadata()?;
     ensure!(
-        data.metadata()?.len() == info.size
-            && metadata.len() == info.base_size()
+        metadata.len() == info.base_size()
             && (metadata.mtime(), metadata.mtime_nsec()) == info.modified,
         "overlay base or disk was modified outside REmu"
     );
-    let map = AllocationMap::open(file(&path.join(MAP), true)?, info.size)?;
-    let mut disk = Disk::new(base, Some(data))?;
+    let map = AllocationMap::open(map, info.size)?;
+    let mut disk = Disk::new(base, Some(data), Some(info.size))?;
     disk.persistent_map = Some(map);
     Ok(disk)
+}
+
+pub(crate) fn resize(volumes: &Path, path: &Path, size: u64) -> Result<()> {
+    ensure!(is_overlay(volumes, path), "invalid overlay path");
+    let data = file(&path.join(DATA), true)?;
+    lock(&data, libc::LOCK_EX, "overlay disk")?;
+    let mut info = manifest(path)?;
+    ensure!(size >= info.size, "shrinking RAW images is unsupported");
+    virtual_size(info.base_size(), Some(size))?;
+    let map = file(&path.join(MAP), true)?;
+    let data_meta = data.metadata()?;
+    let map_meta = map.metadata()?;
+    validate_extents(info.size, &data_meta, &map_meta)?;
+    let directory = File::open(path)?;
+    if size != info.size {
+        let next = tempfile::NamedTempFile::new_in(path)?;
+        info.base_size = Some(info.base_size());
+        info.size = size;
+        serde_json::to_writer(next.as_file(), &info)?;
+        next.as_file().sync_all()?;
+
+        if data_meta.len() < size {
+            data.set_len(size)?;
+        }
+        if map_meta.len() < map_bytes(size) {
+            map.set_len(map_bytes(size))?;
+        }
+        data.sync_all()?;
+        map.sync_all()?;
+        // Commit only after the new data and allocation range are durable.
+        next.persist(path.join(MANIFEST))?;
+    }
+    directory.sync_all()?;
+    Ok(())
 }
 
 pub(crate) fn ensure_unreferenced(volumes: &Path, base: &File) -> Result<()> {
@@ -489,6 +532,71 @@ mod tests {
         assert_eq!(source.metadata()?.len(), base_size);
         source.read_exact_at(&mut bytes, base_size - 6)?;
         assert_eq!(bytes, [0x2a; 6]);
+
+        let larger = size + 8 * BLOCK as u64;
+        assert!(resize(root, &expanded, larger).is_err());
+        drop(disk);
+        assert!(resize(root, &expanded, size - 512).is_err());
+        resize(root, &expanded, larger)?;
+        resize(root, &expanded, larger)?;
+        let mut disk = open(root, &expanded, "", None, FIRST)?;
+        assert_eq!(disk.len, larger);
+        disk.read(base_size - 2, &mut bytes)?;
+        assert_eq!(bytes, [0x2a, 0, 0xb4, 0, 0, 0]);
+        disk.read(size - 1, &mut bytes)?;
+        assert_eq!(bytes, [0xc7, 0, 0, 0, 0, 0]);
+        disk.read(larger - 6, &mut bytes)?;
+        assert_eq!(bytes, [0; 6]);
+        disk.write(larger - 1, &[0x8d])?;
+        disk.flush()?;
+        drop(disk);
+
+        let disk = open(root, &expanded, "", None, FIRST)?;
+        disk.full_image(&flat)?;
+        assert_eq!(flat.metadata()?.len(), larger);
+        flat.read_exact_at(&mut bytes, larger - 6)?;
+        assert_eq!(bytes, [0, 0, 0, 0, 0, 0x8d]);
+        assert_eq!(source.metadata()?.len(), base_size);
+        source.read_exact_at(&mut bytes, base_size - 6)?;
+        assert_eq!(bytes, [0x2a; 6]);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_resize_keeps_legacy_overlay_readable_and_can_be_retried() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let path = root.join("child.raw");
+        let source = create_file(&root.join("base.raw"))?;
+        let size = BLOCK as u64 + 512;
+        let larger = size + 16 * BLOCK as u64;
+        source.set_len(size)?;
+        source.write_all_at(&[0x77], size - 1)?;
+        let mut disk = open(root, &path, "base", None, FIRST)?;
+        disk.write(size - 1, &[0x18])?;
+        disk.flush()?;
+        drop(disk);
+        assert!(manifest(&path)?.base_size.is_none());
+
+        // Simulate an interrupted growth before the manifest replacement.
+        file(&path.join(DATA), true)?.set_len(larger)?;
+        file(&path.join(MAP), true)?.set_len(map_bytes(larger))?;
+        assert_eq!(info(&path)?.size, size);
+        let disk = open(root, &path, "", None, FIRST)?;
+        assert_eq!(disk.len, size);
+        let mut bytes = [0; 2];
+        assert!(disk.read(size - 1, &mut bytes).is_err());
+        drop(disk);
+
+        resize(root, &path, larger)?;
+        assert_eq!(info(&path)?.size, larger);
+        assert_eq!(manifest(&path)?.base_size, Some(size));
+        let disk = open(root, &path, "", None, FIRST)?;
+        disk.read(size - 1, &mut bytes)?;
+        assert_eq!(bytes, [0x18, 0]);
+        assert_eq!(source.metadata()?.len(), size);
+        source.read_exact_at(&mut bytes[..1], size - 1)?;
+        assert_eq!(bytes[0], 0x77);
         Ok(())
     }
 }

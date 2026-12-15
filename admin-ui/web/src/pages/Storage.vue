@@ -16,7 +16,9 @@ const isoFile = ref(null), isoName = ref(''), isoFileInput = ref(null)
 const qcow2File = ref(null), qcow2Name = ref(''), qcow2Input = ref(null)
 const qcow2Supported = ref(null), qcow2CheckError = ref('')
 const canEdit = computed(() => auth.user?.role !== 'viewer')
-const gib = bytes => bytes == null ? '—' : (bytes / 1073741824).toFixed(1) + ' GiB'
+const bytesPerGiB = 2 ** 30
+const maxSizeGiB = 128
+const gib = bytes => bytes == null ? '—' : (bytes / bytesPerGiB).toFixed(1) + ' GiB'
 const vmLink = query => ({ path: '/vms/new', query })
 const path = (kind, name) => kind === 'raw'
   ? `storage/raw/${encodeURIComponent(node.value)}/${encodeURIComponent(name)}`
@@ -82,9 +84,13 @@ function create(kind) {
   const collection = kind === 'raw' ? `storage/raw/${encodeURIComponent(node.value)}` : `storage/${kind}`
   change(() => remu(collection, { method: 'POST', body }), `${name} 생성 완료`)
 }
+function minimumResizeSize(item) {
+  const current = item.size_bytes / bytesPerGiB
+  return item.overlay_base ? Math.floor(current) + 1 : Math.ceil(current)
+}
 function beginResize(kind, item) {
   resizing.value = { kind, item }
-  newSize.value = Math.ceil(item.size_bytes / 1073741824)
+  newSize.value = minimumResizeSize(item)
 }
 function resize() {
   const { kind, item } = resizing.value
@@ -176,7 +182,7 @@ function removeIso(item) {
                 <RouterLink class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node,rawOverlay:item.overlay_base?'1':undefined})">VM 부트로 사용</RouterLink>
                 <a v-if="qcow2Supported" class="button small" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
                   target="_blank" rel="noopener" title="VM에서 사용 중이지 않은 RAW 디스크를 다운로드합니다.">QCOW2 내보내기</a>
-                <button v-if="!item.overlay_base" class="button small" :disabled="busy" @click="beginResize('raw',item)">확장</button>
+                <button class="button small" :disabled="busy || Boolean(item.overlay_base && minimumResizeSize(item) > maxSizeGiB)" @click="beginResize('raw',item)">확장</button>
                 <button class="danger small" :disabled="busy" @click="remove('raw',item)">삭제</button>
               </div></td>
             </tr>
@@ -203,5 +209,13 @@ function removeIso(item) {
       <div v-if="!shares.length" class="empty">관리형 공유 폴더가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>VM 할당 값</th><th>작업</th></tr></thead><tbody><tr v-for="item in shares" :key="item.name"><td><strong>{{ item.name }}</strong></td><td class="mono">{{ item.export }}</td><td><div class="actions"><RouterLink v-if="canEdit" class="button small" :to="vmLink({storage:'cephfs',share:item.export})">VM에 연결</RouterLink><button v-if="canEdit" class="danger small" :disabled="busy" @click="remove('cephfs',item)">삭제</button></div></td></tr></tbody></table></div>
     </section>
   </template>
-  <div v-if="resizing" class="modal-backdrop" @click.self="resizing=null"><form class="modal storage-resize-modal" @submit.prevent="resize"><div class="panel-head"><h2>{{ resizing.item.name }} 확장</h2><button type="button" class="icon-button" @click="resizing=null">×</button></div><p class="muted">디스크 크기는 늘릴 수만 있으며 사용 중에는 변경할 수 없습니다.</p><label>새 크기 (GiB)<input v-model.number="newSize" type="number" :min="Math.ceil(resizing.item.size_bytes/1073741824)" max="128" required></label><div class="actions end"><button type="button" class="button" @click="resizing=null">취소</button><button class="primary" :disabled="busy">확장</button></div></form></div>
+  <div v-if="resizing" class="modal-backdrop" @click.self="resizing=null">
+    <form class="modal storage-resize-modal" @submit.prevent="resize">
+      <div class="panel-head"><h2>{{ resizing.item.name }} 확장</h2><button type="button" class="icon-button" @click="resizing=null">×</button></div>
+      <p v-if="resizing.item.overlay_base" class="muted">이 오버레이를 연결한 VM을 중지한 뒤 확장하세요. 기존 데이터와 원본 RAW는 유지됩니다.</p>
+      <p v-else class="muted">디스크 크기는 늘릴 수만 있으며 사용 중에는 변경할 수 없습니다.</p>
+      <label>새 크기 (GiB)<input v-model.number="newSize" type="number" :min="minimumResizeSize(resizing.item)" :max="maxSizeGiB" required></label>
+      <div class="actions end"><button type="button" class="button" @click="resizing=null">취소</button><button class="primary" :disabled="busy">확장</button></div>
+    </form>
+  </div>
 </template>

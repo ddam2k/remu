@@ -260,14 +260,20 @@ async fn resize(
     }
     let directory = root(&app)?;
     let path = image_path(&directory, &name)?;
+    let next = u64::from(body.size_gib) << 30;
     if disk::overlay::is_overlay(&directory, &path) {
-        return Err(conflict("overlay disks inherit their base size"));
+        return tokio::task::spawn_blocking(move || {
+            disk::overlay::resize(&directory, &path, next)
+                .map_err(|error| conflict(&format!("{error:#}")))?;
+            Ok(Json(describe(&path, name)?))
+        })
+        .await
+        .map_err(internal)?;
     }
     let file = locked(&path)?;
     disk::overlay::ensure_unreferenced(&directory, &file)
         .map_err(|error| conflict(&format!("{error:#}")))?;
     let old = describe(&path, name.clone())?;
-    let next = u64::from(body.size_gib) << 30;
     if next < old.size_bytes {
         return Err(conflict("shrinking RAW images is unsupported"));
     }
