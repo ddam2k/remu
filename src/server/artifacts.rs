@@ -1,5 +1,8 @@
 use super::{App, Http, bad, conflict, internal, missing};
-use crate::{api::Boot, disk::MAX_DISK};
+use crate::{
+    api::Boot,
+    disk::{self, MAX_DISK},
+};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -48,6 +51,17 @@ struct Import {
 }
 
 #[derive(Deserialize, Serialize)]
+pub(crate) struct DiskCopy {
+    pub vm: String,
+    pub source: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct WritableDisk {
+    pub path: PathBuf,
+}
+
+#[derive(Deserialize, Serialize)]
 pub(crate) struct Size {
     pub size: u64,
 }
@@ -66,6 +80,7 @@ struct Progress {
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/v1/node/artifacts/import", post(import))
+        .route("/v1/node/artifacts/disk-copy", post(copy_disk))
         .route(
             "/v1/node/artifacts/snapshot-template",
             post(snapshot_template),
@@ -82,6 +97,13 @@ pub(super) fn routes() -> Router<App> {
 
 fn valid_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) fn disk_artifact(path: &str) -> Option<&str> {
+    let path = Path::new(path);
+    let hash = path.file_name()?.to_str()?;
+    (path.is_absolute() && path.parent()?.file_name()? == "artifacts" && valid_hash(hash))
+        .then_some(hash)
 }
 
 fn root(app: &App) -> Result<PathBuf> {
@@ -153,6 +175,69 @@ fn lock(file: &File, mode: i32) -> Result<()> {
     if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
         return Err(std::io::Error::last_os_error()).context("lock artifact source or stage");
     }
+    Ok(())
+}
+
+async fn copy_disk(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(request): Json<DiskCopy>,
+) -> Http<Json<WritableDisk>> {
+    app.auth(&headers)?;
+    if !crate::cluster::valid_vm_id(&request.vm) {
+        return Err(bad("invalid VM ID for disk copy"));
+    }
+    let hash = disk_artifact(&request.source).ok_or_else(|| bad("invalid disk artifact"))?;
+    let source = root(&app).map_err(internal)?.join(hash);
+    if source != Path::new(&request.source) {
+        return Err(bad("disk artifact is outside node storage"));
+    }
+    let volumes = super::storage::root(&app)?;
+    let target = volumes.join(format!("{}-{}.raw", request.vm, &hash[..12]));
+    tokio::task::spawn_blocking(move || {
+        materialize_disk(&source, &target)?;
+        Ok::<_, anyhow::Error>(WritableDisk { path: target })
+    })
+    .await
+    .map_err(internal)?
+    .map(Json)
+    .map_err(|error| conflict(&format!("copy boot disk: {error:#}")))
+}
+
+fn materialize_disk(source: &Path, target: &Path) -> Result<()> {
+    let source = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source)?;
+    lock(&source, libc::LOCK_SH)?;
+    let info = source.metadata()?;
+    let size = info.len();
+    ensure!(
+        info.is_file()
+            && info.permissions().readonly()
+            && (512..=MAX_DISK).contains(&size)
+            && size % 512 == 0,
+        "invalid immutable RAW image"
+    );
+    let parent = target.parent().context("RAW image has no parent")?;
+    if !target.try_exists()? {
+        let temp = tempfile::Builder::new()
+            .prefix(".copying-disk-")
+            .tempfile_in(parent)?;
+        disk::sparse_copy(&source, temp.as_file())?;
+        temp.as_file().sync_all()?;
+        if let Err(error) = temp.persist_noclobber(target)
+            && error.error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.error.into());
+        }
+    }
+    let metadata = target.symlink_metadata()?;
+    ensure!(
+        metadata.is_file() && !metadata.permissions().readonly() && metadata.len() == size,
+        "existing VM disk copy is invalid"
+    );
+    File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -461,4 +546,30 @@ async fn finalize(
     .map_err(internal)?
     .map_err(|error| conflict(&format!("{error:#}")))?;
     Ok(Json(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_copy_retries_keep_guest_writes_and_the_immutable_artifact() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("artifact");
+        let vm_disk = dir.path().join("vm.raw");
+        fs::write(&source, [0x5a; 512])?;
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o400))?;
+
+        materialize_disk(&source, &vm_disk)?;
+        assert_eq!(fs::read(&vm_disk)?, [0x5a; 512]);
+        let disk = disk::Disk::open(&vm_disk, 0)?;
+        disk.flush()?;
+        drop(disk);
+        fs::write(&vm_disk, [0xa5; 512])?;
+        materialize_disk(&source, &vm_disk)?;
+        assert_eq!(fs::read(&vm_disk)?, [0xa5; 512]);
+        assert_eq!(fs::read(&source)?, [0x5a; 512]);
+        assert!(fs::metadata(source)?.permissions().readonly());
+        Ok(())
+    }
 }

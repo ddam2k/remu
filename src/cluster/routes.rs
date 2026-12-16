@@ -2676,7 +2676,10 @@ async fn vm_restart(
     if !inspected.status.is_success() {
         return Err(conflict("VM boot disk or ISO is unavailable on its node"));
     }
-    let demand: DiskDemand = serde_json::from_slice(&inspected.body).map_err(internal)?;
+    let mut demand: DiskDemand = serde_json::from_slice(&inspected.body).map_err(internal)?;
+    if crate::server::artifacts::disk_artifact(&boot.disk).is_some() {
+        demand.reserve_bytes = demand.bytes;
+    }
     let removed = controller
         .node_request(
             node.endpoint.clone(),
@@ -2947,7 +2950,7 @@ async fn vm_start(
                     None,
                 )
                 .await;
-            let demand: DiskDemand = match inspected {
+            let mut demand: DiskDemand = match inspected {
                 Ok(reply) if reply.status.is_success() => {
                     serde_json::from_slice(&reply.body).map_err(internal)?
                 }
@@ -2963,6 +2966,9 @@ async fn vm_start(
                     continue;
                 }
             };
+            if crate::server::artifacts::disk_artifact(&copied.disk).is_some() {
+                demand.reserve_bytes = demand.bytes;
+            }
             let mut prepared = request.clone();
             prepared.boot = Some(copied);
             prepared.snapshot_template_id.clear();

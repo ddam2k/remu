@@ -1,5 +1,6 @@
 use super::*;
 use crate::api::{self, Request, State};
+use crate::server::artifacts::{DiskCopy, WritableDisk, disk_artifact};
 use serde_json::Value;
 use std::collections::HashSet;
 use tokio::sync::MutexGuard;
@@ -921,15 +922,66 @@ impl Controller {
             .ok();
             return Ok(());
         }
-        let reply = self
-            .node_request(
+        let stored_request: Value = row.get(1);
+        let instance: String = row.get(3);
+        let mut request = stored_request.clone();
+        let source = request["boot"]["disk"]
+            .as_str()
+            .filter(|disk| disk_artifact(disk).is_some())
+            .filter(|_| request["template_disk"].as_bool() != Some(true));
+        let disk_error = if let Some(source) = source {
+            let copy = DiskCopy {
+                vm: id.clone(),
+                source: source.to_owned(),
+            };
+            let Ok(reply) = self
+                .node_request(
+                    endpoint.clone(),
+                    Method::POST,
+                    "/v1/node/artifacts/disk-copy".into(),
+                    Bytes::from(serde_json::to_vec(&copy)?),
+                    None,
+                )
+                .await
+            else {
+                return Ok(());
+            };
+            if reply.status.is_success() {
+                let disk: WritableDisk = serde_json::from_slice(&reply.body)?;
+                request["boot"]["disk"] = serde_json::to_value(disk.path)?;
+                let slot = self.db().await?;
+                let updated = slot
+                    .as_ref()
+                    .unwrap()
+                    .execute(
+                        "UPDATE remu_cluster_vm SET request=$5
+                     WHERE cluster=$1 AND id=$2 AND instance=$3 AND request=$4
+                       AND NOT observed AND desired='running'",
+                        &[&self.0.name, &id, &instance, &stored_request, &request],
+                    )
+                    .await?;
+                if updated == 0 {
+                    return Ok(());
+                }
+                None
+            } else {
+                Some(reply)
+            }
+        } else {
+            None
+        };
+        let reply = if let Some(error) = disk_error {
+            Ok(error)
+        } else {
+            self.node_request(
                 endpoint,
                 Method::POST,
                 "/v1/vms".into(),
-                Bytes::from(serde_json::to_vec(&row.get::<_, Value>(1))?),
-                Some((id.clone(), row.get(3))),
+                Bytes::from(serde_json::to_vec(&request)?),
+                Some((id.clone(), instance)),
             )
-            .await;
+            .await
+        };
         let Ok(reply) = reply else { return Ok(()) };
         let mut guest: Guest = if reply.status.is_success() {
             serde_json::from_slice(&reply.body)?
@@ -952,11 +1004,16 @@ impl Controller {
         guest.node = expected.node;
         guest.disk_bytes = guest.disk_bytes.or(expected.disk_bytes);
         let slot = self.db().await?;
-        slot.as_ref().unwrap().execute(
-            "UPDATE remu_cluster_vm SET observed=true,guest=$3 WHERE cluster=$1 AND id=$2 AND NOT observed",
-            &[&self.0.name, &id, &serde_json::to_value(&guest)?],
-        ).await?;
-        if guest.state.finished() {
+        let updated = slot
+            .as_ref()
+            .unwrap()
+            .execute(
+                "UPDATE remu_cluster_vm SET observed=true,guest=$3
+             WHERE cluster=$1 AND id=$2 AND NOT observed AND request=$4",
+                &[&self.0.name, &id, &serde_json::to_value(&guest)?, &request],
+            )
+            .await?;
+        if updated != 0 && guest.state.finished() {
             self.release_leases(slot.as_ref().unwrap(), &id).await?;
         }
         Ok(())

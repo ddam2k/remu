@@ -152,7 +152,7 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn root(app: &App) -> Http<PathBuf> {
+pub(super) fn root(app: &App) -> Http<PathBuf> {
     let root = app.0.store.root.join("volumes");
     fs::DirBuilder::new()
         .mode(0o700)
