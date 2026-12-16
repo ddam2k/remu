@@ -38,6 +38,17 @@ remu vm send alpine 'poweroff'
 
 시리얼 콘솔은 COM1 `ttyS0`, 115200 8N1입니다. ISO 부트 메뉴의 커널 인수에 `console=ttyS0,115200n8`을 추가하면 설치 화면을 시리얼에서 볼 수 있습니다. 대화형 콘솔에서 Ctrl+]는 접속을 종료하고 Ctrl+C는 게스트에 전달됩니다. 정상적인 게스트 종료에는 `poweroff`를 사용합니다. `--exit-on-reboot`를 지정하면 게스트 리셋 시 VM을 종료합니다.
 
+### 시리얼 콘솔 크기
+
+Linux 게스트에서 웹 시리얼 콘솔 크기를 `ttyS0`에 자동 적용하려면, 새 `remud`로 부팅한 VM에서 다음 명령을 root로 한 번 실행합니다. 실행 중인 도우미는 `top` 같은 프로그램이 열린 상태에서도 크기를 갱신합니다.
+
+```sh
+modprobe qemu_fw_cfg
+sh /sys/firmware/qemu_fw_cfg/by_name/opt/remu/console-resize.sh/raw &
+```
+
+이 설정은 도우미가 실행 중인 세션에 적용됩니다. 현재 화면 크기만 적용하려면 전체 화면에서 게스트 셸로 돌아와 `resize`를 실행한 뒤 `top`을 다시 시작합니다. Alpine에서는 `busybox resize`도 사용할 수 있습니다.
+
 ## 클러스터 관리
 
 기본 실행 모드 `combined`는 클러스터 관리 API와 로컬 KVM 노드를 함께 구동합니다. `REMU_DATABASE_URL`에 PostgreSQL 연결 정보를 설정하세요. 최초 실행 시 해당 DB에 클러스터 테이블을 생성하므로 DB 계정에 대상 스키마의 테이블 생성 권한이 필요합니다. 1차 PostgreSQL 연결은 TLS 없이 이루어지므로 신뢰된 사설망에서 사용합니다. 기존 로컬 전용 사용은 `--role standalone`으로 실행합니다.

@@ -40,6 +40,8 @@ pub(super) async fn set_size(
         return Err(conflict("VM is not running"));
     }
     state.console_size = Some(size);
+    drop(state);
+    entry.notify();
     Ok(StatusCode::NO_CONTENT)
 }
 

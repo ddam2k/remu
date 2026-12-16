@@ -21,6 +21,8 @@ pub const UEFI_VAR_BASE: u64 = HIGH_RAM - (OVMF.len() + VARS.len()) as u64;
 const RSDP: u32 = 0xe0000;
 const PARAMS: usize = 0x90000;
 const CMDLINE: usize = 0x20000;
+pub(crate) const FW_CFG_CONSOLE_SIZE: u16 = 0x100;
+const FW_CFG_CONSOLE_RESIZE: u16 = 0x101;
 
 pub fn validate(b: &Boot) -> Result<()> {
     ensure!(
@@ -615,6 +617,14 @@ fn devices(b: &Boot, extra_nics: usize) -> Vec<u8> {
             &[name(b"_HID", &integer(id)), resources(res.to_vec())].concat(),
         ));
     }
+    isa.extend(device(
+        b"FWCF",
+        &[
+            name(b"_HID", b"\x0dQEMU0002\0"),
+            resources(vec![0x4b, 0x10, 5, 2]),
+        ]
+        .concat(),
+    ));
     if b.graphics {
         for (key, id, res) in [
             (
@@ -734,9 +744,27 @@ pub(crate) fn firmware_data_with_nics(
         (15, vec![b.cpus, 0]),
         (0x8002, vec![1]),
     ]);
-    let mut dir = (files.len() as u32).to_be_bytes().to_vec();
-    for (i, (filename, data)) in files.into_iter().enumerate() {
-        let key = 0x20 + i as u16;
+    let console_files = [
+        (
+            FW_CFG_CONSOLE_SIZE,
+            "opt/remu/console-size",
+            console_size_data(0, 0),
+        ),
+        (
+            FW_CFG_CONSOLE_RESIZE,
+            "opt/remu/console-resize.sh",
+            include_bytes!("../scripts/remu-console-resize.sh").to_vec(),
+        ),
+    ];
+    let mut dir = ((files.len() + console_files.len()) as u32)
+        .to_be_bytes()
+        .to_vec();
+    for (key, filename, data) in files
+        .into_iter()
+        .enumerate()
+        .map(|(i, (filename, data))| (0x20 + i as u16, filename, data))
+        .chain(console_files)
+    {
         let mut row = [0; 64];
         row[..4].copy_from_slice(&(data.len() as u32).to_be_bytes());
         row[4..6].copy_from_slice(&key.to_be_bytes());
@@ -746,6 +774,11 @@ pub(crate) fn firmware_data_with_nics(
     }
     result.insert(0x19, dir);
     result
+}
+
+pub(crate) fn console_size_data(rows: u16, cols: u16) -> Vec<u8> {
+    // The Linux fw_cfg driver caches the length from the file directory.
+    format!("{rows:>5} {cols:>5}\n").into_bytes()
 }
 
 pub fn fast_boot_failure(data: &str) -> bool {

@@ -144,6 +144,7 @@ pub struct Machine {
     firmware: BTreeMap<u16, Vec<u8>>,
     fw_item: u16,
     fw_pos: usize,
+    console_size: (u16, u16),
     clock: Instant,
     irq_applied: u16,
     wake_worker: bool,
@@ -410,6 +411,7 @@ impl Machine {
             firmware,
             fw_item: 0,
             fw_pos: 0,
+            console_size: (0, 0),
             clock: Instant::now(),
             irq_applied,
             wake_worker: false,
@@ -420,6 +422,10 @@ impl Machine {
             stats_primed: false,
             memory_sample: None,
         })
+    }
+
+    pub(crate) fn set_console_size(&mut self, rows: u16, cols: u16) {
+        self.console_size = (rows, cols);
     }
 
     pub(crate) fn extra_nic_count(&self) -> usize {
@@ -1078,6 +1084,11 @@ impl Machine {
             if write {
                 self.fw_item = value as u16;
                 self.fw_pos = 0;
+                if self.fw_item == boot::FW_CFG_CONSOLE_SIZE {
+                    let (rows, cols) = self.console_size;
+                    self.firmware
+                        .insert(self.fw_item, boot::console_size_data(rows, cols));
+                }
             }
             return 0;
         }

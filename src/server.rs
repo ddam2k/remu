@@ -1506,6 +1506,9 @@ fn work(
                 if let Some(sample) = board.take_memory_sample() {
                     state.memory = Some((sample, Instant::now()));
                 }
+                if let Some(size) = &state.console_size {
+                    board.set_console_size(size.rows, size.cols);
+                }
                 for route in state.routed.drain(..) {
                     if let Some(network) = &mut board.network {
                         network.route_tcp(route);
