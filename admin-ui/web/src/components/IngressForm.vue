@@ -1,0 +1,207 @@
+<script setup>
+import { computed, onMounted, ref, watch } from 'vue'
+import { remu } from '../api'
+
+const props = defineProps({
+  kind: { type: String, required: true },
+  item: { type: Object, default: null },
+  certificates: { type: Array, required: true },
+  protocols: { type: Object, required: true },
+})
+const emit = defineEmits(['close', 'saved'])
+const isRule = props.kind === 'rules'
+const previous = props.item
+const title = isRule ? (previous ? '인그레스 규칙 수정' : '인그레스 규칙 추가')
+  : (previous ? 'TLS 인증서 교체' : 'TLS 인증서 등록')
+const dialog = ref(null)
+const busy = ref(false), loading = ref(false)
+const error = ref(''), targetError = ref('')
+const name = ref(previous?.name ?? '')
+const domain = ref(previous?.domain ?? ''), port = ref(previous?.external_port ?? 80)
+const path = ref(previous?.path ?? '/'), tls = ref(Boolean(previous?.certificate))
+const certificate = ref(previous?.certificate ?? '')
+const protocol = ref(previous?.backend_protocol ?? 'http')
+const tlsName = ref(previous?.backend_tls_name ?? ''), ca = ref(previous?.backend_ca_pem ?? '')
+const backendTls = computed(() => ['https', 'websocket_tls', 'grpcs'].includes(protocol.value))
+const targetKind = ref(previous?.target.type ?? 'vm')
+const vm = ref(previous?.target.id ?? ''), guestPort = ref(previous?.target.port ?? '')
+const group = ref(previous?.target.type === 'service_group' ? previous.target.name : '')
+const vms = ref([]), groups = ref([])
+const certPem = ref(''), keyPem = ref('')
+
+watch(tls, value => {
+  if (port.value === (value ? 80 : 443)) port.value = value ? 443 : 80
+})
+
+async function loadTargets() {
+  loading.value = true
+  targetError.value = ''
+  const [vmResult, groupResult] = await Promise.allSettled([remu('vms'), remu('service-groups')])
+  if (vmResult.status === 'fulfilled') vms.value = vmResult.value.filter(item => item.lan)
+  if (groupResult.status === 'fulfilled') groups.value = groupResult.value.filter(item => !item.deleting)
+  if (vmResult.status === 'rejected' || groupResult.status === 'rejected') {
+    targetError.value = '일부 대상 목록을 불러오지 못했습니다.'
+  }
+  loading.value = false
+}
+
+onMounted(() => {
+  dialog.value.showModal()
+  if (isRule) loadTargets()
+})
+
+function close() {
+  if (!busy.value) emit('close')
+}
+
+async function readPem(event, field) {
+  const file = event.target.files[0]
+  if (!file) return
+  if (file.size > 64 * 1024) {
+    error.value = 'PEM 파일은 64 KiB 이하여야 합니다.'
+    return
+  }
+  try {
+    const value = await file.text()
+    if (field === 'certificate') certPem.value = value
+    else keyPem.value = value
+    error.value = ''
+  } catch (cause) {
+    error.value = cause.message
+  }
+}
+
+async function save() {
+  busy.value = true
+  error.value = ''
+  const collection = isRule ? 'ingresses' : 'ingress-certificates'
+  const endpoint = previous ? `${collection}/${encodeURIComponent(previous.name)}` : collection
+  const target = targetKind.value === 'vm'
+    ? { type: 'vm', id: vm.value, port: guestPort.value }
+    : { type: 'service_group', name: group.value }
+  const body = isRule ? {
+    name: name.value, domain: domain.value, external_port: port.value, path: path.value,
+    certificate: tls.value ? certificate.value : null, target, backend_protocol: protocol.value,
+    backend_tls_name: backendTls.value && tlsName.value ? tlsName.value : null,
+    backend_ca_pem: backendTls.value && ca.value ? ca.value : null,
+  } : { name: name.value, certificate_pem: certPem.value, private_key_pem: keyPem.value }
+  try {
+    await remu(endpoint, { method: previous ? 'PUT' : 'POST', body })
+    emit('saved')
+  } catch (cause) {
+    error.value = cause.message
+  } finally {
+    busy.value = false
+  }
+}
+</script>
+
+<template>
+  <dialog ref="dialog" class="modal ingress-dialog" aria-labelledby="ingress-form-title" @cancel.prevent="close">
+    <form autocomplete="off" @submit.prevent="save">
+      <div class="panel-head">
+        <h2 id="ingress-form-title">{{ title }}</h2>
+        <button type="button" class="icon-button" aria-label="닫기" :disabled="busy" @click="close">×</button>
+      </div>
+      <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
+      <fieldset :disabled="busy">
+        <legend>{{ isRule ? '수신 설정' : '인증서 정보' }}</legend>
+        <div class="field-grid">
+          <label class="wide">이름
+            <input v-model.trim="name" :readonly="Boolean(previous)" pattern="[A-Za-z0-9_\-]+" maxlength="48" required>
+          </label>
+          <template v-if="isRule">
+            <label>도메인
+              <input v-model.trim="domain" placeholder="app.example.com" maxlength="253" required>
+            </label>
+            <label>수신 포트
+              <input v-model.number="port" type="number" min="1" max="65535" required>
+            </label>
+            <label>경로 접두사
+              <input v-model.trim="path" placeholder="/api" maxlength="1024" required>
+            </label>
+            <label>수신 프로토콜
+              <select v-model="tls"><option :value="false">HTTP</option><option :value="true">HTTPS</option></select>
+            </label>
+            <label v-if="tls" class="wide">TLS 인증서
+              <select v-model="certificate" required>
+                <option value="" disabled>인증서 선택</option>
+                <option v-for="cert in certificates" :key="cert.name" :value="cert.name">{{ cert.name }}</option>
+              </select>
+              <small v-if="!certificates.length">TLS 인증서 탭에서 인증서를 먼저 등록하세요.</small>
+            </label>
+          </template>
+          <template v-else>
+            <label class="wide">인증서 체인 PEM
+              <textarea v-model.trim="certPem" rows="4" class="mono" spellcheck="false" required></textarea>
+            </label>
+            <label class="wide">인증서 파일에서 불러오기
+              <input type="file" accept=".pem,.crt,.cer" @change="readPem($event, 'certificate')">
+            </label>
+            <label class="wide">개인 키 PEM
+              <textarea v-model.trim="keyPem" rows="4" class="mono" spellcheck="false" required></textarea>
+            </label>
+            <label class="wide">키 파일에서 불러오기
+              <input type="file" accept=".pem,.key" @change="readPem($event, 'key')">
+            </label>
+          </template>
+        </div>
+      </fieldset>
+      <fieldset v-if="isRule" :disabled="busy || loading">
+        <legend>백엔드</legend>
+        <p v-if="targetError" class="muted">{{ targetError }} <button type="button" class="button small" @click="loadTargets">다시 불러오기</button></p>
+        <div class="field-grid">
+          <label>백엔드 프로토콜
+            <select v-model="protocol">
+              <option v-for="(label, value) in protocols" :key="value" :value="value">{{ label }}</option>
+            </select>
+          </label>
+          <label>대상 유형
+            <select v-model="targetKind">
+              <option value="vm">가상 머신</option>
+              <option value="service_group">서비스 그룹</option>
+            </select>
+          </label>
+          <template v-if="targetKind === 'vm'">
+            <label>가상 머신
+              <select v-model="vm" required>
+                <option value="" disabled>VM 선택</option>
+                <option v-if="previous?.target.id && !vms.some(item => item.id === previous.target.id)" :value="previous.target.id">{{ previous.target.id }}</option>
+                <option v-for="item in vms" :key="item.id" :value="item.id">{{ item.name || item.id }} · {{ item.lan.address }}</option>
+              </select>
+            </label>
+            <label>VM 포트 <input v-model.number="guestPort" type="number" min="1" max="65535" required></label>
+          </template>
+          <label v-else class="wide">서비스 그룹
+            <select v-model="group" required>
+              <option value="" disabled>서비스 그룹 선택</option>
+              <option v-if="previous?.target.type === 'service_group' && !groups.some(item => item.name === previous.target.name)" :value="previous.target.name">{{ previous.target.name }}</option>
+              <option v-for="item in groups" :key="item.name" :value="item.name">{{ item.name }} · 포트 {{ item.guest_port }}</option>
+            </select>
+          </label>
+          <template v-if="backendTls">
+            <label class="wide">백엔드 TLS 서버 이름
+              <input v-model.trim="tlsName" :placeholder="domain || '수신 도메인 사용'" maxlength="253">
+            </label>
+            <label class="wide">백엔드 CA 인증서 PEM
+              <textarea v-model.trim="ca" rows="3" class="mono" spellcheck="false" placeholder="사설 CA를 사용하는 경우 입력"></textarea>
+            </label>
+          </template>
+        </div>
+      </fieldset>
+      <div class="actions end">
+        <button type="button" class="button" :disabled="busy" @click="close">취소</button>
+        <button class="primary" :disabled="busy || loading">{{ busy ? '저장 중…' : '저장' }}</button>
+      </div>
+    </form>
+  </dialog>
+</template>
+
+<style scoped>
+.ingress-dialog { border: 0; max-width: calc(100vw - 32px); }
+.ingress-dialog::backdrop { background: #1022378f; }
+fieldset { border: 1px solid #e5eaf0; border-radius: 8px; padding: 0 16px 6px; margin: 0 0 12px; min-width: 0; }
+legend { padding: 0 6px; font-size: 12px; font-weight: 750; }
+label small { display: block; margin-top: 6px; color: #63758b; }
+@media (max-width: 540px) { .field-grid { grid-template-columns: minmax(0, 1fr); } }
+</style>

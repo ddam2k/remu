@@ -777,11 +777,16 @@ func allowedRemu(method string, p []string) bool {
 			return method == "GET" || method == "PUT" || method == "DELETE"
 		}
 		return len(p) == 3 && validName(p[1]) && p[2] == "nodes" && method == "GET"
-	case "network-forwards":
+	case "network-forwards", "ingresses":
 		if len(p) == 1 {
 			return method == "GET" || method == "POST"
 		}
 		return len(p) == 2 && validName(p[1]) && (method == "GET" || method == "PUT" || method == "DELETE")
+	case "ingress-certificates":
+		if len(p) == 1 {
+			return method == "GET" || method == "POST"
+		}
+		return len(p) == 2 && validName(p[1]) && (method == "PUT" || method == "DELETE")
 	case "service-groups":
 		if len(p) == 1 {
 			return method == "GET" || method == "POST"
@@ -828,6 +833,9 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		body = http.MaxBytesReader(w, r.Body, qcow2UploadLimit)
 	} else if r.Method != "GET" {
 		limit := int64(64 << 10)
+		if parts[0] == "ingress-certificates" || parts[0] == "ingresses" {
+			limit = 256 << 10
+		}
 		if isoChunk {
 			limit = isoChunkLimit
 			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(2 * time.Minute))

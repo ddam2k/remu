@@ -7,6 +7,7 @@ pub mod cephfs;
 pub mod cephfs_virtio;
 pub mod cluster;
 pub mod disk;
+mod ingress;
 pub mod kvm;
 pub mod machine;
 pub mod memory;

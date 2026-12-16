@@ -1093,3 +1093,51 @@ Content-Type: application/json
 크기 또는 해시가 다르면 게시하지 않고 `409`를 반환한다.
 
 노드의 로컬 `/v1/vms` 계열 API는 컨트롤러가 VM 실행과 콘솔·스냅샷 작업을 전달하는 데 사용한다. 클러스터 사용자는 위의 컨트롤러 주소로 같은 경로를 호출한다. 노드에 직접 요청하면 클러스터의 배치와 자원 예약 절차를 거치지 않는다.
+## 인그레스
+
+컨트롤러는 인그레스 규칙이 사용하는 TCP 포트를 `--ingress-bind` 주소에서 수신한다. 여러 도메인과 경로를 같은 포트에 등록할 수 있다. 포트 하나는 HTTP 또는 HTTPS 중 하나를 사용하며, HTTPS에서는 SNI로 도메인별 인증서를 선택한다. 같은 도메인과 포트의 여러 경로에는 동일한 인증서를 사용한다. 80/443 등 이미 사용 중이거나 권한이 필요한 포트의 바인드 오류는 규칙의 `error`에 표시된다.
+
+경로는 세그먼트 단위로 매칭하며 가장 긴 접두사를 우선한다. `/api`는 `/api`와 `/api/v1`에 매칭된다. 프록시는 요청 경로와 쿼리를 그대로 전달하고 `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Port`를 설정한다.
+
+### 인그레스 규칙 API
+
+- `GET /v1/ingresses`는 규칙 목록을 반환한다.
+- `POST /v1/ingresses`는 규칙을 생성하고 `201`을 반환한다.
+- `GET /v1/ingresses/{name}`, `PUT /v1/ingresses/{name}`, `DELETE /v1/ingresses/{name}`는 조회, 전체 설정 교체, 삭제에 사용한다. 삭제 응답은 `204`다.
+
+다음 요청은 HTTPS로 수신하고 VM의 gRPC 포트에 HTTP/2 평문으로 연결한다.
+
+```json
+{
+  "name": "orders",
+  "domain": "api.example.com",
+  "external_port": 443,
+  "path": "/orders.OrderService",
+  "certificate": "api-tls",
+  "backend_protocol": "grpc",
+  "target": {"type": "vm", "id": "vm-0123456789abcdef0123456789abcdef", "port": 50051}
+}
+```
+
+대상을 서비스 그룹으로 지정하려면 `"target": {"type": "service_group", "name": "orders"}`를 사용한다. VM 대상은 기본 LAN 인터페이스를 사용한다. 서비스 그룹은 `guest_port`를 사용하고, 요청을 준비된 멤버에 분산한다. 준비된 멤버가 없으면 그룹의 `request_timeout_secs`까지 기다린다. 인그레스 요청과 활성 연결은 서비스 그룹 자동 확장에 반영된다.
+
+응답은 설정에 `listen`, `bound`, `ready_backends`, `error`를 추가한다. `bound`는 현재 응답한 컨트롤러의 수신 상태다. DNS나 로드 밸런서는 트래픽을 받을 컨트롤러로 향해야 한다. 노드 API 앞에 프록시를 두었다면 HTTP/1.1의 `Upgrade: remu-tcp` 연결을 전달하도록 구성한다.
+
+| `backend_protocol` | 연결 |
+| --- | --- |
+| `http` | HTTP/1.1 |
+| `https` | TLS를 사용하는 HTTP/1.1 또는 HTTP/2 |
+| `websocket` | HTTP/1.1 WebSocket |
+| `websocket_tls` | TLS를 사용하는 HTTP/1.1 WebSocket |
+| `grpc` | h2c, 사전 협의 방식 |
+| `grpcs` | TLS와 ALPN `h2` |
+
+클라이언트의 gRPC 요청은 HTTPS에선 ALPN `h2`, HTTP에선 h2c 사전 협의 방식을 사용한다. 백엔드 TLS는 기본적으로 수신 도메인을 검증한다. 백엔드 인증서의 이름이 다르면 `backend_tls_name`을, 사설 CA를 사용하면 `backend_ca_pem`을 지정한다. VM으로 가는 TCP 터널은 180초 동안 데이터가 오가지 않으면 종료된다.
+
+### 인그레스 인증서 API
+
+- `GET /v1/ingress-certificates`는 인증서 이름과 리프 인증서의 SHA-256 지문을 반환한다.
+- `POST /v1/ingress-certificates`와 `PUT /v1/ingress-certificates/{name}`은 `name`, `certificate_pem`, `private_key_pem`을 받는다. 인증서 체인의 첫 항목은 리프 인증서다. 교체할 인증서는 연결된 모든 도메인을 포함해야 한다.
+- `DELETE /v1/ingress-certificates/{name}`은 규칙에서 사용하지 않는 인증서를 삭제한다.
+
+인증서와 개인 키는 클러스터 PostgreSQL에 저장된다. API 응답은 개인 키를 반환하지 않는다. 인증서를 교체하면 새 TLS 연결에 반영된다.

@@ -42,6 +42,8 @@ enum Command {
     #[command(subcommand)]
     Network(NetworkCommand),
     #[command(subcommand)]
+    Ingress(IngressCommand),
+    #[command(subcommand)]
     ServiceGroup(ServiceGroupCommand),
     #[command(subcommand)]
     Cluster(ClusterCommand),
@@ -57,6 +59,63 @@ enum Command {
 #[derive(Subcommand)]
 enum ClusterCommand {
     Status,
+}
+
+#[derive(Subcommand)]
+enum IngressCommand {
+    Create(IngressArgs),
+    Update(IngressArgs),
+    List,
+    Show {
+        name: String,
+    },
+    Delete {
+        name: String,
+    },
+    #[command(subcommand)]
+    Certificate(IngressCertificateCommand),
+}
+
+#[derive(Args)]
+struct IngressArgs {
+    name: String,
+    #[arg(long)]
+    domain: String,
+    #[arg(long)]
+    external_port: u16,
+    #[arg(long, default_value = "/")]
+    path: String,
+    #[arg(long)]
+    certificate: Option<String>,
+    #[arg(long, default_value = "http", value_parser = ["http", "https", "websocket", "websocket_tls", "grpc", "grpcs"])]
+    backend_protocol: String,
+    #[arg(long)]
+    backend_tls_name: Option<String>,
+    #[arg(long)]
+    backend_ca: Option<PathBuf>,
+    #[arg(long, requires = "guest_port", conflicts_with = "service_group")]
+    vm: Option<String>,
+    #[arg(long, requires = "vm")]
+    guest_port: Option<u16>,
+    #[arg(long, required_unless_present = "vm")]
+    service_group: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum IngressCertificateCommand {
+    Register(IngressCertificateArgs),
+    Replace(IngressCertificateArgs),
+    List,
+    Delete { name: String },
+}
+
+#[derive(Args)]
+struct IngressCertificateArgs {
+    name: String,
+    #[arg(long)]
+    certificate: PathBuf,
+    #[arg(long)]
+    private_key: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -524,6 +583,9 @@ fn main() -> Result<()> {
         Command::Network(command) => {
             Client::new(options.api_url, &options.token_file)?.networks(command)
         }
+        Command::Ingress(command) => {
+            Client::new(options.api_url, &options.token_file)?.ingress(command)
+        }
         Command::ServiceGroup(command) => {
             Client::new(options.api_url, &options.token_file)?.service_groups(command)
         }
@@ -549,6 +611,88 @@ struct Client {
 }
 
 impl Client {
+    fn ingress(&self, command: IngressCommand) -> Result<()> {
+        const RULES: &str = "/v1/ingresses";
+        const CERTS: &str = "/v1/ingress-certificates";
+        let update = matches!(&command, IngressCommand::Update(_));
+        let result: serde_json::Value = match command {
+            IngressCommand::Create(rule) | IngressCommand::Update(rule) => {
+                let target = match (rule.vm, rule.guest_port, rule.service_group) {
+                    (Some(id), Some(port), None) => {
+                        serde_json::json!({"type":"vm","id":id,"port":port})
+                    }
+                    (None, None, Some(name)) => {
+                        serde_json::json!({"type":"service_group","name":name})
+                    }
+                    _ => bail!("choose --vm and --guest-port, or --service-group"),
+                };
+                let body = serde_json::json!({
+                    "name": rule.name, "domain": rule.domain, "external_port": rule.external_port,
+                    "path": rule.path, "certificate": rule.certificate, "target": target,
+                    "backend_protocol": rule.backend_protocol, "backend_tls_name": rule.backend_tls_name,
+                    "backend_ca_pem": rule.backend_ca.map(fs::read_to_string).transpose()?,
+                });
+                self.save_ingress(RULES, &rule.name, &body, update)?
+            }
+            IngressCommand::List => self.get(RULES)?,
+            IngressCommand::Show { name } => self.get(&named_resource(RULES, &name)?)?,
+            IngressCommand::Delete { name } => return self.delete_ingress(RULES, &name),
+            IngressCommand::Certificate(command) => {
+                let replace = matches!(&command, IngressCertificateCommand::Replace(_));
+                match command {
+                    IngressCertificateCommand::Register(cert)
+                    | IngressCertificateCommand::Replace(cert) => {
+                        let body = serde_json::json!({
+                            "name": cert.name,
+                            "certificate_pem": fs::read_to_string(&cert.certificate)?,
+                            "private_key_pem": fs::read_to_string(&cert.private_key)?,
+                        });
+                        self.save_ingress(CERTS, &cert.name, &body, replace)?
+                    }
+                    IngressCertificateCommand::List => self.get(CERTS)?,
+                    IngressCertificateCommand::Delete { name } => {
+                        return self.delete_ingress(CERTS, &name);
+                    }
+                }
+            }
+        };
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        Ok(())
+    }
+
+    fn save_ingress(
+        &self,
+        collection: &str,
+        name: &str,
+        body: &serde_json::Value,
+        update: bool,
+    ) -> Result<serde_json::Value> {
+        if update {
+            let path = named_resource(collection, name)?;
+            Ok(checked(
+                self.agent
+                    .put(format!("{}{path}", self.url))
+                    .header("Authorization", format!("Bearer {}", self.token))
+                    .send_json(body)?,
+            )?
+            .body_mut()
+            .read_json()?)
+        } else {
+            self.post(collection, body)
+        }
+    }
+
+    fn delete_ingress(&self, collection: &str, name: &str) -> Result<()> {
+        let path = named_resource(collection, name)?;
+        checked(
+            self.agent
+                .delete(format!("{}{path}", self.url))
+                .header("Authorization", format!("Bearer {}", self.token))
+                .call()?,
+        )?;
+        Ok(())
+    }
+
     fn service_groups(&self, command: ServiceGroupCommand) -> Result<()> {
         const PATH: &str = "/v1/service-groups";
         match command {

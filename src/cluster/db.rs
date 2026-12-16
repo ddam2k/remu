@@ -161,10 +161,10 @@ impl Controller {
         } else {
             0
         };
-        if version < 9 {
+        if version < 10 {
             tx.batch_execute(include_str!("schema.sql")).await?;
             tx.execute(
-                "INSERT INTO remu_schema_version(version) VALUES(9) ON CONFLICT DO NOTHING",
+                "INSERT INTO remu_schema_version(version) VALUES(10) ON CONFLICT DO NOTHING",
                 &[],
             )
             .await?;
@@ -1039,6 +1039,7 @@ mod tests {
             database: database.parse()?,
             client: Mutex::new(None),
             local_iso_node: None,
+            ingress: crate::cluster::ingress::Ingress::new(Ipv4Addr::LOCALHOST.into())?,
             agent: ureq::Agent::config_builder()
                 .proxy(None)
                 .build()

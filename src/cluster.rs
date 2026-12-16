@@ -2,6 +2,7 @@ mod artifacts;
 mod db;
 mod forwards;
 mod groups;
+mod ingress;
 mod routers;
 mod routes;
 
@@ -13,7 +14,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -374,6 +375,7 @@ struct Inner {
     local_iso_node: Option<Endpoint>,
     agent: ureq::Agent,
     artifact_agent: ureq::Agent,
+    ingress: ingress::Ingress,
 }
 
 struct NodeReply {
@@ -469,6 +471,7 @@ pub async fn serve(
     name: String,
     local: Option<LocalNode>,
     default_network_mtu: u32,
+    ingress_bind: IpAddr,
 ) -> Result<()> {
     ensure!(
         listen.ip().is_loopback(),
@@ -498,6 +501,7 @@ pub async fn serve(
         default_network_mtu,
         client: Mutex::new(None),
         local_iso_node,
+        ingress: ingress::Ingress::new(ingress_bind)?,
         agent: ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(3)))
@@ -525,6 +529,7 @@ pub async fn serve(
     let dispatch = tokio::spawn(controller.clone().dispatch());
     let groups = tokio::spawn(controller.clone().reconcile_groups_loop());
     let forwards = tokio::spawn(controller.clone().reconcile_forwards_loop());
+    let ingress = tokio::spawn(controller.clone().reconcile_ingress_loop());
     eprintln!(
         "remud cluster listening at http://{}",
         listener.local_addr()?
@@ -541,6 +546,7 @@ pub async fn serve(
     dispatch.abort();
     groups.abort();
     forwards.abort();
+    ingress.abort();
     result?;
     Ok(())
 }

@@ -16,16 +16,19 @@ path = "src/bin/remu.rs"
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 docker_credential = "1.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 getrandom = "0.3"
 futures-util = "0.3"
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 kvm-bindings = { version = "0.14", features = ["fam-wrappers", "serde"] }
 kvm-ioctls = "0.24"
 libc = "0.2"
 oci-client = { version = "0.17", default-features = false, features = ["rustls-tls"] }
 png = "0.18"
 ruzstd = "0.9.1"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -39,6 +42,8 @@ ureq = { version = "3", default-features = false, features = ["json", "rustls"] 
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
 socket2 = "0.6"
 tokio-postgres = { version = "0.7.19", features = ["with-serde_json-1"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+webpki-roots = "1"
 vhost = { version = "0.18", features = ["vhost-user-frontend"] }
 vmm-sys-util = "0.15"
 virtiofsd = "=1.10.0"

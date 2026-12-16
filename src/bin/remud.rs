@@ -3,7 +3,7 @@ use clap::{Parser, ValueEnum};
 use remu::{api, cluster, server};
 use std::{
     fs,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
 };
@@ -50,6 +50,13 @@ struct Options {
     underlay_ip: Option<Ipv4Addr>,
     #[arg(long, default_value_t = 1450)]
     default_network_mtu: u32,
+    #[arg(
+        long,
+        env = "REMU_INGRESS_BIND",
+        default_value = "0.0.0.0",
+        help = "IP address for cluster ingress listeners"
+    )]
+    ingress_bind: IpAddr,
 }
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -95,6 +102,7 @@ async fn main() -> Result<()> {
             options.cluster,
             None,
             options.default_network_mtu,
+            options.ingress_bind,
         )
         .await;
     }
@@ -147,6 +155,7 @@ async fn main() -> Result<()> {
             options.cluster,
             Some(local),
             options.default_network_mtu,
+            options.ingress_bind,
         ),
     )?;
     Ok(())

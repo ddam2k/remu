@@ -24,6 +24,7 @@ use tokio_tungstenite::{
 
 mod boot_settings;
 mod vm_settings;
+mod ingress;
 mod raw_qcow2;
 
 struct Error(StatusCode, String);
@@ -90,6 +91,21 @@ pub(super) fn router(controller: Controller) -> Router {
         .route(
             "/v1/network-forwards/{name}",
             get(forward_show).put(forward_update).delete(forward_delete),
+        )
+        .route("/v1/ingresses", get(ingress::list).post(ingress::create))
+        .route(
+            "/v1/ingresses/{name}",
+            get(ingress::show)
+                .put(ingress::update)
+                .delete(ingress::delete),
+        )
+        .route(
+            "/v1/ingress-certificates",
+            get(ingress::certificates).post(ingress::register_certificate),
+        )
+        .route(
+            "/v1/ingress-certificates/{name}",
+            axum::routing::put(ingress::replace_certificate).delete(ingress::delete_certificate),
         )
         .route(
             "/v1/service-groups",
@@ -1894,6 +1910,20 @@ async fn service_group_delete(
     {
         return Err(conflict(
             "remove service group forwards before deleting the group",
+        ));
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_cluster_ingress WHERE cluster=$1
+         AND config#>>'{target,type}'='service_group' AND config#>>'{target,name}'=$2 LIMIT 1",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict(
+            "remove service group ingress rules before deleting the group",
         ));
     }
     let count: i64 = tx

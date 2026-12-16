@@ -2,6 +2,7 @@ pub(crate) mod artifacts;
 mod autoscale;
 mod console_ws;
 mod forwards;
+mod ingress;
 pub(crate) mod iso;
 mod node;
 mod overlay;
@@ -273,6 +274,7 @@ pub async fn serve(
         .route("/v1/node/inspect", post(node::inspect))
         .route("/v1/node/boot-profile", post(node::boot_profile))
         .route("/v1/node/vms/{vm}/tcp-probe", post(node::tcp_probe))
+        .route("/v1/node/vms/{vm}/tcp/{port}", get(ingress::tunnel))
         .route("/v1/node/networks/apply", post(overlay::apply))
         .route("/v1/node/network-forwards/apply", post(forwards::apply))
         .route("/v1/node/network-forwards/delete", post(forwards::delete))

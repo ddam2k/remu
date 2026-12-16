@@ -142,7 +142,7 @@ impl Controller {
         index: i64,
     ) -> Result<bool> {
         self.refresh_group_readiness(config).await?;
-        let (members, ready_nodes, forward_names, low_elapsed, scale_elapsed) = {
+        let (members, ready_nodes, forward_names, ingress_load, low_elapsed, scale_elapsed) = {
             let slot = self.db().await?;
             let client = slot.as_ref().unwrap();
             let members = client.query(
@@ -179,6 +179,13 @@ impl Controller {
                     &[&self.0.name, &config.name],
                 )
                 .await?;
+            let ingress_load = client
+                .query(
+                    "SELECT groups->$2::text FROM remu_cluster_ingress_load WHERE cluster=$1
+                 AND groups ? $2 AND observed_at>clock_timestamp()-interval '15 seconds'",
+                    &[&self.0.name, &config.name],
+                )
+                .await?;
             (
                 members,
                 ready
@@ -189,14 +196,24 @@ impl Controller {
                     .into_iter()
                     .map(|row| row.get::<_, String>(0))
                     .collect::<HashSet<_>>(),
+                ingress_load,
                 timers.get::<_, i64>(0),
                 timers.get::<_, i64>(1),
             )
         };
         let (nodes, tracked) = self.inventory().await?;
         let mut backend_sessions: HashMap<Ipv4Addr, u32> = HashMap::new();
-        let mut recent = 0u64;
-        let mut pending = 0u64;
+        let mut ingress_sessions = HashMap::<String, u64>::new();
+        let mut recent = 0;
+        let mut pending = 0;
+        for row in ingress_load {
+            let load: super::ingress::GroupLoad = serde_json::from_value(row.get(0))?;
+            recent += load.recent;
+            pending += load.pending;
+            for (vm, sessions) in load.active {
+                *ingress_sessions.entry(vm).or_default() += sessions;
+            }
+        }
         for node in nodes.iter().filter(|node| node.fresh) {
             let Some(sample) = &node.sample else { continue };
             let mut node_sessions: HashMap<Ipv4Addr, u32> = HashMap::new();
@@ -227,9 +244,10 @@ impl Controller {
             let ready: bool = row.get(1);
             let draining: bool = row.get(2);
             let guest: Guest = serde_json::from_value(row.get(4))?;
-            let sessions = guest.lan.as_ref().map_or(0, |lan| {
-                backend_sessions.get(&lan.address).copied().unwrap_or(0)
-            });
+            let sessions = ingress_sessions.get(&id).copied().unwrap_or(0)
+                + u64::from(guest.lan.as_ref().map_or(0, |lan| {
+                    backend_sessions.get(&lan.address).copied().unwrap_or(0)
+                }));
             if draining {
                 let old_enough: bool = row.get(3);
                 if old_enough && sessions == 0 && !guest.state.finished() {

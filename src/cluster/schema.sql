@@ -191,3 +191,31 @@ ALTER TABLE remu_cluster_vm ADD COLUMN IF NOT EXISTS requested_node text;
 ALTER TABLE remu_cluster_vm ADD COLUMN IF NOT EXISTS source_request jsonb;
 CREATE UNIQUE INDEX IF NOT EXISTS remu_cluster_vm_request
     ON remu_cluster_vm(cluster, request_key);
+CREATE TABLE IF NOT EXISTS remu_cluster_ingress_certificate (
+    cluster text NOT NULL REFERENCES remu_cluster(name),
+    name text NOT NULL,
+    certificate_pem text NOT NULL,
+    private_key_pem text NOT NULL,
+    fingerprint text NOT NULL,
+    PRIMARY KEY (cluster, name)
+);
+
+CREATE TABLE IF NOT EXISTS remu_cluster_ingress (
+    cluster text NOT NULL REFERENCES remu_cluster(name),
+    name text NOT NULL,
+    config jsonb NOT NULL,
+    certificate text GENERATED ALWAYS AS (config->>'certificate') STORED,
+    PRIMARY KEY (cluster, name),
+    FOREIGN KEY (cluster, certificate) REFERENCES remu_cluster_ingress_certificate(cluster, name)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS remu_cluster_ingress_route
+    ON remu_cluster_ingress (cluster, (config->>'domain'), ((config->>'external_port')::integer), (config->>'path'));
+
+CREATE TABLE IF NOT EXISTS remu_cluster_ingress_load (
+    cluster text NOT NULL REFERENCES remu_cluster(name),
+    controller text NOT NULL,
+    groups jsonb NOT NULL,
+    observed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (cluster, controller)
+);

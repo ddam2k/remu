@@ -1,0 +1,174 @@
+<script setup>
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { auth, remu } from '../api'
+import IngressForm from '../components/IngressForm.vue'
+
+const rules = ref([]), certificates = ref([])
+const tab = ref('rules'), editor = ref(null)
+const loading = ref(true), refreshing = ref(false), removing = ref(false)
+const loadError = ref(''), actionError = ref('')
+const canEdit = computed(() => ['admin', 'operator'].includes(auth.user?.role))
+const protocols = {
+  http: 'HTTP', https: 'HTTPS', websocket: 'WebSocket', websocket_tls: 'WebSocket (TLS)',
+  grpc: 'gRPC (h2c)', grpcs: 'gRPC (TLS)',
+}
+let timer
+
+const resources = { rules: 'ingresses', certificates: 'ingress-certificates' }
+const resource = (kind, name) => resources[kind] + '/' + encodeURIComponent(name)
+const used = name => rules.value.filter(rule => rule.certificate === name)
+
+function endpoint(rule) {
+  const protocol = rule.certificate ? 'https' : 'http'
+  const port = rule.external_port === (rule.certificate ? 443 : 80) ? '' : `:${rule.external_port}`
+  return `${protocol}://${rule.domain}${port}${rule.path}`
+}
+
+function state(rule) {
+  if (rule.error) return ['bad', '수신 오류']
+  if (!rule.bound) return ['warn', '적용 대기']
+  if (!rule.ready_backends) return ['warn', '백엔드 대기']
+  return ['good', '수신 중']
+}
+
+async function load() {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    const [nextRules, nextCertificates] = await Promise.all([
+      remu(resources.rules), remu(resources.certificates),
+    ])
+    rules.value = nextRules
+    certificates.value = nextCertificates
+    loadError.value = ''
+  } catch (error) {
+    loadError.value = error.message
+  } finally {
+    refreshing.value = false
+    loading.value = false
+  }
+}
+
+function edit(kind, item = null) {
+  actionError.value = ''
+  editor.value = { kind, item }
+}
+
+function saved() {
+  editor.value = null
+  load()
+}
+
+async function remove(kind, name) {
+  if (!window.confirm(`‘${name}’${kind === 'rules' ? ' 규칙을' : ' 인증서를'} 삭제할까요?`)) return
+  removing.value = true
+  actionError.value = ''
+  try {
+    await remu(resource(kind, name), { method: 'DELETE' })
+    await load()
+  } catch (error) {
+    actionError.value = error.message
+  } finally {
+    removing.value = false
+  }
+}
+
+onMounted(() => {
+  load()
+  timer = setInterval(() => { if (!editor.value && !removing.value) load() }, 5000)
+})
+onUnmounted(() => clearInterval(timer))
+</script>
+
+<template>
+  <div class="page-head">
+    <div>
+      <h1>인그레스</h1>
+      <p>도메인과 경로를 VM 또는 서비스 그룹에 연결합니다.</p>
+    </div>
+    <div class="actions">
+      <button class="button" :disabled="refreshing" @click="load">새로고침</button>
+      <button v-if="canEdit" class="primary" :disabled="loading" @click="edit(tab)">
+        {{ tab === 'rules' ? '규칙 추가' : '인증서 등록' }}
+      </button>
+    </div>
+  </div>
+
+  <div class="tabs" aria-label="인그레스 관리">
+    <button :class="{ active: tab === 'rules' }" :aria-pressed="tab === 'rules'" @click="tab = 'rules'">규칙</button>
+    <button :class="{ active: tab === 'certificates' }" :aria-pressed="tab === 'certificates'" @click="tab = 'certificates'">TLS 인증서</button>
+  </div>
+
+  <p v-if="actionError || loadError" class="error-banner" role="alert">{{ actionError || loadError }}</p>
+  <div v-if="loading" class="empty" role="status">인그레스를 불러오는 중…</div>
+  <section v-else-if="tab === 'rules'" class="panel" aria-label="인그레스 규칙">
+    <div v-if="!rules.length && !loadError" class="empty">등록된 규칙이 없습니다.</div>
+    <div v-if="rules.length" class="table-scroll">
+      <table>
+        <thead>
+          <tr><th scope="col">규칙과 주소</th><th scope="col">백엔드</th><th scope="col">상태</th><th v-if="canEdit" scope="col">관리</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="rule in rules" :key="rule.name">
+            <td><strong>{{ rule.name }}</strong><small class="mono">{{ endpoint(rule) }}</small></td>
+            <td>
+              <RouterLink v-if="rule.target.type === 'vm'" class="resource-link" :to="'/vms/' + rule.target.id">
+                VM {{ rule.target.id }}<span class="mono">:{{ rule.target.port }}</span>
+              </RouterLink>
+              <RouterLink v-else class="resource-link" :to="'/service-groups/' + encodeURIComponent(rule.target.name)">
+                서비스 그룹 {{ rule.target.name }}
+              </RouterLink>
+              <small>{{ protocols[rule.backend_protocol] }}</small>
+            </td>
+            <td>
+              <span :class="['badge', state(rule)[0]]">{{ state(rule)[1] }}</span>
+              <small>{{ rule.error || `준비된 백엔드 ${rule.ready_backends}개` }}</small>
+            </td>
+            <td v-if="canEdit">
+              <div class="actions">
+                <button class="button small" @click="edit('rules', rule)">수정</button>
+                <button class="danger small" :disabled="removing" @click="remove('rules', rule.name)">삭제</button>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+  <section v-else class="panel" aria-label="TLS 인증서">
+    <div v-if="!certificates.length && !loadError" class="empty">등록된 인증서가 없습니다.</div>
+    <div v-if="certificates.length" class="table-scroll">
+      <table>
+        <thead>
+          <tr><th scope="col">인증서 이름</th><th scope="col">SHA-256 지문</th><th scope="col">사용 중인 규칙</th><th v-if="canEdit" scope="col">관리</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="cert in certificates" :key="cert.name">
+            <td><strong>{{ cert.name }}</strong></td>
+            <td class="mono fingerprint">{{ cert.fingerprint }}</td>
+            <td>{{ used(cert.name).map(rule => rule.name).join(', ') || '—' }}</td>
+            <td v-if="canEdit">
+              <div class="actions">
+                <button class="button small" @click="edit('certificates', cert)">교체</button>
+                <button class="danger small" :disabled="removing || used(cert.name).length > 0" @click="remove('certificates', cert.name)">삭제</button>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <IngressForm
+    v-if="editor" :kind="editor.kind" :item="editor.item" :certificates="certificates" :protocols="protocols"
+    @close="editor = null" @saved="saved"
+  />
+</template>
+
+<style scoped>
+tbody tr { cursor: default; }
+td { overflow-wrap: anywhere; }
+.resource-link { color: #315db3; font-weight: 700; }
+.resource-link:hover { text-decoration: underline; }
+.fingerprint { max-width: 380px; }
+</style>

@@ -91,6 +91,19 @@ remu network forward show web-port
 
 PostgreSQL과 KVM 통합 동작은 `python3 tests/cluster.py --bin target/release --iso /path/to/alpine.iso`로 확인할 수 있습니다. 두 컨트롤러와 두 노드 프로세스를 현재 호스트의 루프백에서 실행합니다.
 
+### 인그레스
+
+관리 UI의 **인그레스** 또는 `remu ingress`에서 도메인과 수신 포트, 경로 접두사를 VM이나 서비스 그룹에 연결할 수 있습니다. 클라이언트는 컨트롤러의 인그레스 주소로 접속합니다. 도메인 DNS를 이 주소로 지정하고, 컨트롤러의 `--ingress-bind` 또는 `REMU_INGRESS_BIND`로 수신 IP를 지정할 수 있습니다. 기본값은 `0.0.0.0`입니다.
+
+```sh
+remu ingress certificate register app-tls --certificate fullchain.pem --private-key privkey.pem
+remu ingress create app-api --domain app.example.com --external-port 443 --path /api \
+  --certificate app-tls --service-group web --backend-protocol http
+remu ingress show app-api
+```
+
+백엔드는 HTTP, HTTPS, WebSocket, TLS WebSocket, gRPC(h2c), TLS gRPC를 사용할 수 있습니다. VM 대상에는 `--vm`과 `--guest-port`를 지정합니다. 서비스 그룹은 그룹의 게스트 포트와 준비 상태를 사용합니다. [인그레스 API와 운영 설정](docs/cluster-api.md#인그레스)
+
 ## 부팅 및 장치
 
 VM 한 대가 KVM에서 실행되는 과정은 [remu의 KVM 실행 루프](docs/kvm-run-loop.md)에 있습니다.

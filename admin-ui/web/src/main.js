@@ -25,6 +25,7 @@ const router = createRouter({
     { path: '/storage', component: Storage },
     { path: '/snapshots', component: Snapshots },
     { path: '/network-forwards/:id?', component: PortForwards },
+    { path: '/ingresses', component: () => import('./pages/Ingress.vue') },
     { path: '/:resource(nodes|networks|routers|service-groups)', component: Resources },
     { path: '/:resource(nodes|networks|routers|service-groups)/:id', component: Resources },
     { path: '/settings/ssh-keys', component: SSHKeys },
