@@ -25,6 +25,27 @@ impl ConsoleCursor {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateOverlay<S> {
+    pub source: S,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum OverlaySource {
+    Raw { name: String },
+    Snapshot { id: String, node: String },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum NodeOverlaySource {
+    Raw { name: String },
+    Snapshot { id: String, sha256: String },
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConsoleSize {

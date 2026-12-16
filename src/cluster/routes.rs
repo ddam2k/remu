@@ -111,6 +111,10 @@ pub(super) fn router(controller: Controller) -> Router {
             get(raw_qcow2::export).post(raw_qcow2::import),
         )
         .route(
+            "/v1/storage/raw/{node}/{name}/overlay",
+            axum::routing::post(raw_overlay_create),
+        )
+        .route(
             "/v1/storage/raw/{node}/qcow2/capabilities",
             get(raw_qcow2::capabilities),
         )
@@ -466,6 +470,59 @@ async fn raw_item(
         return Err(missing("unsupported storage action"));
     }
     raw_proxy(&controller, &node, Some(&name), method, body).await
+}
+
+async fn raw_overlay_create(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path((node, name)): Path<(String, String)>,
+    Json(body): Json<api::CreateOverlay<api::OverlaySource>>,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    if !valid_name(&name) {
+        return Err(bad("invalid RAW image name"));
+    }
+    if body
+        .size_bytes
+        .is_some_and(|size| !(512..=crate::disk::MAX_DISK).contains(&size) || size % 512 != 0)
+    {
+        return Err(bad(
+            "overlay size must be a multiple of 512 bytes and at most 128 GiB",
+        ));
+    }
+    let target = raw_node(&controller, &node).await?;
+    let source = match body.source {
+        api::OverlaySource::Raw { name } if valid_name(&name) => {
+            api::NodeOverlaySource::Raw { name }
+        }
+        api::OverlaySource::Snapshot { id, node } if api::valid_snapshot_id(&id) => {
+            let source = raw_node(&controller, &node).await?;
+            let disk = controller
+                .prepare_snapshot_disk(&source, &target, &id)
+                .await
+                .map_err(|error| conflict(format!("prepare snapshot disk: {error:#}")))?;
+            api::NodeOverlaySource::Snapshot {
+                id,
+                sha256: disk.sha256,
+            }
+        }
+        _ => return Err(bad("invalid overlay source")),
+    };
+    let payload = api::CreateOverlay {
+        source,
+        size_bytes: body.size_bytes,
+    };
+    controller
+        .node_request(
+            target,
+            Method::POST,
+            format!("/v1/node/storage/raw/{name}/overlay"),
+            Bytes::from(serde_json::to_vec(&payload).map_err(internal)?),
+            None,
+        )
+        .await
+        .map(storage_response)
+        .map_err(internal)
 }
 
 async fn raw_proxy(

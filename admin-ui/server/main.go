@@ -697,6 +697,9 @@ func allowedRemu(method string, p []string) bool {
 			if rawQCOW2Path(p) {
 				return method == "GET" || method == "POST"
 			}
+			if len(p) == 5 && validName(p[2]) && validName(p[3]) && p[4] == "overlay" {
+				return method == "POST"
+			}
 			return len(p) == 4 && validName(p[2]) && validName(p[3]) && (method == "GET" || method == "PUT" || method == "DELETE")
 		case "rbd":
 			if len(p) == 2 {

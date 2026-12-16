@@ -37,6 +37,8 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`, CephFS 생성 본�
 
 `GET /v1/storage/raw/{node}/qcow2/capabilities`는 노드가 QCOW2 전송을 지원하는지 `{"supported":true}` 또는 `{"supported":false}`로 반환한다. 파일을 전송하기 전에 호출할 수 있다.
 
+`POST /v1/storage/raw/{node}/{name}/overlay`는 대상 노드의 관리형 RAW 오버레이를 생성하고 `201`과 RAW 메타데이터를 반환한다. 같은 노드의 RAW를 원본으로 쓰려면 `{"source":{"type":"raw","name":"base"}}`를 보낸다. 완료된 스냅샷을 원본으로 쓰려면 `{"source":{"type":"snapshot","id":"snap-0123456789abcdef0123456789abcdef","node":"node-a"}}`를 보낸다. 스냅샷 디스크가 대상 노드에 없으면 먼저 전송한다. `size_bytes`를 생략하면 원본과 같은 용량을 사용한다. 지정 시 원본 용량부터 128 GiB까지 512바이트 배수로 입력한다. 스냅샷 아티팩트와 볼륨은 같은 파일시스템에 있어야 한다.
+
 변환은 공개 QCOW2 명세를 바탕으로 `remud`에 구현되어 있다. 압축 해제에는 `flate2`(`MIT OR Apache-2.0`)와 `ruzstd`(MIT)를 사용한다. `remud`를 재배포할 때는 [QCOW2 압축 라이선스 고지](qcow2-third-party-notices.txt)를 함께 제공한다.
 
 VM에 할당할 때 RAW 응답의 `path`를 `boot.disk`에 넣고 해당 노드를 `X-Remu-Target-Node`로 지정한다. RBD 응답의 `uri`는 `boot.disk` 또는 `boot.data_disks`에 넣는다. 데이터 디스크는 RBD 부트 디스크를 쓰는 VM에 최대 7개까지 연결할 수 있다. CephFS 응답의 `export`는 `boot.shared_folder`에 넣는다. 이 값은 `remu-share/{name}`이고, 게스트의 VirtIO-fs 마운트 태그는 항상 `remu-share`다. 할당은 VM 생성 시 적용되며 실행 중 핫플러그는 지원하지 않는다.

@@ -119,6 +119,10 @@ fn artifact(root: &Path, hash: &str) -> Result<PathBuf> {
     Ok(root.join(hash))
 }
 
+pub(super) fn stored_artifact(app: &App, hash: &str) -> Http<PathBuf> {
+    artifact(&root(app).map_err(internal)?, hash).map_err(bad)
+}
+
 fn describe(path: &Path, hash: &str) -> Result<Artifact> {
     let metadata = fs::metadata(path)?;
     ensure!(
@@ -211,7 +215,8 @@ async fn copy_disk(
                 &overlay,
                 &source,
                 snapshot_id,
-                &request.vm,
+                None,
+                Some(&request.vm),
             ) {
                 Ok(()) => return Ok(WritableDisk { path: overlay }),
                 Err(error)

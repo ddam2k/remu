@@ -87,19 +87,7 @@ impl Controller {
         target: &Endpoint,
         snapshot_id: &str,
     ) -> Result<Boot> {
-        let reply = self
-            .node_request(
-                source.clone(),
-                Method::POST,
-                "/v1/node/artifacts/snapshot-template".into(),
-                Bytes::from(serde_json::to_vec(
-                    &serde_json::json!({"snapshot_id":snapshot_id}),
-                )?),
-                None,
-            )
-            .await?;
-        accepted(&reply, "snapshot template export")?;
-        let template: SnapshotTemplate = serde_json::from_slice(&reply.body)?;
+        let template = self.export_snapshot(source, snapshot_id).await?;
         let disk = self
             .transfer_artifact(source, target, template.disk)
             .await?;
@@ -118,6 +106,36 @@ impl Controller {
         }
         boot.create_disk_gib = 0;
         Ok(boot)
+    }
+
+    pub(super) async fn prepare_snapshot_disk(
+        &self,
+        source: &Endpoint,
+        target: &Endpoint,
+        snapshot_id: &str,
+    ) -> Result<Artifact> {
+        let template = self.export_snapshot(source, snapshot_id).await?;
+        self.transfer_artifact(source, target, template.disk).await
+    }
+
+    async fn export_snapshot(
+        &self,
+        source: &Endpoint,
+        snapshot_id: &str,
+    ) -> Result<SnapshotTemplate> {
+        let reply = self
+            .node_request(
+                source.clone(),
+                Method::POST,
+                "/v1/node/artifacts/snapshot-template".into(),
+                Bytes::from(serde_json::to_vec(
+                    &serde_json::json!({"snapshot_id":snapshot_id}),
+                )?),
+                None,
+            )
+            .await?;
+        accepted(&reply, "snapshot template export")?;
+        Ok(serde_json::from_slice(&reply.body)?)
     }
 
     async fn transfer_artifact(

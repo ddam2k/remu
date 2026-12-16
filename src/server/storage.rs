@@ -1,10 +1,13 @@
 use super::{App, Http, bad, conflict, internal, missing};
-use crate::disk;
+use crate::{
+    api::{CreateOverlay, NodeOverlaySource},
+    disk,
+};
 use axum::{
     Json, Router,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
-    routing::get,
+    routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -54,6 +57,7 @@ pub(super) fn routes() -> Router<App> {
             "/v1/node/storage/raw/{name}/qcow2",
             get(qcow2::export).post(qcow2::import),
         )
+        .route("/v1/node/storage/raw/{name}/overlay", post(create_overlay))
         .route(
             "/v1/node/storage/cephfs",
             get(share_list).post(share_create),
@@ -250,6 +254,39 @@ async fn create(
     disk::create(&path, body.size_gib)
         .map_err(|error| conflict(&format!("create RAW image: {error:#}")))?;
     Ok((StatusCode::CREATED, Json(describe(&path, body.name)?)))
+}
+
+async fn create_overlay(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<CreateOverlay<NodeOverlaySource>>,
+) -> Http<(StatusCode, Json<RawImage>)> {
+    app.auth(&headers)?;
+    let directory = root(&app)?;
+    let path = image_path(&directory, &name)?;
+    tokio::task::spawn_blocking(move || {
+        let result = match body.source {
+            NodeOverlaySource::Raw { name } => {
+                disk::overlay::create_from_raw(&directory, &path, &name, body.size_bytes)
+            }
+            NodeOverlaySource::Snapshot { id, sha256 } => {
+                let artifact = super::artifacts::stored_artifact(&app, &sha256)?;
+                disk::overlay::create_from_snapshot(
+                    &directory,
+                    &path,
+                    &artifact,
+                    &id,
+                    body.size_bytes,
+                    None,
+                )
+            }
+        };
+        result.map_err(|error| conflict(&format!("create RAW overlay: {error:#}")))?;
+        Ok((StatusCode::CREATED, Json(describe(&path, name)?)))
+    })
+    .await
+    .map_err(internal)?
 }
 
 async fn resize(
