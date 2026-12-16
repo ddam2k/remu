@@ -2,7 +2,7 @@ use crate::{
     api::{Boot, Delta, LanLease, Snapshot, SnapshotKind, SnapshotState, valid_snapshot_id},
     disk::{self, Disk},
     kvm::{Saved, Vm},
-    machine::Devices,
+    machine::{Channel, Devices},
     memory::PAGE,
 };
 use anyhow::{Context, Result, ensure};
@@ -29,7 +29,22 @@ pub struct Manifest {
     pub parent: String,
     pub kvm: Saved,
     pub devices: Devices,
+    #[serde(default)]
+    pub seed: Option<SavedSeed>,
 }
+
+#[derive(Deserialize)]
+pub struct SavedSeed {
+    pub image: Vec<u8>,
+    pub optical: Channel,
+}
+
+#[derive(Serialize)]
+struct SavedSeedRef<'a> {
+    image: &'a [u8],
+    optical: &'a Channel,
+}
+
 impl Manifest {
     pub fn lan_leases(&self) -> &[LanLease] {
         if self.lans.is_empty() {
@@ -51,6 +66,8 @@ struct ManifestRef<'a> {
     parent: &'a str,
     kvm: &'a Saved,
     devices: &'a Devices,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<SavedSeedRef<'a>>,
 }
 
 pub struct Images {
@@ -191,7 +208,21 @@ impl Store {
             }
         }
         let manifest: Manifest = serde_json::from_value(value)?;
-        ensure!(manifest.version == 1, "unsupported remu snapshot format");
+        match (manifest.version, &manifest.seed) {
+            (1, None) => {}
+            (2, Some(seed)) => {
+                ensure!(
+                    manifest.boot.cloud_init.is_none()
+                        && manifest.boot.seed.is_empty()
+                        && manifest.boot.cdrom.is_empty()
+                        && (2048..=(128 << 10)).contains(&seed.image.len())
+                        && seed.image.len() % 2048 == 0,
+                    "invalid snapshot cloud-init seed"
+                );
+                seed.optical.validate_optical()?;
+            }
+            _ => anyhow::bail!("unsupported remu snapshot format"),
+        }
         manifest.devices.validate()?;
         let leases = manifest.lan_leases();
         let first_lan_nic = usize::from(manifest.network != "lan" && !manifest.boot.no_network);
@@ -321,15 +352,25 @@ impl Store {
             ("lan", [lease]) => (Some(lease), &[][..]),
             (_, leases) => (None, leases),
         };
+        let seed = machine
+            .snapshot_seed()
+            .map(|(image, optical)| SavedSeedRef { image, optical });
+        let mut boot = config.clone();
+        if seed.is_some() {
+            // Preserve the medium and its instance ID for resumes. A cold
+            // template uses the boot config without the original provisioning.
+            boot.cloud_init = None;
+        }
         let manifest = ManifestRef {
-            version: 1,
-            boot: config,
+            version: if seed.is_some() { 2 } else { 1 },
+            boot: &boot,
             network,
             lan,
             lans,
             parent: &job.parent,
             kvm: &saved,
             devices: &machine.devices,
+            seed,
         };
         let mut out = BufWriter::new(File::create(path.join("manifest.json"))?);
         serde_json::to_writer(&mut out, &manifest)?;
@@ -348,7 +389,7 @@ impl Store {
         fs::rename(path, self.root.join(&job.id))?;
         File::open(&self.root)?.sync_all()?;
         machine.memory.dirty.clear();
-        disk.dirty.clear();
+        machine.disk.as_mut().unwrap().dirty.clear();
         Ok((delta, stored_bytes))
     }
 }

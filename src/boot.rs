@@ -161,7 +161,6 @@ pub fn can_snapshot(b: &Boot) -> bool {
         && b.data_disks.is_empty()
         && !b.disk.is_empty()
         && b.cdrom.is_empty()
-        && b.cloud_init.is_none()
         && b.disk_controller == "virtio-blk"
         && (b.no_network || b.nic == "virtio-net")
 }

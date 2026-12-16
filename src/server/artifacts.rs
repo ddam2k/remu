@@ -227,6 +227,7 @@ async fn snapshot_template(
         boot.overlay_base.clear();
         boot.overlay_size_bytes = None;
         boot.create_disk_gib = 0;
+        boot.fast_boot = false;
         Ok(SnapshotTemplate { boot, disk })
     })
     .await

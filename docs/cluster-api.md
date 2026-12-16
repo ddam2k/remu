@@ -574,6 +574,8 @@ Bearer 토큰을 포함해 WebSocket으로 연결한다. 컨트롤러는 VM 소�
 
 소유 노드에 스냅샷 생성을 요청한다. `type`은 `full` 또는 `incremental`이다. 생략하면 `full`이다. VM의 `can_snapshot`이 `false`이면 `409`를 반환한다.
 
+직접 부팅하는 cloud-init VM도 스냅샷을 생성할 수 있다. 실행 상태를 복원할 때는 저장 당시의 NoCloud 이미지와 인스턴스 ID를 유지한다. 스냅샷을 콜드 부팅 템플릿으로 사용할 때는 기존 VM의 NoCloud 이미지를 연결하지 않는다.
+
 ```http
 POST /v1/vms/vm-0123456789abcdef0123456789abcdef/snapshots HTTP/1.1
 Host: 127.0.0.1:8080

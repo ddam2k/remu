@@ -19,7 +19,7 @@ use crate::{
     boot,
     disk::{self, Disk},
     kvm::{self, Vm},
-    machine::{DEFAULT_MAC, Event, Machine},
+    machine::{DEFAULT_MAC, Event, Machine, Seed},
     net,
 };
 use anyhow::{Context, Result, ensure};
@@ -1194,6 +1194,8 @@ fn work(
     };
     let mut restore_devices = None;
     let mut restore_cpu = None;
+    let mut restore_optical = None;
+    let mut seed_image = None;
     let mut reboot_clear_base = false;
     let original = if let Some(manifest) = restored {
         mac = manifest.devices.mac;
@@ -1202,6 +1204,10 @@ fn work(
         images = Some(loaded);
         restore_devices = Some(manifest.devices);
         restore_cpu = Some(manifest.kvm);
+        if let Some(seed) = manifest.seed {
+            restore_optical = Some(seed.optical);
+            seed_image = Some(seed.image);
+        }
         manifest.boot
     } else {
         let config = request.boot.clone().context("missing boot config")?;
@@ -1287,8 +1293,13 @@ fn work(
                 mac,
                 extra_networks,
                 restore_devices.take(),
-                &vm_id,
+                seed_image
+                    .as_deref()
+                    .map_or(Seed::Boot(&vm_id), Seed::Snapshot),
             )?;
+            if let Some(optical) = restore_optical.take() {
+                board.restore_optical(optical);
+            }
             if let Some(video) = images.as_ref().and_then(|image| image.video.as_ref()) {
                 board.load_video(video)?;
             }

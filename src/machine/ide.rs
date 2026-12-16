@@ -4,6 +4,7 @@ use crate::{
     memory::Memory,
 };
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     os::{fd::AsRawFd, unix::fs::FileExt},
@@ -47,6 +48,13 @@ impl Cd {
         }
     }
 
+    pub(super) fn image(&self) -> Option<&[u8]> {
+        match &self.media {
+            CdMedia::Image(image) => Some(image),
+            CdMedia::File(_) => None,
+        }
+    }
+
     fn read(&self, at: u64, data: &mut [u8]) -> bool {
         match &self.media {
             CdMedia::File(file) => file.read_exact_at(data, at).is_ok(),
@@ -64,7 +72,7 @@ impl Cd {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
 enum Phase {
     #[default]
     Idle,
@@ -80,7 +88,7 @@ enum Phase {
     ReplyDma,
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
 struct Drive {
     regs: [u8; 8],
     high: [u8; 6],
@@ -148,7 +156,7 @@ impl Drive {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
 pub struct Channel {
     drives: [Drive; 2],
     pub selected: usize,
@@ -168,6 +176,34 @@ pub fn geometry(disk: &Disk) -> (u32, u32, u32) {
 }
 
 impl Channel {
+    pub(crate) fn validate_optical(&self) -> Result<()> {
+        ensure!(
+            self.selected < self.drives.len()
+                && self.drives.iter().all(|drive| {
+                    drive.cd
+                        && drive.buffer.len() <= u16::MAX as usize
+                        && (!matches!(drive.phase, Phase::Reply | Phase::CdReply | Phase::CdRead)
+                            || drive.cursor < drive.buffer.len())
+                        && drive.limit <= u16::MAX as usize
+                        && drive.lba <= (u64::from(u32::MAX) + 1) * 2048
+                        && matches!(
+                            drive.phase,
+                            Phase::Idle
+                                | Phase::Reply
+                                | Phase::CdReply
+                                | Phase::Packet
+                                | Phase::CdRead
+                                | Phase::CdDma
+                                | Phase::ReplyDma
+                        )
+                        && (drive.phase != Phase::Packet
+                            || (drive.buffer.len() == 12 && drive.cursor < 12))
+                }),
+            "invalid snapshot optical drive state"
+        );
+        Ok(())
+    }
+
     pub fn new(primary: bool, ide: bool, cds: &[Option<Cd>; 2]) -> Self {
         Self {
             drives: if primary {
@@ -830,6 +866,34 @@ mod media_tests {
         assert_eq!(channel.drives[0].sense, [6, 0x28, 0]);
         atapi(&mut channel.drives[0], None, [0; 12]);
         assert_eq!(channel.drives[0].sense, [2, 0x3a, 0]);
+    }
+
+    #[test]
+    fn restored_optical_drive_continues_a_partial_packet() -> Result<()> {
+        let cds = [None, Some(Cd::from_image(vec![0; 2048]))];
+        let mut channel = Channel::new(false, false, &cds);
+        channel.selected = 1;
+        let drive = &mut channel.drives[1];
+        drive.regs[1] = 0;
+        cd_command(drive, 0xa0);
+        // Save after the guest wrote the first word of an INQUIRY packet.
+        drive.buffer[0] = 0x12;
+        drive.cursor = 2;
+
+        let mut restored: Channel = serde_json::from_slice(&serde_json::to_vec(&channel)?)?;
+        restored.validate_optical()?;
+        let mut memory = Memory::new(16 << 20, &[], None)?;
+        for word in [0, 36, 0, 0, 0] {
+            restored.io(0, 2, word, true, None, Some(&cds), &mut memory, false);
+        }
+        assert_eq!(restored.selected, 1);
+        assert!(restored.irq());
+        assert_eq!(restored.drives[1].buffer.len(), 36);
+        assert_eq!(
+            restored.io(0, 2, 0, false, None, Some(&cds), &mut memory, false),
+            0x8005
+        );
+        Ok(())
     }
 
     #[test]

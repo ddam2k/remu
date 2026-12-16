@@ -14,7 +14,8 @@ use crate::{
     virtiofs::VirtioFs,
 };
 use anyhow::Result;
-use ide::{Cd, Channel};
+use ide::Cd;
+pub(crate) use ide::Channel;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -38,6 +39,11 @@ const NIC_BAR_SIZE: u32 = 32;
 pub enum Event {
     PowerOff,
     Reset,
+}
+
+pub(crate) enum Seed<'a> {
+    Boot(&'a str),
+    Snapshot(&'a [u8]),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -165,7 +171,16 @@ impl Machine {
         } else {
             String::new()
         };
-        Self::with_networks(cfg, memory, disk, network, mac, Vec::new(), devices, &vm_id)
+        Self::with_networks(
+            cfg,
+            memory,
+            disk,
+            network,
+            mac,
+            Vec::new(),
+            devices,
+            Seed::Boot(&vm_id),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -177,11 +192,14 @@ impl Machine {
         mac: [u8; 6],
         extra_networks: Vec<(Network, [u8; 6])>,
         devices: Option<Devices>,
-        vm_id: &str,
+        seed: Seed<'_>,
     ) -> Result<Self> {
-        let seed = match &cfg.cloud_init {
-            Some(config) => Some(Cd::from_image(boot::cloud_init::image(config, vm_id)?)),
-            None => Cd::open(&cfg.seed)?,
+        let seed = match (seed, &cfg.cloud_init) {
+            (Seed::Snapshot(image), _) => Some(Cd::from_image(image.to_vec())),
+            (Seed::Boot(vm_id), Some(config)) => {
+                Some(Cd::from_image(boot::cloud_init::image(config, vm_id)?))
+            }
+            (Seed::Boot(_), None) => Cd::open(&cfg.seed)?,
         };
         let cd = [Cd::open(&cfg.cdrom)?, seed];
         let video_rom = if cfg.graphics && cfg.kernel.is_empty() && cfg.firmware == "bios" {
@@ -570,6 +588,17 @@ impl Machine {
         self.cfg.cdrom = path.into();
         self.ide[1].change_media();
         Ok(())
+    }
+
+    pub(crate) fn snapshot_seed(&self) -> Option<(&[u8], &Channel)> {
+        self.cd[1]
+            .as_ref()?
+            .image()
+            .map(|image| (image, &self.ide[1]))
+    }
+
+    pub(crate) fn restore_optical(&mut self, optical: Channel) {
+        self.ide[1] = optical;
     }
 
     pub(crate) fn lan_leases(&self) -> impl Iterator<Item = &crate::api::LanLease> {
