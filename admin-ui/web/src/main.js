@@ -3,6 +3,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 import App from './App.vue'
 import Dashboard from './pages/Dashboard.vue'
 import Resources from './pages/Resources.vue'
+import PortForwards from './pages/PortForwards.vue'
 import VMs from './pages/VMs.vue'
 import VMCreate from './pages/VMCreate.vue'
 import Users from './pages/Users.vue'
@@ -23,8 +24,9 @@ const router = createRouter({
     { path: '/vms/:id', component: () => import('./pages/VMDetail.vue') },
     { path: '/storage', component: Storage },
     { path: '/snapshots', component: Snapshots },
-    { path: '/:resource(nodes|networks|routers|network-forwards|service-groups)', component: Resources },
-    { path: '/:resource(nodes|networks|routers|network-forwards|service-groups)/:id', component: Resources },
+    { path: '/network-forwards/:id?', component: PortForwards },
+    { path: '/:resource(nodes|networks|routers|service-groups)', component: Resources },
+    { path: '/:resource(nodes|networks|routers|service-groups)/:id', component: Resources },
     { path: '/settings/ssh-keys', component: SSHKeys },
     { path: '/settings/users', component: Users, meta: { adminOnly: true } },
     { path: '/settings/audit', component: Audit, meta: { adminOnly: true } },
