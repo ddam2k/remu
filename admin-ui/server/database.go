@@ -26,6 +26,12 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS audit (
  id %[1]s PRIMARY KEY, at TEXT NOT NULL, user_id %[2]s, username TEXT,
  action TEXT NOT NULL, resource TEXT NOT NULL, result TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ssh_keys (
+ id %[1]s PRIMARY KEY, user_id %[2]s NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ name TEXT NOT NULL, public_key TEXT NOT NULL, key_type TEXT NOT NULL,
+ fingerprint TEXT NOT NULL, created_at TEXT NOT NULL,
+ UNIQUE (user_id, name), UNIQUE (user_id, fingerprint)
 );`
 
 func openDatabase(cfg Config) (*sql.DB, error) {
@@ -114,11 +120,12 @@ func importSQLite(path string, db *sql.DB) error {
 		return err
 	}
 	defer target.Rollback()
-	if _, err := target.Exec("LOCK TABLE users, sessions, audit IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+	if _, err := target.Exec("LOCK TABLE users, sessions, audit, ssh_keys IN SHARE ROW EXCLUSIVE MODE"); err != nil {
 		return err
 	}
 	var populated bool
-	if err := target.QueryRow(`SELECT EXISTS (SELECT 1 FROM users) OR EXISTS (SELECT 1 FROM sessions) OR EXISTS (SELECT 1 FROM audit)`).Scan(&populated); err != nil {
+	if err := target.QueryRow(`SELECT EXISTS (SELECT 1 FROM users) OR EXISTS (SELECT 1 FROM sessions)
+		OR EXISTS (SELECT 1 FROM audit) OR EXISTS (SELECT 1 FROM ssh_keys)`).Scan(&populated); err != nil {
 		return err
 	}
 	if populated {
@@ -130,13 +137,23 @@ func importSQLite(path string, db *sql.DB) error {
 		{"users", "id,username,display_name,password_hash,role,active,created_at,last_login", "$1,$2,$3,$4,$5,$6,$7,$8"},
 		{"sessions", "token_hash,user_id,csrf,expires_at", "$1,$2,$3,$4"},
 		{"audit", "id,at,user_id,username,action,resource,result", "$1,$2,$3,$4,$5,$6,$7"},
+		{"ssh_keys", "id,user_id,name,public_key,key_type,fingerprint,created_at", "$1,$2,$3,$4,$5,$6,$7"},
 	} {
+		if table.name == "ssh_keys" {
+			var exists bool
+			if err := source.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_keys')").Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				continue
+			}
+		}
 		if err := copyRows(source, target, "SELECT "+table.columns+" FROM "+table.name,
 			"INSERT INTO "+table.name+"("+table.columns+") VALUES("+table.parameters+")"); err != nil {
 			return fmt.Errorf("import %s: %w", table.name, err)
 		}
 	}
-	for _, table := range []string{"users", "audit"} {
+	for _, table := range []string{"users", "audit", "ssh_keys"} {
 		var nextID int64
 		if err := target.QueryRow("SELECT COALESCE(MAX(id),0)+1 FROM " + table).Scan(&nextID); err != nil {
 			return err

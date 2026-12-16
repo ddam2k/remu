@@ -99,7 +99,7 @@ func main() {
 		if err := importSQLite(cfg.DBPath, db); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Println("imported SQLite users, sessions and audit records")
+		fmt.Println("imported SQLite users, sessions, SSH keys and audit records")
 		return
 	}
 	if command == "create-admin" {
@@ -346,6 +346,9 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 		return
 	case r.URL.Path == "/api/users" || strings.HasPrefix(r.URL.Path, "/api/users/"):
 		a.users(w, r, s)
+		return
+	case r.URL.Path == "/api/ssh-keys" || strings.HasPrefix(r.URL.Path, "/api/ssh-keys/"):
+		a.sshKeys(w, r, s)
 		return
 	case r.URL.Path == "/api/audit" && r.Method == "GET":
 		if s.User.Role != "admin" {

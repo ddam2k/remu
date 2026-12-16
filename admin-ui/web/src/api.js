@@ -2,7 +2,7 @@ import { reactive } from 'vue'
 
 export const auth = reactive({ user: null, csrf: '', ready: false })
 
-export async function request(path, options = {}) {
+export async function request(path, { responseType, ...options } = {}) {
   const headers = { ...(options.headers || {}) }
   if (options.body !== undefined && typeof options.body !== 'string' && !(options.body instanceof Blob) && !(options.body instanceof ArrayBuffer)) {
     options.body = JSON.stringify(options.body)
@@ -11,6 +11,7 @@ export async function request(path, options = {}) {
   if (options.method && options.method !== 'GET' && auth.csrf) headers['X-CSRF-Token'] = auth.csrf
   const response = await fetch('/api' + path, { ...options, headers, credentials: 'same-origin' })
   if (response.status === 204) return null
+  if (response.ok && responseType === 'blob') return response.blob()
   const type = response.headers.get('content-type') || ''
   const data = type.includes('application/json') ? await response.json() : await response.text()
   if (!response.ok) {

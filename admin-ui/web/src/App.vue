@@ -54,8 +54,21 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
     <aside class="sidebar">
       <RouterLink class="brand" to="/"><span class="brand-mark">r</span><span>remu<small>ADMIN CONSOLE</small></span></RouterLink>
       <div class="nav-label">WORKSPACE</div>
-      <nav><RouterLink v-for="item in nav" :key="item[0]" :to="item[0]" :class="{ active: route.path === item[0] || (item[0] !== '/' && route.path.startsWith(item[0] + '/')) }"><span class="nav-icon">{{ item[2] }}</span>{{ item[1] }}</RouterLink></nav>
-      <div class="sidebar-bottom"><div class="nav-label">SETTINGS</div><nav v-if="auth.user.role === 'admin'"><RouterLink to="/settings/users">사용자 관리</RouterLink><RouterLink to="/settings/audit">감사 기록</RouterLink></nav><div class="profile"><div class="avatar">{{ auth.user.display_name[0] }}</div><div><strong>{{ auth.user.display_name }}</strong><small>{{ auth.user.role }}</small></div><button class="text-button" title="로그아웃" @click="logout">↗</button></div></div>
+      <nav>
+        <RouterLink v-for="item in nav" :key="item[0]" :to="item[0]" :class="{ active: route.path === item[0] || (item[0] !== '/' && route.path.startsWith(item[0] + '/')) }"><span class="nav-icon">{{ item[2] }}</span>{{ item[1] }}</RouterLink>
+        <RouterLink class="mobile-ssh-keys" to="/settings/ssh-keys">SSH 키</RouterLink>
+      </nav>
+      <div class="sidebar-bottom">
+        <div class="nav-label">SETTINGS</div>
+        <nav>
+          <RouterLink to="/settings/ssh-keys">SSH 키</RouterLink>
+          <template v-if="auth.user.role === 'admin'">
+            <RouterLink to="/settings/users">사용자 관리</RouterLink>
+            <RouterLink to="/settings/audit">감사 기록</RouterLink>
+          </template>
+        </nav>
+        <div class="profile"><div class="avatar">{{ auth.user.display_name[0] }}</div><div><strong>{{ auth.user.display_name }}</strong><small>{{ auth.user.role }}</small></div><button class="text-button" title="로그아웃" @click="logout">↗</button></div>
+      </div>
     </aside>
     <main class="main">
       <div class="topbar"><div class="breadcrumb">REMU <span>/</span> {{ route.path === '/' ? '대시보드' : route.path.split('/').filter(Boolean).join(' / ') }}</div><div class="top-right"><span class="live-dot"></span> 클러스터 관리 API</div></div>
@@ -101,3 +114,14 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
     </main>
   </div>
 </template>
+
+<style scoped>
+.sidebar nav .mobile-ssh-keys {
+  display: none;
+}
+@media (max-width: 700px) {
+  .sidebar nav .mobile-ssh-keys {
+    display: flex;
+  }
+}
+</style>
