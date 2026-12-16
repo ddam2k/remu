@@ -5,7 +5,14 @@ import { useRoute } from 'vue-router'
 import { remu, request } from '../api'
 const router=useRouter(),route=useRoute(),nodes=ref([]),networks=ref([]),rbdImages=ref([]),shares=ref([]),isoImages=ref([]),error=ref(''),busy=ref(false),advanced=ref(false),raw=ref('')
 let requestKey=crypto.randomUUID().replaceAll('-',''),submittedPayload=''
-const source=ref('disk'),targetNode=ref(''),sourceNode=ref(''),name=ref(''),disk=ref(''),newDiskPath=ref(''),template=ref(''),lan=ref('default'),cpus=ref(1),memory=ref(2048),firmware=ref('uefi'),cdrom=ref(''),seed=ref(''),kernel=ref(''),initrd=ref(''),append=ref(''),graphics=ref(true),vram=ref(16),maxResolution=ref('1920x1080'),shared=ref(false),shareExport=ref('remu-share'),dataDisks=ref(''),noNetwork=ref(false),fastBoot=ref(false),freePages=ref(false),memoryStats=ref(true),debugFirmware=ref(false),diskController=ref('virtio-blk'),nic=ref('virtio-net'),order=ref('disk'),createDisk=ref(0)
+const linkedSnapshot = route.query.snapshot
+  ? { id: String(route.query.snapshot), node: String(route.query.node || '') }
+  : null
+const source=ref(linkedSnapshot ? 'snapshot' : 'disk'),targetNode=ref(''),sourceNode=ref(''),name=ref(''),disk=ref(''),newDiskPath=ref(''),lan=ref('default'),cpus=ref(1),memory=ref(2048),firmware=ref('uefi'),cdrom=ref(''),seed=ref(''),kernel=ref(''),initrd=ref(''),append=ref(''),graphics=ref(true),vram=ref(16),maxResolution=ref('1920x1080'),shared=ref(false),shareExport=ref('remu-share'),dataDisks=ref(''),noNetwork=ref(false),fastBoot=ref(false),freePages=ref(false),memoryStats=ref(true),debugFirmware=ref(false),diskController=ref('virtio-blk'),nic=ref('virtio-net'),order=ref('disk'),createDisk=ref(0)
+const snapshots = ref([]), snapshotChoice = ref('')
+const snapshotKey = item => `${item.node}/${item.id}`
+const selectedSnapshot = computed(() => snapshots.value.find(item => snapshotKey(item) === snapshotChoice.value))
+const loadingSnapshots = ref(false), snapshotsError = ref('')
 const resolutionOptions=[['1024x768',16],['1280x720',16],['1600x900',16],['1920x1080',16],['1920x1200',16],['2560x1440',32],['2560x1600',32],['3840x2160',64]]
 const availableResolutions=computed(()=>resolutionOptions.filter(([,minimum])=>minimum<=Number(vram.value)))
 watch(vram,()=>{if(!availableResolutions.value.some(([size])=>size===maxResolution.value))maxResolution.value='1920x1080'})
@@ -14,6 +21,28 @@ const overlayEnabled=ref(false), overlayBase=ref(''), overlayImages=ref([]), loa
 const overlaySizeGiB=ref('')
 const cloudInitEnabled = ref(false), cloudPassword = ref(''), cloudKey = ref(0), sshPasswordAuth = ref(false)
 const sshKeys = ref([]), loadingKeys = ref(false), sshKeysError = ref('')
+
+async function loadSnapshots() {
+  if (loadingSnapshots.value) return
+  loadingSnapshots.value = true
+  snapshotsError.value = ''
+  try {
+    const items = await remu('snapshots')
+    snapshots.value = items.filter(item => item.state === 'complete' && item.node)
+    if (linkedSnapshot) {
+      const match = snapshots.value.find(item => item.id === linkedSnapshot.id &&
+        (!linkedSnapshot.node || item.node === linkedSnapshot.node))
+      if (match) snapshotChoice.value = snapshotKey(match)
+    }
+  } catch (e) {
+    snapshotsError.value = e.message
+  } finally {
+    loadingSnapshots.value = false
+  }
+}
+watch(source, type => {
+  if (type === 'snapshot' && !snapshots.value.length) loadSnapshots()
+}, { immediate: true })
 
 async function loadSSHKeys() {
   if (loadingKeys.value) return
@@ -74,7 +103,6 @@ onMounted(async()=>{try{
   if(storage[0].status==='fulfilled')rbdImages.value=storage[0].value
   if(storage[1].status==='fulfilled')shares.value=storage[1].value
   if(storage[2].status==='fulfilled')isoImages.value=storage[2].value
-  if(route.query.snapshot){source.value='snapshot';template.value=String(route.query.snapshot);sourceNode.value=String(route.query.node||'')}
   if(route.query.rawPath){disk.value=String(route.query.rawPath);targetNode.value=String(route.query.rawNode||'')}
   if(route.query.isoPath){cdrom.value=String(route.query.isoPath);order.value='cdrom'}
   if(route.query.bootRbd)disk.value=String(route.query.bootRbd)
@@ -84,8 +112,14 @@ onMounted(async()=>{try{
 }catch(e){error.value=e.message}})
 const payload=computed(()=>{
   const request={name:name.value,network:noNetwork.value?'':'lan',lan:noNetwork.value?'':lan.value}
-  if(sourceNode.value&&(source.value==='snapshot'||(!creatingDisk.value&&!usingOverlay.value)))request.source_node=sourceNode.value
-  if(source.value==='snapshot'){request.snapshot_template_id=template.value;return request}
+  if (source.value === 'snapshot') {
+    if (selectedSnapshot.value) {
+      request.snapshot_template_id = selectedSnapshot.value.id
+      request.source_node = selectedSnapshot.value.node
+    }
+    return request
+  }
+  if(sourceNode.value&&!creatingDisk.value&&!usingOverlay.value)request.source_node=sourceNode.value
   request.boot={disk:bootDisk.value,data_disks:usingOverlay.value?[]:dataDisks.value.split('\n').map(s=>s.trim()).filter(Boolean),shared_folder:shared.value?shareExport.value:'',disk_controller:diskController.value,create_disk_gib:creatingDisk.value?Number(createDisk.value):0,cdrom:cdrom.value,seed:seed.value,order:order.value,firmware:firmware.value,bios:'',kernel:kernel.value,initrd:initrd.value,append:append.value,fast_boot:fastBoot.value&&!usingOverlay.value,memory_mib:Number(memory.value),cpus:Number(cpus.value),nic:nic.value,no_network:noNetwork.value,free_page_reporting:freePages.value,memory_stats:memoryStats.value,debug_firmware:debugFirmware.value,graphics:graphics.value,vram_mib:Number(vram.value),max_width:Number(maxResolution.value.split('x')[0]),max_height:Number(maxResolution.value.split('x')[1])}
   if(overlayEnabled.value){
     request.boot.overlay_base=overlayBase.value
@@ -97,6 +131,7 @@ watch(advanced,on=>{if(on)raw.value=JSON.stringify(payload.value,null,2)})
 async function submit(){busy.value=true;error.value='';try{
   const body=advanced.value?JSON.parse(raw.value):{...payload.value}
   if(!body.name?.trim())throw new Error('VM 이름을 입력하세요.')
+  if(!advanced.value&&source.value==='snapshot'&&!selectedSnapshot.value)throw new Error('완료된 스냅샷을 선택하세요.')
   if(!advanced.value&&source.value==='disk'&&overlayEnabled.value){
     if(!targetNode.value||!selectedBase.value)throw new Error('원본 RAW가 있는 노드와 디스크를 선택하세요.')
     if(!Number.isFinite(overlaySizeGiB.value)||overlaySizeGiB.value<baseSizeGiB.value||overlaySizeGiB.value>128)
@@ -161,7 +196,26 @@ async function submit(){busy.value=true;error.value='';try{
           <label v-if="!usingOverlay">새 RAW 디스크 용량 (GiB)<input v-model.number="createDisk" type="number" min="0" max="128"></label>
           <label v-if="creatingDisk" class="wide">새 RAW 디스크 경로<input v-model.trim="newDiskPath" :placeholder="suggestedDiskPath"><small>비워두면 {{suggestedDiskPath}}에 생성합니다.</small></label>
           <label>CD-ROM ISO 경로<input v-model="cdrom" placeholder="/var/lib/remu/iso/installer.iso"></label><label>공유 ISO<select v-model="cdrom"><option value="">없음 / 직접 입력</option><option v-for="image in isoImages" :key="image.name" :value="image.path">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB</option></select></label><label>Seed 이미지<input v-model="seed" placeholder="/srv/remu/seed.iso" :disabled="cloudInitEnabled"></label><label v-if="!usingOverlay" class="wide">RBD 데이터 디스크 URI (줄마다 하나, 최대 7개)<textarea v-model="dataDisks" rows="2" placeholder="rbd:remu-vm/data-1"></textarea></label><p class="muted wide">공유 ISO는 모든 노드에서 사용할 수 있습니다. CD-ROM에서 설치하려면 부팅 순서를 CD-ROM으로 지정합니다.</p></div>
-        <div v-else class="field-grid"><label>스냅샷 ID<input v-model="template" placeholder="snap-..."></label><label>원본 노드<select v-model="sourceNode" required><option value="">선택</option><option v-for="n in nodes" :key="n.name">{{n.name}}</option></select></label></div>
+        <div v-else class="field-grid">
+          <label>스냅샷 ID
+            <select v-model="snapshotChoice" :required="!advanced" :disabled="loadingSnapshots || !snapshots.length">
+              <option value="" disabled>완료된 스냅샷 선택</option>
+              <option v-for="item in snapshots" :key="snapshotKey(item)" :value="snapshotKey(item)">
+                {{ item.id }} · {{ item.node }}{{ item.vm_name ? ` · ${item.vm_name}` : '' }}
+              </option>
+            </select>
+          </label>
+          <label>원본 노드
+            <input :value="selectedSnapshot?.node || ''" placeholder="스냅샷 선택 시 표시" readonly>
+          </label>
+          <div v-if="snapshotsError" class="actions wide">
+            <p class="error" role="alert">스냅샷 목록을 불러오지 못했습니다. {{ snapshotsError }}</p>
+            <button class="button small" type="button" @click="loadSnapshots">다시 불러오기</button>
+          </div>
+          <p v-else-if="loadingSnapshots" class="muted wide" role="status">스냅샷 목록을 불러오는 중…</p>
+          <p v-else-if="!snapshots.length" class="muted wide">선택할 수 있는 완료된 스냅샷이 없습니다.</p>
+          <p v-else-if="linkedSnapshot && !selectedSnapshot" class="muted wide">링크의 스냅샷을 사용할 수 없습니다. 목록에서 다른 스냅샷을 선택하세요.</p>
+        </div>
       </section>
       <section v-if="source==='disk'" class="panel padded">
         <h2>cloud-init</h2>

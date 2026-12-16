@@ -26,6 +26,8 @@ struct RawImage {
     allocated_bytes: u64,
     #[serde(skip_serializing_if = "String::is_empty")]
     overlay_base: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    snapshot_base: bool,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +181,7 @@ fn describe(path: &FsPath, name: String) -> Http<RawImage> {
             size_bytes: overlay.size,
             allocated_bytes: overlay.allocated,
             overlay_base: overlay.base,
+            snapshot_base: overlay.snapshot_base,
         });
     }
     if !meta.is_file()
@@ -194,6 +197,7 @@ fn describe(path: &FsPath, name: String) -> Http<RawImage> {
         size_bytes: meta.len(),
         allocated_bytes: meta.blocks().saturating_mul(512),
         overlay_base: String::new(),
+        snapshot_base: false,
     })
 }
 

@@ -176,7 +176,7 @@ function removeIso(item) {
           <thead><tr><th>이름</th><th>크기</th><th>실제 사용량</th><th>경로</th><th>작업</th></tr></thead>
           <tbody>
             <tr v-for="item in raw" :key="item.name">
-              <td><strong>{{ item.name }}</strong><small v-if="item.overlay_base">오버레이 · {{ item.overlay_base }}</small></td><td>{{ gib(item.size_bytes) }}</td>
+              <td><strong>{{ item.name }}</strong><small v-if="item.overlay_base">오버레이 · {{ item.snapshot_base ? '스냅샷 ' : '' }}{{ item.overlay_base }}</small></td><td>{{ gib(item.size_bytes) }}</td>
               <td>{{ gib(item.allocated_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td>
               <td><div v-if="canEdit" class="actions">
                 <RouterLink class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node,rawOverlay:item.overlay_base?'1':undefined})">VM 부트로 사용</RouterLink>
@@ -212,7 +212,7 @@ function removeIso(item) {
   <div v-if="resizing" class="modal-backdrop" @click.self="resizing=null">
     <form class="modal storage-resize-modal" @submit.prevent="resize">
       <div class="panel-head"><h2>{{ resizing.item.name }} 확장</h2><button type="button" class="icon-button" @click="resizing=null">×</button></div>
-      <p v-if="resizing.item.overlay_base" class="muted">이 오버레이를 연결한 VM을 중지한 뒤 확장하세요. 기존 데이터와 원본 RAW는 유지됩니다.</p>
+      <p v-if="resizing.item.overlay_base" class="muted">이 오버레이를 연결한 VM을 중지한 뒤 확장하세요. 기존 데이터와 {{ resizing.item.snapshot_base ? '원본 스냅샷' : '원본 RAW' }}는 유지됩니다.</p>
       <p v-else class="muted">디스크 크기는 늘릴 수만 있으며 사용 중에는 변경할 수 없습니다.</p>
       <label>새 크기 (GiB)<input v-model.number="newSize" type="number" :min="minimumResizeSize(resizing.item)" :max="maxSizeGiB" required></label>
       <div class="actions end"><button type="button" class="button" @click="resizing=null">취소</button><button class="primary" :disabled="busy">확장</button></div>

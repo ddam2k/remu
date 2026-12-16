@@ -54,6 +54,8 @@ struct Import {
 pub(crate) struct DiskCopy {
     pub vm: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -187,6 +189,13 @@ async fn copy_disk(
     if !crate::cluster::valid_vm_id(&request.vm) {
         return Err(bad("invalid VM ID for disk copy"));
     }
+    if request
+        .snapshot_id
+        .as_deref()
+        .is_some_and(|id| !crate::api::valid_snapshot_id(id))
+    {
+        return Err(bad("invalid snapshot ID"));
+    }
     let hash = disk_artifact(&request.source).ok_or_else(|| bad("invalid disk artifact"))?;
     let source = root(&app).map_err(internal)?.join(hash);
     if source != Path::new(&request.source) {
@@ -195,13 +204,30 @@ async fn copy_disk(
     let volumes = super::storage::root(&app)?;
     let target = volumes.join(format!("{}-{}.raw", request.vm, &hash[..12]));
     tokio::task::spawn_blocking(move || {
+        if let Some(snapshot_id) = &request.snapshot_id {
+            let overlay = volumes.join(format!("{}.raw", request.vm));
+            match disk::overlay::create_from_snapshot(
+                &volumes,
+                &overlay,
+                &source,
+                snapshot_id,
+                &request.vm,
+            ) {
+                Ok(()) => return Ok(WritableDisk { path: overlay }),
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.raw_os_error() == Some(libc::EXDEV)) => {}
+                Err(error) => return Err(error),
+            }
+        }
         materialize_disk(&source, &target)?;
         Ok::<_, anyhow::Error>(WritableDisk { path: target })
     })
     .await
     .map_err(internal)?
     .map(Json)
-    .map_err(|error| conflict(&format!("copy boot disk: {error:#}")))
+    .map_err(|error| conflict(&format!("prepare boot disk: {error:#}")))
 }
 
 fn materialize_disk(source: &Path, target: &Path) -> Result<()> {
@@ -305,8 +331,14 @@ async fn snapshot_template(
     let directory = root(&app).map_err(internal)?;
     let result = tokio::task::spawn_blocking(move || -> Result<SnapshotTemplate> {
         let manifest = app.0.store.manifest(&source.snapshot_id)?;
-        let images = app.0.store.images(&source.snapshot_id, &manifest)?;
-        let disk = import_open_file(&directory, images.disk.try_clone()?)?;
+        let disk = snapshot_disk(&directory, &source.snapshot_id, || {
+            app.0
+                .store
+                .images(&source.snapshot_id, &manifest)?
+                .disk
+                .try_clone()
+                .map_err(Into::into)
+        })?;
         let mut boot = manifest.boot;
         boot.disk = disk.path.clone();
         boot.overlay_base.clear();
@@ -319,6 +351,23 @@ async fn snapshot_template(
     .map_err(internal)?
     .map_err(|error| conflict(&format!("{error:#}")))?;
     Ok(Json(result))
+}
+
+fn snapshot_disk(root: &Path, id: &str, image: impl FnOnce() -> Result<File>) -> Result<Artifact> {
+    let reference = root.join(format!("{id}.template"));
+    if let Ok(hash) = fs::read_to_string(&reference)
+        && let Ok(path) = artifact(root, &hash)
+        && let Ok(disk) = describe(&path, &hash)
+    {
+        return Ok(disk);
+    }
+    let disk = import_open_file(root, image()?)?;
+    let temp = tempfile::NamedTempFile::new_in(root)?;
+    temp.as_file().write_all_at(disk.sha256.as_bytes(), 0)?;
+    temp.as_file().sync_all()?;
+    temp.persist(reference)?;
+    File::open(root)?.sync_all()?;
+    Ok(disk)
 }
 
 async fn import(
@@ -551,6 +600,23 @@ async fn finalize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_template_reuses_its_artifact_and_rebuilds_it_if_missing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("disk.raw");
+        fs::write(&source, [0x2a; 512])?;
+        let id = "snap-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let load = || Ok(File::open(&source)?);
+        let first = snapshot_disk(dir.path(), id, load)?;
+        let cached = snapshot_disk(dir.path(), id, || panic!("snapshot disk was rebuilt"))?;
+        assert_eq!(cached.path, first.path);
+        fs::remove_file(&first.path)?;
+        let rebuilt = snapshot_disk(dir.path(), id, load)?;
+        assert_eq!(rebuilt.path, first.path);
+        assert_eq!(fs::read(&rebuilt.path)?, [0x2a; 512]);
+        Ok(())
+    }
 
     #[test]
     fn disk_copy_retries_keep_guest_writes_and_the_immutable_artifact() -> Result<()> {

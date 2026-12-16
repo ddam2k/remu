@@ -360,7 +360,7 @@ Ceph RBD VM은 `boot.disk`에 `rbd:remu-vm/boot-image`, `boot.data_disks`에 데
 
 CephFS 공유 폴더는 `boot.shared_folder: "remu-share"` 또는 관리 API에서 생성한 `"remu-share/NAME"`으로 지정한다. 선택한 VM에서는 `remud` 내부의 VM별 파일시스템 스레드가 `libcephfs`로 해당 디렉터리에 연결하고 VirtIO-fs 요청을 처리한다. 해당 노드에서 전용 CephX 키 접근을 확인하며, 공유 폴더를 선택하지 않은 VM에는 장치를 추가하지 않는다. 게스트 마운트 방법과 보안 경계는 [CephFS 공유 폴더 문서](cephfs-shared-folder.md)를 따른다. 공유 폴더를 연결한 VM은 스냅샷을 지원하지 않는다.
 
-`snapshot_template_id`와 `source_node`를 함께 지정하면 원본 노드의 스냅샷 디스크를 대상 노드의 새 VM 전용 RAW 볼륨으로 복사한다. VM을 다시 시작해도 같은 볼륨을 사용한다. 이 방식은 **콜드 부팅**이며 스냅샷의 RAM·CPU 실행 상태를 복원하지 않는다. 새 VM에는 대상 LAN의 새 IP를 예약한다. `boot`와 `snapshot_template_id`는 함께 지정할 수 없다. CLI에서는 `remu vm start --name clone --source-node node-a --snapshot-template snap-... --lan app`을 사용한다. 메모리 상태를 포함하는 클러스터 스냅샷 복원은 아직 지원하지 않는다.
+`snapshot_template_id`와 `source_node`를 함께 지정하면 배치 노드의 읽기 전용 스냅샷 디스크에서 VM 전용 영구 RAW 오버레이를 만든다. 같은 노드에서 같은 디스크 이미지를 재사용하고 VM별 변경 블록만 저장한다. 아티팩트와 볼륨이 서로 다른 파일시스템에 있어 하드 링크를 만들 수 없으면 VM 전용 RAW 복사본을 사용한다. RAW 목록에서 스냅샷 오버레이의 `overlay_base`는 스냅샷 ID이고 `snapshot_base`는 `true`다. VM을 다시 시작해도 같은 볼륨을 사용한다. 이 방식은 **콜드 부팅**이며 스냅샷의 RAM·CPU 실행 상태를 복원하지 않는다. 새 VM에는 대상 LAN의 새 IP를 예약한다. `boot`와 `snapshot_template_id`는 함께 지정할 수 없다. CLI에서는 `remu vm start --name clone --source-node node-a --snapshot-template snap-... --lan app`을 사용한다. 메모리 상태를 포함하는 클러스터 스냅샷 복원은 아직 지원하지 않는다.
 
 ```http
 POST /v1/vms HTTP/1.1

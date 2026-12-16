@@ -898,7 +898,8 @@ impl Controller {
                  ) UPDATE remu_cluster_vm vm SET next_attempt=clock_timestamp() + interval '5 seconds'
                    FROM job,remu_cluster_node n
                    WHERE vm.cluster=$1 AND vm.id=job.id AND n.cluster=vm.cluster AND n.name=vm.node
-                   RETURNING vm.id,vm.request,vm.guest,vm.instance,n.name,n.url,n.token,vm.desired",
+                   RETURNING vm.id,vm.request,vm.guest,vm.instance,n.name,n.url,n.token,vm.desired,
+                             vm.source_request->>'snapshot_template_id'",
                 &[&self.0.name],
             ).await?
         };
@@ -933,6 +934,7 @@ impl Controller {
             let copy = DiskCopy {
                 vm: id.clone(),
                 source: source.to_owned(),
+                snapshot_id: row.get(8),
             };
             let Ok(reply) = self
                 .node_request(

@@ -26,6 +26,8 @@ fn map_bytes(size: u64) -> u64 {
 struct Manifest {
     version: u32,
     base: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    snapshot_base: bool,
     owner: String,
     size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,6 +43,7 @@ impl Manifest {
 
 pub(crate) struct Info {
     pub base: String,
+    pub snapshot_base: bool,
     pub size: u64,
     pub allocated: u64,
 }
@@ -134,6 +137,7 @@ fn manifest(path: &Path) -> Result<Manifest> {
     ensure!(
         info.version == 1
             && crate::cluster::valid_name(&info.base)
+            && (!info.snapshot_base || crate::api::valid_snapshot_id(&info.base))
             && crate::cluster::valid_vm_id(&info.owner)
             && (512..=MAX_DISK).contains(&info.size)
             && info.size % 512 == 0
@@ -151,6 +155,7 @@ pub(crate) fn info(path: &Path) -> Result<Info> {
     validate_extents(entry.size, &data, &map)?;
     Ok(Info {
         base: entry.base,
+        snapshot_base: entry.snapshot_base,
         size: entry.size,
         allocated: data
             .blocks()
@@ -264,13 +269,20 @@ pub(crate) fn inspect(
     Ok((virtual_size(base_size(&base)?, size)?, 0))
 }
 
-fn create(volumes: &Path, path: &Path, name: &str, size: Option<u64>, owner: &str) -> Result<()> {
-    let base_path = base_path(volumes, name)?;
+fn create(
+    volumes: &Path,
+    path: &Path,
+    base_path: &Path,
+    name: &str,
+    size: Option<u64>,
+    owner: &str,
+    snapshot_base: bool,
+) -> Result<()> {
     ensure!(
         base_path != path,
         "overlay and its base must have different names"
     );
-    let base = file(&base_path, false)?;
+    let base = file(base_path, false)?;
     lock(&base, libc::LOCK_SH, "overlay base")?;
     let base_size = base_size(&base)?;
     let size = virtual_size(base_size, size)?;
@@ -279,7 +291,7 @@ fn create(volumes: &Path, path: &Path, name: &str, size: Option<u64>, owner: &st
         .prefix(".creating-overlay-")
         .tempdir_in(volumes)?;
     let dir = temporary.path();
-    fs::hard_link(&base_path, dir.join(BASE))?;
+    fs::hard_link(base_path, dir.join(BASE))?;
     let data = create_file(&dir.join(DATA))?;
     data.set_len(size)?;
     data.sync_all()?;
@@ -292,6 +304,7 @@ fn create(volumes: &Path, path: &Path, name: &str, size: Option<u64>, owner: &st
         &Manifest {
             version: 1,
             base: name.to_owned(),
+            snapshot_base,
             owner: owner.to_owned(),
             size,
             base_size: (size != base_size).then_some(base_size),
@@ -310,6 +323,49 @@ fn create(volumes: &Path, path: &Path, name: &str, size: Option<u64>, owner: &st
     Ok(())
 }
 
+pub(crate) fn create_from_snapshot(
+    volumes: &Path,
+    path: &Path,
+    source: &Path,
+    snapshot_id: &str,
+    owner: &str,
+) -> Result<()> {
+    ensure!(
+        managed_name(volumes, path).is_some(),
+        "invalid overlay path"
+    );
+    ensure!(
+        crate::api::valid_snapshot_id(snapshot_id),
+        "invalid snapshot ID"
+    );
+    let original = fs::symlink_metadata(source)?;
+    ensure!(
+        original.is_file() && original.permissions().readonly(),
+        "overlay artifact must be a read-only RAW image"
+    );
+    if !is_overlay(volumes, path) {
+        create(volumes, path, source, snapshot_id, None, owner, true)?;
+    }
+    let overlay = manifest(path)?;
+    let base = fs::symlink_metadata(path.join(BASE))?;
+    ensure!(
+        overlay.owner == owner
+            && overlay.snapshot_base
+            && overlay.base == snapshot_id
+            && overlay.base_size() == original.len()
+            && base.is_file()
+            && base.dev() == original.dev()
+            && base.ino() == original.ino()
+            && overlay.modified == (base.mtime(), base.mtime_nsec()),
+        "existing VM overlay has a different owner or base"
+    );
+    validate_extents(
+        overlay.size,
+        &fs::symlink_metadata(path.join(DATA))?,
+        &fs::symlink_metadata(path.join(MAP))?,
+    )
+}
+
 pub(crate) fn open(
     volumes: &Path,
     path: &Path,
@@ -323,7 +379,15 @@ pub(crate) fn open(
     );
     if !new_base.is_empty() && !is_overlay(volumes, path) {
         inspect(volumes, path, new_base, size)?;
-        create(volumes, path, new_base, size, owner)?;
+        create(
+            volumes,
+            path,
+            &base_path(volumes, new_base)?,
+            new_base,
+            size,
+            owner,
+            false,
+        )?;
     }
     open_existing(volumes, path, true, |info| {
         ensure!(
@@ -450,9 +514,47 @@ pub(crate) fn remove(volumes: &Path, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     const FIRST: &str = "vm-11111111111111111111111111111111";
     const SECOND: &str = "vm-22222222222222222222222222222222";
+
+    #[test]
+    fn snapshot_overlays_share_a_read_only_base_and_persist_independent_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let volumes = dir.path().join("volumes");
+        fs::create_dir(&volumes)?;
+        let source = dir.path().join("artifact");
+        fs::write(&source, [0x29; BLOCK * 2])?;
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o400))?;
+        let id = "snap-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let first = volumes.join("first.raw");
+        let second = volumes.join("second.raw");
+
+        create_from_snapshot(&volumes, &first, &source, id, FIRST)?;
+        create_from_snapshot(&volumes, &second, &source, id, SECOND)?;
+        let image = info(&first)?;
+        assert_eq!(image.base, id);
+        assert!(image.snapshot_base);
+        assert_eq!(image.allocated, 0);
+        assert_eq!(fs::metadata(&source)?.nlink(), 3);
+        assert!(create_from_snapshot(&volumes, &first, &source, id, SECOND).is_err());
+
+        let mut disk = open(&volumes, &first, "", None, FIRST)?;
+        disk.write(0, &[0])?;
+        disk.flush()?;
+        create_from_snapshot(&volumes, &first, &source, id, FIRST)?;
+        drop(disk);
+        fs::remove_file(&source)?;
+        let disk = open(&volumes, &first, "", None, FIRST)?;
+        let sibling = open(&volumes, &second, "", None, SECOND)?;
+        let mut bytes = [0; 2];
+        disk.read(0, &mut bytes)?;
+        assert_eq!(bytes, [0, 0x29]);
+        sibling.read(0, &mut bytes)?;
+        assert_eq!(bytes, [0x29; 2]);
+        Ok(())
+    }
 
     #[test]
     fn overlays_preserve_zero_writes_and_keep_the_base_protected_when_closed() -> Result<()> {
