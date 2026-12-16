@@ -20,7 +20,8 @@ const resolutionOptions=[['1024x768',16],['1280x720',16],['1600x900',16],['1920x
 const availableResolutions=computed(()=>resolutionOptions.filter(([,minimum])=>minimum<=Number(displayVram.value)))
 watch(displayVram,()=>{if(!availableResolutions.value.some(([size])=>size===displayResolution.value))displayResolution.value='1920x1080'})
 let displayReady=false,computeReady=false
-let timer,screenReconnect,screenWs,screenGeneration=0,screenRender=Promise.resolve(),terminal,fitAddon,firstLoad=true,mouseButtons=0
+let timer,screenReconnect,screenWs,screenGeneration=0,screenRender=Promise.resolve(),terminal,firstLoad=true,mouseButtons=0
+let consoleResize
 let consoleWs,consoleReconnect,consoleStream='',consoleOffset=0n
 const consoleEncoder=new TextEncoder(),consoleDecoder=new TextDecoder()
 let wheelRemainder=0
@@ -237,14 +238,24 @@ function sendRaw(data){
   return true
 }
 function mountConsole(){
-  if(!consoleHost.value||terminal)return
+  const host=consoleHost.value
+  if(!host||terminal)return
   terminal=new Terminal({disableStdin:!consoleWritable.value,cursorBlink:true,fontFamily:'ui-monospace,SFMono-Regular,monospace',fontSize:13,scrollback:10000,theme:{background:'#101d2c',foreground:'#b7d9c3'}})
-  fitAddon=new FitAddon()
+  const fitAddon=new FitAddon()
   terminal.loadAddon(fitAddon)
-  terminal.open(consoleHost.value)
+  terminal.open(host)
   fitAddon.fit()
+  consoleResize=new ResizeObserver(()=>fitAddon.fit())
+  consoleResize.observe(host)
   terminal.onData(sendRaw)
   terminal.focus()
+}
+function unmountConsole(){
+  stopConsole()
+  consoleResize?.disconnect()
+  consoleResize=null
+  terminal?.dispose()
+  terminal=null
 }
 function reloadConsole(){
   stopConsole()
@@ -255,7 +266,6 @@ function reloadConsole(){
   terminal?.reset()
   connectConsole()
 }
-function resizeConsole(){fitAddon?.fit()}
 watch(consoleWritable,value=>{if(terminal)terminal.options.disableStdin=!value})
 watch(vm,()=>{
   if(tab.value==='console'&&!stopped.value&&consoleStatus.value==='stopped'){
@@ -265,7 +275,7 @@ watch(vm,()=>{
 })
 watch(tab,async value=>{
   if(value==='console'){await nextTick();mountConsole();reloadConsole()}
-  else if(terminal){stopConsole();terminal.dispose();terminal=null;fitAddon=null}
+  else unmountConsole()
   if(value==='screen'){await nextTick();connectScreen()}
   else{exitScreenFullscreen();stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock()}
 })
@@ -327,9 +337,9 @@ async function changeIso(mount){busy.value=true;error.value='';notice.value='';t
   await load()
 }catch(e){error.value=e.message}finally{busy.value=false}}
 function snapshotDate(value){return value?new Date(value).toLocaleString('ko-KR'):'기록 없음'}
-onMounted(async()=>{window.addEventListener('resize',resizeConsole);document.addEventListener('pointerlockchange',graphicLockChanged);document.addEventListener('fullscreenchange',screenFullscreenChanged);document.addEventListener('visibilitychange',screenVisibility);await load();await loadIso();timer=setInterval(()=>{load();if(snapshotId.value&&snapshot.value?.state==='saving')checkSnapshot();if(tab.value==='snapshots'&&++snapshotTicks%5===0)loadSnapshots()},2000);connectScreen()})
+onMounted(async()=>{document.addEventListener('pointerlockchange',graphicLockChanged);document.addEventListener('fullscreenchange',screenFullscreenChanged);document.addEventListener('visibilitychange',screenVisibility);await load();await loadIso();timer=setInterval(()=>{load();if(snapshotId.value&&snapshot.value?.state==='saving')checkSnapshot();if(tab.value==='snapshots'&&++snapshotTicks%5===0)loadSnapshots()},2000);connectScreen()})
 onBeforeUnmount(()=>{exitScreenFullscreen()})
-onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock();document.removeEventListener('pointerlockchange',graphicLockChanged);document.removeEventListener('fullscreenchange',screenFullscreenChanged);document.removeEventListener('visibilitychange',screenVisibility);window.removeEventListener('resize',resizeConsole);stopConsole();terminal?.dispose();terminal=null;fitAddon=null})
+onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock();document.removeEventListener('pointerlockchange',graphicLockChanged);document.removeEventListener('fullscreenchange',screenFullscreenChanged);document.removeEventListener('visibilitychange',screenVisibility);unmountConsole()})
 </script>
 <template>
   <div class="page-head"><div><div class="eyebrow">VIRTUAL MACHINE</div><h1>{{vm?.name||id}}</h1><p class="mono">{{id}}</p></div><RouterLink class="button" to="/vms">← VM 목록</RouterLink></div>
@@ -375,7 +385,7 @@ onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(docum
       <div class="panel-head"><div><div class="eyebrow">SERIAL / TTY S0</div><h2>시리얼 콘솔</h2></div><button class="button" @click="reloadConsole">로그 다시 읽기</button></div>
       <p v-if="consoleStatus!=='connected'" class="muted" role="status">{{consoleStatus==='stopped'?'VM이 중지됐습니다.':consoleStatus==='disconnected'?'콘솔 연결이 끊겼습니다.':'콘솔 연결 중…'}}</p>
       <p v-if="consoleError" class="error-banner" role="alert">{{consoleError}}</p>
-      <div ref="consoleHost" class="terminal xterm-host"></div>
+      <div class="serial-console"><div ref="consoleHost" class="xterm-host"></div></div>
       <form v-if="auth.user.role!=='viewer'" class="console-input" @submit.prevent="send"><input v-model="input" placeholder="텍스트 입력 후 Enter" :disabled="!consoleWritable"><button class="primary" :disabled="!consoleWritable">전송</button></form>
       <p class="muted">터미널을 클릭하면 방향키·Enter 등 키 입력을 VM으로 보낼 수 있습니다.</p>
     </section>
