@@ -117,9 +117,10 @@ pub(super) async fn boot_profile(
     if request.disk.is_empty() || crate::rbd::is_uri(&request.disk) {
         return Err(bad("boot profiles require a stopped RAW disk"));
     }
+    let volumes = app.0.store.root.join("volumes");
     let result = tokio::task::spawn_blocking(move || {
         if request.extract {
-            boot::offline::extract(Path::new(&request.disk))
+            boot::offline::extract(Path::new(&request.disk), &volumes)
         } else {
             boot::offline::ready(&request.disk)
         }
@@ -188,10 +189,8 @@ pub(super) async fn inspect(
     let path = Path::new(&boot.disk);
     let volumes = app.0.store.root.join("volumes");
     if !boot.overlay_base.is_empty() || crate::disk::overlay::is_overlay(&volumes, path) {
-        if boot.fast_boot || boot.create_disk_gib != 0 {
-            return Err(bad(
-                "overlays require firmware or explicit kernel boot and use the overlay size field",
-            ));
+        if boot.create_disk_gib != 0 {
+            return Err(bad("overlays use the overlay size field"));
         }
         let (bytes, allocated) = crate::disk::overlay::inspect(
             &volumes,

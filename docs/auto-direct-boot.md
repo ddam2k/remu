@@ -6,6 +6,8 @@ Linux VM은 첫 설치와 최초 정상 부팅에 UEFI를 사용한다. 게스�
 
 현재 remu의 `fast_boot`은 RAW 디스크 옆 `DISK.boot.json`에서 `kernel`, `initrd`, `args`를 읽고 직접 부팅을 시도한다. 프로필 읽기 오류와 알려진 부팅 실패에는 UEFI로 재시도한다. `tools/prepare-fast-boot.sh`는 ext4 루트 파티션 하나를 읽는 수동 도구이므로 LVM, 별도 `/boot`, XFS, Btrfs를 포함한 일반 Linux 설치 전체의 자동 발견 수단으로 사용하지 않는다.
 
+중지된 VM의 관리 화면에서는 단일 RAW와 영구 RAW 오버레이의 ext4 또는 XFS에서 GRUB 기본 부팅 항목을 읽기 전용으로 추출할 수 있다. Rocky Linux의 GRUB2 BLS 항목과 별도 XFS `/boot`를 지원한다. 이 방식은 관리자가 실행하며, 커널 또는 기본 부팅 항목이 바뀌면 다시 추출해야 한다. XFS 읽기에는 [MIT 라이선스의 lamxfs](../licenses/lamxfs-MIT.txt)를 사용한다.
+
 ## 공통 흐름
 
 1. 게스트에 설치된 경량 에이전트가 첫 정상 부팅 완료 후 실행된다. systemd 배포판은 서비스, OpenRC 배포판은 서비스 스크립트를 사용한다. 에이전트가 설치되지 않은 VM은 계속 UEFI로 부팅한다.

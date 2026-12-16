@@ -1112,6 +1112,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lamxfs"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5357c69ceba7772e4eb3950c5af7ab19d218ae4cfb91243558c31f74ffd453a9"
+dependencies = [
+ "crc",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1530,12 +1539,14 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "crc",
  "ext4-view",
  "flate2",
  "futures-util",
  "getrandom 0.3.4",
  "kvm-bindings",
  "kvm-ioctls",
+ "lamxfs",
  "libc",
  "png",
  "ruzstd",

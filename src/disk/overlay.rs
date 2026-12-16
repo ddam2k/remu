@@ -325,22 +325,38 @@ pub(crate) fn open(
         inspect(volumes, path, new_base, size)?;
         create(volumes, path, new_base, size, owner)?;
     }
+    open_existing(volumes, path, true, |info| {
+        ensure!(
+            new_base.is_empty() || (new_base == info.base && owner == info.owner),
+            "overlay disk name already exists"
+        );
+        ensure!(
+            new_base.is_empty() || size.unwrap_or(info.base_size()) == info.size,
+            "overlay already exists with a different size"
+        );
+        Ok(())
+    })
+}
+
+pub(crate) fn open_read_only(volumes: &Path, path: &Path) -> Result<Disk> {
+    open_existing(volumes, path, false, |_| Ok(()))
+}
+
+fn open_existing(
+    volumes: &Path,
+    path: &Path,
+    writable: bool,
+    validate: impl FnOnce(&Manifest) -> Result<()>,
+) -> Result<Disk> {
     ensure!(
         is_overlay(volumes, path),
         "overlay disk is unavailable on this node"
     );
-    let data = file(&path.join(DATA), true)?;
+    let data = file(&path.join(DATA), writable)?;
     lock(&data, libc::LOCK_EX, "overlay disk")?;
     let info = manifest(path)?;
-    ensure!(
-        new_base.is_empty() || (new_base == info.base && owner == info.owner),
-        "overlay disk name already exists"
-    );
-    ensure!(
-        new_base.is_empty() || size.unwrap_or(info.base_size()) == info.size,
-        "overlay already exists with a different size"
-    );
-    let map = file(&path.join(MAP), true)?;
+    validate(&info)?;
+    let map = file(&path.join(MAP), writable)?;
     validate_extents(info.size, &data.metadata()?, &map.metadata()?)?;
     let base = file(&path.join(BASE), false)?;
     lock(&base, libc::LOCK_SH, "overlay base")?;
@@ -451,6 +467,7 @@ mod tests {
         let mut disk = open(root, &first, "base", None, FIRST)?;
         let sibling = open(root, &second, "base", None, SECOND)?;
         assert!(open(root, &first, "", None, FIRST).is_err());
+        assert!(open_read_only(root, &first).is_err());
         disk.write(0, &[0; BLOCK])?;
         disk.write(BLOCK as u64, &[5])?;
         disk.flush()?;
@@ -460,7 +477,7 @@ mod tests {
         assert!(open(root, &first, "base", None, SECOND).is_err());
         assert!(open(root, &root.join("nested.raw"), "first", None, FIRST).is_err());
 
-        let disk = open(root, &first, "", None, FIRST)?;
+        let disk = open_read_only(root, &first)?;
         let sibling = open(root, &second, "", None, SECOND)?;
         let mut bytes = [0; BLOCK + 2];
         disk.read(0, &mut bytes)?;

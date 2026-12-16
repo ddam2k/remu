@@ -59,7 +59,7 @@ VM 생성 시 ISO 응답의 `path`를 `boot.cdrom`에 넣는다. 모든 노드�
 
 `POST /v1/vms`의 `boot.cloud_init`에는 `password_hash`(SHA-512 crypt), `ssh_public_key`(OpenSSH 공개키), `ssh_password_auth`(기본값 `false`)를 지정할 수 있다. 해시와 공개키 중 하나 이상이 필요하며 SSH 비밀번호 로그인을 허용하려면 해시가 필요하다. 부트 디스크가 필요하며 이 설정은 `boot.seed`와 같은 CD-ROM 슬롯을 쓴다. NoCloud 인스턴스 ID는 VM ID를 사용한다. [NoCloud 데이터 소스](https://docs.cloud-init.io/en/24.2/reference/datasources/nocloud.html)
 
-정지된 일반 RAW 디스크 VM의 부팅 방식은 `GET /v1/vms/{vm}/boot`로 확인하고, `PUT /v1/vms/{vm}/boot`에 `{"action":"extract"}`를 보내 부팅 정보를 추출한다. 노드는 `sfdisk`로 파티션을 확인하고 ext4의 GRUB 기본 항목에서 커널, initrd, 인수를 읽기 전용으로 추출한다. 추출이 완료되면 다음 시작의 직접 부팅이 활성화된다. 추출이 실패하면 응답의 `error`에 원인이 표시되고 VM에 설정된 UEFI 또는 BIOS를 사용한다.
+정지된 RAW 디스크 VM의 부팅 방식은 `GET /v1/vms/{vm}/boot`로 확인하고, `PUT /v1/vms/{vm}/boot`에 `{"action":"extract"}`를 보내 부팅 정보를 추출한다. 단일 RAW와 영구 RAW 오버레이를 지원한다. 오버레이를 사용할 경우 노드는 원본과 변경분을 합쳐 읽은 디스크에서 파티션을 확인한다. ext4 또는 XFS의 GRUB 기본 항목에서 커널, initrd, 인수를 추출하며 Rocky Linux의 GRUB2 BLS 항목도 지원한다. 디스크는 읽기 전용으로 열고 추출한 파일은 별도로 저장한다. 추출이 완료되면 다음 시작의 직접 부팅이 활성화된다. 추출이 실패하면 응답의 `error`에 원인이 표시되고 VM에 설정된 UEFI 또는 BIOS를 사용한다.
 
 `{"action":"firmware"}`로 기존 펌웨어 부팅을 선택할 수 있다. 유효한 프로필이 있으면 `{"action":"direct"}`로 직접 부팅을 다시 선택한다. 현재 방식은 `direct`, 프로필 사용 가능 여부는 `profile_available`에 표시된다.
 

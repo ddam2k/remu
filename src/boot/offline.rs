@@ -1,6 +1,14 @@
-use crate::{api::Boot, disk::MAX_DISK};
+mod bls;
+mod filesystem;
+mod partition_table;
+
+use crate::{
+    api::Boot,
+    disk::{self, Disk, MAX_DISK},
+};
 use anyhow::{Context, Result, bail, ensure};
-use ext4_view::{Ext4, Ext4Error, Ext4Read};
+use ext4_view::Ext4Read;
+use filesystem::BootFs;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,10 +24,44 @@ const MAX_GRUB: u64 = 1 << 20;
 const MAX_KERNEL: u64 = 128 << 20;
 const MAX_INITRD: u64 = 512 << 20;
 
+enum DiskImage {
+    Raw(File),
+    Overlay(Box<Disk>),
+}
+
+impl DiskImage {
+    fn read_at(&self, start: u64, bytes: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::Raw(file) => file.read_exact_at(bytes, start),
+            Self::Overlay(disk) => disk.read(start, bytes),
+        }
+    }
+}
+
 struct Partition {
-    disk: Arc<File>,
+    disk: Arc<DiskImage>,
     offset: u64,
     len: u64,
+}
+
+impl Partition {
+    fn read_at(&self, start: u64, bytes: &mut [u8]) -> io::Result<()> {
+        if start > self.len || bytes.len() as u64 > self.len - start {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "read outside partition",
+            ));
+        }
+        self.disk.read_at(self.offset + start, bytes)
+    }
+}
+
+impl lamxfs::BlockRead for Partition {
+    type Error = io::Error;
+
+    fn read_at(&mut self, start: u64, bytes: &mut [u8]) -> io::Result<()> {
+        Partition::read_at(self, start, bytes)
+    }
 }
 
 impl Ext4Read for Partition {
@@ -28,12 +70,7 @@ impl Ext4Read for Partition {
         start: u64,
         bytes: &mut [u8],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if start > self.len || bytes.len() as u64 > self.len - start {
-            return Err(
-                io::Error::new(io::ErrorKind::UnexpectedEof, "read outside partition").into(),
-            );
-        }
-        Ok(self.disk.read_exact_at(bytes, self.offset + start)?)
+        Ok(self.read_at(start, bytes)?)
     }
 }
 
@@ -54,12 +91,8 @@ struct PartitionList {
     partitiontable: PartitionTable,
 }
 
-fn partitions(disk: &Arc<File>, len: u64) -> Result<Vec<Partition>> {
-    let mut partitions = vec![Partition {
-        disk: disk.clone(),
-        offset: 0,
-        len,
-    }];
+fn raw_partitions(disk: &File, len: u64) -> Result<Vec<(u64, u64)>> {
+    let mut partitions = Vec::new();
     let disk_path = format!("/proc/{}/fd/{}", std::process::id(), disk.as_raw_fd());
     let output = Command::new("sfdisk")
         .args(["--json", "--", &disk_path])
@@ -77,30 +110,36 @@ fn partitions(disk: &Arc<File>, len: u64) -> Result<Vec<Partition>> {
                 continue;
             };
             if size != 0 && offset != 0 && offset <= len && size <= len - offset {
-                partitions.push(Partition {
-                    disk: disk.clone(),
-                    offset,
-                    len: size,
-                });
+                partitions.push((offset, size));
             }
         }
     }
     Ok(partitions)
 }
 
+#[derive(Default)]
 struct GrubEntry {
     kernel: String,
     initrds: Vec<String>,
     args: String,
 }
 
-fn grub_entry(config: &str, env: &str) -> Result<GrubEntry> {
+fn grubenv<'a>(env: &'a str, key: &str) -> Option<&'a str> {
+    env.lines()
+        .filter_map(|line| line.split_once('='))
+        .find_map(|(name, value)| (name == key && !value.is_empty()).then_some(value))
+}
+
+fn persistent_entry(env: &str) -> Result<()> {
     ensure!(
-        !env.lines().any(|line| line
-            .strip_prefix("next_entry=")
-            .is_some_and(|value| !value.is_empty())),
+        grubenv(env, "next_entry").is_none(),
         "GRUB has a one-time boot entry; use firmware boot"
     );
+    Ok(())
+}
+
+fn grub_entry(config: &str, env: &str) -> Result<GrubEntry> {
+    persistent_entry(env)?;
     let mut index = 0;
     for line in config.lines().map(str::trim) {
         if let Some(value) = line.strip_prefix("set default=") {
@@ -124,11 +163,7 @@ fn grub_entry(config: &str, env: &str) -> Result<GrubEntry> {
         .skip_while(|line| !line.starts_with("menuentry ") && !line.starts_with("submenu "));
     let mut ordinal = 0;
     let mut selected = false;
-    let mut entry = GrubEntry {
-        kernel: String::new(),
-        initrds: Vec::new(),
-        args: String::new(),
-    };
+    let mut entry = GrubEntry::default();
     for line in lines {
         if line.starts_with("menuentry ") || line.starts_with("submenu ") {
             if ordinal == index {
@@ -168,11 +203,6 @@ fn grub_entry(config: &str, env: &str) -> Result<GrubEntry> {
                     .strip_suffix(" $vt_handoff")
                     .or_else(|| args.strip_suffix(" ${vt_handoff}"))
                     .unwrap_or(args);
-                ensure!(
-                    !args.contains(['$', '\\', '\0'])
-                        && args.split_whitespace().any(|arg| arg.starts_with("root=")),
-                    "GRUB kernel arguments are dynamic or do not specify a root device"
-                );
                 entry.args = args.to_owned();
             }
             "initrd" | "initrdefi" => {
@@ -187,31 +217,40 @@ fn grub_entry(config: &str, env: &str) -> Result<GrubEntry> {
             _ => {}
         }
     }
+    validate_entry(&entry)?;
+    Ok(entry)
+}
+
+fn validate_entry(entry: &GrubEntry) -> Result<()> {
     ensure!(
         !entry.kernel.is_empty() && !entry.initrds.is_empty(),
         "GRUB default has no kernel and initrd pair"
     );
+    ensure!(
+        !entry.args.contains(['$', '\\', '\0'])
+            && entry
+                .args
+                .split_whitespace()
+                .any(|arg| arg.starts_with("root=")),
+        "GRUB kernel arguments are dynamic or do not specify a root device"
+    );
     for path in std::iter::once(&entry.kernel).chain(&entry.initrds) {
-        ensure!(
-            path.starts_with('/') && !path.contains(['$', '\\', '\'', '"', '\0']),
-            "GRUB boot file path is dynamic or unsupported"
-        );
+        validate_boot_path(path)?;
     }
-    Ok(entry)
+    Ok(())
 }
 
-fn read_grub(fs: &Ext4, path: &str) -> Result<Option<String>> {
-    match fs.metadata(path) {
-        Ok(info) => {
-            ensure!(
-                info.file_type().is_regular_file() && info.len() <= MAX_GRUB,
-                "invalid GRUB file {path}"
-            );
-            Ok(Some(fs.read_to_string(path)?))
-        }
-        Err(Ext4Error::NotFound) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+fn validate_boot_path(path: &str) -> Result<()> {
+    ensure!(
+        path.starts_with('/')
+            && !path.contains(['$', '\\', '\'', '"', '\0'])
+            && !path.contains(char::is_whitespace)
+            && !path
+                .split('/')
+                .any(|component| matches!(component, "." | "..")),
+        "GRUB boot file path is dynamic or unsupported"
+    );
+    Ok(())
 }
 
 pub(super) fn profile_path(disk: &Path) -> PathBuf {
@@ -236,19 +275,17 @@ pub(crate) fn ready(disk: &str) -> Result<()> {
 }
 
 fn copy_file(
-    fs: &Ext4,
+    fs: &mut BootFs,
     source: &str,
     output: &mut File,
     remaining: u64,
     hash: &mut Sha256,
 ) -> Result<u64> {
-    let info = fs.metadata(source)?;
-    ensure!(
-        info.file_type().is_regular_file() && info.len() > 0 && info.len() <= remaining,
-        "invalid size for {source}"
-    );
-    let mut input = fs.open(source)?;
-    hash.update(info.len().to_le_bytes());
+    let (len, mut input) = fs
+        .open_file(source)?
+        .with_context(|| format!("missing boot file {source}"))?;
+    ensure!(len > 0 && len <= remaining, "invalid size for {source}");
+    hash.update(len.to_le_bytes());
     let mut buffer = [0; 64 * 1024];
     let mut copied = 0;
     loop {
@@ -257,18 +294,15 @@ fn copy_file(
             break;
         }
         copied += size as u64;
-        ensure!(
-            copied <= info.len(),
-            "boot file {source} grew while reading"
-        );
+        ensure!(copied <= len, "boot file {source} grew while reading");
         output.write_all(&buffer[..size])?;
         hash.update(&buffer[..size]);
     }
-    ensure!(copied == info.len(), "boot file {source} is incomplete");
+    ensure!(copied == len, "boot file {source} is incomplete");
     Ok(copied)
 }
 
-fn publish(disk: &Path, fs: &Ext4, entry: GrubEntry) -> Result<()> {
+fn publish(disk: &Path, fs: &mut BootFs, entry: GrubEntry) -> Result<()> {
     let parent = disk.parent().context("RAW disk has no parent directory")?;
     let stage = tempfile::Builder::new()
         .prefix(".direct-boot-")
@@ -326,39 +360,88 @@ fn publish(disk: &Path, fs: &Ext4, entry: GrubEntry) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn extract(path: &Path) -> Result<()> {
-    let disk = Arc::new(File::open(path).context("open the stopped VM RAW disk")?);
-    let metadata = disk.metadata()?;
-    ensure!(
-        metadata.is_file()
-            && (512..=MAX_DISK).contains(&metadata.len())
-            && metadata.len() % 512 == 0,
-        "invalid RAW boot disk"
-    );
-    if unsafe { libc::flock(disk.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error()).context("VM disk is in use");
-    }
+pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
+    let (disk, len) = if disk::overlay::is_overlay(volumes, path) {
+        let disk = disk::overlay::open_read_only(volumes, path)?;
+        let len = disk.len;
+        (DiskImage::Overlay(Box::new(disk)), len)
+    } else {
+        let file = File::open(path).context("open the stopped VM RAW disk")?;
+        let metadata = file.metadata()?;
+        let len = metadata.len();
+        ensure!(
+            metadata.is_file() && (512..=MAX_DISK).contains(&len) && len % 512 == 0,
+            "invalid RAW boot disk"
+        );
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error()).context("VM disk is in use");
+        }
+        (DiskImage::Raw(file), len)
+    };
+    let ranges = match &disk {
+        DiskImage::Raw(file) => raw_partitions(file, len)?,
+        DiskImage::Overlay(_) => partition_table::read(&disk, len)?,
+    };
+    let disk = Arc::new(disk);
     let mut found = None;
-    for part in partitions(&disk, metadata.len())? {
-        let Ok(fs) = Ext4::load(Box::new(part)) else {
-            continue;
+    let mut unreadable = None;
+    for (offset, len) in std::iter::once((0, len)).chain(ranges) {
+        let mut fs = match BootFs::load(Partition {
+            disk: disk.clone(),
+            offset,
+            len,
+        }) {
+            Ok(Some(fs)) => fs,
+            Ok(None) => continue,
+            Err(error) => {
+                unreadable
+                    .get_or_insert(error.context(format!("read boot filesystem at byte {offset}")));
+                continue;
+            }
         };
-        for path in ["/boot/grub/grub.cfg", "/grub/grub.cfg"] {
-            if let Some(config) = read_grub(&fs, path)? {
+        if let Some(entry) = find_entry(&mut fs)? {
+            ensure!(
+                found.is_none(),
+                "more than one GRUB configuration was found"
+            );
+            found = Some((fs, entry));
+        }
+    }
+    let Some((mut fs, entry)) = found else {
+        if let Some(error) = unreadable {
+            return Err(error);
+        }
+        bail!("no GRUB configuration found in a readable ext4 or XFS filesystem")
+    };
+    publish(path, &mut fs, entry)
+}
+
+fn find_entry(fs: &mut BootFs) -> Result<Option<GrubEntry>> {
+    let mut found = None;
+    for boot in ["/boot", ""] {
+        for grub in ["grub", "grub2"] {
+            let dir = format!("{boot}/{grub}");
+            if let Some(config) = fs.read_config(&format!("{dir}/grub.cfg"))? {
                 ensure!(
                     found.is_none(),
                     "more than one GRUB configuration was found"
                 );
-                let env_path = path.replace("grub.cfg", "grubenv");
-                let env = read_grub(&fs, &env_path)?.unwrap_or_default();
-                found = Some((fs.clone(), grub_entry(&config, &env)?));
+                let env = fs
+                    .read_config(&format!("{dir}/grubenv"))?
+                    .unwrap_or_default();
+                let entry = if config.lines().any(|line| line.trim() == "blscfg") {
+                    persistent_entry(&env)?;
+                    let entry = bls::read(fs, boot, &config, &env)?;
+                    validate_entry(&entry)?;
+                    entry
+                } else {
+                    grub_entry(&config, &env)?
+                };
+                found = Some(entry);
             }
         }
     }
-    let Some((fs, entry)) = found else {
-        bail!("no GRUB configuration found in a readable ext4 filesystem")
-    };
-    publish(path, &fs, entry)
+    Ok(found)
 }
 
 #[cfg(test)]

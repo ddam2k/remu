@@ -1247,11 +1247,8 @@ fn work(
                     || disk::overlay::is_overlay(&volumes, Path::new(&active.disk)) =>
                 {
                     ensure!(
-                        !entry.managed
-                            && !request.template_disk
-                            && !active.fast_boot
-                            && active.create_disk_gib == 0,
-                        "persistent overlays use regular VMs and firmware or explicit kernel boot"
+                        !entry.managed && !request.template_disk && active.create_disk_gib == 0,
+                        "persistent overlays require a regular VM and use the overlay size field"
                     );
                     Some(disk::overlay::open(
                         &volumes,
