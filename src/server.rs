@@ -1290,6 +1290,7 @@ fn work(
                 mac,
                 extra_networks,
                 restore_devices.take(),
+                &vm_id,
             )?;
             if let Some(video) = images.as_ref().and_then(|image| image.video.as_ref()) {
                 board.load_video(video)?;

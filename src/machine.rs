@@ -160,9 +160,15 @@ impl Machine {
         devices: Option<Devices>,
     ) -> Result<Self> {
         let network = Network::open(request, cfg.no_network, mac)?;
-        Self::with_networks(cfg, memory, disk, network, mac, Vec::new(), devices)
+        let vm_id = if cfg.cloud_init.is_some() {
+            crate::api::random_id()?
+        } else {
+            String::new()
+        };
+        Self::with_networks(cfg, memory, disk, network, mac, Vec::new(), devices, &vm_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_networks(
         cfg: Boot,
         mut memory: Memory,
@@ -171,8 +177,13 @@ impl Machine {
         mac: [u8; 6],
         extra_networks: Vec<(Network, [u8; 6])>,
         devices: Option<Devices>,
+        vm_id: &str,
     ) -> Result<Self> {
-        let cd = [Cd::open(&cfg.cdrom)?, Cd::open(&cfg.seed)?];
+        let seed = match &cfg.cloud_init {
+            Some(config) => Some(Cd::from_image(boot::cloud_init::image(config, vm_id)?)),
+            None => Cd::open(&cfg.seed)?,
+        };
+        let cd = [Cd::open(&cfg.cdrom)?, seed];
         let video_rom = if cfg.graphics && cfg.kernel.is_empty() && cfg.firmware == "bios" {
             Some(std::fs::read(
                 "/usr/share/seabios/vgabios-bochs-display.bin",

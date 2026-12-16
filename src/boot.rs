@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) mod cloud_init;
 pub(crate) mod offline;
 
 pub const OVMF: &[u8] = include_bytes!("../firmware/edk2-x86_64-code.fd");
@@ -109,6 +110,13 @@ pub fn validate(b: &Boot) -> Result<()> {
         b.seed.is_empty() || !b.cdrom.is_empty(),
         "seed requires cdrom"
     );
+    if let Some(config) = &b.cloud_init {
+        ensure!(
+            !b.disk.is_empty() && b.seed.is_empty(),
+            "cloud-init requires a boot disk and uses the seed CD-ROM slot"
+        );
+        cloud_init::validate(config)?;
+    }
     if b.fast_boot {
         ensure!(
             !crate::rbd::is_uri(&b.disk),
@@ -153,6 +161,7 @@ pub fn can_snapshot(b: &Boot) -> bool {
         && b.data_disks.is_empty()
         && !b.disk.is_empty()
         && b.cdrom.is_empty()
+        && b.cloud_init.is_none()
         && b.disk_controller == "virtio-blk"
         && (b.no_network || b.nic == "virtio-net")
 }

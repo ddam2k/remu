@@ -1675,6 +1675,9 @@ async fn service_group_create(
         return Err(bad("invalid snapshot ID"));
     }
     if let Some(boot) = &mut config.boot {
+        if boot.cloud_init.is_some() {
+            return Err(bad("cloud-init is supported for individual VM creation"));
+        }
         boot.memory_stats |= config.autoscale.memory_target_percent != 0;
         boot::validate(boot).map_err(|error| bad(error.to_string()))?;
         if crate::rbd::is_uri(&boot.disk) {

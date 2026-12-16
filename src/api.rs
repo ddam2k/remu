@@ -37,6 +37,8 @@ pub struct Boot {
     pub create_disk_gib: u16,
     pub cdrom: String,
     pub seed: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_init: Option<CloudInit>,
     pub order: String,
     pub firmware: String,
     pub bios: String,
@@ -71,6 +73,7 @@ impl Default for Boot {
             create_disk_gib: 0,
             cdrom: String::new(),
             seed: String::new(),
+            cloud_init: None,
             order: "disk".into(),
             firmware: "bios".into(),
             bios: String::new(),
@@ -90,6 +93,27 @@ impl Default for Boot {
             max_width: 1920,
             max_height: 1080,
         }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudInit {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ssh_public_key: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh_password_auth: bool,
+}
+
+impl std::fmt::Debug for CloudInit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudInit")
+            .field("password_configured", &!self.password_hash.is_empty())
+            .field("ssh_key_configured", &!self.ssh_public_key.is_empty())
+            .field("ssh_password_auth", &self.ssh_password_auth)
+            .finish()
     }
 }
 

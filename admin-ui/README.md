@@ -48,6 +48,8 @@ cd admin-ui/server
 
 **키 생성**은 Ed25519 공개키를 내 계정에 등록하고 OpenSSH 개인키 파일 `id_ed25519`를 다운로드한다. 개인키는 생성 응답으로 한 번 전달되며 REmu는 공개키만 저장한다.
 
+**VM 생성 → cloud-init → 기본 계정 로그인 설정**에서 비밀번호를 입력하거나 내 계정에 등록한 SSH 공개키를 선택할 수 있다. 두 가지를 함께 설정할 수도 있다. Rocky Linux GenericCloud의 기본 계정은 `rocky`다. 비밀번호는 기본으로 게스트 콘솔에서 사용하며, **SSH 비밀번호 로그인 허용**을 선택하면 SSH에서도 사용할 수 있다. 관리 서버는 평문 비밀번호를 SHA-512 crypt 해시로 바꿔 전달한다. 노드는 부팅할 때 NoCloud 초기화 디스크를 메모리에서 생성한다. 관리 서버 바이너리를 배포할 때는 [해시 라이브러리 라이선스 고지](cloud-init-third-party-notices.txt)를 함께 제공한다. [NoCloud 초기화 디스크](https://docs.cloud-init.io/en/24.2/reference/datasources/nocloud.html)
+
 VM 목록과 상세 화면에는 CPU 사용률, 게스트 메모리 사용량, 호스트 상주 RAM, RAW 디스크 실제 할당량을 표시한다. 측정 조건과 RBD 제한은 [VM 자원 사용량](../docs/vm-metrics.md)을 참고한다.
 
 라우터·서비스 그룹 같은 복합 설정은 JSON 편집기를 제공한다. 스토리지 화면은 노드별 RAW 이미지, 클러스터 공유 ISO, `remu-vm` 풀의 RBD 이미지, `remu-share` 파일시스템의 VM 전용 공유 폴더를 관리한다. ISO는 CephFS에 최대 8 MiB 청크로 업로드하고 VM 생성 시 선택하거나 실행 중인 VM 상세에서 연결·분리한다. 관리 콘솔의 다른 화면으로 이동해도 ISO 업로드와 진행률이 유지된다. `업로드 취소`를 누르면 전송 중인 청크를 마친 뒤 임시 파일을 삭제한다. 공유 폴더는 빈 폴더만 삭제할 수 있다. VM 생성 화면에서 RAW 부트 경로와 배치 노드, RBD 부트·데이터 URI, CephFS 공유 폴더를 지정한다. 실행 중 디스크 핫플러그는 지원하지 않으며, VM 할당은 생성 시 적용한다. 상세 경로와 제한은 [스토리지 관리 API](../docs/cluster-api.md#스토리지-관리-api)를 참고한다.

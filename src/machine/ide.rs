@@ -11,9 +11,15 @@ use std::{
 };
 
 pub struct Cd {
-    file: File,
+    media: CdMedia,
     sectors: u32,
 }
+
+enum CdMedia {
+    File(File),
+    Image(Vec<u8>),
+}
+
 impl Cd {
     pub fn open(path: &str) -> Result<Option<Self>> {
         if path.is_empty() {
@@ -29,12 +35,32 @@ impl Cd {
             "invalid ISO image"
         );
         Ok(Some(Self {
-            file,
+            media: CdMedia::File(file),
             sectors: u32::try_from(info.len() / 2048)?,
         }))
     }
+
+    pub(super) fn from_image(image: Vec<u8>) -> Self {
+        Self {
+            sectors: (image.len() / 2048) as u32,
+            media: CdMedia::Image(image),
+        }
+    }
+
     fn read(&self, at: u64, data: &mut [u8]) -> bool {
-        self.file.read_exact_at(data, at).is_ok()
+        match &self.media {
+            CdMedia::File(file) => file.read_exact_at(data, at).is_ok(),
+            CdMedia::Image(image) => {
+                let Some(contents) = image
+                    .get(at as usize..)
+                    .and_then(|rest| rest.get(..data.len()))
+                else {
+                    return false;
+                };
+                data.copy_from_slice(contents);
+                true
+            }
+        }
     }
 }
 

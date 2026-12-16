@@ -1,0 +1,253 @@
+use crate::api::CloudInit;
+use anyhow::{Result, ensure};
+use serde_json::json;
+
+const SECTOR: usize = 2048;
+const PRIMARY: u32 = 16;
+const JOLIET: u32 = 17;
+const TERMINATOR: u32 = 18;
+const FIRST_FILE: u32 = 25;
+
+pub(super) fn validate(config: &CloudInit) -> Result<()> {
+    let password = &config.password_hash;
+    let key = &config.ssh_public_key;
+    ensure!(
+        !password.is_empty() || !key.is_empty(),
+        "cloud-init needs a password hash or an SSH public key"
+    );
+    ensure!(
+        !config.ssh_password_auth || !password.is_empty(),
+        "SSH password login requires a cloud-init password hash"
+    );
+    if !password.is_empty() {
+        ensure!(
+            valid_password_hash(password),
+            "cloud-init requires a SHA-512 crypt password hash"
+        );
+    }
+    if !key.is_empty() {
+        let mut fields = key.split_ascii_whitespace();
+        let algorithm = fields.next().unwrap_or_default();
+        let blob = fields.next().unwrap_or_default();
+        ensure!(
+            key.len() <= 16 * 1024
+                && !key.chars().any(char::is_control)
+                && (algorithm.starts_with("ssh-")
+                    || algorithm.starts_with("ecdsa-")
+                    || algorithm.starts_with("sk-"))
+                && !blob.is_empty()
+                && blob
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)),
+            "cloud-init requires a single OpenSSH public key"
+        );
+    }
+    Ok(())
+}
+
+fn valid_password_hash(password: &str) -> bool {
+    let Some(fields) = password.strip_prefix("$6$") else {
+        return false;
+    };
+    let mut fields = fields.split('$');
+    let mut salt = fields.next().unwrap_or_default();
+    if let Some(rounds) = salt.strip_prefix("rounds=") {
+        if !rounds
+            .parse::<u32>()
+            .is_ok_and(|n| (1_000..=1_000_000).contains(&n))
+        {
+            return false;
+        }
+        salt = fields.next().unwrap_or_default();
+    }
+    let hash = fields.next().unwrap_or_default();
+    let crypt_char = |b: u8| b.is_ascii_alphanumeric() || b"./".contains(&b);
+    (1..=16).contains(&salt.len())
+        && salt.bytes().all(crypt_char)
+        && hash.len() == 86
+        && hash.bytes().all(crypt_char)
+        && fields.next().is_none()
+}
+
+pub(crate) fn image(config: &CloudInit, instance_id: &str) -> Result<Vec<u8>> {
+    validate(config)?;
+    let mut user = json!({ "users": ["default"], "ssh_pwauth": config.ssh_password_auth });
+    if !config.password_hash.is_empty() {
+        user["password"] = json!(config.password_hash);
+        user["chpasswd"] = json!({ "expire": false });
+    }
+    if !config.ssh_public_key.is_empty() {
+        user["ssh_authorized_keys"] = json!([config.ssh_public_key]);
+    }
+    let user = format!("#cloud-config\n{user}\n");
+    let meta = format!("{}\n", json!({ "instance-id": instance_id }));
+    Ok(iso(meta.as_bytes(), user.as_bytes()))
+}
+
+fn sector(image: &mut [u8], lba: u32) -> &mut [u8] {
+    &mut image[lba as usize * SECTOR..][..SECTOR]
+}
+
+fn both16(target: &mut [u8], offset: usize, value: u16) {
+    target[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    target[offset + 2..offset + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+fn both32(target: &mut [u8], offset: usize, value: u32) {
+    target[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    target[offset + 4..offset + 8].copy_from_slice(&value.to_be_bytes());
+}
+
+fn directory_record(
+    record: &mut [u8],
+    lba: u32,
+    bytes: u32,
+    directory: bool,
+    name: &[u8],
+) -> usize {
+    let size = (33 + name.len()).next_multiple_of(2);
+    record[0] = size as u8;
+    both32(record, 2, lba);
+    both32(record, 10, bytes);
+    record[18..25].copy_from_slice(&[124, 1, 1, 0, 0, 0, 0]);
+    record[25] = if directory { 2 } else { 0 };
+    both16(record, 28, 1);
+    record[32] = name.len() as u8;
+    record[33..33 + name.len()].copy_from_slice(name);
+    size
+}
+
+fn ucs2(name: &str) -> Vec<u8> {
+    name.encode_utf16().flat_map(u16::to_be_bytes).collect()
+}
+
+fn tree(image: &mut [u8], volume: u32, path_le: u32, sectors: u32, files: [(u32, u32); 2]) {
+    let path_be = path_le + 1;
+    let root = path_le + 2;
+    // Each path table contains just the root directory with identifier 0.
+    let little = sector(image, path_le);
+    little[0] = 1;
+    little[2..6].copy_from_slice(&root.to_le_bytes());
+    little[6..8].copy_from_slice(&1u16.to_le_bytes());
+    let big = sector(image, path_be);
+    big[0] = 1;
+    big[2..6].copy_from_slice(&root.to_be_bytes());
+    big[6..8].copy_from_slice(&1u16.to_be_bytes());
+
+    let joliet = volume == JOLIET;
+    let descriptor = sector(image, volume);
+    descriptor[0] = if joliet { 2 } else { 1 };
+    descriptor[1..7].copy_from_slice(b"CD001\x01");
+    descriptor[8..72].fill(b' ');
+    descriptor[190..813].fill(b' ');
+    if joliet {
+        for pair in descriptor[8..72].chunks_exact_mut(2) {
+            pair.copy_from_slice(&[0, b' ']);
+        }
+        let label = ucs2("CIDATA");
+        descriptor[40..40 + label.len()].copy_from_slice(&label);
+        descriptor[88..91].copy_from_slice(b"%/E");
+    } else {
+        descriptor[40..46].copy_from_slice(b"CIDATA");
+    }
+    both32(descriptor, 80, sectors);
+    both16(descriptor, 120, 1);
+    both16(descriptor, 124, 1);
+    both16(descriptor, 128, SECTOR as u16);
+    both32(descriptor, 132, 10);
+    descriptor[140..144].copy_from_slice(&path_le.to_le_bytes());
+    descriptor[148..152].copy_from_slice(&path_be.to_be_bytes());
+    directory_record(&mut descriptor[156..190], root, SECTOR as u32, true, &[0]);
+    for date in descriptor[813..881].chunks_exact_mut(17) {
+        date[..16].fill(b'0');
+    }
+    descriptor[881] = 1;
+
+    let dir = sector(image, root);
+    let mut pos = directory_record(dir, root, SECTOR as u32, true, &[0]);
+    pos += directory_record(&mut dir[pos..], root, SECTOR as u32, true, &[1]);
+    let names = if joliet {
+        [ucs2("meta-data;1"), ucs2("user-data;1")]
+    } else {
+        [b"META_DAT.;1".to_vec(), b"USER_DAT.;1".to_vec()]
+    };
+    for ((lba, bytes), name) in files.into_iter().zip(names) {
+        pos += directory_record(&mut dir[pos..], lba, bytes, false, &name);
+    }
+}
+
+fn iso(meta: &[u8], user: &[u8]) -> Vec<u8> {
+    let meta_start = FIRST_FILE;
+    let user_start = meta_start + meta.len().div_ceil(SECTOR) as u32;
+    let sectors = user_start + user.len().div_ceil(SECTOR) as u32;
+    let mut image = vec![0; sectors as usize * SECTOR];
+    let files = [
+        (meta_start, meta.len() as u32),
+        (user_start, user.len() as u32),
+    ];
+    tree(&mut image, PRIMARY, 19, sectors, files);
+    tree(&mut image, JOLIET, 22, sectors, files);
+    sector(&mut image, TERMINATOR)[..7].copy_from_slice(b"\xffCD001\x01");
+    image[meta_start as usize * SECTOR..][..meta.len()].copy_from_slice(meta);
+    image[user_start as usize * SECTOR..][..user.len()].copy_from_slice(user);
+    image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Boot;
+
+    fn config() -> CloudInit {
+        CloudInit {
+            password_hash: format!("$6$rounds=100000$salt${}", "a".repeat(86)),
+            ssh_public_key: "ssh-ed25519 AAAA test".into(),
+            ssh_password_auth: true,
+        }
+    }
+
+    #[test]
+    fn seed_contains_default_account_settings_and_preserves_instance_identity() -> Result<()> {
+        let config = config();
+        let id = "vm-11111111111111111111111111111111";
+        let data = image(&config, id)?;
+        assert_eq!(data, image(&config, id)?);
+        assert_eq!(&data[PRIMARY as usize * SECTOR + 40..][..6], b"CIDATA");
+        let meta = &data[FIRST_FILE as usize * SECTOR..][..SECTOR];
+        let meta_end = meta.iter().position(|&b| b == 0).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&meta[..meta_end])?["instance-id"],
+            id
+        );
+        let user = &data[(FIRST_FILE as usize + 1) * SECTOR..];
+        let user_end = user.iter().position(|&b| b == 0).unwrap();
+        let user = user[..user_end].strip_prefix(b"#cloud-config\n").unwrap();
+        let user: serde_json::Value = serde_json::from_slice(user)?;
+        assert_eq!(user["users"], json!(["default"]));
+        assert_eq!(user["password"], config.password_hash);
+        assert_eq!(user["chpasswd"]["expire"], false);
+        assert_eq!(user["ssh_authorized_keys"], json!([config.ssh_public_key]));
+        assert_eq!(user["ssh_pwauth"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn cloud_init_rejects_plaintext_and_conflicting_seed() {
+        let mut config = config();
+        config.password_hash = "plain text".into();
+        assert!(validate(&config).is_err());
+        config.password_hash.clear();
+        assert!(validate(&config).is_err());
+        config.ssh_password_auth = false;
+        assert!(validate(&config).is_ok());
+        let mut boot = Boot {
+            disk: "/var/lib/remu/volumes/rocky.raw".into(),
+            cdrom: "/var/lib/remu/iso/installer.iso".into(),
+            cloud_init: Some(config),
+            ..Boot::default()
+        };
+        assert!(crate::boot::validate(&boot).is_ok());
+        boot.seed = "/some/seed.iso".into();
+        assert!(crate::boot::validate(&boot).is_err());
+    }
+}

@@ -844,6 +844,13 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 				return
 			}
 		}
+		if r.Method == "POST" && len(parts) == 1 && parts[0] == "vms" {
+			var ok bool
+			b, ok = a.prepareVMCloudInit(w, r, s.User.ID, b)
+			if !ok {
+				return
+			}
+		}
 		body = bytes.NewReader(b)
 	}
 	token, err := a.token()

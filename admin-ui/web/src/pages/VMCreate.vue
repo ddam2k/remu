@@ -2,7 +2,7 @@
 import { computed,onMounted,ref,watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useRoute } from 'vue-router'
-import { remu } from '../api'
+import { remu, request } from '../api'
 const router=useRouter(),route=useRoute(),nodes=ref([]),networks=ref([]),rbdImages=ref([]),shares=ref([]),isoImages=ref([]),error=ref(''),busy=ref(false),advanced=ref(false),raw=ref('')
 let requestKey=crypto.randomUUID().replaceAll('-',''),submittedPayload=''
 const source=ref('disk'),targetNode=ref(''),sourceNode=ref(''),name=ref(''),disk=ref(''),newDiskPath=ref(''),template=ref(''),lan=ref('default'),cpus=ref(1),memory=ref(2048),firmware=ref('uefi'),cdrom=ref(''),seed=ref(''),kernel=ref(''),initrd=ref(''),append=ref(''),graphics=ref(true),vram=ref(16),maxResolution=ref('1920x1080'),shared=ref(false),shareExport=ref('remu-share'),dataDisks=ref(''),noNetwork=ref(false),fastBoot=ref(false),freePages=ref(false),memoryStats=ref(true),debugFirmware=ref(false),diskController=ref('virtio-blk'),nic=ref('virtio-net'),order=ref('disk'),createDisk=ref(0)
@@ -12,6 +12,24 @@ watch(vram,()=>{if(!availableResolutions.value.some(([size])=>size===maxResoluti
 const diskSuffix=crypto.randomUUID().slice(0,8)
 const overlayEnabled=ref(false), overlayBase=ref(''), overlayImages=ref([]), loadingBases=ref(false), baseError=ref('')
 const overlaySizeGiB=ref('')
+const cloudInitEnabled = ref(false), cloudPassword = ref(''), cloudKey = ref(0), sshPasswordAuth = ref(false)
+const sshKeys = ref([]), loadingKeys = ref(false), sshKeysError = ref('')
+
+async function loadSSHKeys() {
+  if (loadingKeys.value) return
+  loadingKeys.value = true
+  sshKeysError.value = ''
+  try {
+    sshKeys.value = await request('/ssh-keys')
+    if (!sshKeys.value.some(key => key.id === cloudKey.value)) cloudKey.value = 0
+  } catch (e) {
+    sshKeysError.value = e.message
+  } finally {
+    loadingKeys.value = false
+  }
+}
+watch(cloudInitEnabled, enabled => { if (enabled) loadSSHKeys() })
+watch(cloudPassword, password => { if (!password) sshPasswordAuth.value = false })
 const bytesPerGiB=2**30
 const usingOverlay=computed(()=>source.value==='disk' && (overlayEnabled.value || (
   route.query.rawOverlay === '1' && disk.value === route.query.rawPath
@@ -77,7 +95,7 @@ const payload=computed(()=>{
 })
 watch(advanced,on=>{if(on)raw.value=JSON.stringify(payload.value,null,2)})
 async function submit(){busy.value=true;error.value='';try{
-  const body=advanced.value?JSON.parse(raw.value):payload.value
+  const body=advanced.value?JSON.parse(raw.value):{...payload.value}
   if(!body.name?.trim())throw new Error('VM 이름을 입력하세요.')
   if(!advanced.value&&source.value==='disk'&&overlayEnabled.value){
     if(!targetNode.value||!selectedBase.value)throw new Error('원본 RAW가 있는 노드와 디스크를 선택하세요.')
@@ -92,12 +110,24 @@ async function submit(){busy.value=true;error.value='';try{
     if(body.boot.data_disks?.length)throw new Error('RAW 부트 디스크에는 RBD 데이터 디스크를 연결할 수 없습니다.')
     if(body.boot.fast_boot)throw new Error('새 RAW 디스크는 빠른 부팅을 사용할 수 없습니다.')
   }
-  const fingerprint=JSON.stringify(body)+'|'+targetNode.value
+  if(source.value==='disk' && cloudInitEnabled.value){
+    if(!body.boot?.disk || body.boot.seed)throw new Error('cloud-init에는 부트 디스크가 필요하며 직접 지정한 Seed 이미지와 함께 사용할 수 없습니다.')
+    if(!cloudPassword.value&&!cloudKey.value)throw new Error('기본 계정 비밀번호를 입력하거나 SSH 공개키를 선택하세요.')
+    body.cloud_init={
+      password: cloudPassword.value,
+      ssh_key_id: cloudKey.value || undefined,
+      ssh_password_auth: sshPasswordAuth.value,
+    }
+  }
+  const encoded=new TextEncoder().encode(JSON.stringify(body)+'|'+targetNode.value)
+  const fingerprint=String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256',encoded)))
   if(submittedPayload&&submittedPayload!==fingerprint)requestKey=crypto.randomUUID().replaceAll('-','')
   submittedPayload=fingerprint
   const headers={'Idempotency-Key':requestKey}
   if(targetNode.value)headers['X-Remu-Target-Node']=targetNode.value
-  const result=await remu('vms',{method:'POST',body,headers});router.push('/vms/'+result.id)
+  const result=await remu('vms',{method:'POST',body,headers})
+  cloudPassword.value=''
+  router.push('/vms/'+result.id)
 }catch(e){error.value=e.message}finally{busy.value=false}}
 </script>
 <template>
@@ -130,8 +160,33 @@ async function submit(){busy.value=true;error.value='';try{
           <label v-if="!overlayEnabled&&!creatingDisk">관리형 RBD 부트 이미지<select v-model="disk"><option value="">직접 입력 / 선택 안 함</option><option v-for="image in rbdImages" :key="image.uri" :value="image.uri">{{image.name}} · {{(image.size_bytes/1073741824).toFixed(1)}} GiB</option></select></label>
           <label v-if="!usingOverlay">새 RAW 디스크 용량 (GiB)<input v-model.number="createDisk" type="number" min="0" max="128"></label>
           <label v-if="creatingDisk" class="wide">새 RAW 디스크 경로<input v-model.trim="newDiskPath" :placeholder="suggestedDiskPath"><small>비워두면 {{suggestedDiskPath}}에 생성합니다.</small></label>
-          <label>CD-ROM ISO 경로<input v-model="cdrom" placeholder="/var/lib/remu/iso/installer.iso"></label><label>공유 ISO<select v-model="cdrom"><option value="">없음 / 직접 입력</option><option v-for="image in isoImages" :key="image.name" :value="image.path">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB</option></select></label><label>Seed 이미지<input v-model="seed" placeholder="/srv/remu/seed.iso"></label><label v-if="!usingOverlay" class="wide">RBD 데이터 디스크 URI (줄마다 하나, 최대 7개)<textarea v-model="dataDisks" rows="2" placeholder="rbd:remu-vm/data-1"></textarea></label><p class="muted wide">공유 ISO는 모든 노드에서 사용할 수 있습니다. CD-ROM에서 설치하려면 부팅 순서를 CD-ROM으로 지정합니다.</p></div>
+          <label>CD-ROM ISO 경로<input v-model="cdrom" placeholder="/var/lib/remu/iso/installer.iso"></label><label>공유 ISO<select v-model="cdrom"><option value="">없음 / 직접 입력</option><option v-for="image in isoImages" :key="image.name" :value="image.path">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB</option></select></label><label>Seed 이미지<input v-model="seed" placeholder="/srv/remu/seed.iso" :disabled="cloudInitEnabled"></label><label v-if="!usingOverlay" class="wide">RBD 데이터 디스크 URI (줄마다 하나, 최대 7개)<textarea v-model="dataDisks" rows="2" placeholder="rbd:remu-vm/data-1"></textarea></label><p class="muted wide">공유 ISO는 모든 노드에서 사용할 수 있습니다. CD-ROM에서 설치하려면 부팅 순서를 CD-ROM으로 지정합니다.</p></div>
         <div v-else class="field-grid"><label>스냅샷 ID<input v-model="template" placeholder="snap-..."></label><label>원본 노드<select v-model="sourceNode" required><option value="">선택</option><option v-for="n in nodes" :key="n.name">{{n.name}}</option></select></label></div>
+      </section>
+      <section v-if="source==='disk'" class="panel padded">
+        <h2>cloud-init</h2>
+        <label><input v-model="cloudInitEnabled" type="checkbox" :disabled="Boolean(seed)"> 기본 계정 로그인 설정</label>
+        <p v-if="seed" class="muted">직접 지정한 Seed 이미지가 연결되어 있습니다.</p>
+        <template v-if="cloudInitEnabled">
+          <p class="muted">cloud-init이 설치된 이미지의 기본 계정에 적용됩니다. Rocky Linux의 기본 계정은 <code>rocky</code>입니다.</p>
+          <div class="field-grid">
+            <label>기본 계정 비밀번호
+              <input v-model="cloudPassword" type="password" autocomplete="new-password" maxlength="128" placeholder="설정하지 않음">
+            </label>
+            <label>SSH 공개키
+              <select v-model="cloudKey" aria-label="SSH 공개키" :disabled="loadingKeys">
+                <option :value="0">선택 안 함</option>
+                <option v-for="key in sshKeys" :key="key.id" :value="key.id">{{ key.name }} · {{ key.key_type }}</option>
+              </select>
+            </label>
+          </div>
+          <label><input v-model="sshPasswordAuth" type="checkbox" :disabled="!cloudPassword"> SSH 비밀번호 로그인 허용</label>
+          <p v-if="sshKeysError" class="error" role="alert">{{ sshKeysError }}</p>
+          <div class="actions">
+            <RouterLink class="button small" to="/settings/ssh-keys" target="_blank" rel="noopener">SSH 키 관리</RouterLink>
+            <button class="button small" type="button" :disabled="loadingKeys" @click="loadSSHKeys">키 목록 새로고침</button>
+          </div>
+        </template>
       </section>
       <section v-if="source==='disk'" class="panel padded"><div class="eyebrow">02 / COMPUTE</div><h2>컴퓨팅과 부팅</h2><div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" max="16"></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536"></label><label v-if="graphics">VRAM (MiB)<select v-model.number="vram"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select></label><label v-if="graphics">최대 해상도<select v-model="maxResolution"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select></label><label>펌웨어<select v-model="firmware"><option value="uefi">UEFI</option><option value="bios">BIOS</option></select></label><label>디스크 컨트롤러<select v-model="diskController"><option value="virtio-blk">VirtIO 블록</option><option value="ide">IDE</option></select></label><label>부팅 순서<select v-model="order"><option value="disk">디스크</option><option value="cdrom">CD-ROM</option></select></label><label>NIC<select v-model="nic"><option value="virtio-net">VirtIO 네트워크</option><option value="rtl8139">RTL8139</option></select></label><label>직접 부팅 커널<input v-model="kernel" placeholder="선택 사항"></label><label>initrd<input v-model="initrd" placeholder="선택 사항"></label><label class="wide">커널 인수<input v-model="append" placeholder="직접 커널 부팅에서만 사용"></label></div><div class="checks"><label><input v-model="graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label><label v-if="!usingOverlay"><input v-model="fastBoot" type="checkbox"> 빠른 부팅</label><label><input v-model="freePages" type="checkbox"> 빈 페이지 회수</label><label><input v-model="memoryStats" type="checkbox"> 메모리 통계</label><label><input v-model="debugFirmware" type="checkbox"> 펌웨어 디버그</label><label><input v-model="shared" type="checkbox"> CephFS 공유 폴더</label></div><p v-if="graphics" class="muted">최대 해상도는 VM이 사용할 수 있는 상한입니다. 실제 화면 크기는 게스트 OS가 선택합니다.</p><label v-if="shared" class="storage-share-label">CephFS 공유 폴더<select v-model="shareExport"><option value="remu-share">기존 공용 루트 (remu-share)</option><option v-for="item in shares" :key="item.export" :value="item.export">{{item.name}}</option></select></label></section>
       <section class="panel padded"><div class="eyebrow">03 / NETWORK & PLACEMENT</div><h2>네트워크와 배치</h2><div class="field-grid"><label>LAN<select v-model="lan" :disabled="noNetwork"><option v-for="n in networks" :key="n.name" :value="n.name">{{n.name}} ({{n.cidr}})</option></select></label><label v-if="!usingOverlay">배치 노드<select v-model="targetNode"><option value="">자동 배치</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label v-if="source==='disk'&&!creatingDisk&&!usingOverlay">부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label></div><div class="checks"><label><input v-model="noNetwork" type="checkbox"> 네트워크 없음</label></div><p class="muted">외부 포트는 VM 생성 후 포트 포워딩 메뉴에서 설정합니다.</p></section>
