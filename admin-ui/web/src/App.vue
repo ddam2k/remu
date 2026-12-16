@@ -11,7 +11,8 @@ const uploadMessage = computed(() => {
   const upload = isoUpload.value
   if (!upload) return ''
   return {
-    uploading: '업로드 중', cancelling: '업로드 취소 중', registering: 'ISO 등록 중',
+    uploading: upload.retrying ? '업로드 다시 시도 중' : '업로드 중',
+    cancelling: '업로드 취소 중', registering: 'ISO 등록 중',
     complete: 'ISO 등록 완료', cancelled: '업로드 취소됨', failed: '업로드 실패',
     'cancel-failed': '임시 파일 정리 실패',
   }[upload.phase]
