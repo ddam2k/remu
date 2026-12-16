@@ -1,5 +1,6 @@
 pub(crate) mod artifacts;
 mod autoscale;
+mod console_ws;
 mod forwards;
 pub(crate) mod iso;
 mod node;
@@ -76,6 +77,8 @@ struct Inner {
 }
 struct Entry {
     state: Mutex<EntryState>,
+    console_id: String,
+    console_changed: watch::Sender<()>,
     screen_watchers: AtomicUsize,
     changed: Condvar,
     worker: OnceLock<thread::Thread>,
@@ -145,6 +148,28 @@ impl Entry {
         state.serial.extend(bytes);
         let extra = state.serial.len().saturating_sub(CONSOLE_CAPACITY);
         state.serial.drain(..extra);
+        drop(state);
+        self.console_changed.send_replace(());
+    }
+
+    fn queue_serial_input(&self, data: Bytes) -> Http<()> {
+        if data.is_empty() || data.len() > api::CONSOLE_INPUT_LIMIT {
+            return Err(bad("serial input requires 1 to 4096 bytes"));
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.info.state != State::Running {
+            return Err(conflict("VM is not running"));
+        }
+        if state.input_size + data.len() > 32 << 10 {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "console input queue is full".into(),
+            ));
+        }
+        state.input_size += data.len();
+        state.input.push_back(data.to_vec());
+        self.notify();
+        Ok(())
     }
     fn stopped(&self, error: Option<String>) {
         let mut state = self.state.lock().unwrap();
@@ -164,6 +189,8 @@ impl Entry {
         }
         state.routed.clear();
         self.changed.notify_all();
+        drop(state);
+        self.console_changed.send_replace(());
     }
 }
 
@@ -257,6 +284,7 @@ pub async fn serve(
         .route("/v1/vms/{vm}/screen", get(screen))
         .route("/v1/vms/{vm}/screen/delta", post(screen_delta_stream))
         .route("/v1/vms/{vm}/screen/ws", get(screen_ws::upgrade))
+        .route("/v1/vms/{vm}/console/ws", get(console_ws::upgrade))
         .route("/v1/vms/{vm}/input", post(graphic_input))
         .route("/v1/vms/{vm}/snapshots", post(snapshot))
         .route("/v1/vms/{vm}/snapshots/{id}", get(snapshot_status))
@@ -670,6 +698,8 @@ fn start_guest(
         error: String::new(),
     };
     let entry = Arc::new(Entry {
+        console_id: api::random_id().map_err(internal)?,
+        console_changed: watch::channel(()).0,
         state: Mutex::new(EntryState {
             info: guest.clone(),
             network_monitors: Vec::new(),
@@ -846,22 +876,7 @@ async fn send(
     data: Bytes,
 ) -> Http<StatusCode> {
     let entry = app.guest(&headers, &vm)?;
-    if data.is_empty() || data.len() > 4096 {
-        return Err(bad("serial input requires 1 to 4096 bytes"));
-    }
-    let mut state = entry.state.lock().unwrap();
-    if state.info.state != State::Running {
-        return Err(conflict("VM is not running"));
-    }
-    if state.input_size + data.len() > 32 << 10 {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "console input queue is full".into(),
-        ));
-    }
-    state.input_size += data.len();
-    state.input.push_back(data.to_vec());
-    entry.notify();
+    entry.queue_serial_input(data)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1490,12 +1505,16 @@ fn work(
                         network.route_tcp(route);
                     }
                 }
+                let queued = state.input_size;
                 while let Some(data) = state.input.front() {
                     if !board.input(data) {
                         break;
                     }
                     state.input_size -= data.len();
                     state.input.pop_front();
+                }
+                if queued != state.input_size {
+                    entry.console_changed.send_replace(());
                 }
                 while let Some(input) = state.graphic_input.pop_front() {
                     board.graphic_input(&input);

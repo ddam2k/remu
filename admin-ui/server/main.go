@@ -341,8 +341,9 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/capabilities" && r.Method == "GET":
 		writeJSON(w, 200, map[string]any{"mode": "cluster", "role": s.User.Role})
 		return
-	case strings.HasPrefix(r.URL.Path, "/api/remu/vms/") && strings.HasSuffix(r.URL.Path, "/screen/ws") && r.Method == "GET":
-		a.screenWebSocket(w, r, s)
+	case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/remu/vms/") &&
+		(strings.HasSuffix(r.URL.Path, "/screen/ws") || strings.HasSuffix(r.URL.Path, "/console/ws")):
+		a.vmWebSocket(w, r, s)
 		return
 	case r.URL.Path == "/api/users" || strings.HasPrefix(r.URL.Path, "/api/users/"):
 		a.users(w, r, s)

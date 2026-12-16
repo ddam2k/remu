@@ -56,6 +56,6 @@ func parseGraphicEvent(raw []byte) (graphicEvent, error) {
 	return event, nil
 }
 
-func closeGraphicConnection(conn *websocket.Conn, code int, reason string) {
+func closeVMWebSocket(conn *websocket.Conn, code int, reason string) {
 	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(time.Second))
 }

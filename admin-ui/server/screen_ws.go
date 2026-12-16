@@ -11,6 +11,8 @@ import (
 
 const (
 	screenFrameLimit      = 40 << 20
+	consoleFrameLimit     = (64 << 10) + 40
+	consoleInputLimit     = 4096
 	screenWheelHeader     = "X-Remu-Screen-Wheel"
 	screenSessionInterval = time.Second
 	screenSessionTimeout  = 500 * time.Millisecond
@@ -18,10 +20,15 @@ const (
 
 // RSD1: magic(4), kind(1), width(2), height(2), then either a full PNG
 // (kind 0) or count(2) and [x,y,w,h (2 each), png length(4), PNG] patches.
-func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request, session *Session) {
+func (a *App) vmWebSocket(w http.ResponseWriter, r *http.Request, session *Session) {
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/remu/"), "/")
-	if len(parts) != 4 || parts[0] != "vms" || parts[2] != "screen" || parts[3] != "ws" || !validName(parts[1]) || r.URL.RawQuery != "" {
-		fail(w, http.StatusNotFound, "unknown VM screen")
+	if len(parts) != 4 || parts[0] != "vms" || parts[3] != "ws" || !validName(parts[1]) {
+		fail(w, http.StatusNotFound, "unknown VM stream")
+		return
+	}
+	console := parts[2] == "console"
+	if (!console && (parts[2] != "screen" || r.URL.RawQuery != "")) || len(r.URL.RawQuery) > 128 {
+		fail(w, http.StatusNotFound, "unknown VM stream")
 		return
 	}
 	if r.Header.Get("Origin") == "" || !a.originOK(r) {
@@ -43,7 +50,8 @@ func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request, session *S
 		fail(w, http.StatusServiceUnavailable, "invalid cluster WebSocket address")
 		return
 	}
-	up.Path = "/v1/vms/" + parts[1] + "/screen/ws"
+	up.Path = "/v1/vms/" + parts[1] + "/" + parts[2] + "/ws"
+	up.RawQuery = r.URL.RawQuery
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+token)
 	backend, response, err := (&websocket.Dialer{HandshakeTimeout: 5 * time.Second}).DialContext(r.Context(), up.String(), headers)
@@ -51,12 +59,17 @@ func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request, session *S
 		status := http.StatusServiceUnavailable
 		if response != nil {
 			status = response.StatusCode
+			response.Body.Close()
 		}
-		fail(w, status, "VM screen WebSocket unavailable")
+		fail(w, status, "VM WebSocket unavailable")
 		return
 	}
 	defer backend.Close()
-	backend.SetReadLimit(screenFrameLimit)
+	frameLimit, inputLimit := int64(screenFrameLimit), int64(256)
+	if console {
+		frameLimit, inputLimit = consoleFrameLimit, consoleInputLimit
+	}
+	backend.SetReadLimit(frameLimit)
 	wheelSupported := response.Header.Get(screenWheelHeader) == "1"
 	browser, err := (&websocket.Upgrader{
 		ReadBufferSize: 1024, WriteBufferSize: 16 << 10, CheckOrigin: a.originOK,
@@ -65,7 +78,7 @@ func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request, session *S
 		return
 	}
 	defer browser.Close()
-	browser.SetReadLimit(256)
+	browser.SetReadLimit(inputLimit)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	sessionDone := make(chan struct{})
@@ -87,7 +100,7 @@ func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request, session *S
 			}
 			if err != nil || current.User.ID != session.User.ID || current.User.Role != session.User.Role {
 				cancel()
-				closeGraphicConnection(browser, websocket.ClosePolicyViolation, "input permission denied")
+				closeVMWebSocket(browser, websocket.ClosePolicyViolation, "input permission denied")
 				_ = browser.Close()
 				_ = backend.Close()
 				return
@@ -104,23 +117,33 @@ func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request, session *S
 			if err != nil || ctx.Err() != nil {
 				return
 			}
-			if kind != websocket.TextMessage {
-				closeGraphicConnection(browser, websocket.CloseUnsupportedData, "input must be JSON text")
-				return
-			}
 			if session.User.Role == "viewer" || session.ExpiresAt <= time.Now().Unix() {
-				closeGraphicConnection(browser, websocket.ClosePolicyViolation, "input permission denied")
+				closeVMWebSocket(browser, websocket.ClosePolicyViolation, "input permission denied")
 				return
 			}
-			event, err := parseGraphicEvent(raw)
-			if err != nil {
-				closeGraphicConnection(browser, websocket.CloseInvalidFramePayloadData, "invalid VM input")
+			if console {
+				if kind != websocket.BinaryMessage {
+					closeVMWebSocket(browser, websocket.CloseUnsupportedData, "serial input must be binary")
+					return
+				}
+			} else {
+				if kind != websocket.TextMessage {
+					closeVMWebSocket(browser, websocket.CloseUnsupportedData, "input must be JSON text")
+					return
+				}
+				event, err := parseGraphicEvent(raw)
+				if err != nil {
+					closeVMWebSocket(browser, websocket.CloseInvalidFramePayloadData, "invalid VM input")
+					return
+				}
+				if event.Type == "wheel" && !wheelSupported {
+					continue
+				}
+			}
+			if err := backend.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 				return
 			}
-			if event.Type == "wheel" && !wheelSupported {
-				continue
-			}
-			if err := backend.WriteMessage(websocket.TextMessage, raw); err != nil {
+			if err := backend.WriteMessage(kind, raw); err != nil {
 				return
 			}
 			if !audited {
@@ -132,9 +155,13 @@ func (a *App) screenWebSocket(w http.ResponseWriter, r *http.Request, session *S
 	for {
 		kind, packet, err := backend.ReadMessage()
 		if err != nil {
+			if closed, ok := err.(*websocket.CloseError); ok && closed.Code != websocket.CloseAbnormalClosure && closed.Code != websocket.CloseNoStatusReceived {
+				closeVMWebSocket(browser, closed.Code, closed.Text)
+			}
 			break
 		}
-		if kind != websocket.BinaryMessage || len(packet) < 9 || len(packet) > screenFrameLimit || string(packet[:4]) != "RSD1" {
+		if kind != websocket.BinaryMessage || (console && len(packet) < 40) ||
+			(!console && (len(packet) < 9 || string(packet[:4]) != "RSD1")) {
 			break
 		}
 		if err := browser.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {

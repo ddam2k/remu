@@ -5,8 +5,8 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
-    extract::{DefaultBodyLimit, Path, State},
+    extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{Uri, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -16,7 +16,10 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio_tungstenite::{
     connect_async_with_config,
-    tungstenite::{Message as NodeMessage, client::IntoClientRequest, protocol::WebSocketConfig},
+    tungstenite::{
+        Error as NodeWsError, Message as NodeMessage, client::IntoClientRequest,
+        protocol::WebSocketConfig,
+    },
 };
 
 mod boot_settings;
@@ -168,6 +171,7 @@ pub(super) fn router(controller: Controller) -> Router {
             axum::routing::post(proxy_screen_delta),
         )
         .route("/v1/vms/{vm}/screen/ws", get(proxy_screen_ws))
+        .route("/v1/vms/{vm}/console/ws", get(proxy_console_ws))
         .route("/v1/vms/{vm}/snapshots/{id}", get(proxy_snapshot))
         .route(
             "/v1/vms/{vm}/cdrom",
@@ -3154,7 +3158,36 @@ async fn proxy_screen_ws(
     Path(vm): Path<String>,
     ws: WebSocketUpgrade,
 ) -> Http<Response> {
+    proxy_vm_ws(controller, headers, vm, ws, None).await
+}
+
+async fn proxy_console_ws(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(vm): Path<String>,
+    Query(cursor): Query<api::ConsoleCursor>,
+    ws: WebSocketUpgrade,
+) -> Http<Response> {
+    proxy_vm_ws(controller, headers, vm, ws, Some(cursor)).await
+}
+
+async fn proxy_vm_ws(
+    controller: Controller,
+    headers: HeaderMap,
+    vm: String,
+    ws: WebSocketUpgrade,
+    cursor: Option<api::ConsoleCursor>,
+) -> Http<Response> {
     auth(&controller, &headers)?;
+    let console = cursor.is_some();
+    let suffix = match &cursor {
+        Some(cursor) if cursor.valid() => format!(
+            "console/ws?offset={}&stream={}",
+            cursor.offset, cursor.stream
+        ),
+        Some(_) => return Err(bad("invalid console stream ID")),
+        None => "screen/ws".into(),
+    };
     let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
     let guest = lookup(guests(&nodes, &tracked), &vm)?;
     let node = nodes
@@ -3166,9 +3199,9 @@ async fn proxy_screen_ws(
     }
     let base = node.endpoint.url.trim_end_matches('/');
     let url = if let Some(rest) = base.strip_prefix("http://") {
-        format!("ws://{rest}/v1/vms/{}/screen/ws", guest.id)
+        format!("ws://{rest}/v1/vms/{}/{suffix}", guest.id)
     } else if let Some(rest) = base.strip_prefix("https://") {
-        format!("wss://{rest}/v1/vms/{}/screen/ws", guest.id)
+        format!("wss://{rest}/v1/vms/{}/{suffix}", guest.id)
     } else {
         return Err(unavailable("invalid node WebSocket address"));
     };
@@ -3179,20 +3212,42 @@ async fn proxy_screen_ws(
             .parse()
             .map_err(internal)?,
     );
+    let output_limit = if console {
+        api::CONSOLE_FRAME_LIMIT
+    } else {
+        40 << 20
+    };
+    let input_limit = if console {
+        api::CONSOLE_INPUT_LIMIT
+    } else {
+        40 << 20
+    };
     let config = WebSocketConfig::default()
-        .max_frame_size(Some(40 << 20))
-        .max_message_size(Some(40 << 20));
-    let (node_socket, node_response) = tokio::time::timeout(
+        .max_frame_size(Some(output_limit))
+        .max_message_size(Some(output_limit));
+    let connected = tokio::time::timeout(
         Duration::from_secs(5),
         connect_async_with_config(request, Some(config), false),
     )
     .await
-    .map_err(|_| unavailable("node WebSocket timeout"))?
-    .map_err(|_| unavailable("node WebSocket unavailable"))?;
+    .map_err(|_| unavailable("node WebSocket timeout"))?;
+    let (node_socket, node_response) = match connected {
+        Ok(connected) => connected,
+        Err(NodeWsError::Http(response))
+            if console && response.status() == StatusCode::NOT_FOUND =>
+        {
+            return Ok(ws
+                .max_frame_size(input_limit)
+                .max_message_size(input_limit)
+                .on_upgrade(move |socket| legacy_console(socket, controller, node.endpoint, guest))
+                .into_response());
+        }
+        Err(_) => return Err(unavailable("node WebSocket unavailable")),
+    };
     let mut response = ws
-        .max_frame_size(40 << 20)
-        .max_message_size(40 << 20)
-        .on_upgrade(move |browser| relay_screen_ws(browser, node_socket))
+        .max_frame_size(input_limit)
+        .max_message_size(input_limit)
+        .on_upgrade(move |browser| relay_vm_ws(browser, node_socket, console))
         .into_response();
     if let Some(wheel) = node_response.headers().get(api::SCREEN_WHEEL_HEADER) {
         response
@@ -3202,15 +3257,106 @@ async fn proxy_screen_ws(
     Ok(response)
 }
 
-async fn relay_screen_ws(
+async fn legacy_console(socket: WebSocket, controller: Controller, node: Endpoint, guest: Guest) {
+    let Ok(stream) = api::random_id() else { return };
+    let path = format!("/v1/vms/{}/console", guest.id);
+    let (mut sender, mut receiver) = socket.split();
+    let output = async {
+        let mut offset = 0;
+        let mut initial = true;
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let Ok(reply) = controller
+                .node_request(
+                    node.clone(),
+                    Method::GET,
+                    format!("{path}?offset={offset}"),
+                    Bytes::new(),
+                    None,
+                )
+                .await
+            else {
+                break;
+            };
+            if !reply.status.is_success() {
+                break;
+            }
+            let Some(next) = reply
+                .headers
+                .get(api::CONSOLE_OFFSET)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+            else {
+                break;
+            };
+            let Some(mut start) = next.checked_sub(reply.body.len() as u64) else {
+                break;
+            };
+            if next < offset {
+                offset = 0;
+                initial = true;
+                continue;
+            }
+            for bytes in reply
+                .body
+                .chunks(api::CONSOLE_FRAME_LIMIT - 40)
+                .chain((initial && reply.body.is_empty()).then_some(&[][..]))
+            {
+                let mut packet = Vec::with_capacity(40 + bytes.len());
+                packet.extend_from_slice(stream.as_bytes());
+                packet.extend_from_slice(&start.to_be_bytes());
+                packet.extend_from_slice(bytes);
+                if sender.send(WsMessage::Binary(packet.into())).await.is_err() {
+                    return;
+                }
+                start += bytes.len() as u64;
+            }
+            if guest.state.finished() {
+                let _ = sender
+                    .send(WsMessage::Close(Some(CloseFrame {
+                        code: 1000,
+                        reason: "VM stopped".into(),
+                    })))
+                    .await;
+                return;
+            }
+            offset = next;
+            initial = false;
+        }
+    };
+    let input = async {
+        while let Some(Ok(message)) = receiver.next().await {
+            let bytes = match message {
+                WsMessage::Binary(bytes) if !bytes.is_empty() => bytes,
+                WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+                _ => break,
+            };
+            let Ok(reply) = controller
+                .node_request(node.clone(), Method::POST, path.clone(), bytes, None)
+                .await
+            else {
+                break;
+            };
+            if !reply.status.is_success() {
+                break;
+            }
+        }
+    };
+    tokio::select! { _ = output => {}, _ = input => {} }
+}
+
+async fn relay_vm_ws(
     browser: WebSocket,
     node: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
+    console: bool,
 ) {
     let (mut browser_tx, mut browser_rx) = browser.split();
     let (mut node_tx, mut node_rx) = node.split();
-    let video = async {
+    let output = async {
         while let Some(Ok(message)) = node_rx.next().await {
             match message {
                 NodeMessage::Binary(bytes) => {
@@ -3218,29 +3364,36 @@ async fn relay_screen_ws(
                         break;
                     }
                 }
-                NodeMessage::Close(_) => break,
+                NodeMessage::Close(frame) => {
+                    let frame = frame.map(|frame| CloseFrame {
+                        code: frame.code.into(),
+                        reason: frame.reason.as_str().into(),
+                    });
+                    let _ = browser_tx.send(WsMessage::Close(frame)).await;
+                    break;
+                }
                 _ => {}
             }
         }
     };
     let input = async {
         while let Some(Ok(message)) = browser_rx.next().await {
-            match message {
-                WsMessage::Text(text) if text.len() <= 256 => {
-                    if node_tx
-                        .send(NodeMessage::Text(text.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+            let message = match message {
+                WsMessage::Binary(bytes) if console && bytes.len() <= api::CONSOLE_INPUT_LIMIT => {
+                    NodeMessage::Binary(bytes)
                 }
-                WsMessage::Ping(_) | WsMessage::Pong(_) => {}
+                WsMessage::Text(text) if !console && text.len() <= 256 => {
+                    NodeMessage::Text(text.as_str().into())
+                }
+                WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
                 _ => break,
+            };
+            if node_tx.send(message).await.is_err() {
+                break;
             }
         }
     };
-    tokio::select! { _ = video => {}, _ = input => {} }
+    tokio::select! { _ = output => {}, _ = input => {} }
 }
 
 async fn proxy(

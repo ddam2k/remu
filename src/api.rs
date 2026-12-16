@@ -5,7 +5,25 @@ pub const LISTEN: &str = "127.0.0.1:8080";
 pub const ROOT: &str = "remu-snapshots";
 pub const TOKEN: &str = "remu-snapshots/api.token";
 pub const CONSOLE_OFFSET: &str = "X-Remu-Console-Offset";
+pub const CONSOLE_INPUT_LIMIT: usize = 4096;
+pub const CONSOLE_FRAME_LIMIT: usize = (64 << 10) + 40;
 pub(crate) const SCREEN_WHEEL_HEADER: &str = "x-remu-screen-wheel";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConsoleCursor {
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub stream: String,
+}
+
+impl ConsoleCursor {
+    pub fn valid(&self) -> bool {
+        self.stream.is_empty()
+            || (self.stream.len() == 32 && self.stream.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
