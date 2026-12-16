@@ -14,6 +14,8 @@ const ip = ref(props.rule?.target.ip ?? '')
 const guestPort = ref(props.rule?.target.port ?? '')
 const groupName = ref(props.rule?.target.name ?? '')
 const vmAddress = ref('')
+const vmInput = ref('')
+const vmInputChoice = ref('')
 const networks = ref([]), vms = ref([]), groups = ref([])
 const loading = ref(true), saving = ref(false)
 const failed = ref([]), error = ref('')
@@ -49,7 +51,26 @@ const selectedVM = computed(() => vmOptions.value.find(option => option.id === v
 const selectedGroup = computed(() => groupOptions.value.find(group => group.name === groupName.value))
 const selectedLan = computed(() => props.rule ? currentLan.value : lan.value)
 
+const portValid = port => Number.isInteger(port) && port >= 1 && port <= 65535
+const ipv4Valid = value => {
+  const parts = value.split('.')
+  return parts.length === 4 && parts.every(part => /^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255)
+}
+const vmNames = computed(() => [...new Set(vmOptions.value.map(option => option.name))])
+const vmInputMatches = computed(() => {
+  const input = vmInput.value.toLowerCase()
+  const address = ipv4Valid(input)
+  return vmOptions.value.filter(option => address ? option.ip === input : option.name.toLowerCase() === input)
+})
+const inputNeedsLan = computed(() => ipv4Valid(vmInput.value) && vmInputMatches.value.length === 0)
+const vmInputTarget = computed(() => {
+  if (vmInputMatches.value.length === 1) return vmInputMatches.value[0]
+  if (inputNeedsLan.value) return { lan: selectedLan.value, ip: vmInput.value }
+  return vmInputMatches.value.find(option => option.id === vmInputChoice.value)
+})
+
 watch(protocol, value => { if (value === 'udp' && mode.value === 'service_group') mode.value = 'vm' })
+watch(vmInput, () => { vmInputChoice.value = '' })
 
 async function loadTargets() {
   loading.value = true
@@ -83,12 +104,6 @@ function close() {
   emit('close')
 }
 
-const portValid = port => Number.isInteger(port) && port >= 1 && port <= 65535
-const ipv4Valid = value => {
-  const parts = value.split('.')
-  return parts.length === 4 && parts.every(part => /^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255)
-}
-
 const errorMessages = {
   'network forward name already exists': '같은 이름의 규칙이 이미 있습니다.',
   'external port is already reserved': '같은 프로토콜에서 이미 사용 중인 외부 포트입니다.',
@@ -118,7 +133,17 @@ async function save() {
     }
     target = { type: 'service_group', name: selectedGroup.value.name }
   } else {
-    const address = mode.value === 'vm' ? selectedVM.value : { lan: selectedLan.value, ip: ip.value }
+    let address
+    if (mode.value === 'vm') address = selectedVM.value
+    else if (mode.value === 'vm_input') {
+      address = vmInputTarget.value
+      if (!address) {
+        error.value = vmInputMatches.value.length > 1
+          ? '전달할 LAN 주소를 선택하세요.'
+          : '입력한 이름과 일치하는 VM을 찾지 못했습니다.'
+        return
+      }
+    } else address = { lan: selectedLan.value, ip: ip.value }
     if (!canUseLan(address?.lan)) {
       error.value = 'NAT 게이트웨이가 준비된 LAN의 대상을 선택하세요.'
       return
@@ -181,6 +206,7 @@ async function save() {
           <label class="wide">대상 유형
             <select v-model="mode" aria-label="대상 유형" :autofocus="Boolean(rule)">
               <option value="vm">가상 머신 선택</option>
+              <option value="vm_input">가상 머신 직접 입력</option>
               <option value="lan_ip">LAN IP 직접 입력</option>
               <option value="service_group" :disabled="protocol === 'udp'">서비스 그룹 선택 (TCP)</option>
             </select>
@@ -191,29 +217,45 @@ async function save() {
               <option v-for="option in vmOptions" :key="option.id" :value="option.id">{{ option.name }} · {{ option.lan }} · {{ option.ip }}</option>
             </select>
           </label>
-          <template v-else-if="mode === 'lan_ip'">
-            <label>대상 LAN
-              <input v-if="rule" :value="currentLan" readonly>
-              <select v-else v-model="lan" aria-label="대상 LAN" required :disabled="loading">
-                <option value="" disabled>LAN 선택</option>
-                <option v-for="network in lanOptions" :key="network.name" :value="network.name">{{ network.name }} · {{ network.cidr }}</option>
+          <template v-else-if="mode === 'vm_input'">
+            <label class="wide">VM 이름 또는 IPv4 주소
+              <input v-model.trim="vmInput" list="forward-vm-names" required maxlength="128" placeholder="예: rocky-01 또는 10.42.0.10">
+              <datalist id="forward-vm-names">
+                <option v-for="vmName in vmNames" :key="vmName" :value="vmName"></option>
+              </datalist>
+            </label>
+            <label v-if="vmInputMatches.length > 1" class="wide">사용할 LAN 주소
+              <select v-model="vmInputChoice" aria-label="사용할 LAN 주소" required>
+                <option value="" disabled>전달에 사용할 주소 선택</option>
+                <option v-for="option in vmInputMatches" :key="option.id" :value="option.id">{{ option.name }} · {{ option.lan }} · {{ option.ip }}</option>
               </select>
             </label>
-            <label>대상 IPv4 주소
-              <input v-model.trim="ip" required maxlength="15" placeholder="예: 10.42.0.10">
-            </label>
+            <p v-else-if="vmInputMatches.length === 1" class="muted field-note wide" role="status">
+              전달 주소 {{ vmInputTarget.lan }} · {{ vmInputTarget.ip }}
+            </p>
           </template>
-          <label v-else class="wide">서비스 그룹
+          <label v-else-if="mode === 'service_group'" class="wide">서비스 그룹
             <select v-model="groupName" aria-label="서비스 그룹" required :disabled="loading">
               <option value="" disabled>서비스 그룹 선택</option>
               <option v-for="group in groupOptions" :key="group.name" :value="group.name">{{ group.name }} · {{ group.lan }} · TCP {{ group.guest_port }}</option>
             </select>
           </label>
+          <label v-if="mode === 'lan_ip' || (mode === 'vm_input' && inputNeedsLan)">대상 LAN
+            <input v-if="rule" :value="currentLan" readonly>
+            <select v-else v-model="lan" aria-label="대상 LAN" required :disabled="loading">
+              <option value="" disabled>LAN 선택</option>
+              <option v-for="network in lanOptions" :key="network.name" :value="network.name">{{ network.name }} · {{ network.cidr }}</option>
+            </select>
+          </label>
+          <label v-if="mode === 'lan_ip'">대상 IPv4 주소
+            <input v-model.trim="ip" required maxlength="15" placeholder="예: 10.42.0.10">
+          </label>
           <label v-if="mode !== 'service_group'">대상 포트
             <input v-model.number="guestPort" type="number" min="1" max="65535" step="1" required placeholder="예: 22">
           </label>
         </div>
-        <p v-if="mode === 'lan_ip'" class="muted field-note">LAN에 이미 할당된 IPv4 주소를 입력하세요.</p>
+        <p v-if="mode === 'lan_ip' || (mode === 'vm_input' && inputNeedsLan)" class="muted field-note">LAN에 이미 할당된 IPv4 주소를 입력하세요.</p>
+        <p v-else-if="mode === 'vm_input'" class="muted field-note">VM 이름이나 IPv4 주소를 입력하세요. 일치하는 주소가 여러 개면 사용할 주소를 선택합니다.</p>
         <p v-else-if="mode === 'service_group'" class="muted field-note">서비스 그룹에 설정된 포트로 전달합니다.</p>
         <p v-else class="muted field-note">실행 중이거나 일시 정지된 VM의 LAN 주소를 선택할 수 있습니다.</p>
         <p v-if="loading" class="muted field-note" role="status">대상 목록을 불러오는 중…</p>

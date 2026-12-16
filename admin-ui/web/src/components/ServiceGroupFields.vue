@@ -1,0 +1,193 @@
+<script setup>
+import { computed, ref, watch } from 'vue'
+import { remu } from '../api'
+
+const props = defineProps({ catalogs: { type: Object, required: true } })
+const lan = ref(''), guestPort = ref('')
+const sourceChoice = ref(''), snapshotId = ref(''), sourceNode = ref('')
+const rawImages = ref([]), disk = ref(''), rawLoading = ref(false), rawError = ref('')
+const firmware = ref('uefi'), cpus = ref(1), memory = ref(2048), customBoot = ref('')
+const min = ref(1), max = ref(4), connections = ref(20), cpuPercent = ref(65), memoryPercent = ref(0)
+const readinessPort = ref(''), requestTimeout = ref(120), scaleInDelay = ref(120)
+
+const overlayLans = computed(() => (props.catalogs.networks ?? []).filter(network => network.kind === 'overlay'))
+const availableNodes = computed(() => props.catalogs.nodes ?? [])
+const snapshots = computed(() => (props.catalogs.snapshots ?? [])
+  .filter(snapshot => snapshot.state === 'complete' && snapshot.node &&
+    (!props.catalogs.nodes || availableNodes.value.some(node => node.name === snapshot.node)))
+  .sort((a, b) => b.created_at_unix_ms - a.created_at_unix_ms))
+const source = computed({
+  get: () => sourceChoice.value || (props.catalogs.snapshots && !snapshots.value.length ? 'disk' : 'snapshot'),
+  set: value => { sourceChoice.value = value },
+})
+const selectedSnapshot = computed(() => snapshots.value.find(snapshot => snapshot.id === snapshotId.value))
+
+watch(overlayLans, networks => {
+  if (!lan.value && networks.length === 1) lan.value = networks[0].name
+})
+watch(availableNodes, nodes => {
+  if (!sourceNode.value && nodes.length === 1) sourceNode.value = nodes[0].name
+})
+
+let rawRequest = 0
+watch([source, sourceNode], async ([type, node], [, previousNode]) => {
+  const request = ++rawRequest
+  if (node !== previousNode) disk.value = ''
+  rawImages.value = []
+  rawError.value = ''
+  rawLoading.value = type === 'disk' && Boolean(node)
+  if (!rawLoading.value) return
+  try {
+    const images = await remu(`storage/raw/${encodeURIComponent(node)}`)
+    if (request === rawRequest) rawImages.value = images.filter(image => !image.overlay_base)
+  } catch (e) {
+    if (request === rawRequest) rawError.value = e.message
+  } finally {
+    if (request === rawRequest) rawLoading.value = false
+  }
+})
+
+function bootSettings() {
+  if (source.value === 'custom') {
+    let boot
+    try { boot = JSON.parse(customBoot.value) }
+    catch { throw new Error('부팅 설정에 올바른 JSON 객체를 입력하세요.') }
+    if (!boot || typeof boot !== 'object' || Array.isArray(boot)) {
+      throw new Error('부팅 설정에 올바른 JSON 객체를 입력하세요.')
+    }
+    return boot
+  }
+  if (!disk.value.startsWith('/')) throw new Error('원본 노드의 RAW 디스크를 선택하거나 절대 경로를 입력하세요.')
+  return {
+    disk: disk.value,
+    firmware: firmware.value,
+    disk_controller: 'virtio-blk',
+    nic: 'virtio-net',
+    cpus: cpus.value,
+    memory_mib: memory.value,
+  }
+}
+
+function payload() {
+  if (min.value > max.value) throw new Error('최소 VM 수는 최대 VM 수보다 클 수 없습니다.')
+  let template
+  if (source.value === 'snapshot') {
+    if (!selectedSnapshot.value) throw new Error('완료된 스냅샷을 선택하세요.')
+    template = { source_node: selectedSnapshot.value.node, snapshot_id: selectedSnapshot.value.id }
+  } else {
+    if (!sourceNode.value) throw new Error('부팅 파일이 있는 원본 노드를 선택하세요.')
+    template = { source_node: sourceNode.value, boot: bootSettings() }
+  }
+  return {
+    lan: lan.value, protocol: 'tcp', guest_port: guestPort.value, ...template,
+    ...(readinessPort.value !== '' && { readiness: { type: 'tcp_connect', port: readinessPort.value } }),
+    autoscale: {
+      min: min.value, max: max.value, connections_per_second: connections.value,
+      cpu_target_percent: cpuPercent.value, memory_target_percent: memoryPercent.value,
+      request_timeout_secs: requestTimeout.value, scale_in_delay_secs: scaleInDelay.value,
+    },
+  }
+}
+
+defineExpose({ payload })
+</script>
+
+<template>
+  <div class="field-grid">
+    <label>서비스 LAN
+      <select v-model="lan" aria-label="서비스 LAN" required>
+        <option value="" disabled>LAN 선택</option>
+        <option v-for="network in overlayLans" :key="network.name" :value="network.name">{{ network.name }} · {{ network.cidr }}</option>
+      </select>
+    </label>
+    <label>게스트 TCP 포트
+      <input v-model.number="guestPort" type="number" min="1" max="65535" step="1" required placeholder="예: 80">
+    </label>
+  </div>
+
+  <fieldset class="service-section">
+    <legend>VM 원본</legend>
+    <label>부팅 원본 유형
+      <select v-model="source" aria-label="부팅 원본 유형">
+        <option value="snapshot">스냅샷</option>
+        <option value="disk">RAW 부팅 디스크</option>
+        <option value="custom">직접 구성한 부팅 설정 (고급)</option>
+      </select>
+    </label>
+    <template v-if="source === 'snapshot'">
+      <label>스냅샷
+        <select v-model="snapshotId" aria-label="스냅샷" required>
+          <option value="" disabled>완료된 스냅샷 선택</option>
+          <option v-for="snapshot in snapshots" :key="`${snapshot.node}/${snapshot.id}`" :value="snapshot.id">
+            {{ snapshot.vm_name || 'VM 이름 미기록' }} · {{ snapshot.node }} · {{ snapshot.id }}
+          </option>
+        </select>
+      </label>
+      <p v-if="!snapshots.length" class="muted form-note">선택할 수 있는 완료 스냅샷이 없습니다. VM 상세 화면에서 스냅샷을 만들거나 RAW 부팅 디스크를 선택하세요.</p>
+      <p v-else-if="selectedSnapshot" class="muted form-note">원본 노드 {{ selectedSnapshot.node }}</p>
+    </template>
+    <template v-else>
+      <label>원본 노드
+        <select v-model="sourceNode" aria-label="원본 노드" required>
+          <option value="" disabled>노드 선택</option>
+          <option v-for="node in availableNodes" :key="node.name" :value="node.name">{{ node.name }}{{ node.state !== 'ready' ? ' (준비 대기)' : '' }}</option>
+        </select>
+      </label>
+      <template v-if="source === 'disk'">
+        <label v-if="rawImages.length">관리형 RAW 디스크
+          <select :value="rawImages.some(image => image.path === disk) ? disk : ''" aria-label="관리형 RAW 디스크"
+            @change="disk = $event.target.value">
+            <option value="">경로 직접 입력</option>
+            <option v-for="image in rawImages" :key="image.path" :value="image.path">{{ image.name }}</option>
+          </select>
+        </label>
+        <p v-if="rawLoading" class="muted form-note" role="status">RAW 디스크를 불러오는 중…</p>
+        <p v-if="rawError" class="muted form-note">RAW 목록을 불러오지 못했습니다. 경로를 직접 입력할 수 있습니다.</p>
+        <label>부팅 디스크 절대 경로
+          <input v-model.trim="disk" required placeholder="/var/lib/remu/volumes/template.raw">
+        </label>
+        <p class="muted form-note">실행 중인 VM에 쓰기 연결된 RAW는 템플릿으로 복사할 수 없습니다.</p>
+        <details>
+          <summary>펌웨어와 VM 자원</summary>
+          <div class="field-grid">
+            <label>펌웨어
+              <select v-model="firmware" aria-label="펌웨어"><option value="uefi">UEFI</option><option value="bios">BIOS</option></select>
+            </label>
+            <label>vCPU<input v-model.number="cpus" required type="number" min="1" max="16" step="1"></label>
+            <label>메모리 (MiB)<input v-model.number="memory" required type="number" min="256" max="65536" step="1"></label>
+          </div>
+        </details>
+      </template>
+      <label v-else>부팅 설정 JSON
+        <textarea v-model="customBoot" class="mono custom-boot" rows="5" required spellcheck="false"
+          placeholder='{"disk":"/srv/remu/template.raw","firmware":"uefi","disk_controller":"virtio-blk"}'></textarea>
+      </label>
+    </template>
+  </fieldset>
+
+  <fieldset class="service-section">
+    <legend>VM 대수</legend>
+    <div class="field-grid">
+      <label>최소 VM 수<input v-model.number="min" required type="number" min="0" :max="max || 128" step="1"></label>
+      <label>최대 VM 수<input v-model.number="max" required type="number" min="1" max="128" step="1"></label>
+    </div>
+    <details>
+      <summary>자동 확장과 상태 확인 설정</summary>
+      <p class="muted form-note">연결·CPU·메모리 기준에 0을 입력하면 해당 기준을 사용하지 않습니다.</p>
+      <div class="field-grid">
+        <label>연결 기준 (초당)<input v-model.number="connections" required type="number" min="0" max="4294967295" step="1"></label>
+        <label>CPU 기준 (%)<input v-model.number="cpuPercent" required type="number" min="0" max="100" step="1"></label>
+        <label>메모리 기준 (%)<input v-model.number="memoryPercent" required type="number" min="0" max="100" step="1"></label>
+        <label>상태 확인 TCP 포트<input v-model.number="readinessPort" type="number" min="1" max="65535" step="1" placeholder="게스트 TCP 포트 사용"></label>
+        <label>요청 대기 시간 (초)<input v-model.number="requestTimeout" required type="number" min="1" max="4294967295" step="1"></label>
+        <label>VM 축소 대기 (초)<input v-model.number="scaleInDelay" required type="number" min="1" max="4294967295" step="1"></label>
+      </div>
+    </details>
+  </fieldset>
+</template>
+
+<style scoped>
+.service-section { margin: 0 0 16px; padding: 0; border: 0; min-width: 0; }
+.service-section > legend { padding: 0; margin-bottom: 9px; font-size: 14px; font-weight: 800; }
+.custom-boot { line-height: 1.55; }
+</style>
