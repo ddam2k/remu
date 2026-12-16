@@ -115,6 +115,10 @@ pub(super) fn router(controller: Controller) -> Router {
             axum::routing::post(raw_overlay_create),
         )
         .route(
+            "/v1/storage/raw/{node}/{name}/docker",
+            axum::routing::post(raw_docker_create),
+        )
+        .route(
             "/v1/storage/raw/{node}/qcow2/capabilities",
             get(raw_qcow2::capabilities),
         )
@@ -518,6 +522,32 @@ async fn raw_overlay_create(
             Method::POST,
             format!("/v1/node/storage/raw/{name}/overlay"),
             Bytes::from(serde_json::to_vec(&payload).map_err(internal)?),
+            None,
+        )
+        .await
+        .map(storage_response)
+        .map_err(internal)
+}
+
+async fn raw_docker_create(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path((node, name)): Path<(String, String)>,
+    Json(body): Json<api::CreateDockerRaw>,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    if !valid_name(&name) || name == crate::disk::container::BASE || !body.valid() {
+        return Err(bad(
+            "invalid Docker image reference, disk size, name or environment",
+        ));
+    }
+    let target = raw_node(&controller, &node).await?;
+    controller
+        .node_request(
+            target,
+            Method::POST,
+            format!("/v1/node/storage/raw/{name}/docker"),
+            Bytes::from(serde_json::to_vec(&body).map_err(internal)?),
             None,
         )
         .await

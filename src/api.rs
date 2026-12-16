@@ -46,6 +46,32 @@ pub(crate) enum NodeOverlaySource {
     Snapshot { id: String, sha256: String },
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateDockerRaw {
+    pub image: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+impl CreateDockerRaw {
+    pub(crate) fn valid(&self) -> bool {
+        (1..=512).contains(&self.image.len())
+            && !self.image.starts_with('-')
+            && !self.image.contains("://")
+            && self
+                .image
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-:/@[]".contains(&byte))
+            && (512..=crate::disk::MAX_DISK).contains(&self.size_bytes)
+            && self.size_bytes % 512 == 0
+            && self.env.iter().all(|(key, value)| {
+                !key.is_empty() && !key.contains(['=', '\0']) && !value.contains('\0')
+            })
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConsoleSize {

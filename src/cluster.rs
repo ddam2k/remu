@@ -397,6 +397,9 @@ impl Controller {
             && (iso_chunk || method == Method::POST || path.ends_with("/upload")))
             || path.starts_with("/v1/node/artifacts/")
             || path == "/v1/node/boot-profile"
+            || (method == Method::POST
+                && path.starts_with("/v1/node/storage/raw/")
+                && path.ends_with("/docker"))
         {
             self.0.artifact_agent.clone()
         } else {

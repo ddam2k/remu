@@ -39,6 +39,22 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`, CephFS 생성 본�
 
 `POST /v1/storage/raw/{node}/{name}/overlay`는 대상 노드의 관리형 RAW 오버레이를 생성하고 `201`과 RAW 메타데이터를 반환한다. 같은 노드의 RAW를 원본으로 쓰려면 `{"source":{"type":"raw","name":"base"}}`를 보낸다. 완료된 스냅샷을 원본으로 쓰려면 `{"source":{"type":"snapshot","id":"snap-0123456789abcdef0123456789abcdef","node":"node-a"}}`를 보낸다. 스냅샷 디스크가 대상 노드에 없으면 먼저 전송한다. `size_bytes`를 생략하면 원본과 같은 용량을 사용한다. 지정 시 원본 용량부터 128 GiB까지 512바이트 배수로 입력한다. 스냅샷 아티팩트와 볼륨은 같은 파일시스템에 있어야 한다.
 
+`POST /v1/storage/raw/{node}/{name}/docker`는 레지스트리의 `linux/amd64` Docker 이미지를 `container-base` 기반 부팅용 RAW 오버레이로 가져온다. 성공하면 `201`과 RAW 메타데이터를 반환한다. `size_bytes`는 베이스 용량 이상, 최대 128 GiB의 512바이트 배수다. `env`는 선택 사항이며 같은 이름의 이미지 환경변수를 덮어쓴다.
+
+```json
+{
+  "image": "nginx:alpine",
+  "size_bytes": 8589934592,
+  "env": { "APP_ENV": "production" }
+}
+```
+
+관리 UI에서는 **디스크 및 공유 스토리지 → RAW → Docker 이미지 가져오기**를 사용한다. 반환된 `path`를 대상 노드 VM의 `boot.disk`에 지정하고 UEFI와 `virtio-blk`로 부팅한다. 이미지의 `ENTRYPOINT` 뒤에 `CMD`가 이어지고, `ENTRYPOINT`가 비어 있으면 `CMD`를 실행한다. 이미지의 `WORKDIR`, `USER`, `ENV` 설정이 적용된다. 컨테이너 프로세스는 부팅마다 한 번 실행되며 종료 상태는 VM 시리얼 콘솔에 기록된다. 루트 파일시스템은 오버레이에 쓰고, 환경변수 설정도 디스크에 저장된다.
+
+노드 서비스는 OCI 레지스트리에서 매니페스트와 SHA-256으로 검증한 이미지 레이어를 직접 내려받는다. `remud`에 내장된 적용기가 격리된 설치 VM에서 OCI 레이어의 추가·교체·삭제를 처리한다. 레지스트리는 HTTPS로 접속하며 루프백 주소에는 HTTP를 사용한다. 사설 레지스트리의 자격 증명은 `remud` 서비스 계정의 `$DOCKER_CONFIG/config.json` 또는 `~/.docker/config.json`에서 읽는다. 자격 증명 도우미를 설정했다면 서비스의 `PATH`에서 해당 실행 파일을 찾을 수 있어야 한다.
+
+노드에 `container-base`가 없으면 같은 노드의 `ubuntu-24.04-uki-base` 또는 기존 이름인 `ubuntu-oci-24-04-uki-base`를 사용해 등록한다. 노드에서 `remu disk container-base /var/lib/remu/volumes`로 미리 등록할 수도 있다. 가져오기는 GNU coreutils, `qemu-system-x86_64`, `sfdisk`, `sgdisk`, `mkfs.ext4`, `mtools`, GNU `objcopy`, `cpio`가 필요하다. 베이스 최초 등록 시 정적 링크를 지원하는 `cc`도 필요하다.
+
 변환은 공개 QCOW2 명세를 바탕으로 `remud`에 구현되어 있다. 압축 해제에는 `flate2`(`MIT OR Apache-2.0`)와 `ruzstd`(MIT)를 사용한다. `remud`를 재배포할 때는 [QCOW2 압축 라이선스 고지](qcow2-third-party-notices.txt)를 함께 제공한다.
 
 VM에 할당할 때 RAW 응답의 `path`를 `boot.disk`에 넣고 해당 노드를 `X-Remu-Target-Node`로 지정한다. RBD 응답의 `uri`는 `boot.disk` 또는 `boot.data_disks`에 넣는다. 데이터 디스크는 RBD 부트 디스크를 쓰는 VM에 최대 7개까지 연결할 수 있다. CephFS 응답의 `export`는 `boot.shared_folder`에 넣는다. 이 값은 `remu-share/{name}`이고, 게스트의 VirtIO-fs 마운트 태그는 항상 `remu-share`다. 할당은 VM 생성 시 적용되며 실행 중 핫플러그는 지원하지 않는다.
@@ -46,6 +62,10 @@ VM에 할당할 때 RAW 응답의 `path`를 `boot.disk`에 넣고 해당 노드�
 VM을 만들면서 영구 오버레이를 생성하려면 `boot.disk`에 같은 노드의 관리형 RAW 디렉터리 안에 있는 새 `{name}.raw` 경로를, `boot.overlay_base`에 기존 관리형 RAW의 이름을 지정한다. `X-Remu-Target-Node`는 원본이 있는 노드로 지정한다. `boot.overlay_size_bytes`를 생략하면 원본 용량을 사용한다. 지정 시 원본 용량부터 128 GiB까지 512바이트의 배수로 입력한다. 원본 범위를 넘어선 영역은 VM이 처음 기록하기 전까지 0으로 읽힌다. 오버레이는 펌웨어 부팅 또는 명시한 커널로 부팅한다. RAW 목록은 오버레이의 `overlay_base`와 변경분의 실제 할당량을 반환한다. VM을 재시작하거나 삭제해도 오버레이는 RAW 목록에 남는다. 다른 VM에 연결할 때는 기존 오버레이의 `path`만 `boot.disk`에 지정한다. 오버레이가 참조하는 원본 RAW는 쓰기 연결, 확장, 삭제가 제한된다. QCOW2 내보내기는 원본과 변경분을 합친 디스크를 반환한다.
 
 이미 생성된 영구 오버레이는 연결한 VM을 중지한 뒤 RAW 크기 변경 API로 128 GiB까지 확장할 수 있다. 새 용량은 오버레이에만 적용되며 기존 데이터와 원본 RAW는 유지된다. 확장한 공간은 VM을 다시 시작하면 사용할 수 있다.
+
+VM 생성 시 `boot.overlay_base`에 기존 관리형 RAW 오버레이의 이름도 지정할 수 있다. 사용 중인 원본 오버레이가 있으면 연결한 VM을 먼저 중지한다. 새 디스크는 부모 오버레이를 참조하며 변경 블록을 초기 복사 없이 함께 읽는다. 새 VM의 쓰기는 자식 디스크에 저장된다. 자식 디스크가 남아 있는 동안 부모의 쓰기 연결, 확장, 삭제는 제한된다. 가상 용량의 기본값과 최솟값은 선택한 원본 오버레이의 가상 용량이다. 최하위 RAW 위에 최대 16개의 오버레이를 연결할 수 있다. 관리 UI의 **영구 RAW 오버레이 만들기**에서 Docker 이미지로 만든 RAW 오버레이도 선택할 수 있다.
+
+다단 체인을 저장한 볼륨 디렉터리는 이 형식을 지원하는 `remud`로 관리한다. QCOW2 내보내기로 다단 디스크의 전체 내용을 독립 이미지로 보관할 수 있다.
 
 컨트롤러는 RAW와 CephFS 요청을 인증된 노드 API에 전달하고 RBD는 librbd로 직접 처리한다. 내부 노드 API는 `/v1/node/storage/raw[/{name}]`, `/v1/node/storage/cephfs[/{name}]`이며 브라우저에 직접 노출하지 않는다.
 

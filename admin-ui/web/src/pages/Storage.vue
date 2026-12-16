@@ -13,16 +13,19 @@ const storageTabs = [['raw', 'RAW'], ['rbd', 'RBD'], ['cephfs', 'CephFS'], ['iso
 const resizing = ref(null), newSize = ref(8)
 const createDialog = ref(null), creation = ref(''), createError = ref('')
 const createName = ref(''), createSize = ref(8), createFile = ref(null)
+const dockerImage = ref(''), dockerEnv = ref('')
 const overlayType = ref('raw'), rawBase = ref(''), snapshotChoice = ref('')
 const snapshots = ref([]), snapshotsLoading = ref(false), snapshotsError = ref('')
 const qcow2Supported = ref(null), qcow2CheckError = ref('')
-const createTitles = { raw: 'RAW 생성', overlay: '오버레이 생성', qcow2: 'QCOW2 가져오기', rbd: 'RBD 생성', cephfs: '폴더 생성', iso: 'ISO 업로드' }
+const createTitles = { raw: 'RAW 생성', overlay: '오버레이 생성', docker: 'Docker 이미지 가져오기', qcow2: 'QCOW2 가져오기', rbd: 'RBD 생성', cephfs: '폴더 생성', iso: 'ISO 업로드' }
 const rawNamePattern = '[A-Za-z0-9_\\-]{1,48}', rbdNamePattern = '[A-Za-z0-9._\\-]{1,128}'
 const canEdit = computed(() => auth.user?.role !== 'viewer')
 const bytesPerGiB = 2 ** 30
 const maxSizeGiB = 128
 const gib = bytes => bytes == null ? '—' : (bytes / bytesPerGiB).toFixed(1) + ' GiB'
 const rawBases = computed(() => raw.value.filter(item => !item.overlay_base))
+const containerBase = computed(() => ['container-base', 'ubuntu-24.04-uki-base', 'ubuntu-oci-24-04-uki-base']
+  .map(name => rawBases.value.find(item => item.name === name)).find(Boolean))
 const selectedRawBase = computed(() => rawBases.value.find(item => item.name === rawBase.value))
 const snapshotKey = item => `${item.node}/${item.id}`
 const selectedSnapshot = computed(() => snapshots.value.find(item => snapshotKey(item) === snapshotChoice.value))
@@ -106,7 +109,8 @@ async function loadSnapshots() {
 async function openCreate(kind) {
   creation.value = kind
   createName.value = ''; createFile.value = null; createError.value = ''
-  createSize.value = kind === 'overlay' ? '' : 8
+  dockerImage.value = ''; dockerEnv.value = ''
+  createSize.value = kind === 'overlay' ? '' : kind === 'docker' ? Math.max(8, Math.ceil((containerBase.value?.size_bytes || 0) / bytesPerGiB)) : 8
   overlayType.value = kind === 'overlay' && !rawBases.value.length ? 'snapshot' : 'raw'
   rawBase.value = ''; snapshotChoice.value = ''; snapshots.value = []
   await nextTick()
@@ -143,6 +147,20 @@ async function submitCreate() {
     if (!source || !node.value) return
     const size_bytes = createSize.value === '' ? undefined : Math.ceil(createSize.value * bytesPerGiB / 512) * 512
     await change(() => remu(path('raw', name) + '/overlay', { method: 'POST', body: { source, size_bytes } }), `${name} 오버레이 생성 완료`, true)
+    return
+  }
+  if (kind === 'docker') {
+    const variables = dockerEnv.value.split(/\r?\n/).filter(line => line.trim())
+    if (variables.some(line => !/^[^\s=]+=/u.test(line))) {
+      createError.value = '환경변수는 한 줄에 NAME=VALUE 형식으로 입력하세요.'
+      return
+    }
+    const env = Object.fromEntries(variables.map(line => {
+      const separator = line.indexOf('=')
+      return [line.slice(0, separator), line.slice(separator + 1)]
+    }))
+    const body = { image: dockerImage.value, size_bytes: Number(createSize.value) * bytesPerGiB, env }
+    await change(() => remu(path('raw', name) + '/docker', { method: 'POST', body }), `${name} Docker RAW 생성 완료`, true)
     return
   }
   const body = kind === 'cephfs' ? { name } : { name, size_gib: Number(createSize.value) }
@@ -196,6 +214,7 @@ function removeIso(item) {
           <label class="storage-node">노드<select v-model="node" :disabled="busy"><option v-for="n in nodes" :key="n.name" :value="n.name">{{ n.name }} · {{ n.state }}</option></select></label>
           <template v-if="canEdit">
             <button v-if="qcow2Supported" class="button" type="button" :disabled="busy || !node || qcow2ImportBusy" @click="openCreate('qcow2')">QCOW2 가져오기</button>
+            <button class="button" type="button" :disabled="busy || !node" @click="openCreate('docker')">Docker 이미지 가져오기</button>
             <button class="button" type="button" :disabled="busy || !node" @click="openCreate('overlay')">오버레이 생성</button>
             <button class="primary" type="button" :disabled="busy || !node" @click="openCreate('raw')">RAW 생성</button>
           </template>
@@ -249,7 +268,7 @@ function removeIso(item) {
         <h2 id="storage-create-title">{{ createTitles[creation] }}</h2>
         <button class="icon-button" type="button" aria-label="닫기" :disabled="busy" @click="closeCreate">×</button>
       </div>
-      <p v-if="['raw', 'overlay', 'qcow2'].includes(creation)" class="muted">배치 노드 {{ node }}</p>
+      <p v-if="['raw', 'overlay', 'docker', 'qcow2'].includes(creation)" class="muted">배치 노드 {{ node }}</p>
       <label v-if="uploadCreation">{{ creation === 'iso' ? 'ISO 파일' : 'QCOW2 파일' }}
         <input type="file" :accept="creation === 'iso' ? '.iso,application/x-iso9660-image' : '.qcow2,.img'" required autofocus @change="selectCreateFile">
       </label>
@@ -259,6 +278,18 @@ function removeIso(item) {
       <label v-if="creation === 'raw' || creation === 'rbd'">크기 (GiB)
         <input v-model.number="createSize" type="number" min="1" :max="maxSizeGiB" :disabled="busy" required>
       </label>
+      <template v-if="creation === 'docker'">
+        <p class="muted">베이스 RAW · <code>container-base</code><template v-if="containerBase && containerBase.name !== 'container-base'"> · 첫 가져오기에서 등록</template></p>
+        <label>Docker 이미지 주소
+          <input v-model.trim="dockerImage" placeholder="nginx:alpine" maxlength="512" :disabled="busy" required>
+        </label>
+        <label>최대 볼륨 크기 (GiB)
+          <input v-model.number="createSize" type="number" :min="Math.ceil((containerBase?.size_bytes || 1) / bytesPerGiB)" :max="maxSizeGiB" :disabled="busy" required>
+        </label>
+        <label>환경변수 (선택)
+          <textarea v-model="dockerEnv" rows="3" placeholder="APP_ENV=production" :disabled="busy"></textarea>
+        </label>
+      </template>
       <template v-if="creation === 'overlay'">
         <label>원본 종류<select v-model="overlayType" :disabled="busy"><option value="raw">관리형 RAW 이미지</option><option value="snapshot">스냅샷</option></select></label>
         <label v-if="overlayType === 'raw'">원본 RAW 이미지

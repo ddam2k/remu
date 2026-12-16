@@ -17,11 +17,13 @@ anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+docker_credential = "1.4"
 getrandom = "0.3"
 futures-util = "0.3"
 kvm-bindings = { version = "0.14", features = ["fam-wrappers", "serde"] }
 kvm-ioctls = "0.24"
 libc = "0.2"
+oci-client = { version = "0.17", default-features = false, features = ["rustls-tls"] }
 png = "0.18"
 ruzstd = "0.9.1"
 serde = { version = "1", features = ["derive"] }

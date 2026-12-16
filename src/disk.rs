@@ -7,6 +7,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+pub mod container;
 pub(crate) mod overlay;
 
 pub const BLOCK: usize = 4096;
@@ -34,6 +35,7 @@ pub fn create(path: &Path, gib: u16) -> Result<()> {
 pub struct Disk {
     base: Option<File>,
     base_len: u64,
+    parent: Option<Box<Disk>>,
     rbd: Option<crate::rbd::Image>,
     overlay: Option<File>,
     persistent_map: Option<overlay::AllocationMap>,
@@ -54,6 +56,7 @@ impl Disk {
             len: image.len,
             base: None,
             base_len: 0,
+            parent: None,
             rbd: Some(image),
             overlay: None,
             persistent_map: None,
@@ -144,6 +147,7 @@ impl Disk {
         Ok(Self {
             base: Some(base),
             base_len,
+            parent: None,
             rbd: None,
             overlay,
             persistent_map: None,
@@ -180,6 +184,14 @@ impl Disk {
     }
 
     fn read_base(&self, base: &File, offset: u64, data: &mut [u8]) -> io::Result<()> {
+        if let Some(parent) = &self.parent {
+            let count = parent.len.saturating_sub(offset).min(data.len() as u64) as usize;
+            if count != 0 {
+                parent.read(offset, &mut data[..count])?;
+            }
+            data[count..].fill(0);
+            return Ok(());
+        }
         let count = self.base_len.saturating_sub(offset).min(data.len() as u64) as usize;
         if count != 0 {
             base.read_exact_at(&mut data[..count], offset)?;
@@ -351,10 +363,18 @@ impl Disk {
 
     pub fn full_image(&self, out: &File) -> Result<()> {
         ensure!(self.rbd.is_none(), "RBD snapshots are not supported");
-        sparse_copy(self.base.as_ref().unwrap(), out)?;
-        if self.len != self.base_len {
-            out.set_len(self.len)?;
+        self.write_image(out)?;
+        out.sync_all()?;
+        Ok(())
+    }
+
+    fn write_image(&self, out: &File) -> Result<()> {
+        if let Some(parent) = &self.parent {
+            parent.write_image(out)?;
+        } else {
+            sparse_copy(self.base.as_ref().unwrap(), out)?;
         }
+        out.set_len(self.len)?;
         let mut data = [0; BLOCK];
         let pages: Box<dyn Iterator<Item = u64> + '_> = match &self.persistent_map {
             Some(map) => Box::new(map.pages()),
@@ -366,7 +386,6 @@ impl Disk {
             self.read(offset, &mut data[..len])?;
             out.write_all_at(&data[..len], offset)?;
         }
-        out.sync_all()?;
         Ok(())
     }
 

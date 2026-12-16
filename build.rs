@@ -1,0 +1,43 @@
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    let unpack = "src/disk/container/unpack";
+    for file in ["main.go", "go.mod", "go.sum"] {
+        println!("cargo:rerun-if-changed={unpack}/{file}");
+    }
+    println!("cargo:rerun-if-env-changed=PATH");
+    let path = env::var_os("PATH").unwrap_or_default();
+    let go = env::split_paths(&path)
+        .map(|dir| dir.join("go"))
+        .chain([PathBuf::from("/usr/local/go/bin/go")])
+        .find(|path| path.is_file())
+        .expect("Go 1.24 or newer is required to build the embedded OCI layer installer")
+        .canonicalize()
+        .expect("resolve the Go compiler path");
+    println!("cargo:rerun-if-changed={}", go.display());
+    // The installer always runs under the linux/amd64 container UKI.
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("remu-oci-unpack");
+    let status = Command::new(go)
+        .current_dir(unpack)
+        .env("CGO_ENABLED", "0")
+        .env("GOOS", "linux")
+        .env("GOARCH", "amd64")
+        .env("GOAMD64", "v1")
+        .env("GOWORK", "off")
+        .args([
+            "build",
+            "-mod=readonly",
+            "-trimpath",
+            "-buildvcs=false",
+            "-ldflags=-s -w",
+            "-o",
+        ])
+        .arg(output)
+        .arg(".")
+        .status()
+        .expect("start Go compiler for the embedded OCI layer installer");
+    assert!(
+        status.success(),
+        "failed to build the embedded OCI layer installer"
+    );
+}

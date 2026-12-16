@@ -1,6 +1,6 @@
 use super::{App, Http, bad, conflict, internal, missing};
 use crate::{
-    api::{CreateOverlay, NodeOverlaySource},
+    api::{CreateDockerRaw, CreateOverlay, NodeOverlaySource},
     disk,
 };
 use axum::{
@@ -58,6 +58,7 @@ pub(super) fn routes() -> Router<App> {
             get(qcow2::export).post(qcow2::import),
         )
         .route("/v1/node/storage/raw/{name}/overlay", post(create_overlay))
+        .route("/v1/node/storage/raw/{name}/docker", post(create_docker))
         .route(
             "/v1/node/storage/cephfs",
             get(share_list).post(share_create),
@@ -283,6 +284,29 @@ async fn create_overlay(
             }
         };
         result.map_err(|error| conflict(&format!("create RAW overlay: {error:#}")))?;
+        Ok((StatusCode::CREATED, Json(describe(&path, name)?)))
+    })
+    .await
+    .map_err(internal)?
+}
+
+async fn create_docker(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<CreateDockerRaw>,
+) -> Http<(StatusCode, Json<RawImage>)> {
+    app.auth(&headers)?;
+    if !body.valid() || name == disk::container::BASE {
+        return Err(bad(
+            "invalid Docker image reference, disk size, name or environment",
+        ));
+    }
+    let directory = root(&app)?;
+    let path = image_path(&directory, &name)?;
+    tokio::task::spawn_blocking(move || {
+        disk::container::import(&directory, &path, body)
+            .map_err(|error| conflict(&format!("create Docker RAW image: {error:#}")))?;
         Ok((StatusCode::CREATED, Json(describe(&path, name)?)))
     })
     .await

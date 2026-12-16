@@ -1,0 +1,599 @@
+use super::{MAX_DISK, overlay, sparse_copy};
+use crate::api::CreateDockerRaw;
+use anyhow::{Context, Result, ensure};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use object::{LittleEndian, Object, ObjectSection, read::pe::PeFile64};
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{OpenOptionsExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::{Duration, Instant},
+};
+
+mod registry;
+
+pub const BASE: &str = "container-base";
+const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+const UKI: &str = "::/EFI/BOOT/BOOTX64.EFI";
+const INIT: &[u8] = include_bytes!("container/init.sh");
+const OCI_UNPACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/remu-oci-unpack"));
+const MAX_CONFIG: usize = 64 << 10;
+
+struct Build {
+    deadline: Instant,
+}
+
+impl Build {
+    fn new() -> Self {
+        Self {
+            deadline: Instant::now() + Duration::from_secs(540),
+        }
+    }
+
+    fn command(&self, tool: &str) -> Result<Command> {
+        let seconds = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs();
+        ensure!(seconds > 0, "container disk build timed out");
+        let mut command = Command::new("timeout");
+        command.args(["--kill-after=3s", &seconds.to_string(), tool]);
+        Ok(command)
+    }
+}
+
+fn run(command: &mut Command, description: &str) -> Result<Output> {
+    let result = command
+        .output()
+        .with_context(|| format!("{description}: start command"))?;
+    let log = String::from_utf8_lossy(&result.stderr);
+    ensure!(
+        result.status.success(),
+        "{description}: {} {}",
+        result.status,
+        log.trim().chars().take(1000).collect::<String>()
+    );
+    Ok(result)
+}
+
+#[derive(Deserialize)]
+struct Layout {
+    label: String,
+    sectorsize: u64,
+    partitions: Vec<Partition>,
+}
+
+#[derive(Deserialize)]
+struct Partition {
+    start: u64,
+    size: u64,
+    #[serde(rename = "type")]
+    kind: String,
+    uuid: String,
+}
+
+fn layout(build: &Build, disk: &Path) -> Result<Layout> {
+    #[derive(Deserialize)]
+    struct Table {
+        partitiontable: Layout,
+    }
+    let output = run(
+        build.command("sfdisk")?.arg("--json").arg(disk),
+        "read container disk partition table",
+    )?;
+    let table = serde_json::from_slice::<Table>(&output.stdout)?.partitiontable;
+    ensure!(
+        table.label == "gpt"
+            && table.sectorsize == 512
+            && table.partitions.len() == 2
+            && table.partitions[0].kind.eq_ignore_ascii_case(ESP)
+            && table.partitions[1].kind.eq_ignore_ascii_case(LINUX)
+            && table.partitions.iter().all(|part| part.start > 0
+                && part.size > 0
+                && part.start.saturating_add(part.size) <= MAX_DISK / 512)
+            && table.partitions[0].start + table.partitions[0].size <= table.partitions[1].start,
+        "container base requires a GPT with an EFI partition followed by the Linux root partition"
+    );
+    Ok(table)
+}
+
+fn extract_uki(build: &Build, disk: &Path, esp: &Partition, dir: &Path) -> Result<()> {
+    run(
+        build.command("mcopy")?.current_dir(dir).args([
+            "-i",
+            &format!("{}@@{}", disk.display(), esp.start * 512),
+            UKI,
+            "original.efi",
+        ]),
+        "read container base UKI with mtools",
+    )?;
+    run(
+        build.command("objcopy")?.current_dir(dir).args([
+            "--dump-section",
+            ".linux=kernel",
+            "--dump-section",
+            ".initrd=original.gz",
+            "original.efi",
+            "unused.efi",
+        ]),
+        "extract UKI kernel and initramfs",
+    )?;
+    Ok(())
+}
+
+fn unpack(build: &Build, dir: &Path, paths: &[&str]) -> Result<Vec<u8>> {
+    let mut archive = tempfile::tempfile()?;
+    let initrd = GzDecoder::new(File::open(dir.join("original.gz"))?);
+    use std::io::{Read, Seek, SeekFrom};
+    ensure!(
+        io::copy(&mut initrd.take((32 << 20) + 1), &mut archive)? <= 32 << 20,
+        "base initramfs exceeds 32 MiB"
+    );
+    archive.seek(SeekFrom::Start(0))?;
+    let output = run(
+        build
+            .command("cpio")?
+            .args(["--quiet", "-i", "--to-stdout"])
+            .args(paths)
+            .stdin(archive),
+        "read base initramfs files",
+    )?;
+    ensure!(
+        !output.stdout.is_empty(),
+        "required file is missing from the base initramfs"
+    );
+    Ok(output.stdout)
+}
+
+fn add(dir: &Path, path: &str, data: &[u8], mode: u32) -> Result<()> {
+    fs::write(dir.join(path), data)?;
+    fs::set_permissions(dir.join(path), fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+fn pack(build: &Build, dir: &Path, paths: &[&str], target: &Path) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let mut names = tempfile::tempfile()?;
+    for path in paths {
+        writeln!(names, "{path}")?;
+    }
+    names.seek(SeekFrom::Start(0))?;
+    let archive = run(
+        build
+            .command("cpio")?
+            .current_dir(dir)
+            .args(["--quiet", "-o", "-H", "newc", "--owner=0:0"])
+            .stdin(names),
+        "pack container initramfs",
+    )?;
+    let mut encoder = GzEncoder::new(File::create(target)?, Compression::fast());
+    encoder.write_all(&archive.stdout)?;
+    encoder.finish()?;
+    Ok(())
+}
+
+fn initramfs_tree(dir: &Path, directories: &[&str]) -> Result<()> {
+    fs::create_dir(dir)?;
+    for name in directories {
+        fs::create_dir(dir.join(name))?;
+    }
+    Ok(())
+}
+
+/// Register the reusable container UKI base in a node's managed RAW directory.
+pub fn register_base(volumes: &Path) -> Result<PathBuf> {
+    let directory = volumes.canonicalize()?;
+    ensure_base(&Build::new(), &directory)
+}
+
+fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
+    let base = volumes.join(format!("{BASE}.raw"));
+    match fs::symlink_metadata(&base) {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "container-base must be a managed RAW file");
+            return Ok(base);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut source = volumes.join("ubuntu-24.04-uki-base.raw");
+    if !source.exists() {
+        source = volumes.join("ubuntu-oci-24-04-uki-base.raw");
+    }
+    let template = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&source)
+        .context("register ubuntu-24.04-uki-base on this node first (ubuntu-oci-24-04-uki-base is also accepted)")?;
+    ensure!(
+        template.metadata()?.is_file(),
+        "Ubuntu UKI base must be a managed RAW file"
+    );
+    if unsafe { libc::flock(template.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error()).context("Ubuntu UKI base is in use");
+    }
+    let work = tempfile::Builder::new()
+        .prefix(".container-base-")
+        .tempdir_in(volumes)?;
+    let dir = work.path();
+    let staged = tempfile::NamedTempFile::new_in(volumes)?;
+    sparse_copy(&template, staged.as_file())?;
+    let table = layout(build, staged.path())?;
+    extract_uki(build, staged.path(), &table.partitions[0], dir)?;
+    let runtime = dir.join("runtime");
+    let directories = ["bin", "etc", "dev", "proc", "sys", "guest"];
+    initramfs_tree(&runtime, &directories)?;
+    let busybox = unpack(build, dir, &["bin/busybox", "./bin/busybox"])?;
+    add(&runtime, "bin/busybox", &busybox, 0o755)?;
+    add(&runtime, "init", INIT, 0o755)?;
+    add(
+        &runtime,
+        "bin/remu-dhcp",
+        include_bytes!("container/dhcp.sh"),
+        0o755,
+    )?;
+    add(
+        &runtime,
+        "bin/remu-start",
+        include_bytes!("container/start.sh"),
+        0o755,
+    )?;
+    add(
+        &runtime,
+        "etc/inittab",
+        b"::once:/bin/remu-start\n::ctrlaltdel:/bin/busybox reboot\n::shutdown:/bin/busybox sync\n",
+        0o644,
+    )?;
+    fs::write(
+        dir.join("workload.c"),
+        include_bytes!("container/workload.c"),
+    )?;
+    run(
+        build.command("cc")?.current_dir(dir).args([
+            "-static",
+            "-Os",
+            "-s",
+            "-Wall",
+            "-Wextra",
+            "workload.c",
+            "-o",
+            "runtime/bin/remu-workload",
+        ]),
+        "compile container workload launcher",
+    )?;
+    fs::set_permissions(
+        runtime.join("bin/remu-workload"),
+        fs::Permissions::from_mode(0o755),
+    )?;
+    let mut files = directories.to_vec();
+    files.extend([
+        "init",
+        "bin/busybox",
+        "bin/remu-dhcp",
+        "bin/remu-start",
+        "bin/remu-workload",
+        "etc/inittab",
+    ]);
+    pack(build, &runtime, &files, &dir.join("container.gz"))?;
+    replace_initrd(build, dir)?;
+    run(
+        build.command("mcopy")?.current_dir(dir).args([
+            "-o",
+            "-i",
+            &format!(
+                "{}@@{}",
+                staged.path().display(),
+                table.partitions[0].start * 512
+            ),
+            "container.efi",
+            UKI,
+        ]),
+        "install container UKI in EFI partition",
+    )?;
+    staged.as_file().sync_all()?;
+    match staged.persist_noclobber(&base) {
+        Ok(_) => File::open(volumes)?.sync_all()?,
+        Err(error)
+            if error.error.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&base).is_ok_and(|meta| meta.is_file()) => {}
+        Err(error) => return Err(error.error.into()),
+    }
+    Ok(base)
+}
+
+fn replace_initrd(build: &Build, dir: &Path) -> Result<()> {
+    let original = fs::read(dir.join("original.efi"))?;
+    let image = PeFile64::parse(original.as_slice())?;
+    let alignment = u64::from(
+        image
+            .nt_headers()
+            .optional_header
+            .section_alignment
+            .get(LittleEndian),
+    );
+    ensure!(alignment.is_power_of_two(), "invalid UKI section alignment");
+    let end = image
+        .sections()
+        .map(|section| section.address().saturating_add(section.size()))
+        .max()
+        .context("empty Ubuntu UKI")?;
+    let address = end.div_ceil(alignment) * alignment;
+    run(
+        build.command("objcopy")?.current_dir(dir).args([
+            "--remove-section",
+            ".initrd",
+            "original.efi",
+            "no-initrd.efi",
+        ]),
+        "remove the Ubuntu initramfs from the container UKI",
+    )?;
+    run(
+        build.command("objcopy")?.current_dir(dir).args([
+            "--add-section",
+            ".initrd=container.gz",
+            "--set-section-flags",
+            ".initrd=contents,alloc,load,readonly,data",
+            "--change-section-vma",
+            &format!(".initrd={address:#x}"),
+            "no-initrd.efi",
+            "container.efi",
+        ]),
+        "add the container initramfs to the UKI",
+    )?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Image {
+    architecture: String,
+    os: String,
+    config: ImageConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ImageConfig {
+    entrypoint: Option<Vec<String>>,
+    cmd: Option<Vec<String>>,
+    env: Option<Vec<String>>,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    working_dir: String,
+}
+
+impl ImageConfig {
+    fn encode(self, overrides: BTreeMap<String, String>) -> Result<Vec<u8>> {
+        let argv = self
+            .entrypoint
+            .into_iter()
+            .flatten()
+            .chain(self.cmd.into_iter().flatten())
+            .collect::<Vec<_>>();
+        ensure!(
+            argv.first().is_some_and(|command| !command.is_empty()),
+            "Docker image has no entrypoint or command"
+        );
+        let mut env = BTreeMap::new();
+        for value in self.env.into_iter().flatten() {
+            let (name, value) = value
+                .split_once('=')
+                .context("invalid environment entry in Docker image")?;
+            ensure!(!name.is_empty(), "empty Docker environment variable name");
+            env.insert(name.to_owned(), value.to_owned());
+        }
+        env.extend(overrides);
+        let workdir = if self.working_dir.is_empty() {
+            "/".to_owned()
+        } else {
+            self.working_dir
+        };
+        ensure!(
+            workdir.starts_with('/'),
+            "Docker working directory must be absolute"
+        );
+        let values = [self.user, workdir]
+            .into_iter()
+            .chain(
+                env.into_iter()
+                    .map(|(name, value)| format!("{name}={value}")),
+            )
+            .chain([String::new()])
+            .chain(argv);
+        let mut config = Vec::new();
+        for value in values {
+            ensure!(
+                !value.contains('\0'),
+                "NUL byte in Docker process configuration"
+            );
+            config.extend_from_slice(value.as_bytes());
+            config.push(0);
+        }
+        ensure!(
+            config.len() <= MAX_CONFIG,
+            "Docker process configuration exceeds 64 KiB"
+        );
+        Ok(config)
+    }
+}
+
+pub(crate) fn import(volumes: &Path, destination: &Path, request: CreateDockerRaw) -> Result<()> {
+    let build = Build::new();
+    ensure!(!destination.exists(), "RAW image name already exists");
+    ensure_base(&build, &volumes.canonicalize()?)?;
+    overlay::create_populated(
+        volumes,
+        destination,
+        BASE,
+        request.size_bytes,
+        |base, path| {
+            sparse_copy(base, &OpenOptions::new().write(true).open(path)?)?;
+            let disk = path.canonicalize()?;
+            let work = disk.parent().unwrap();
+            let table = layout(&build, &disk)?;
+            extract_uki(&build, &disk, &table.partitions[0], work)?;
+            ensure!(
+                unpack(&build, work, &["init", "./init"])?
+                    .windows(b"REMU_CONTAINER_BOOT_FAILED".len())
+                    .any(|part| part == b"REMU_CONTAINER_BOOT_FAILED"),
+                "container-base has no REmu container runtime"
+            );
+            prepare_root(&build, &disk, table, request.size_bytes)?;
+            let (config, image_size) = tokio::runtime::Handle::current()
+                .block_on(tokio::time::timeout_at(
+                    build.deadline.into(),
+                    registry::pull(work, request),
+                ))
+                .context("OCI registry download timed out")??;
+            prepare_image_source(&build, work, image_size)?;
+            install(&build, work, &config)
+        },
+    )
+}
+
+fn prepare_root(build: &Build, path: &Path, table: Layout, size: u64) -> Result<()> {
+    let old_size = fs::metadata(path)?.len();
+    let root = &table.partitions[1];
+    if size != old_size {
+        OpenOptions::new().write(true).open(path)?.set_len(size)?;
+        run(
+            build
+                .command("sgdisk")?
+                .args([
+                    "--move-second-header",
+                    "--delete=2",
+                    &format!("--new=2:{}:0", root.start),
+                    "--typecode=2:8300",
+                    "--change-name=2:Container-Root",
+                    &format!("--partition-guid=2:{}", root.uuid),
+                ])
+                .arg(path),
+            "resize the container root partition",
+        )?;
+    }
+    let table = layout(build, path)?;
+    let root = &table.partitions[1];
+    run(
+        build
+            .command("mkfs.ext4")?
+            .args([
+                "-q",
+                "-F",
+                "-L",
+                "remu-container",
+                "-b",
+                "4096",
+                "-E",
+                &format!(
+                    "offset={},lazy_itable_init=1,lazy_journal_init=1",
+                    root.start * 512
+                ),
+            ])
+            .arg(path)
+            .arg((root.size / 8).to_string()),
+        "format the container root filesystem",
+    )?;
+    Ok(())
+}
+
+fn prepare_image_source(build: &Build, work: &Path, image_size: u64) -> Result<()> {
+    let storage_size = image_size + image_size / 32 + (32 << 20);
+    File::create(work.join("source.ext4"))?.set_len(storage_size.next_multiple_of(4096))?;
+    run(
+        build.command("mkfs.ext4")?.current_dir(work).args([
+            "-q",
+            "-F",
+            "-m",
+            "0",
+            "-O",
+            "^has_journal",
+            "-d",
+            "oci",
+            "source.ext4",
+        ]),
+        "write OCI layout to installer source disk",
+    )?;
+    fs::remove_dir_all(work.join("oci"))?;
+    Ok(())
+}
+
+fn install(build: &Build, work: &Path, config: &[u8]) -> Result<()> {
+    let seed = work.join("installer");
+    let dirs = ["bin", "dev", "proc", "source", "target"];
+    initramfs_tree(&seed, &dirs)?;
+    add(
+        &seed,
+        "bin/busybox",
+        &unpack(build, work, &["bin/busybox", "./bin/busybox"])?,
+        0o755,
+    )?;
+    add(&seed, "init", include_bytes!("container/install.sh"), 0o755)?;
+    add(&seed, "bin/remu-oci-unpack", OCI_UNPACK, 0o755)?;
+    add(&seed, "container-config", config, 0o600)?;
+    let files: Vec<_> = dirs
+        .into_iter()
+        .chain([
+            "bin/busybox",
+            "bin/remu-oci-unpack",
+            "init",
+            "container-config",
+        ])
+        .collect();
+    pack(build, &seed, &files, &work.join("installer.gz"))?;
+    // Expand image-controlled paths and metadata inside an isolated guest.
+    let output = run(
+        build
+            .command("qemu-system-x86_64")?
+            .current_dir(work)
+            .args([
+                "-machine",
+                "accel=kvm:tcg",
+                "-m",
+                "384",
+                "-nodefaults",
+                "-no-user-config",
+                "-display",
+                "none",
+                "-serial",
+                "stdio",
+                "-monitor",
+                "none",
+                "-no-reboot",
+                "-nic",
+                "none",
+                "-kernel",
+                "kernel",
+                "-initrd",
+                "installer.gz",
+                "-append",
+                "console=ttyS0 quiet panic=1",
+                "-drive",
+                "if=virtio,format=raw,file=image",
+                "-drive",
+                "if=virtio,format=raw,readonly=on,file=source.ext4",
+            ]),
+        "run isolated container filesystem installer",
+    )?;
+    let output = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        output
+            .lines()
+            .any(|line| line.trim() == "REMU_CONTAINER_INSTALL_COMPLETE"),
+        "extract Docker root filesystem: {}",
+        output
+            .lines()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    Ok(())
+}

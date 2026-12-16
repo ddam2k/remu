@@ -17,6 +17,8 @@ const BASE: &str = "base.raw";
 const DATA: &str = "delta.raw";
 const MAP: &str = "allocation";
 const MANIFEST: &str = "overlay.json";
+const PARENT_DELTA: &str = "parent.delta";
+const MAX_LAYERS: usize = 16;
 
 fn map_bytes(size: u64) -> u64 {
     size.div_ceil(BLOCK as u64).div_ceil(8)
@@ -33,12 +35,26 @@ struct Manifest {
     size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<ParentState>,
     modified: (i64, i64),
+}
+
+#[derive(Deserialize, Serialize)]
+struct ParentState {
+    delta_modified: (i64, i64),
+    map_modified: (i64, i64),
 }
 
 impl Manifest {
     fn base_size(&self) -> u64 {
         self.base_size.unwrap_or(self.size)
+    }
+
+    fn source_size(&self) -> u64 {
+        self.source_size.unwrap_or_else(|| self.base_size())
     }
 }
 
@@ -136,7 +152,8 @@ fn manifest(path: &Path) -> Result<Manifest> {
     ensure!(file.metadata()?.len() <= 4096, "invalid overlay manifest");
     let info: Manifest = serde_json::from_reader(file)?;
     ensure!(
-        info.version == 1
+        ((info.version == 1 && info.parent.is_none())
+            || (info.version == 2 && info.parent.is_some() && info.source_size.is_some()))
             && crate::cluster::valid_name(&info.base)
             && (!info.snapshot_base || crate::api::valid_snapshot_id(&info.base))
             && info
@@ -146,7 +163,10 @@ fn manifest(path: &Path) -> Result<Manifest> {
             && (512..=MAX_DISK).contains(&info.size)
             && info.size % 512 == 0
             && (512..=info.size).contains(&info.base_size())
-            && info.base_size() % 512 == 0,
+            && info.base_size() % 512 == 0
+            && (info.base_size()..=info.size).contains(&info.source_size())
+            && info.source_size() % 512 == 0
+            && (!info.snapshot_base || info.source_size.is_none()),
         "invalid overlay manifest"
     );
     Ok(info)
@@ -248,6 +268,7 @@ pub(crate) fn inspect(
     let name = managed_name(volumes, path).context("overlay must be a managed RAW disk")?;
     if is_overlay(volumes, path) {
         let overlay = info(path)?;
+        ensure_no_children(volumes, &fs::symlink_metadata(path.join(DATA))?)?;
         ensure!(
             base.is_empty() || base == overlay.base,
             "overlay already exists with another base"
@@ -268,7 +289,13 @@ pub(crate) fn inspect(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let base = file(&base_path(volumes, base)?, false)?;
+    let source = base_path(volumes, base)?;
+    if is_overlay(volumes, &source) {
+        let (disk, _) =
+            open_chain(volumes, &source, false, MAX_LAYERS - 1).context("open source overlay")?;
+        return Ok((virtual_size(disk.len, size)?, 0));
+    }
+    let base = file(&source, false)?;
     lock(&base, libc::LOCK_SH, "overlay base")?;
     Ok((virtual_size(base_size(&base)?, size)?, 0))
 }
@@ -291,33 +318,99 @@ fn create(
     let base_size = base_size(&base)?;
     let size = virtual_size(base_size, size)?;
     let metadata = base.metadata()?;
-    let temporary = tempfile::Builder::new()
-        .prefix(".creating-overlay-")
-        .tempdir_in(volumes)?;
-    let dir = temporary.path();
-    fs::hard_link(base_path, dir.join(BASE))?;
-    let data = create_file(&dir.join(DATA))?;
-    data.set_len(size)?;
-    data.sync_all()?;
-    let map = create_file(&dir.join(MAP))?;
-    map.set_len(map_bytes(size))?;
-    map.sync_all()?;
-    let file = create_file(&dir.join(MANIFEST))?;
-    serde_json::to_writer(
-        &file,
-        &Manifest {
+    publish(
+        volumes,
+        path,
+        (base_path, &metadata),
+        Manifest {
             version: 1,
             base: name.to_owned(),
             snapshot_base,
             owner: owner.map(str::to_owned),
             size,
             base_size: (size != base_size).then_some(base_size),
+            source_size: None,
+            parent: None,
             modified: (metadata.mtime(), metadata.mtime_nsec()),
         },
-    )?;
+        None,
+    )
+}
+
+fn create_child(
+    volumes: &Path,
+    path: &Path,
+    source: &Path,
+    name: &str,
+    size: Option<u64>,
+    owner: &str,
+) -> Result<()> {
+    let (disk, _) =
+        open_chain(volumes, source, false, MAX_LAYERS - 1).context("open source overlay")?;
+    let size = virtual_size(disk.len, size)?;
+    let metadata = disk.base.as_ref().unwrap().metadata()?;
+    let delta = disk.overlay.as_ref().unwrap().metadata()?;
+    let map = disk.persistent_map.as_ref().unwrap().file.metadata()?;
+    // Linking the parent delta pins its identity and prevents writes and
+    // removal through the managed disk API while any child still references it.
+    publish(
+        volumes,
+        path,
+        (&source.join(BASE), &metadata),
+        Manifest {
+            version: 2,
+            base: name.to_owned(),
+            snapshot_base: false,
+            owner: Some(owner.to_owned()),
+            size,
+            base_size: (size != disk.base_len).then_some(disk.base_len),
+            source_size: Some(disk.len),
+            parent: Some(ParentState {
+                delta_modified: (delta.mtime(), delta.mtime_nsec()),
+                map_modified: (map.mtime(), map.mtime_nsec()),
+            }),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+        },
+        Some((&source.join(DATA), &delta)),
+    )
+}
+
+fn link_checked(source: &Path, destination: &Path, metadata: &Metadata) -> Result<()> {
+    fs::hard_link(source, destination)?;
+    let linked = fs::symlink_metadata(destination)?;
+    ensure!(
+        linked.is_file() && (linked.dev(), linked.ino()) == (metadata.dev(), metadata.ino()),
+        "overlay backing file changed during creation"
+    );
+    Ok(())
+}
+
+fn publish(
+    volumes: &Path,
+    path: &Path,
+    (base_path, metadata): (&Path, &Metadata),
+    info: Manifest,
+    parent: Option<(&Path, &Metadata)>,
+) -> Result<()> {
+    let temporary = tempfile::Builder::new()
+        .prefix(".creating-overlay-")
+        .tempdir_in(volumes)?;
+    let dir = temporary.path();
+    link_checked(base_path, &dir.join(BASE), metadata)?;
+    if let Some((path, metadata)) = parent {
+        link_checked(path, &dir.join(PARENT_DELTA), metadata)?;
+    }
+    let data = create_file(&dir.join(DATA))?;
+    let map = create_file(&dir.join(MAP))?;
+    data.set_len(info.size)?;
+    data.sync_all()?;
+    map.set_len(map_bytes(info.size))?;
+    map.sync_all()?;
+    let file = create_file(&dir.join(MANIFEST))?;
+    serde_json::to_writer(&file, &info)?;
     file.sync_all()?;
     File::open(dir)?.sync_all()?;
-    match fs::rename(dir, path) {
+    match rename_noreplace(dir, path) {
         Ok(()) => File::open(volumes)?.sync_all()?,
         Err(error)
             if is_overlay(volumes, path)
@@ -357,6 +450,116 @@ pub(crate) fn create_from_raw(
         None,
         false,
     )
+}
+
+pub(crate) fn create_populated(
+    volumes: &Path,
+    path: &Path,
+    name: &str,
+    size: u64,
+    populate: impl FnOnce(&File, &Path) -> Result<()>,
+) -> Result<()> {
+    inspect(volumes, path, name, Some(size))?;
+    ensure!(!path.exists(), "RAW image name already exists");
+    let original = base_path(volumes, name)?;
+    let base = file(&original, false)?;
+    lock(&base, libc::LOCK_SH, "overlay base")?;
+    let stage = tempfile::Builder::new()
+        .prefix(".importing-raw-")
+        .tempdir_in(volumes)?;
+    let overlay = stage.path().join("image.raw");
+    create(
+        stage.path(),
+        &overlay,
+        &original,
+        name,
+        Some(size),
+        None,
+        false,
+    )?;
+    let image_path = stage.path().join("image");
+    let image = create_file(&image_path)?;
+    populate(&base, &image_path)?;
+    ensure!(
+        image.metadata()?.len() == size,
+        "invalid populated disk size"
+    );
+    let mut disk = open_existing(stage.path(), &overlay, true, |_| Ok(()))?;
+    seed(&mut disk, &base, &image)?;
+    disk.flush()?;
+    drop(disk);
+    File::open(&overlay)?.sync_all()?;
+    // A concurrent creator may have claimed the destination while we built it.
+    rename_noreplace(&overlay, path)?;
+    File::open(volumes)?.sync_all()?;
+    Ok(())
+}
+
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    if unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn seed(disk: &mut Disk, base: &File, image: &File) -> Result<()> {
+    let mut next = vec![0; 1 << 20];
+    let mut previous = vec![0; next.len()];
+    // Also visit base extents, since a hole in the new image can mask base data.
+    for file in [image, base] {
+        let len = file.metadata()?.len();
+        let mut offset = 0;
+        while offset < len {
+            let data = unsafe { libc::lseek(file.as_raw_fd(), offset as i64, libc::SEEK_DATA) };
+            let (start, end) = if data < 0 {
+                let error = io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::ENXIO) => break,
+                    Some(libc::EINVAL) => (offset, len),
+                    _ => return Err(error.into()),
+                }
+            } else {
+                let hole = unsafe { libc::lseek(file.as_raw_fd(), data, libc::SEEK_HOLE) };
+                if hole < 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+                (
+                    (data as u64 / BLOCK as u64) * BLOCK as u64,
+                    (hole as u64).div_ceil(BLOCK as u64) * BLOCK as u64,
+                )
+            };
+            offset = start;
+            let end = end.min(disk.len);
+            while offset < end {
+                let count = (end - offset).min(next.len() as u64) as usize;
+                image.read_exact_at(&mut next[..count], offset)?;
+                disk.read(offset, &mut previous[..count])?;
+                for (index, (new, old)) in next[..count]
+                    .chunks(BLOCK)
+                    .zip(previous[..count].chunks(BLOCK))
+                    .enumerate()
+                {
+                    if new != old {
+                        disk.write(offset + (index * BLOCK) as u64, new)?;
+                    }
+                }
+                offset += count as u64;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn create_volume(
@@ -415,15 +618,12 @@ pub(crate) fn open(
     );
     if !new_base.is_empty() && !is_overlay(volumes, path) {
         inspect(volumes, path, new_base, size)?;
-        create(
-            volumes,
-            path,
-            &base_path(volumes, new_base)?,
-            new_base,
-            size,
-            Some(owner),
-            false,
-        )?;
+        let source = base_path(volumes, new_base)?;
+        if is_overlay(volumes, &source) {
+            create_child(volumes, path, &source, new_base, size, owner)?;
+        } else {
+            create(volumes, path, &source, new_base, size, Some(owner), false)?;
+        }
     }
     open_existing(volumes, path, true, |info| {
         ensure!(
@@ -431,7 +631,7 @@ pub(crate) fn open(
             "overlay disk name already exists"
         );
         ensure!(
-            new_base.is_empty() || size.unwrap_or(info.base_size()) == info.size,
+            new_base.is_empty() || size.unwrap_or_else(|| info.source_size()) == info.size,
             "overlay already exists with a different size"
         );
         Ok(())
@@ -448,16 +648,47 @@ fn open_existing(
     writable: bool,
     validate: impl FnOnce(&Manifest) -> Result<()>,
 ) -> Result<Disk> {
+    let (disk, info) = open_chain(volumes, path, writable, MAX_LAYERS)?;
+    validate(&info)?;
+    Ok(disk)
+}
+
+fn lock_data(volumes: &Path, path: &Path, writable: bool) -> Result<(File, Metadata)> {
     ensure!(
         is_overlay(volumes, path),
         "overlay disk is unavailable on this node"
     );
-    let data = file(&path.join(DATA), writable)?;
-    lock(&data, libc::LOCK_EX, "overlay disk")?;
+    let data_path = path.join(DATA);
+    let data = file(&data_path, writable)?;
+    let mode = if writable {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    lock(&data, mode, "overlay disk")?;
+    let data_metadata = data.metadata()?;
+    let current = fs::symlink_metadata(&data_path)?;
+    ensure!(
+        (current.dev(), current.ino()) == (data_metadata.dev(), data_metadata.ino()),
+        "overlay disk changed while opening it"
+    );
+    if writable {
+        ensure_no_children(volumes, &data_metadata)?;
+    }
+    Ok((data, data_metadata))
+}
+
+fn open_chain(
+    volumes: &Path,
+    path: &Path,
+    writable: bool,
+    layers: usize,
+) -> Result<(Disk, Manifest)> {
+    ensure!(layers > 0, "RAW overlay chain exceeds {MAX_LAYERS} layers");
+    let (data, data_metadata) = lock_data(volumes, path, writable)?;
     let info = manifest(path)?;
-    validate(&info)?;
     let map = file(&path.join(MAP), writable)?;
-    validate_extents(info.size, &data.metadata()?, &map.metadata()?)?;
+    validate_extents(info.size, &data_metadata, &map.metadata()?)?;
     let base = file(&path.join(BASE), false)?;
     lock(&base, libc::LOCK_SH, "overlay base")?;
     let metadata = base.metadata()?;
@@ -469,18 +700,34 @@ fn open_existing(
     let map = AllocationMap::open(map, info.size)?;
     let mut disk = Disk::new(base, Some(data), Some(info.size))?;
     disk.persistent_map = Some(map);
-    Ok(disk)
+    if let Some(state) = &info.parent {
+        let source = base_path(volumes, &info.base)?;
+        let (parent, _) = open_chain(volumes, &source, false, layers - 1)
+            .with_context(|| format!("open parent overlay {}", info.base))?;
+        let pin = fs::symlink_metadata(path.join(PARENT_DELTA))?;
+        let parent_base = parent.base.as_ref().unwrap().metadata()?;
+        let delta = parent.overlay.as_ref().unwrap().metadata()?;
+        let map = parent.persistent_map.as_ref().unwrap().file.metadata()?;
+        ensure!(
+            pin.is_file()
+                && (pin.dev(), pin.ino()) == (delta.dev(), delta.ino())
+                && (metadata.dev(), metadata.ino()) == (parent_base.dev(), parent_base.ino())
+                && parent.len == info.source_size()
+                && (delta.mtime(), delta.mtime_nsec()) == state.delta_modified
+                && (map.mtime(), map.mtime_nsec()) == state.map_modified,
+            "parent overlay was replaced or modified outside REmu"
+        );
+        disk.parent = Some(Box::new(parent));
+    }
+    Ok((disk, info))
 }
 
 pub(crate) fn resize(volumes: &Path, path: &Path, size: u64) -> Result<()> {
-    ensure!(is_overlay(volumes, path), "invalid overlay path");
-    let data = file(&path.join(DATA), true)?;
-    lock(&data, libc::LOCK_EX, "overlay disk")?;
+    let (data, data_meta) = lock_data(volumes, path, true)?;
     let mut info = manifest(path)?;
     ensure!(size >= info.size, "shrinking RAW images is unsupported");
     virtual_size(info.base_size(), Some(size))?;
     let map = file(&path.join(MAP), true)?;
-    let data_meta = data.metadata()?;
     let map_meta = map.metadata()?;
     validate_extents(info.size, &data_meta, &map_meta)?;
     let directory = File::open(path)?;
@@ -507,8 +754,25 @@ pub(crate) fn resize(volumes: &Path, path: &Path, size: u64) -> Result<()> {
 }
 
 pub(crate) fn ensure_unreferenced(volumes: &Path, base: &File) -> Result<()> {
-    let base = base.metadata()?;
-    if base.nlink() <= 1 {
+    ensure_unused_link(
+        volumes,
+        &base.metadata()?,
+        BASE,
+        "RAW image is the base of a persistent overlay",
+    )
+}
+
+fn ensure_no_children(volumes: &Path, delta: &Metadata) -> Result<()> {
+    ensure_unused_link(
+        volumes,
+        delta,
+        PARENT_DELTA,
+        "overlay disk is the parent of another overlay",
+    )
+}
+
+fn ensure_unused_link(volumes: &Path, file: &Metadata, name: &str, error: &str) -> Result<()> {
+    if file.nlink() <= 1 {
         return Ok(());
     }
     let entries = match fs::read_dir(volumes) {
@@ -521,10 +785,10 @@ pub(crate) fn ensure_unreferenced(volumes: &Path, base: &File) -> Result<()> {
         if !is_overlay(volumes, &path) {
             continue;
         }
-        match fs::symlink_metadata(path.join(BASE)) {
+        match fs::symlink_metadata(path.join(name)) {
             Ok(link) => ensure!(
-                link.dev() != base.dev() || link.ino() != base.ino(),
-                "RAW image is the base of a persistent overlay"
+                link.dev() != file.dev() || link.ino() != file.ino(),
+                "{error}"
             ),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -534,9 +798,7 @@ pub(crate) fn ensure_unreferenced(volumes: &Path, base: &File) -> Result<()> {
 }
 
 pub(crate) fn remove(volumes: &Path, path: &Path) -> Result<()> {
-    ensure!(is_overlay(volumes, path), "invalid overlay path");
-    let data = file(&path.join(DATA), true)?;
-    lock(&data, libc::LOCK_EX, "overlay disk")?;
+    let (_data, _) = lock_data(volumes, path, true)?;
     info(path)?;
     let temporary = tempfile::Builder::new()
         .prefix(".deleting-overlay-")
@@ -554,6 +816,41 @@ mod tests {
 
     const FIRST: &str = "vm-11111111111111111111111111111111";
     const SECOND: &str = "vm-22222222222222222222222222222222";
+
+    #[test]
+    fn populated_overlay_stores_changes_and_masks_base_data_with_holes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let volumes = dir.path();
+        let base = volumes.join("base.raw");
+        let path = volumes.join("populated.raw");
+        fs::write(&base, [0x55; 2 * BLOCK])?;
+        let size = (3 * BLOCK) as u64;
+
+        assert!(
+            create_populated(volumes, &path, "base", size, |_, _| {
+                anyhow::bail!("installer failed")
+            })
+            .is_err()
+        );
+        assert!(!path.exists());
+
+        create_populated(volumes, &path, "base", size, |_, image| {
+            let image = OpenOptions::new().write(true).open(image)?;
+            image.set_len(size)?;
+            image.write_all_at(&[0x55; BLOCK], 0)?;
+            image.write_all_at(&[0x77], (2 * BLOCK) as u64)?;
+            Ok(())
+        })?;
+        let disk = open_read_only(volumes, &path)?;
+        let mut data = [0; 3 * BLOCK];
+        disk.read(0, &mut data)?;
+        assert_eq!(&data[..BLOCK], &[0x55; BLOCK]);
+        assert_eq!(&data[BLOCK..2 * BLOCK], &[0; BLOCK]);
+        assert_eq!(data[2 * BLOCK], 0x77);
+        assert_eq!(&data[2 * BLOCK + 1..], &[0; BLOCK - 1]);
+        assert_eq!(fs::read(base)?, [0x55; 2 * BLOCK]);
+        Ok(())
+    }
 
     #[test]
     fn storage_overlay_can_be_retried_and_attached_as_an_existing_disk() -> Result<()> {
@@ -638,8 +935,6 @@ mod tests {
         drop(sibling);
         assert!(ensure_unreferenced(root, &source).is_err());
         assert!(open(root, &first, "base", None, SECOND).is_err());
-        assert!(open(root, &root.join("nested.raw"), "first", None, FIRST).is_err());
-
         let disk = open_read_only(root, &first)?;
         let sibling = open(root, &second, "", None, SECOND)?;
         let mut bytes = [0; BLOCK + 2];
@@ -739,6 +1034,133 @@ mod tests {
         assert_eq!(source.metadata()?.len(), base_size);
         source.read_exact_at(&mut bytes, base_size - 6)?;
         assert_eq!(bytes, [0x2a; 6]);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_overlays_share_parent_blocks_and_protect_the_chain() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let volumes = dir.path();
+        let base = volumes.join("base.raw");
+        let source = volumes.join("source.raw");
+        let clone = volumes.join("clone.raw");
+        let sibling = volumes.join("sibling.raw");
+        let expanded = volumes.join("expanded.raw");
+        let base_size = (2 * BLOCK) as u64;
+        let source_size = (3 * BLOCK + 512) as u64;
+        let expanded_size = (9 * BLOCK) as u64;
+        fs::write(&base, [0x45; 2 * BLOCK])?;
+
+        let mut disk = open(volumes, &source, "base", Some(source_size), FIRST)?;
+        disk.write(0, &[0; BLOCK])?;
+        disk.write(BLOCK as u64, &[7])?;
+        disk.write(source_size - 1, &[8])?;
+        disk.flush()?;
+        assert!(inspect(volumes, &clone, "source", None).is_err());
+        assert!(open(volumes, &clone, "source", None, SECOND).is_err());
+        assert!(!clone.exists());
+        drop(disk);
+
+        // Model an interrupted resize with storage beyond the committed size.
+        let delta = file(&source.join(DATA), true)?;
+        delta.set_len(expanded_size)?;
+        delta.write_all_at(&[9], source_size)?;
+        let map = file(&source.join(MAP), true)?;
+        map.write_all_at(&[1], map_bytes(source_size))?;
+
+        assert!(inspect(volumes, &clone, "source", Some(source_size - 512)).is_err());
+        assert_eq!(inspect(volumes, &clone, "source", None)?, (source_size, 0));
+        let mut cloned = open(volumes, &clone, "source", None, SECOND)?;
+        assert_eq!(cloned.len, source_size);
+        assert_eq!(info(&clone)?.base, "source");
+        assert_eq!(info(&clone)?.allocated, 0);
+        assert_eq!(manifest(&clone)?.base_size(), base_size);
+        assert_eq!(
+            fs::metadata(clone.join(BASE))?.ino(),
+            fs::metadata(&base)?.ino()
+        );
+        assert_eq!(
+            fs::metadata(clone.join(PARENT_DELTA))?.ino(),
+            fs::metadata(source.join(DATA))?.ino()
+        );
+        let other = open(volumes, &sibling, "source", None, FIRST)?;
+        let mut data = [0; 2];
+        cloned.read(0, &mut data)?;
+        assert_eq!(data, [0, 0]);
+        cloned.read(BLOCK as u64, &mut data)?;
+        assert_eq!(data, [7, 0x45]);
+        cloned.write(BLOCK as u64, &[10])?;
+        cloned.flush()?;
+        other.read(BLOCK as u64, &mut data)?;
+        assert_eq!(data, [7, 0x45]);
+        drop(cloned);
+        drop(other);
+
+        assert!(open(volumes, &source, "", None, FIRST).is_err());
+        assert!(inspect(volumes, &source, "", None).is_err());
+        assert!(resize(volumes, &source, expanded_size).is_err());
+        assert!(remove(volumes, &source).is_err());
+
+        // Further forks use the chosen source's complete view and capacity.
+        let mut disk = open(volumes, &expanded, "clone", Some(expanded_size), SECOND)?;
+        assert_eq!(info(&expanded)?.allocated, 0);
+        disk.read(source_size - 1, &mut data)?;
+        assert_eq!(data, [8, 0]);
+        disk.read(BLOCK as u64, &mut data)?;
+        assert_eq!(data, [10, 0x45]);
+        disk.write(source_size, &[11])?;
+        disk.flush()?;
+        let flat = tempfile::tempfile_in(volumes)?;
+        disk.full_image(&flat)?;
+        assert_eq!(flat.metadata()?.len(), expanded_size);
+        flat.read_exact_at(&mut data, 0)?;
+        assert_eq!(data, [0, 0]);
+        flat.read_exact_at(&mut data, BLOCK as u64)?;
+        assert_eq!(data, [10, 0x45]);
+        flat.read_exact_at(&mut data, source_size - 1)?;
+        assert_eq!(data, [8, 11]);
+        drop(disk);
+
+        assert!(open(volumes, &clone, "source", None, SECOND).is_err());
+        assert!(remove(volumes, &clone).is_err());
+        let original = open_read_only(volumes, &source)?;
+        original.read(BLOCK as u64, &mut data)?;
+        assert_eq!(data, [7, 0x45]);
+        drop(original);
+        assert!(ensure_unreferenced(volumes, &File::open(&base)?).is_err());
+
+        remove(volumes, &expanded)?;
+        assert!(open(volumes, &clone, "source", None, FIRST).is_err());
+        let disk = open(volumes, &clone, "source", None, SECOND)?;
+        disk.read(0, &mut data)?;
+        assert_eq!(data, [0, 0]);
+        drop(disk);
+        remove(volumes, &clone)?;
+        remove(volumes, &sibling)?;
+        open(volumes, &source, "", None, FIRST)?.write(0, &[12])?;
+        Ok(())
+    }
+
+    #[test]
+    fn nested_overlay_depth_is_checked_before_creation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let volumes = dir.path();
+        fs::write(volumes.join("base.raw"), [0; 512])?;
+        let mut source = "base".to_owned();
+        for depth in 0..MAX_LAYERS {
+            let name = format!("level-{depth}");
+            drop(open(
+                volumes,
+                &volumes.join(format!("{name}.raw")),
+                &source,
+                None,
+                FIRST,
+            )?);
+            source = name;
+        }
+        let too_deep = volumes.join("too-deep.raw");
+        assert!(open(volumes, &too_deep, &source, None, FIRST).is_err());
+        assert!(!too_deep.exists());
         Ok(())
     }
 

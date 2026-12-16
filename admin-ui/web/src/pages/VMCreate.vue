@@ -90,7 +90,7 @@ watch([overlayEnabled,targetNode],async ([enabled,node])=>{
   try{
     const images=await remu(`storage/raw/${encodeURIComponent(node)}`)
     if(request!==baseRequest)return
-    overlayImages.value=images.filter(image=>!image.overlay_base)
+    overlayImages.value=images
     overlayBase.value=overlayImages.value.find(image=>image.name===previous)?.name
       ?? overlayImages.value.find(image=>node===route.query.rawNode&&image.path===route.query.rawPath)?.name
       ?? ''
@@ -180,7 +180,7 @@ async function submit(){busy.value=true;error.value='';try{
             </select></label>
             <label>원본 RAW 디스크<select v-model="overlayBase" required :disabled="!targetNode||loadingBases||!overlayImages.length">
               <option value="">디스크 선택</option>
-              <option v-for="image in overlayImages" :key="image.name" :value="image.name">{{image.name}} · {{(image.size_bytes/1073741824).toFixed(1)}} GiB</option>
+              <option v-for="image in overlayImages" :key="image.name" :value="image.name">{{image.name}} · {{(image.size_bytes/bytesPerGiB).toFixed(1)}} GiB{{ image.overlay_base ? ' · 오버레이' : '' }}</option>
             </select></label>
             <label v-if="selectedBase">가상 디스크 용량 (GiB)
               <input v-model.number="overlaySizeGiB" type="number" :min="baseSizeGiB" max="128" step="any" required>
@@ -189,7 +189,8 @@ async function submit(){busy.value=true;error.value='';try{
             <p v-if="baseError" class="error wide" role="alert">{{baseError}}</p>
             <p v-else-if="loadingBases" class="muted wide" role="status">원본 RAW 디스크를 불러오는 중…</p>
             <p v-else-if="targetNode&&!overlayImages.length" class="muted wide">이 노드에 원본으로 사용할 RAW 이미지가 없습니다.</p>
-            <p class="muted wide">VM이 변경한 블록만 별도 디스크에 저장하며 중지 후에도 보존됩니다.</p>
+            <p v-if="selectedBase?.overlay_base" class="muted wide">원본을 사용 중인 VM을 먼저 중지하세요. 자식 디스크가 있는 동안 원본 오버레이는 읽기 전용입니다.</p>
+            <p v-else class="muted wide">VM이 변경한 블록만 별도 디스크에 저장하며 중지 후에도 보존됩니다.</p>
           </template>
           <label v-if="!overlayEnabled&&!creatingDisk">부트 디스크 경로 또는 RBD URI<input v-model="disk" placeholder="/srv/remu/alpine.img 또는 rbd:pool/image"></label>
           <label v-if="!overlayEnabled&&!creatingDisk">관리형 RBD 부트 이미지<select v-model="disk"><option value="">직접 입력 / 선택 안 함</option><option v-for="image in rbdImages" :key="image.uri" :value="image.uri">{{image.name}} · {{(image.size_bytes/1073741824).toFixed(1)}} GiB</option></select></label>

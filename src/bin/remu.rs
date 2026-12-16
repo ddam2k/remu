@@ -289,6 +289,8 @@ enum DiskCommand {
         size: u16,
         path: PathBuf,
     },
+    /// Register container-base from the Ubuntu UKI base on this node.
+    ContainerBase { volumes: PathBuf },
 }
 #[derive(Subcommand)]
 enum VmCommand {
@@ -504,6 +506,10 @@ fn main() -> Result<()> {
                 disk::create(&path, size)?;
             }
             println!("{}", path.display());
+            Ok(())
+        }
+        Command::Disk(DiskCommand::ContainerBase { volumes }) => {
+            println!("{}", disk::container::register_base(&volumes)?.display());
             Ok(())
         }
         Command::OvmfLicense => {
