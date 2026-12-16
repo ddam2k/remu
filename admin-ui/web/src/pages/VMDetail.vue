@@ -302,7 +302,7 @@ async function updateBoot(action) {
     if(!stopped.value)return
     bootSettings.value=settings
     if(settings.error)bootError.value='추출에 실패해 펌웨어 부팅을 선택했습니다. '+settings.error
-    else if(action==='extract')bootNotice.value='부팅 정보를 추출했습니다. 다음 시작부터 직접 부팅합니다.'
+    else if(action==='extract')bootNotice.value='직접 부팅 프로필을 만들고 적용했습니다. 다음 시작부터 사용합니다.'
     else bootNotice.value='부팅 방식을 저장했습니다. 다음 시작에 적용됩니다.'
   } catch(e) {
     bootError.value=e.message
@@ -366,13 +366,14 @@ onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(docum
           </p>
           <div v-if="bootSettings.editable && auth.user.role!=='viewer'" class="actions">
             <button class="primary" :disabled="busy || vm.unreachable" @click="updateBoot('extract')">
-              {{bootAction==='extract'?'부팅 정보 추출 중…':'부팅 정보 추출'}}
+              {{bootAction==='extract'?'프로필 만드는 중…':bootSettings.profile_available?'프로필 다시 만들고 적용':'직접 부팅 준비'}}
             </button>
             <button class="button" :disabled="busy || !bootSettings.profile_available || bootSettings.direct" @click="updateBoot('direct')">직접 부팅 선택</button>
             <button class="button" :disabled="busy || !bootSettings.direct" @click="updateBoot('firmware')">
               {{bootSettings.firmware.toUpperCase()}} 부팅 선택
             </button>
           </div>
+          <p v-if="bootSettings.editable && auth.user.role!=='viewer'" class="muted">GRUB 설정이나 EFI 파티션의 UKI에서 프로필을 만들어 다음 시작에 적용합니다.</p>
           <p v-if="!bootSettings.editable" class="muted">부팅 정보 추출은 RAW 디스크로 부팅하는 일반 VM에서 사용할 수 있습니다.</p>
         </template>
         <p v-else-if="!bootError" class="muted">부팅 설정을 불러오는 중…</p>

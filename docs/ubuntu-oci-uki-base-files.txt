@@ -1,0 +1,27 @@
+ESP (FAT32)
+/
+/EFI/
+/EFI/BOOT/
+/EFI/BOOT/BOOTX64.EFI
+
+Initramfs embedded in /EFI/BOOT/BOOTX64.EFI
+/bin/busybox
+/bin/dhcp
+/bin/guest-shell
+/bin/start
+/bin/
+/dev/
+/etc/inittab
+/etc/
+/guest/
+/image/
+/init
+/memory/
+/overlay.ko
+/proc/
+/sys/
+/
+
+Ubuntu partition (ext4)
+/
+/lost+found/

@@ -1,6 +1,7 @@
 mod bls;
 mod filesystem;
 mod partition_table;
+mod uki;
 
 use crate::{
     api::Boot,
@@ -9,6 +10,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use ext4_view::Ext4Read;
 use filesystem::BootFs;
+use partition_table::Region;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -84,6 +86,8 @@ struct PartitionTable {
 struct DiskPartition {
     start: u64,
     size: u64,
+    #[serde(rename = "type", default)]
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -91,7 +95,7 @@ struct PartitionList {
     partitiontable: PartitionTable,
 }
 
-fn raw_partitions(disk: &File, len: u64) -> Result<Vec<(u64, u64)>> {
+fn raw_partitions(disk: &File, len: u64) -> Result<Vec<Region>> {
     let mut partitions = Vec::new();
     let disk_path = format!("/proc/{}/fd/{}", std::process::id(), disk.as_raw_fd());
     let output = Command::new("sfdisk")
@@ -110,7 +114,14 @@ fn raw_partitions(disk: &File, len: u64) -> Result<Vec<(u64, u64)>> {
                 continue;
             };
             if size != 0 && offset != 0 && offset <= len && size <= len - offset {
-                partitions.push((offset, size));
+                partitions.push(Region {
+                    offset,
+                    len: size,
+                    esp: part
+                        .kind
+                        .eq_ignore_ascii_case("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+                        || part.kind.eq_ignore_ascii_case("ef"),
+                });
             }
         }
     }
@@ -302,23 +313,23 @@ fn copy_file(
     Ok(copied)
 }
 
-fn publish(disk: &Path, fs: &mut BootFs, entry: GrubEntry) -> Result<()> {
+fn publish(
+    disk: &Path,
+    args: &str,
+    write_assets: impl FnOnce(&mut File, &mut File, &mut Sha256) -> Result<()>,
+) -> Result<()> {
     let parent = disk.parent().context("RAW disk has no parent directory")?;
     let stage = tempfile::Builder::new()
         .prefix(".direct-boot-")
         .tempdir_in(parent)?;
     let mut hash = Sha256::new();
     let mut kernel = File::create(stage.path().join("vmlinuz"))?;
-    copy_file(fs, &entry.kernel, &mut kernel, MAX_KERNEL, &mut hash)?;
+    let mut initrd = File::create(stage.path().join("initrd"))?;
+    write_assets(&mut kernel, &mut initrd, &mut hash)?;
     kernel.sync_all()?;
     let mut header = [0; 0x268];
     File::open(stage.path().join("vmlinuz"))?.read_exact(&mut header)?;
-    super::linux_cmdline(&header, &entry.args)?;
-    let mut initrd = File::create(stage.path().join("initrd"))?;
-    let mut remaining = MAX_INITRD;
-    for source in &entry.initrds {
-        remaining -= copy_file(fs, source, &mut initrd, remaining, &mut hash)?;
-    }
+    super::linux_cmdline(&header, args)?;
     initrd.sync_all()?;
     let disk_name = disk
         .file_name()
@@ -352,7 +363,7 @@ fn publish(disk: &Path, fs: &mut BootFs, entry: GrubEntry) -> Result<()> {
         &serde_json::json!({
             "kernel": format!("{name}/vmlinuz"),
             "initrd": format!("{name}/initrd"),
-            "args": entry.args,
+            "args": args,
         }),
     )?;
     manifest.as_file().sync_all()?;
@@ -385,7 +396,12 @@ pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
     let disk = Arc::new(disk);
     let mut found = None;
     let mut unreadable = None;
-    for (offset, len) in std::iter::once((0, len)).chain(ranges) {
+    let whole = Region {
+        offset: 0,
+        len,
+        esp: false,
+    };
+    for Region { offset, len, .. } in std::iter::once(whole).chain(ranges.iter().copied()) {
         let mut fs = match BootFs::load(Partition {
             disk: disk.clone(),
             offset,
@@ -407,13 +423,43 @@ pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
             found = Some((fs, entry));
         }
     }
-    let Some((mut fs, entry)) = found else {
-        if let Some(error) = unreadable {
-            return Err(error);
+    if let Some((mut fs, entry)) = found {
+        return publish(path, &entry.args, |kernel, initrd, hash| {
+            copy_file(&mut fs, &entry.kernel, kernel, MAX_KERNEL, hash)?;
+            let mut remaining = MAX_INITRD;
+            for source in &entry.initrds {
+                remaining -= copy_file(&mut fs, source, initrd, remaining, hash)?;
+            }
+            Ok(())
+        });
+    }
+
+    let mut found = None;
+    for region in ranges.into_iter().filter(|region| region.esp) {
+        match uki::load(Partition {
+            disk: disk.clone(),
+            offset: region.offset,
+            len: region.len,
+        }) {
+            Ok(Some(image)) => {
+                ensure!(found.is_none(), "more than one fallback UKI was found");
+                found = Some(image);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                unreadable.get_or_insert(error.context("read /EFI/BOOT/BOOTX64.EFI"));
+            }
         }
-        bail!("no GRUB configuration found in a readable ext4 or XFS filesystem")
-    };
-    publish(path, &mut fs, entry)
+    }
+    if let Some(image) = found {
+        return publish(path, &image.args, |kernel, initrd, hash| {
+            image.write(kernel, initrd, hash)
+        });
+    }
+    if let Some(error) = unreadable {
+        return Err(error);
+    }
+    bail!("no GRUB boot entry or fallback UKI was found")
 }
 
 fn find_entry(fs: &mut BootFs) -> Result<Option<GrubEntry>> {

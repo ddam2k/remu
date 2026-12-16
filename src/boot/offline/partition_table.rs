@@ -5,8 +5,18 @@ use crc::{CRC_32_ISO_HDLC, Crc};
 const SECTOR: u64 = 512;
 const MAX_PARTITIONS: usize = 128;
 const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
+const ESP_GUID: [u8; 16] = [
+    0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
+];
 
-pub(super) fn read(disk: &DiskImage, len: u64) -> Result<Vec<(u64, u64)>> {
+#[derive(Clone, Copy)]
+pub(super) struct Region {
+    pub offset: u64,
+    pub len: u64,
+    pub esp: bool,
+}
+
+pub(super) fn read(disk: &DiskImage, len: u64) -> Result<Vec<Region>> {
     let mut mbr = [0; SECTOR as usize];
     disk.read_at(0, &mut mbr)?;
     let entries = &mbr[446..510];
@@ -25,20 +35,20 @@ pub(super) fn read(disk: &DiskImage, len: u64) -> Result<Vec<(u64, u64)>> {
         if extended(entry[4]) {
             let mut next = start;
             for _ in 0..MAX_PARTITIONS {
-                let Some((offset, _)) = range(next, 1, len) else {
+                let Some(region) = range(next, 1, len, false) else {
                     break;
                 };
                 if next < start || next - start >= count {
                     break;
                 }
                 let mut ebr = [0; SECTOR as usize];
-                disk.read_at(offset, &mut ebr)?;
+                disk.read_at(region.offset, &mut ebr)?;
                 if ebr[510..] != [0x55, 0xaa] {
                     break;
                 }
                 if ebr[450] != 0 {
                     let (relative, size) = mbr_range(&ebr[446..462]);
-                    ranges.extend(range(next + relative, size, len));
+                    ranges.extend(range(next + relative, size, len, ebr[450] == 0xef));
                 }
                 let following = mbr_range(&ebr[462..478]).0;
                 if !extended(ebr[466]) || following == 0 || start + following == next {
@@ -47,7 +57,7 @@ pub(super) fn read(disk: &DiskImage, len: u64) -> Result<Vec<(u64, u64)>> {
                 next = start + following;
             }
         } else {
-            ranges.extend(range(start, count, len));
+            ranges.extend(range(start, count, len, entry[4] == 0xef));
         }
         ensure!(ranges.len() <= MAX_PARTITIONS, "too many disk partitions");
     }
@@ -62,12 +72,17 @@ fn mbr_range(entry: &[u8]) -> (u64, u64) {
     (u32_at(entry, 8).into(), u32_at(entry, 12).into())
 }
 
-fn range(start: u64, count: u64, len: u64) -> Option<(u64, u64)> {
-    (start != 0 && count != 0 && start < len / SECTOR && count <= len / SECTOR - start)
-        .then(|| (start * SECTOR, count * SECTOR))
+fn range(start: u64, count: u64, len: u64, esp: bool) -> Option<Region> {
+    (start != 0 && count != 0 && start < len / SECTOR && count <= len / SECTOR - start).then(|| {
+        Region {
+            offset: start * SECTOR,
+            len: count * SECTOR,
+            esp,
+        }
+    })
 }
 
-fn gpt(disk: &DiskImage, len: u64, lba: u64) -> Result<Vec<(u64, u64)>> {
+fn gpt(disk: &DiskImage, len: u64, lba: u64) -> Result<Vec<Region>> {
     ensure!(lba > 0 && lba < len / SECTOR, "invalid GPT header location");
     let mut header = [0; SECTOR as usize];
     disk.read_at(lba * SECTOR, &mut header)?;
@@ -96,9 +111,9 @@ fn gpt(disk: &DiskImage, len: u64, lba: u64) -> Result<Vec<(u64, u64)>> {
         "unsupported GPT layout"
     );
     let mut table = vec![0; count * entry_size];
-    let (offset, _) = range(table_lba, (table.len() as u64).div_ceil(SECTOR), len)
+    let entries = range(table_lba, (table.len() as u64).div_ceil(SECTOR), len, false)
         .ok_or_else(|| anyhow::anyhow!("invalid GPT partition table location"))?;
-    disk.read_at(offset, &mut table)?;
+    disk.read_at(entries.offset, &mut table)?;
     ensure!(
         CRC.checksum(&table) == u32_at(&header, 88),
         "invalid GPT partition table checksum"
@@ -114,7 +129,11 @@ fn gpt(disk: &DiskImage, len: u64, lba: u64) -> Result<Vec<(u64, u64)>> {
             first <= start && start <= end && end <= last,
             "invalid GPT partition extent"
         );
-        ranges.push((start * SECTOR, (end - start + 1) * SECTOR));
+        ranges.push(Region {
+            offset: start * SECTOR,
+            len: (end - start + 1) * SECTOR,
+            esp: entry[..16] == ESP_GUID,
+        });
     }
     Ok(ranges)
 }

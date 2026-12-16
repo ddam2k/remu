@@ -47,7 +47,9 @@ virtio-bindings = "=0.2.4"
 vm-memory = { version = "=0.14.0", features = ["backend-mmap", "backend-atomic"] }
 vmm-sys-util-legacy = { package = "vmm-sys-util", version = "=0.12.1" }
 ext4-view = { version = "1.0.0", features = ["std"] }
+fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
 lamxfs = { version = "0.1.3", features = ["std"] }
+object = { version = "0.39", default-features = false, features = ["read_core", "pe", "std"] }
 crc = "3.3.0"
 
 [profile.dev.package.sha2]
