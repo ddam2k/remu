@@ -146,10 +146,6 @@ fn unpack(build: &Build, dir: &Path, paths: &[&str]) -> Result<Vec<u8>> {
             .stdin(archive),
         "read base initramfs files",
     )?;
-    ensure!(
-        !output.stdout.is_empty(),
-        "required file is missing from the base initramfs"
-    );
     Ok(output.stdout)
 }
 
@@ -229,6 +225,7 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
     let directories = ["bin", "etc", "dev", "proc", "sys", "guest"];
     initramfs_tree(&runtime, &directories)?;
     let busybox = unpack(build, dir, &["bin/busybox", "./bin/busybox"])?;
+    ensure!(!busybox.is_empty(), "busybox is missing from the base initramfs");
     add(&runtime, "bin/busybox", &busybox, 0o755)?;
     add(&runtime, "init", INIT, 0o755)?;
     add(
@@ -279,6 +276,11 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
         "bin/remu-workload",
         "etc/inittab",
     ]);
+    let virtiofs = unpack(build, dir, &["remu-virtiofs.ko", "./remu-virtiofs.ko"])?;
+    if !virtiofs.is_empty() {
+        add(&runtime, "remu-virtiofs.ko", &virtiofs, 0o644)?;
+        files.push("remu-virtiofs.ko");
+    }
     pack(build, &runtime, &files, &dir.join("container.gz"))?;
     replace_initrd(build, dir)?;
     run(

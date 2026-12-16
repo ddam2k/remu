@@ -33,6 +33,28 @@ pub fn validate(b: &Boot) -> Result<()> {
         b.shared_folder.is_empty() || crate::cephfs::CephFs::valid_export(&b.shared_folder),
         "shared_folder must be remu-share or remu-share/NAME"
     );
+    if !b.shared_mount_path.is_empty() {
+        ensure!(
+            !b.shared_folder.is_empty() && !b.disk.is_empty() && b.seed.is_empty(),
+            "automatic shared folder mounting requires an export and a boot disk, and uses the seed slot"
+        );
+        let path = &b.shared_mount_path;
+        ensure!(
+            path.len() <= 1024
+                && path.strip_prefix('/').is_some_and(|path| {
+                    path.split('/').all(|part| {
+                        !matches!(part, "" | "." | "..")
+                            && part.len() <= 255
+                            && !part.chars().any(char::is_control)
+                    })
+                })
+                && !matches!(
+                    path.split('/').nth(1),
+                    Some("dev" | "proc" | "sys" | "run" | ".remu-container")
+                ),
+            "shared_mount_path must be an absolute directory path such as /mnt/share"
+        );
+    }
     ensure!(
         b.data_disks.len() <= 7,
         "a VM supports at most seven data disks"
@@ -872,6 +894,32 @@ mod rbd_tests {
         boot.shared_folder = "remu-share/app_01".into();
         validate(&boot).unwrap();
         boot.shared_folder = "/tmp/arbitrary-export".into();
+        assert!(validate(&boot).is_err());
+    }
+
+    #[test]
+    fn shared_mount_requires_a_share_and_an_absolute_guest_directory() {
+        let mut boot = Boot {
+            disk: "test.raw".into(),
+            shared_folder: "remu-share/team".into(),
+            shared_mount_path: "/data/team share".into(),
+            ..Boot::default()
+        };
+        assert!(validate(&boot).is_ok());
+        for path in [
+            "relative",
+            "/",
+            "/mnt/../data",
+            "/mnt//data",
+            "/dev/data",
+            "/.remu-container",
+            "/mnt/new\nline",
+        ] {
+            boot.shared_mount_path = path.into();
+            assert!(validate(&boot).is_err(), "accepted {path:?}");
+        }
+        boot.shared_mount_path = "/data/team".into();
+        boot.shared_folder.clear();
         assert!(validate(&boot).is_err());
     }
 }

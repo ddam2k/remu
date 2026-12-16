@@ -5,22 +5,17 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { auth,remu } from '../api'
+import VMSettings from '../components/VMSettings.vue'
 import { bytes,percent,guestMemory,rawDisk } from '../vmMetrics'
 const id=useRoute().params.id
 const router=useRouter()
 const vm=ref(null),error=ref(''),notice=ref(''),loading=ref(true),busy=ref(false),tab=ref('overview'),screenCanvas=ref(null),screenHost=ref(null),screenReady=ref(false),screenWaiting=ref(true),screenFullscreen=ref(false),snapshotId=ref(''),snapshot=ref(null),snapshots=ref([]),isoImages=ref([]),isoName=ref('')
 const consolePanel=ref(null),consoleHost=ref(null),consoleFullscreen=ref(false),consoleStatus=ref('connecting'),consoleError=ref('')
 const consoleWritable=computed(()=>consoleStatus.value==='connected'&&vm.value?.state==='running'&&Boolean(auth.user)&&auth.user.role!=='viewer')
-const displayVram=ref(16),displayResolution=ref('1920x1080')
-const computeCpus=ref(1),computeMemory=ref(2048),computeMemoryStats=ref(false)
 const bootSettings=ref(null),bootError=ref(''),bootNotice=ref(''),bootAction=ref(null)
 const stopped=computed(()=>['stopped','failed'].includes(vm.value?.state))
 const bootPath='vms/'+encodeURIComponent(id)+'/boot'
 const consoleSizePath='vms/'+encodeURIComponent(id)+'/console/size'
-const resolutionOptions=[['1024x768',16],['1280x720',16],['1600x900',16],['1920x1080',16],['1920x1200',16],['2560x1440',32],['2560x1600',32],['3840x2160',64]]
-const availableResolutions=computed(()=>resolutionOptions.filter(([,minimum])=>minimum<=Number(displayVram.value)))
-watch(displayVram,()=>{if(!availableResolutions.value.some(([size])=>size===displayResolution.value))displayResolution.value='1920x1080'})
-let displayReady=false,computeReady=false
 let timer,screenReconnect,screenWs,screenGeneration=0,screenRender=Promise.resolve(),terminal,firstLoad=true,mouseButtons=0
 let consoleResize
 let consoleWs,consoleReconnect,consoleStream='',consoleOffset=0n
@@ -29,7 +24,7 @@ const consoleEncoder=new TextEncoder(),consoleDecoder=new TextDecoder()
 let wheelRemainder=0
 const pressedKeys=new Set()
 let snapshotTicks=0
-async function load(){try{vm.value=await remu('vms/'+encodeURIComponent(id));if(firstLoad&&vm.value.graphics&&['running','paused'].includes(vm.value.state))tab.value='screen';if(vm.value.graphics&&!displayReady){displayVram.value=vm.value.vram_mib??16;displayResolution.value=`${vm.value.max_width??1920}x${vm.value.max_height??1200}`;displayReady=true}if(!computeReady){computeCpus.value=vm.value.cpus??1;computeMemory.value=vm.value.memory_mib??2048;computeMemoryStats.value=vm.value.memory_stats_enabled??false;computeReady=true}firstLoad=false;error.value=''}catch(e){error.value=e.message}finally{loading.value=false}}
+async function load(){try{vm.value=await remu('vms/'+encodeURIComponent(id));if(firstLoad&&vm.value.graphics&&['running','paused'].includes(vm.value.state))tab.value='screen';firstLoad=false;error.value=''}catch(e){error.value=e.message}finally{loading.value=false}}
 function refreshScreen(){stopScreen();screenReady.value=false;screenWaiting.value=true;connectScreen()}
 async function renderScreenPacket(data,generation){
   const bytes=new Uint8Array(data),view=new DataView(data)
@@ -325,18 +320,19 @@ watch(tab,async value=>{
   else{exitScreenFullscreen();stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock()}
 })
 async function action(name){if(name==='stop'&&!confirm('VM을 중지하시겠습니까?'))return;busy.value=true;try{await remu('vms/'+encodeURIComponent(id)+'/'+name,{method:'POST',body:{}});notice.value='요청을 보냈습니다. 상태가 바뀔 때까지 기다려 주세요.';await load()}catch(e){error.value=e.message}finally{busy.value=false}}
-watch(stopped,async value=>{
+async function loadBootSettings(){
   bootSettings.value=null
   bootError.value=''
   bootNotice.value=''
-  if(!value)return
+  if(!stopped.value||tab.value!=='settings')return
   try {
     const settings=await remu(bootPath)
     if(stopped.value)bootSettings.value=settings
   } catch(e) {
     if(stopped.value)bootError.value=e.message
   }
-})
+}
+watch([stopped,tab],loadBootSettings)
 async function updateBoot(action) {
   busy.value=true
   bootAction.value=action
@@ -356,13 +352,9 @@ async function updateBoot(action) {
     bootAction.value=null
   }
 }
-async function saveDisplay(){busy.value=true;error.value='';try{const [max_width,max_height]=displayResolution.value.split('x').map(Number);vm.value=await remu(`vms/${encodeURIComponent(id)}/display`,{method:'PUT',body:{vram_mib:Number(displayVram.value),max_width,max_height}});notice.value='그래픽 설정을 저장했습니다. 다음 시작에 적용됩니다.';await load()}catch(e){error.value=e.message}finally{busy.value=false}}
-async function saveCompute(){
-  const cpus=Number(computeCpus.value),memory_mib=Number(computeMemory.value)
-  if(!Number.isInteger(cpus)||cpus<1||cpus>16||!Number.isInteger(memory_mib)||memory_mib<256||memory_mib>65536){error.value='vCPU는 1–16, 메모리는 256–65536 MiB로 입력하세요.';return}
-  busy.value=true;error.value=''
-  try{vm.value=await remu(`vms/${encodeURIComponent(id)}/compute`,{method:'PUT',body:{cpus,memory_mib,memory_stats:computeMemoryStats.value}});notice.value='CPU·메모리 설정을 저장했습니다. 다음 시작에 적용됩니다.';await load()}
-  catch(e){error.value=e.message}finally{busy.value=false}
+async function settingsSaved(){
+  notice.value='설정을 저장했습니다. 다음 시작에 적용됩니다.'
+  await Promise.all([load(),loadBootSettings()])
 }
 async function removeVm(){
   if(!confirm(`${vm.value.name||id} VM을 삭제할까요? 연결된 RAW·RBD 디스크와 ISO 파일은 보존됩니다.`))return
@@ -390,18 +382,11 @@ onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(docum
   <p v-if="error" class="error-banner">{{error}}</p><p v-if="notice" class="success-banner">{{notice}}</p><div v-if="loading" class="empty">불러오는 중…</div>
   <template v-else-if="vm"><div class="vm-summary"><span :class="['badge',vm.state==='running'?'good':vm.state==='failed'?'bad':'neutral']">{{vm.state}}</span><span>{{vm.node||'노드 미확인'}}</span><span>{{vm.cpus??'—'}} vCPU</span><span>{{vm.memory_mib??'—'}} MiB RAM</span><span v-if="vm.graphics">{{vm.vram_mib??16}} MiB VRAM · 최대 {{vm.max_width??1920}}×{{vm.max_height??1200}}</span><span v-if="vm.unreachable" class="badge bad">노드 연결 끊김</span></div>
     <div v-if="auth.user.role!=='viewer'" class="actions vm-actions"><button class="button" :disabled="busy||vm.state!=='running'" @click="action('pause')">Ⅱ 일시 정지</button><button class="button" :disabled="busy||vm.unreachable||!['paused','stopped','failed'].includes(vm.state)" @click="action(vm.state==='paused'?'resume':'start')">{{vm.state==='paused'?'▶ 재개':'▶ 시작'}}</button><button class="danger" :disabled="busy||['stopped','failed','stopping'].includes(vm.state)" @click="action('stop')">■ 중지</button><button class="danger" :disabled="busy||vm.unreachable||!['stopped','failed'].includes(vm.state)" @click="removeVm">VM 삭제</button></div>
-    <div class="tabs"><button v-for="t in [['overview','개요'],...(vm.graphics?[['screen','화면·입력']]:[]),['console','시리얼 콘솔'],['snapshots','스냅샷']]" :key="t[0]" :class="{active:tab===t[0]}" @click="tab=t[0];if(t[0]==='snapshots')loadSnapshots()">{{t[1]}}</button></div>
-    <div v-if="tab==='overview'" class="grid-two"><section class="panel padded"><div class="eyebrow">COMPUTE</div><h2>자원 상태</h2><div class="kv"><div v-for="[key,value] in [['상태',vm.state],['vCPU',vm.cpus],['CPU 사용률',vm.state==='running'&&!vm.unreachable?percent(vm.cpu_percent):'—'],['할당 메모리',vm.memory_mib==null?'—':vm.memory_mib+' MiB'],['게스트 메모리 사용 / 전체',vm.state==='running'&&!vm.unreachable?guestMemory(vm):'—'],['게스트 메모리 사용률',vm.state==='running'&&!vm.unreachable?percent(vm.memory_percent):'—'],['호스트 상주 RAM',vm.state==='running'&&!vm.unreachable?bytes(vm.host_memory_resident_bytes):'—'],['RAW 디스크 할당 / 용량',vm.unreachable?'—':rawDisk(vm)],['디스크 가상 용량',bytes(vm.disk_bytes)] ]" :key="key" class="kv-row"><span>{{key}}</span><strong>{{value}}</strong></div></div><p class="muted">CPU는 할당된 vCPU 전체 대비 사용률입니다. 게스트 메모리는 VirtIO 통계를 켠 경우에만 표시됩니다. 호스트 상주 RAM에는 파일 캐시가 포함됩니다. RAW 디스크 할당량은 호스트 파일 블록 사용량이며 게스트 파일시스템 사용량과 다릅니다. RBD 할당량은 표시하지 않습니다.</p></section><section class="panel padded"><div class="eyebrow">NETWORK</div><h2>네트워크</h2><div class="kv"><div v-for="l in (vm.lans?.length?vm.lans:vm.lan?[vm.lan]:[])" :key="l.name" class="kv-row"><span>{{l.name||l.lan||'LAN'}}</span><strong>{{l.address||'—'}}</strong></div><div class="kv-row"><span>RX</span><strong>{{vm.network_stats?.rx_bytes??0}} bytes</strong></div><div class="kv-row"><span>TX</span><strong>{{vm.network_stats?.tx_bytes??0}} bytes</strong></div></div><p v-if="vm.error" class="error-banner">{{vm.error}}</p></section><section class="panel padded"><div class="eyebrow">OPTICAL DRIVE</div><h2>CD-ROM 미디어</h2><p class="mono">{{vm.cdrom||'비어 있음'}}</p><div v-if="auth.user.role!=='viewer'" class="actions"><select v-model="isoName" :disabled="busy || vm.unreachable || !['running','paused','stopped','failed'].includes(vm.state)"><option value="">ISO 선택</option><option v-for="image in isoImages" :key="image.name" :value="image.name">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB</option></select><button class="primary" :disabled="busy || vm.unreachable || !isoName || !['running','paused','stopped','failed'].includes(vm.state)" @click="changeIso(true)">연결</button><button class="button" :disabled="busy || vm.unreachable || !vm.cdrom || !['running','paused','stopped','failed'].includes(vm.state)" @click="changeIso(false)">분리</button></div><p class="muted">중지된 VM에서 변경하면 다음 시작에 적용됩니다.</p></section>
-      <section class="panel padded">
-        <div class="eyebrow">COMPUTE SETTINGS</div><h2>CPU·메모리 설정</h2>
-        <div class="field-grid">
-          <label>vCPU<input v-model.number="computeCpus" type="number" min="1" max="16" step="1" :disabled="busy || auth.user.role==='viewer' || vm.unreachable || !['stopped','failed'].includes(vm.state)"></label>
-          <label>메모리 (MiB)<input v-model.number="computeMemory" type="number" min="256" max="65536" step="1" :disabled="busy || auth.user.role==='viewer' || vm.unreachable || !['stopped','failed'].includes(vm.state)"></label>
-        </div>
-        <label class="inline-check"><input v-model="computeMemoryStats" type="checkbox" :disabled="busy || auth.user.role==='viewer' || vm.unreachable || !['stopped','failed'].includes(vm.state)"> 게스트 메모리 사용량 계측</label>
-        <div v-if="auth.user.role!=='viewer'" class="actions"><button class="primary" :disabled="busy || vm.unreachable || !['stopped','failed'].includes(vm.state)" @click="saveCompute">설정 저장</button></div>
-        <p class="muted">중지된 VM에서 변경할 수 있습니다. 다음 시작에 적용되며 노드 자원이 부족하면 시작이 거부됩니다.</p>
-      </section>
+    <div class="tabs"><button v-for="t in [['overview','개요'],...(vm.graphics?[['screen','화면·입력']]:[]),['console','시리얼 콘솔'],['snapshots','스냅샷'],['settings','설정']]" :key="t[0]" :class="{active:tab===t[0]}" :disabled="busy" @click="tab=t[0];if(t[0]==='snapshots')loadSnapshots()">{{t[1]}}</button></div>
+    <div v-if="tab==='overview'" class="grid-two"><section class="panel padded"><div class="eyebrow">COMPUTE</div><h2>자원 상태</h2><div class="kv"><div v-for="[key,value] in [['상태',vm.state],['vCPU',vm.cpus],['CPU 사용률',vm.state==='running'&&!vm.unreachable?percent(vm.cpu_percent):'—'],['할당 메모리',vm.memory_mib==null?'—':vm.memory_mib+' MiB'],['게스트 메모리 사용 / 전체',vm.state==='running'&&!vm.unreachable?guestMemory(vm):'—'],['게스트 메모리 사용률',vm.state==='running'&&!vm.unreachable?percent(vm.memory_percent):'—'],['호스트 상주 RAM',vm.state==='running'&&!vm.unreachable?bytes(vm.host_memory_resident_bytes):'—'],['RAW 디스크 할당 / 용량',vm.unreachable?'—':rawDisk(vm)],['디스크 가상 용량',bytes(vm.disk_bytes)] ]" :key="key" class="kv-row"><span>{{key}}</span><strong>{{value}}</strong></div></div><p class="muted">CPU는 할당된 vCPU 전체 대비 사용률입니다. 게스트 메모리는 VirtIO 통계를 켠 경우에만 표시됩니다. 호스트 상주 RAM에는 파일 캐시가 포함됩니다. RAW 디스크 할당량은 호스트 파일 블록 사용량이며 게스트 파일시스템 사용량과 다릅니다. RBD 할당량은 표시하지 않습니다.</p></section><section class="panel padded"><div class="eyebrow">NETWORK</div><h2>네트워크</h2><div class="kv"><div v-for="l in (vm.lans?.length?vm.lans:vm.lan?[vm.lan]:[])" :key="l.name" class="kv-row"><span>{{l.name||l.lan||'LAN'}}</span><strong>{{l.address||'—'}}</strong></div><div class="kv-row"><span>RX</span><strong>{{vm.network_stats?.rx_bytes??0}} bytes</strong></div><div class="kv-row"><span>TX</span><strong>{{vm.network_stats?.tx_bytes??0}} bytes</strong></div></div><p v-if="vm.error" class="error-banner">{{vm.error}}</p></section></div>
+    <div v-else-if="tab==='settings'" class="grid-two">
+      <VMSettings :id="id" :stopped="stopped" :unreachable="vm.unreachable" :busy="busy" @busy="busy=$event" @saved="settingsSaved" />
+      <section class="panel padded"><div class="eyebrow">OPTICAL DRIVE</div><h2>CD-ROM 미디어</h2><p class="mono">{{vm.cdrom||'비어 있음'}}</p><div v-if="auth.user.role!=='viewer'" class="actions"><select v-model="isoName" :disabled="busy || vm.unreachable || !['running','paused','stopped','failed'].includes(vm.state)"><option value="">ISO 선택</option><option v-for="image in isoImages" :key="image.name" :value="image.name">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB</option></select><button class="primary" :disabled="busy || vm.unreachable || !isoName || !['running','paused','stopped','failed'].includes(vm.state)" @click="changeIso(true)">연결</button><button class="button" :disabled="busy || vm.unreachable || !vm.cdrom || !['running','paused','stopped','failed'].includes(vm.state)" @click="changeIso(false)">분리</button></div><p class="muted">중지된 VM에서 변경하면 다음 시작에 적용됩니다.</p></section>
       <section v-if="stopped" class="panel padded">
         <h2>부팅 방식</h2>
         <template v-if="bootSettings">
@@ -424,7 +409,7 @@ onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(docum
         <p v-if="bootNotice" class="success-banner" role="status">{{bootNotice}}</p>
         <p v-if="bootError" class="error-banner" role="alert">{{bootError}}</p>
       </section>
-      <section v-if="vm.graphics" class="panel padded"><div class="eyebrow">DISPLAY</div><h2>그래픽 설정</h2><div class="field-grid"><label>VRAM (MiB)<select v-model.number="displayVram" :disabled="busy || !['stopped','failed'].includes(vm.state)"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select></label><label>최대 해상도<select v-model="displayResolution" :disabled="busy || !['stopped','failed'].includes(vm.state)"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select></label></div><div v-if="auth.user.role!=='viewer'" class="actions"><button class="primary" :disabled="busy || vm.unreachable || !['stopped','failed'].includes(vm.state)" @click="saveDisplay">설정 저장</button></div><p class="muted">변경한 값은 다음 시작에 적용됩니다. 실제 해상도는 게스트 OS가 선택합니다.</p></section></div>
+    </div>
     <section v-else-if="tab==='screen'" class="panel padded"><div class="panel-head"><div><div class="eyebrow">GRAPHICAL CONSOLE</div><h2>VM 화면</h2></div><div class="actions"><button class="button" @click="refreshScreen">화면 새로고침</button><button class="button" @click="toggleScreenFullscreen">{{screenFullscreen?'전체 화면 종료':'전체 화면'}}</button><button v-if="auth.user.role!=='viewer'" class="button" :disabled="vm.state!=='running'" @click="ctrlAltDel">Ctrl+Alt+Del</button></div></div><div ref="screenHost" class="vm-screen" :class="{'vm-screen-locked':auth.user.role!=='viewer'&&vm.state==='running'}" tabindex="0" @click="graphicClick" @keydown.stop="graphicKey($event,true)" @keyup.stop="graphicKey($event,false)" @blur="releaseGraphicKeys" @mousemove="graphicMove" @wheel="graphicWheel" @mousedown="graphicButton" @mouseup="graphicButton" @contextmenu.prevent><button v-if="screenFullscreen" type="button" class="button vm-screen-exit" @click.stop="exitScreenFullscreen" @mousedown.stop @mouseup.stop @keydown.stop @keyup.stop>전체 화면 종료</button><canvas ref="screenCanvas" v-show="screenReady" aria-label="VM 그래픽 화면"></canvas><div v-if="!screenReady" class="vm-screen-placeholder">{{screenWaiting?'VM 화면이 준비되는 중…':'화면을 읽을 수 없습니다.'}}</div></div><p class="muted">변경된 화면 영역과 키보드·마우스 입력을 WebSocket으로 전송합니다. 화면을 클릭하면 입력이 VM에 연결되고 Esc로 마우스를 놓을 수 있습니다.</p></section>
     <section v-else-if="tab==='console'" ref="consolePanel" class="panel padded serial-console-panel">
       <div class="panel-head">

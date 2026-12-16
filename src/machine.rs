@@ -43,6 +43,7 @@ pub enum Event {
 
 pub(crate) enum Seed<'a> {
     Boot(&'a str),
+    Uki(&'a str),
     Snapshot(&'a [u8]),
 }
 
@@ -167,7 +168,7 @@ impl Machine {
         devices: Option<Devices>,
     ) -> Result<Self> {
         let network = Network::open(request, cfg.no_network, mac)?;
-        let vm_id = if cfg.cloud_init.is_some() {
+        let vm_id = if cfg.cloud_init.is_some() || !cfg.shared_mount_path.is_empty() {
             crate::api::random_id()?
         } else {
             String::new()
@@ -195,12 +196,19 @@ impl Machine {
         devices: Option<Devices>,
         seed: Seed<'_>,
     ) -> Result<Self> {
-        let seed = match (seed, &cfg.cloud_init) {
-            (Seed::Snapshot(image), _) => Some(Cd::from_image(image.to_vec())),
-            (Seed::Boot(vm_id), Some(config)) => {
-                Some(Cd::from_image(boot::cloud_init::image(config, vm_id)?))
+        let seed = match seed {
+            Seed::Snapshot(image) => Some(Cd::from_image(image.to_vec())),
+            Seed::Boot(vm_id) if cfg.cloud_init.is_some() || !cfg.shared_mount_path.is_empty() => {
+                Some(Cd::from_image(boot::cloud_init::image(
+                    cfg.cloud_init.as_ref(),
+                    vm_id,
+                    &cfg.shared_mount_path,
+                )?))
             }
-            (Seed::Boot(_), None) => Cd::open(&cfg.seed)?,
+            Seed::Uki(vm_id) if cfg.cloud_init.is_some() => Some(Cd::from_image(
+                boot::cloud_init::image(cfg.cloud_init.as_ref(), vm_id, "")?,
+            )),
+            _ => Cd::open(&cfg.seed)?,
         };
         let cd = [Cd::open(&cfg.cdrom)?, seed];
         let video_rom = if cfg.graphics && cfg.kernel.is_empty() && cfg.firmware == "bios" {

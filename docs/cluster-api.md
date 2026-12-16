@@ -57,7 +57,7 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`, CephFS 생성 본�
 
 변환은 공개 QCOW2 명세를 바탕으로 `remud`에 구현되어 있다. 압축 해제에는 `flate2`(`MIT OR Apache-2.0`)와 `ruzstd`(MIT)를 사용한다. `remud`를 재배포할 때는 [QCOW2 압축 라이선스 고지](qcow2-third-party-notices.txt)를 함께 제공한다.
 
-VM에 할당할 때 RAW 응답의 `path`를 `boot.disk`에 넣고 해당 노드를 `X-Remu-Target-Node`로 지정한다. RBD 응답의 `uri`는 `boot.disk` 또는 `boot.data_disks`에 넣는다. 데이터 디스크는 RBD 부트 디스크를 쓰는 VM에 최대 7개까지 연결할 수 있다. CephFS 응답의 `export`는 `boot.shared_folder`에 넣는다. 이 값은 `remu-share/{name}`이고, 게스트의 VirtIO-fs 마운트 태그는 항상 `remu-share`다. 할당은 VM 생성 시 적용되며 실행 중 핫플러그는 지원하지 않는다.
+VM에 할당할 때 RAW 응답의 `path`를 `boot.disk`에 넣고 해당 노드를 `X-Remu-Target-Node`로 지정한다. RBD 응답의 `uri`는 `boot.disk` 또는 `boot.data_disks`에 넣는다. 데이터 디스크는 RBD 부트 디스크를 쓰는 VM에 최대 7개까지 연결할 수 있다. CephFS 응답의 `export`는 `boot.shared_folder`에 넣는다. 이 값은 `remu-share/{name}`이고, 게스트의 VirtIO-fs 마운트 태그는 항상 `remu-share`다. VM을 중지한 뒤 변경한 RBD 데이터 디스크와 공유 설정은 다음 시작에 적용된다.
 
 VM을 만들면서 영구 오버레이를 생성하려면 `boot.disk`에 같은 노드의 관리형 RAW 디렉터리 안에 있는 새 `{name}.raw` 경로를, `boot.overlay_base`에 기존 관리형 RAW의 이름을 지정한다. `X-Remu-Target-Node`는 원본이 있는 노드로 지정한다. `boot.overlay_size_bytes`를 생략하면 원본 용량을 사용한다. 지정 시 원본 용량부터 128 GiB까지 512바이트의 배수로 입력한다. 원본 범위를 넘어선 영역은 VM이 처음 기록하기 전까지 0으로 읽힌다. 오버레이는 펌웨어 부팅 또는 명시한 커널로 부팅한다. RAW 목록은 오버레이의 `overlay_base`와 변경분의 실제 할당량을 반환한다. VM을 재시작하거나 삭제해도 오버레이는 RAW 목록에 남는다. 다른 VM에 연결할 때는 기존 오버레이의 `path`만 `boot.disk`에 지정한다. 오버레이가 참조하는 원본 RAW는 쓰기 연결, 확장, 삭제가 제한된다. QCOW2 내보내기는 원본과 변경분을 합친 디스크를 반환한다.
 
@@ -86,6 +86,8 @@ VM 생성 시 ISO 응답의 `path`를 `boot.cdrom`에 넣는다. 모든 노드�
 `{"action":"firmware"}`로 기존 펌웨어 부팅을 선택할 수 있다. 유효한 프로필이 있으면 `{"action":"direct"}`로 직접 부팅을 다시 선택한다. 현재 방식은 `direct`, 프로필 사용 가능 여부는 `profile_available`에 표시된다.
 
 중지·실패한 일반 VM의 CPU·메모리는 `PUT /v1/vms/{vm}/compute`에 `{"cpus":4,"memory_mib":4096,"memory_stats":true}`를 보내 변경한다. `memory_stats`는 선택 필드이며 생략하면 기존 설정을 유지한다. CPU는 1–16개, 메모리는 256–65536 MiB이며 응답은 변경된 `Guest`다. 새 값은 다음 시작에 적용되고, 시작 시 기존 노드의 가용 자원을 다시 확인한다. 실행 중 VM과 서비스 그룹 VM의 CPU·메모리는 이 경로로 변경할 수 없다.
+
+`GET /v1/vms/{vm}/settings`는 `editable`과 현재 `settings`를 반환한다. 설정을 변경하려면 응답의 `settings` 객체를 수정해서 `PUT /v1/vms/{vm}/settings`로 보낸다. 중지된 개별 VM에서 이름, CPU·메모리, 그래픽, NIC와 단일 LAN, 부팅 옵션, RBD 데이터 디스크, CephFS 공유와 게스트 마운트 경로를 저장할 수 있다. 고정 IP 포워딩으로 임대가 유지되는 경우 LAN을 변경하기 전에 포워딩을 제거한다.
 
 ### GET /v1/cluster/status
 
@@ -381,6 +383,8 @@ Content-Type: application/json
 Ceph RBD VM은 `boot.disk`에 `rbd:remu-vm/boot-image`, `boot.data_disks`에 데이터 이미지 URI 배열을 지정한다. `disk_controller`는 `virtio-blk`로 지정하며 데이터 디스크는 최대 7개다. RBD 이미지는 노드 로컬 디스크 복사나 파일시스템 검사를 거치지 않고 각 후보 노드에서 Ceph 연결과 이미지 크기를 확인한다. 같은 RBD 이미지가 활성 VM에 이미 할당돼 있으면 `409`를 반환한다. RBD VM은 스냅샷을 지원하지 않는다. 자세한 준비 절차는 [remu–Ceph 연결 문서](ceph-rbd-remu.md)에 있다.
 
 CephFS 공유 폴더는 `boot.shared_folder: "remu-share"` 또는 관리 API에서 생성한 `"remu-share/NAME"`으로 지정한다. 선택한 VM에서는 `remud` 내부의 VM별 파일시스템 스레드가 `libcephfs`로 해당 디렉터리에 연결하고 VirtIO-fs 요청을 처리한다. 해당 노드에서 전용 CephX 키 접근을 확인하며, 공유 폴더를 선택하지 않은 VM에는 장치를 추가하지 않는다. 게스트 마운트 방법과 보안 경계는 [CephFS 공유 폴더 문서](cephfs-shared-folder.md)를 따른다. 공유 폴더를 연결한 VM은 스냅샷을 지원하지 않는다.
+
+`boot.shared_mount_path`에 `/mnt/remu-share`와 같은 절대 게스트 경로를 지정하면 부팅 시 공유가 자동 마운트된다. 일반 Linux에서는 NoCloud를 사용하며 REmu Docker 이미지 VM에서는 ENTRYPOINT 전에 마운트한다.
 
 `snapshot_template_id`와 `source_node`를 함께 지정하면 배치 노드의 읽기 전용 스냅샷 디스크에서 VM 전용 영구 RAW 오버레이를 만든다. 같은 노드에서 같은 디스크 이미지를 재사용하고 VM별 변경 블록만 저장한다. 아티팩트와 볼륨이 서로 다른 파일시스템에 있어 하드 링크를 만들 수 없으면 VM 전용 RAW 복사본을 사용한다. RAW 목록에서 스냅샷 오버레이의 `overlay_base`는 스냅샷 ID이고 `snapshot_base`는 `true`다. VM을 다시 시작해도 같은 볼륨을 사용한다. 이 방식은 **콜드 부팅**이며 스냅샷의 RAM·CPU 실행 상태를 복원하지 않는다. 새 VM에는 대상 LAN의 새 IP를 예약한다. `boot`와 `snapshot_template_id`는 함께 지정할 수 없다. CLI에서는 `remu vm start --name clone --source-node node-a --snapshot-template snap-... --lan app`을 사용한다. 메모리 상태를 포함하는 클러스터 스냅샷 복원은 아직 지원하지 않는다.
 

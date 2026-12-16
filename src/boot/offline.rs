@@ -462,6 +462,64 @@ pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
     bail!("no GRUB boot entry or fallback UKI was found")
 }
 
+pub(crate) struct SharedUki {
+    _files: tempfile::TempDir,
+    pub config: Boot,
+}
+
+/// Prepare an ephemeral boot image for the REmu initramfs, including legacy
+/// container bases and overlays. The selected disk remains open throughout.
+pub(crate) fn shared_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<SharedUki>)> {
+    let len = disk.len;
+    let disk = Arc::new(DiskImage::Overlay(Box::new(disk)));
+    let mut prepared = None;
+    for region in partition_table::read(&disk, len)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|region| region.esp)
+    {
+        let Ok(Some(mut image)) = uki::load(Partition {
+            disk: disk.clone(),
+            offset: region.offset,
+            len: region.len,
+        }) else {
+            continue;
+        };
+        if image.share_initrd(&config.shared_mount_path)? {
+            ensure!(prepared.is_none(), "more than one REmu UKI found");
+            ensure!(
+                config.order == "disk" && config.disk_controller == "virtio-blk",
+                "REmu UKI automatic shares require virtio-blk and disk boot order"
+            );
+            let files = tempfile::Builder::new()
+                .prefix("remu-shared-uki-")
+                .tempdir()?;
+            let kernel = files.path().join("kernel");
+            let initrd = files.path().join("initrd");
+            image.write(
+                &mut File::create(&kernel)?,
+                &mut File::create(&initrd)?,
+                &mut Sha256::new(),
+            )?;
+            let mut config = config.clone();
+            config.kernel = kernel.to_string_lossy().into_owned();
+            config.initrd = initrd.to_string_lossy().into_owned();
+            config.append = image.args;
+            config.fast_boot = false;
+            prepared = Some(SharedUki {
+                _files: files,
+                config,
+            });
+        }
+    }
+    let DiskImage::Overlay(disk) =
+        Arc::into_inner(disk).context("shared disk is still referenced")?
+    else {
+        unreachable!()
+    };
+    Ok((*disk, prepared))
+}
+
 fn find_entry(fs: &mut BootFs) -> Result<Option<GrubEntry>> {
     let mut found = None;
     for boot in ["/boot", ""] {

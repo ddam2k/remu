@@ -442,6 +442,9 @@ struct Start {
     /// Attach the CephFS-backed VirtIO-fs shared folder (remu-share).
     #[arg(long, default_value = "")]
     shared_folder: String,
+    /// Mount the shared folder automatically at this absolute guest path.
+    #[arg(long, requires = "shared_folder", conflicts_with = "snapshot_template", default_value = "")]
+    shared_mount_path: String,
     #[arg(long, default_value = "")]
     cdrom: String,
     #[arg(long, default_value = "")]
@@ -876,6 +879,7 @@ impl Client {
                     disk,
                     data_disks: start.data_disk,
                     shared_folder: start.shared_folder,
+                    shared_mount_path: start.shared_mount_path,
                     order,
                     fast_boot: fast,
                     disk_controller: start.disk_controller,

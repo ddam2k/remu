@@ -53,16 +53,21 @@ CephFS `remu-share`에 게스트 공유 폴더 `/vm-shared`와 분리된 `remu-i
 
 ## VM 연결과 게스트 마운트
 
-RAW 또는 RBD 부트 디스크와 함께 사용할 수 있다. 클러스터 요청에 `boot.shared_folder: "remu-share"`를 넣거나 CLI에서 다음처럼 지정한다. 관리 API `POST /v1/storage/cephfs`로 `/vm-shared/NAME` 하위 폴더를 만든 뒤 `boot.shared_folder: "remu-share/NAME"`으로 지정하면 VM에는 그 폴더만 루트로 보인다. 관리 화면에서도 같은 작업을 할 수 있다. 공유 폴더를 삭제하려면 비어 있어야 하고 연결된 활성 VM이 없어야 한다.
+RAW 또는 RBD 부트 디스크와 함께 사용할 수 있다. 관리 API `POST /v1/storage/cephfs`로 만든 공유는 `boot.shared_folder: "remu-share/NAME"`으로 선택한다. `"remu-share"`를 지정하면 공용 루트가 연결된다. `boot.shared_mount_path`에 게스트의 절대 디렉터리 경로를 지정하면 부팅할 때 디렉터리를 만들어 마운트한다. 관리 UI에서는 **VM 생성** 또는 중지된 VM의 **설정 → CephFS 공유**에서 지정할 수 있다.
 
 ```sh
 remu --token-file /var/lib/remu/api.token vm start --name app-a --node node-a \
-  --boot-disk rbd:remu-vm/app-a-root --shared-folder remu-share
+  --boot-disk rbd:remu-vm/app-a-root --shared-folder remu-share \
+  --shared-mount-path /srv/shared
 remu --token-file /var/lib/remu/api.token vm start --name app-b --node node-b \
   --boot-disk rbd:remu-vm/app-b-root --shared-folder remu-share
 ```
 
-Linux VM에서 태그를 마운트한다.
+일반 Linux 게스트에는 VirtIO-fs와 cloud-init의 NoCloud 데이터 소스가 필요하다. 마운트 설정과 기본 계정 설정은 한 NoCloud 이미지로 전달된다. 이 경우 별도 Seed ISO를 같은 VM에 지정할 수 없다.
+
+REmu Ubuntu OCI 및 Docker 이미지 VM은 노드가 부팅 시 준비한 initramfs에서 마운트한다. Docker 이미지의 ENTRYPOINT는 마운트가 성공한 뒤 실행되며, 실패하면 시리얼 콘솔에 `REMU_SHARE_MOUNT_FAILED`가 표시된다. 이 경로에는 VirtIO 블록 컨트롤러와 디스크 부팅 순서가 필요하다. 기존 UKI에 VirtIO-fs 모듈이 없다면 노드에 해당 게스트 커널 릴리스의 Ubuntu `linux-modules-<release>` 패키지를 준비한다. 기본 모듈 경로는 `/lib/modules`이며 `REMU_GUEST_MODULES`로 바꿀 수 있다.
+
+마운트 경로를 생략하면 VM에서 태그를 직접 마운트할 수 있다.
 
 ```sh
 modprobe virtiofs

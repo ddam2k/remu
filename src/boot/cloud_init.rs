@@ -69,15 +69,33 @@ fn valid_password_hash(password: &str) -> bool {
         && fields.next().is_none()
 }
 
-pub(crate) fn image(config: &CloudInit, instance_id: &str) -> Result<Vec<u8>> {
-    validate(config)?;
-    let mut user = json!({ "users": ["default"], "ssh_pwauth": config.ssh_password_auth });
-    if !config.password_hash.is_empty() {
-        user["password"] = json!(config.password_hash);
-        user["chpasswd"] = json!({ "expire": false });
+pub(crate) fn image(
+    config: Option<&CloudInit>,
+    instance_id: &str,
+    mount_path: &str,
+) -> Result<Vec<u8>> {
+    let mut user = json!({});
+    if let Some(config) = config {
+        validate(config)?;
+        user = json!({ "users": ["default"], "ssh_pwauth": config.ssh_password_auth });
+        if !config.password_hash.is_empty() {
+            user["password"] = json!(config.password_hash);
+            user["chpasswd"] = json!({ "expire": false });
+        }
+        if !config.ssh_public_key.is_empty() {
+            user["ssh_authorized_keys"] = json!([config.ssh_public_key]);
+        }
+    } else {
+        user["users"] = json!([]);
     }
-    if !config.ssh_public_key.is_empty() {
-        user["ssh_authorized_keys"] = json!([config.ssh_public_key]);
+    if !mount_path.is_empty() {
+        user["bootcmd"] = json!([[
+            "sh",
+            "-ec",
+            "mkdir -p -- \"$1\"; if ! findmnt -n -t virtiofs -S remu-share -M \"$1\" >/dev/null; then mount -t virtiofs remu-share \"$1\"; fi",
+            "remu-share",
+            mount_path
+        ]]);
     }
     let user = format!("#cloud-config\n{user}\n");
     let meta = format!("{}\n", json!({ "instance-id": instance_id }));
@@ -210,8 +228,8 @@ mod tests {
     fn seed_contains_default_account_settings_and_preserves_instance_identity() -> Result<()> {
         let config = config();
         let id = "vm-11111111111111111111111111111111";
-        let data = image(&config, id)?;
-        assert_eq!(data, image(&config, id)?);
+        let data = image(Some(&config), id, "")?;
+        assert_eq!(data, image(Some(&config), id, "")?);
         assert_eq!(&data[PRIMARY as usize * SECTOR + 40..][..6], b"CIDATA");
         let meta = &data[FIRST_FILE as usize * SECTOR..][..SECTOR];
         let meta_end = meta.iter().position(|&b| b == 0).unwrap();
@@ -249,5 +267,19 @@ mod tests {
         assert!(crate::boot::validate(&boot).is_ok());
         boot.seed = "/some/seed.iso".into();
         assert!(crate::boot::validate(&boot).is_err());
+    }
+
+    #[test]
+    fn mount_only_seed_needs_no_login_configuration() -> Result<()> {
+        let path = "/mnt/공유 디렉터리";
+        let data = image(None, "vm-test", path)?;
+        let user = &data[(FIRST_FILE as usize + 1) * SECTOR..];
+        let end = user.iter().position(|&b| b == 0).unwrap();
+        let user: serde_json::Value =
+            serde_json::from_slice(user[..end].strip_prefix(b"#cloud-config\n").unwrap())?;
+        assert_eq!(user["bootcmd"][0][4], path);
+        assert_eq!(user["users"], json!([]));
+        assert!(user.get("password").is_none());
+        Ok(())
     }
 }

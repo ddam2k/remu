@@ -7,6 +7,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     ops::Range,
+    path::PathBuf,
 };
 
 const MAX_UKI: u64 = MAX_KERNEL + MAX_INITRD + (8 << 20);
@@ -74,10 +75,58 @@ pub(super) struct Image {
     initrd: Range<usize>,
     microcode: Range<usize>,
     legacy_init: Vec<u8>,
+    oci_init: Option<OciInit>,
     pub args: String,
 }
 
+struct OciInit {
+    release: Option<String>,
+    script: String,
+    has_virtiofs: bool,
+}
+
 impl Image {
+    pub(super) fn share_initrd(&mut self, mount_path: &str) -> Result<bool> {
+        let Some(init) = &self.oci_init else {
+            return Ok(false);
+        };
+        const START: &str = "trap - EXIT\nexec \"$bb\" init";
+        ensure!(
+            init.script.matches(START).count() == 1,
+            "unsupported REmu OCI init sequence"
+        );
+        let script = init.script.replace(
+            START,
+            "/bin/remu-mount-share\ntrap - EXIT\nexec \"$bb\" init",
+        );
+        let mut extra = Vec::new();
+        cpio_entry(&mut extra, DIRECT_INIT, 0o100755, script.as_bytes());
+        cpio_entry(
+            &mut extra,
+            "bin/remu-mount-share",
+            0o100755,
+            include_bytes!("../../disk/container/mount-share.sh"),
+        );
+        cpio_entry(
+            &mut extra,
+            "remu-share-path",
+            0o100644,
+            mount_path.as_bytes(),
+        );
+        if !init.has_virtiofs {
+            let module = virtiofs_module(
+                init.release
+                    .as_deref()
+                    .context("REmu UKI has no kernel release")?,
+            )?;
+            cpio_entry(&mut extra, "remu-virtiofs.ko", 0o100644, &module);
+        }
+        cpio_entry(&mut extra, "TRAILER!!!", 0, &[]);
+        self.legacy_init = compress(&extra)?;
+        set_direct_init(&mut self.args)?;
+        Ok(true)
+    }
+
     pub(super) fn write(
         &self,
         kernel: &mut File,
@@ -153,13 +202,27 @@ fn parse(data: Vec<u8>) -> Result<Option<Image>> {
         "invalid UKI kernel command line"
     );
     let mut args = args.to_owned();
+    let is_oci = section(&pe, ".osrel")?.is_some_and(|range| {
+        std::str::from_utf8(&data[range])
+            .is_ok_and(|osrel| osrel.lines().any(|line| line == OCI_RELEASE))
+    });
     let mut legacy_init = Vec::new();
-    if let Some(osrel) = section(&pe, ".osrel")?
-        && std::str::from_utf8(&data[osrel])?
-            .lines()
-            .any(|line| line == OCI_RELEASE)
-    {
-        legacy_init = adapt_oci_init(&data[initrd.clone()], &mut args)?;
+    let mut oci_init = None;
+    if is_oci {
+        let archive = decompress(&data[initrd.clone()])?;
+        let range = cpio_range(&archive, "init")?.context("REmu OCI initramfs has no /init")?;
+        let init = std::str::from_utf8(&archive[range])?;
+        legacy_init = adapt_oci_init(init, &mut args)?;
+        let release = section(&pe, ".uname")?
+            .map(|uname| {
+                std::str::from_utf8(&data[uname]).map(|name| name.trim_end_matches('\0').to_owned())
+            })
+            .transpose()?;
+        oci_init = Some(OciInit {
+            release,
+            script: init.replace(LEGACY_EFI_CHECK, ""),
+            has_virtiofs: cpio_range(&archive, "remu-virtiofs.ko")?.is_some(),
+        });
     }
     ensure!(
         (initrd.len() as u64) + (microcode.len() as u64) + (legacy_init.len() as u64) <= MAX_INITRD,
@@ -171,6 +234,7 @@ fn parse(data: Vec<u8>) -> Result<Option<Image>> {
         initrd,
         microcode,
         legacy_init,
+        oci_init,
         args,
     }))
 }
@@ -193,9 +257,7 @@ fn section(pe: &PeFile64<'_>, name: &str) -> Result<Option<Range<usize>>> {
     Ok(Some(offset as usize..(offset + len) as usize))
 }
 
-fn adapt_oci_init(initrd: &[u8], args: &mut String) -> Result<Vec<u8>> {
-    // The original REmu OCI /init required EFI. Direct boot can run the same
-    // init with that one check removed, using a second initramfs archive.
+fn decompress(initrd: &[u8]) -> Result<Vec<u8>> {
     let mut archive = Vec::new();
     GzDecoder::new(initrd)
         .take(MAX_OCI_RAMFS + 1)
@@ -204,17 +266,35 @@ fn adapt_oci_init(initrd: &[u8], args: &mut String) -> Result<Vec<u8>> {
         archive.len() as u64 <= MAX_OCI_RAMFS,
         "REmu OCI initramfs exceeds the size limit"
     );
-    let init = std::str::from_utf8(cpio_init(&archive)?)?;
+    Ok(archive)
+}
+
+fn adapt_oci_init(init: &str, args: &mut String) -> Result<Vec<u8>> {
     if !init.lines().any(|line| line == LEGACY_EFI_CHECK.trim_end()) {
         return Ok(Vec::new());
     }
     ensure!(
-        init.matches(LEGACY_EFI_CHECK).count() == 1
+        init.matches(LEGACY_EFI_CHECK).count() == 1,
+        "unexpected EFI check in REmu OCI initramfs"
+    );
+    set_direct_init(args)?;
+    let mut extra = Vec::new();
+    let init = init.replace(LEGACY_EFI_CHECK, "");
+    cpio_entry(&mut extra, DIRECT_INIT, 0o100755, init.as_bytes());
+    cpio_entry(&mut extra, "TRAILER!!!", 0, &[]);
+    compress(&extra)
+}
+
+fn set_direct_init(args: &mut String) -> Result<()> {
+    ensure!(
+        args.split_whitespace()
+            .filter(|arg| arg.starts_with("rdinit="))
+            .count()
+            == 1
             && args
                 .split_whitespace()
-                .filter(|arg| arg.starts_with("rdinit="))
-                .eq(["rdinit=/init"]),
-        "unexpected EFI check in REmu OCI initramfs"
+                .any(|arg| matches!(arg, "rdinit=/init" | "rdinit=/remu-direct-init")),
+        "unexpected REmu OCI init path"
     );
     *args = args
         .split_whitespace()
@@ -227,16 +307,56 @@ fn adapt_oci_init(initrd: &[u8], args: &mut String) -> Result<Vec<u8>> {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    let mut extra = Vec::new();
-    let init = init.replace(LEGACY_EFI_CHECK, "");
-    cpio_entry(&mut extra, DIRECT_INIT, 0o100755, init.as_bytes());
-    cpio_entry(&mut extra, "TRAILER!!!", 0, &[]);
+    Ok(())
+}
+
+fn compress(extra: &[u8]) -> Result<Vec<u8>> {
     let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
-    gzip.write_all(&extra)?;
+    gzip.write_all(extra)?;
     Ok(gzip.finish()?)
 }
 
-fn cpio_init(mut data: &[u8]) -> Result<&[u8]> {
+fn virtiofs_module(release: &str) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=128).contains(&release.len())
+            && release.as_bytes()[0].is_ascii_digit()
+            && release
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b)),
+        "invalid REmu UKI kernel release"
+    );
+    let root = std::env::var_os("REMU_GUEST_MODULES")
+        .map_or_else(|| PathBuf::from("/lib/modules"), PathBuf::from);
+    let base = root.join(release).join("kernel/fs/fuse");
+    let mut module = Vec::new();
+    const MAX_MODULE: u64 = 4 << 20;
+    for name in ["virtiofs.ko", "virtiofs.ko.zst"] {
+        let file = match File::open(base.join(name)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if name.ends_with(".zst") {
+            let decoder =
+                ruzstd::decoding::StreamingDecoder::new_with_max_window_size(file, 8 << 20)?;
+            decoder.take(MAX_MODULE + 1).read_to_end(&mut module)?;
+        } else {
+            file.take(MAX_MODULE + 1).read_to_end(&mut module)?;
+        }
+        ensure!(
+            (4..=MAX_MODULE as usize).contains(&module.len()) && module.starts_with(b"\x7fELF"),
+            "invalid virtio-fs kernel module"
+        );
+        return Ok(module);
+    }
+    bail!(
+        "virtio-fs module for REmu UKI {release} is missing under {}; install linux-modules-{release} on the node",
+        root.display()
+    )
+}
+
+fn cpio_range(archive: &[u8], wanted: &str) -> Result<Option<Range<usize>>> {
+    let mut data = archive;
     loop {
         let header = data.get(..110).context("truncated REmu OCI initramfs")?;
         ensure!(
@@ -251,17 +371,20 @@ fn cpio_init(mut data: &[u8]) -> Result<&[u8]> {
             .context("truncated initramfs entry name")?;
         let start = name_end.next_multiple_of(4);
         let end = start + file_len;
-        match name {
-            b"init\0" | b"./init\0" => {
-                return data.get(start..end).context("truncated REmu OCI /init");
-            }
-            b"TRAILER!!!\0" => bail!("REmu OCI initramfs has no /init"),
-            _ => {
-                data = data
-                    .get(end.next_multiple_of(4)..)
-                    .context("truncated REmu OCI initramfs entry")?
-            }
+        let name = name
+            .strip_suffix(b"\0")
+            .context("invalid initramfs entry name")?;
+        if name == b"TRAILER!!!" {
+            return Ok(None);
         }
+        if name.strip_prefix(b"./").unwrap_or(name) == wanted.as_bytes() {
+            ensure!(end <= data.len(), "truncated REmu OCI initramfs file");
+            let offset = archive.len() - data.len();
+            return Ok(Some(offset + start..offset + end));
+        }
+        data = data
+            .get(end.next_multiple_of(4)..)
+            .context("truncated REmu OCI initramfs entry")?;
     }
 }
 
@@ -301,13 +424,8 @@ mod tests {
             "#!/bin/busybox sh\necho ready\n",
             "#!/bin/busybox sh\n[ -d /sys/firmware/efi ]\necho ready\n",
         ] {
-            let mut archive = Vec::new();
-            cpio_entry(&mut archive, "init", 0o100755, init.as_bytes());
-            cpio_entry(&mut archive, "TRAILER!!!", 0, &[]);
-            let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
-            gzip.write_all(&archive)?;
             let mut args = "console=ttyS0 rdinit=/init".into();
-            let appended = adapt_oci_init(&gzip.finish()?, &mut args)?;
+            let appended = adapt_oci_init(init, &mut args)?;
             if init.contains(LEGACY_EFI_CHECK) {
                 assert_eq!(args, "console=ttyS0 rdinit=/remu-direct-init");
                 let mut data = Vec::new();
@@ -326,6 +444,34 @@ mod tests {
                 assert!(appended.is_empty());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_uki_mounts_before_running_the_guest_init() -> Result<()> {
+        let mut image = Image {
+            data: Vec::new(),
+            kernel: 0..0,
+            initrd: 0..0,
+            microcode: 0..0,
+            legacy_init: Vec::new(),
+            oci_init: Some(OciInit {
+                release: None,
+                script: include_str!("../../disk/container/init.sh").into(),
+                has_virtiofs: true,
+            }),
+            args: "console=ttyS0 rdinit=/init".into(),
+        };
+        assert!(image.share_initrd("/srv/team share")?);
+        assert_eq!(image.args, "console=ttyS0 rdinit=/remu-direct-init");
+        let archive = decompress(&image.legacy_init)?;
+        let path = cpio_range(&archive, "remu-share-path")?.unwrap();
+        assert_eq!(&archive[path], b"/srv/team share");
+        let init = cpio_range(&archive, DIRECT_INIT)?.unwrap();
+        let init = std::str::from_utf8(&archive[init])?;
+        let mount = init.find("/bin/remu-mount-share\n").unwrap();
+        assert!(init.find("mount -t ext4").unwrap() < mount);
+        assert!(mount < init.find("exec \"$bb\" init").unwrap());
         Ok(())
     }
 }

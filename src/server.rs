@@ -1258,14 +1258,13 @@ fn work(
         if entry.state.lock().unwrap().info.state == State::Stopping {
             return Ok(());
         }
+        let mut uki_share = false;
         let mut start = || -> Result<Vm> {
             let backing = if restore_cpu.is_some() {
                 images.as_ref().map(|images| &images.ram)
             } else {
                 None
             };
-            let rom = boot::rom(&active)?;
-            let memory = kvm::ram(&active, &rom, backing)?;
             let disk = match disk.take() {
                 Some(disk) => Some(disk),
                 None if active.disk.is_empty() => None,
@@ -1294,6 +1293,27 @@ fn work(
                     Some(disk)
                 }
             };
+            let (disk, shared_uki) = match disk {
+                Some(disk)
+                    if !active.shared_mount_path.is_empty()
+                        && original.kernel.is_empty()
+                        && !crate::rbd::is_uri(&active.disk) =>
+                {
+                    let (disk, uki) = boot::offline::shared_uki(disk, &active)?;
+                    (Some(disk), uki)
+                }
+                disk => (disk, None),
+            };
+            uki_share = shared_uki.is_some();
+            if uki_share && boot_slot.is_none() {
+                boot_slot = Some(
+                    reserve_boot(inner, entry, active.cpus, runtime)
+                        .context("VM stopped while waiting for its direct boot slot")?,
+                );
+            }
+            let active = shared_uki.as_ref().map_or(&active, |uki| &uki.config);
+            let rom = boot::rom(active)?;
+            let memory = kvm::ram(active, &rom, backing)?;
             let mut ports = lans.iter();
             let network = if active.no_network {
                 None
@@ -1306,6 +1326,11 @@ fn work(
             let extra_networks = ports
                 .map(|port| Ok((net::Network::lan(port.clone(), &[])?, port.mac())))
                 .collect::<Result<Vec<_>>>()?;
+            let seed = match seed_image.as_deref() {
+                Some(image) => Seed::Snapshot(image),
+                None if uki_share => Seed::Uki(&vm_id),
+                None => Seed::Boot(&vm_id),
+            };
             let mut board = Machine::with_networks(
                 active.clone(),
                 memory,
@@ -1314,9 +1339,7 @@ fn work(
                 mac,
                 extra_networks,
                 restore_devices.take(),
-                seed_image
-                    .as_deref()
-                    .map_or(Seed::Boot(&vm_id), Seed::Snapshot),
+                seed,
             )?;
             if let Some(optical) = restore_optical.take() {
                 board.restore_optical(optical);
@@ -1327,7 +1350,7 @@ fn work(
             board.monitor_network(&mut entry.state.lock().unwrap().network_monitors);
             Vm::new(
                 board,
-                &active,
+                active,
                 rom.len(),
                 restore_cpu.take(),
                 request.restore_clock.unwrap_or_default(),
@@ -1335,6 +1358,7 @@ fn work(
         };
         let mut vm = match start() {
             Ok(vm) => vm,
+            Err(_) if entry.state.lock().unwrap().info.state == State::Stopping => return Ok(()),
             Err(error) if active.fast_boot && images.is_none() => {
                 active = fallback(entry, &original, &error);
                 continue;
@@ -1364,6 +1388,7 @@ fn work(
             }
         }
         let mut failure = false;
+        let mut share_failed = false;
         let mut line = Vec::new();
         let mut pause_start = None;
         let mut next_host_sample = Instant::now();
@@ -1437,10 +1462,16 @@ fn work(
                 {
                     boot_slot = None;
                 }
-                if active.fast_boot && images.is_none() {
+                if uki_share || (active.fast_boot && images.is_none()) {
                     for &byte in &data {
                         if byte == b'\n' {
-                            if boot::fast_boot_failure(&String::from_utf8_lossy(&line)) {
+                            let message = String::from_utf8_lossy(&line);
+                            if uki_share && message.starts_with("REMU_SHARE_MOUNT_FAILED: ") {
+                                share_failed = true;
+                            } else if active.fast_boot
+                                && !uki_share
+                                && boot::fast_boot_failure(&message)
+                            {
                                 failure = true;
                             }
                             line.clear();
@@ -1485,6 +1516,7 @@ fn work(
                     || state.pending.is_some()
                     || state.media_change.is_some()
                     || failure
+                    || share_failed
                 {
                     if state.pending.is_some() {
                         pause_start = Some(Instant::now());
@@ -1543,7 +1575,11 @@ fn work(
             {
                 state.info.state = State::Paused;
             }
-            if failure || outcome.as_ref().is_err() || outcome.as_ref().is_ok_and(Option::is_some) {
+            if failure
+                || share_failed
+                || outcome.as_ref().is_err()
+                || outcome.as_ref().is_ok_and(Option::is_some)
+            {
                 break outcome;
             }
             if state.info.state == State::Resuming {
@@ -1564,6 +1600,11 @@ fn work(
         if stopped {
             return Ok(());
         }
+        ensure!(
+            !share_failed,
+            "guest could not mount CephFS at {}",
+            active.shared_mount_path
+        );
         match transition {
             Ok(Some(Event::Reset)) if !request.exit_on_reboot => {
                 disk = board.disk.take();

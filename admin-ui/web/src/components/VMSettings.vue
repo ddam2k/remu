@@ -1,0 +1,184 @@
+<script setup>
+import { computed, ref, watch, onMounted } from 'vue'
+import { auth, remu } from '../api'
+
+const props = defineProps({ id: String, stopped: Boolean, unreachable: Boolean, busy: Boolean })
+const emit = defineEmits(['busy', 'saved'])
+const path = computed(() => `vms/${encodeURIComponent(props.id)}/settings`)
+const response = ref(null)
+const form = computed(() => response.value?.settings)
+const error = ref('')
+const loading = ref(false)
+const shares = ref([])
+const networks = ref([])
+const diskUris = ref('')
+const resolution = ref('')
+const disabled = computed(() => !props.stopped || !response.value?.editable ||
+  props.unreachable || props.busy || auth.user.role === 'viewer')
+const resolutions = [['1024x768',16],['1280x720',16],['1600x900',16],['1920x1080',16],['1920x1200',16],['2560x1440',32],['2560x1600',32],['3840x2160',64]]
+const availableResolutions = computed(() => resolutions.filter(([, minimum]) => minimum <= form.value?.hardware.vram_mib))
+let requestNumber = 0
+
+function show(result) {
+  response.value = result
+  if (!result.settings) return
+  diskUris.value = result.settings.data_disks.join('\n')
+  resolution.value = `${result.settings.hardware.max_width}x${result.settings.hardware.max_height}`
+}
+
+async function load() {
+  const number = ++requestNumber
+  loading.value = true
+  error.value = ''
+  try {
+    const result = await remu(path.value)
+    if (number === requestNumber) show(result)
+  } catch (e) {
+    if (number === requestNumber) error.value = e.message
+  } finally {
+    if (number === requestNumber) loading.value = false
+  }
+}
+
+function changeShare() {
+  if (!form.value.share.shared_folder) form.value.share.shared_mount_path = ''
+  else if (!form.value.share.shared_mount_path) form.value.share.shared_mount_path = '/mnt/remu-share'
+}
+
+async function save() {
+  if (disabled.value) return
+  const [max_width, max_height] = resolution.value.split('x').map(Number)
+  const body = {
+    ...form.value,
+    hardware: { ...form.value.hardware, max_width, max_height },
+    data_disks: diskUris.value.split('\n').map(uri => uri.trim()).filter(Boolean),
+  }
+  error.value = ''
+  emit('busy', true)
+  try {
+    show(await remu(path.value, {method: 'PUT', body}))
+    emit('saved')
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    emit('busy', false)
+  }
+}
+
+watch(() => [props.id, props.stopped], load, { immediate: true })
+watch(() => form.value?.hardware.vram_mib, () => {
+  if (!availableResolutions.value.some(([value]) => value === resolution.value)) resolution.value = '1920x1080'
+})
+onMounted(async () => {
+  const [exports, lans] = await Promise.allSettled([remu('storage/cephfs'), remu('networks')])
+  if (exports.status === 'fulfilled') shares.value = exports.value
+  if (lans.status === 'fulfilled') networks.value = lans.value
+})
+</script>
+
+<template>
+  <section v-if="loading && !form" class="panel padded">설정을 불러오는 중…</section>
+  <section v-else-if="!form" class="panel padded">
+    <p v-if="error" class="error-banner" role="alert">{{error}}</p>
+    <p v-else class="muted">이 VM의 개별 부팅 설정을 사용할 수 없습니다.</p>
+    <button v-if="error" class="button" @click="load">다시 불러오기</button>
+  </section>
+  <form v-else class="grid-two vm-settings-form" @submit.prevent="save">
+    <section class="panel padded">
+      <h2>일반 및 자원</h2>
+      <fieldset :disabled="disabled">
+        <div class="field-grid">
+          <label class="wide">VM 이름<input v-model.trim="form.name" maxlength="128"></label>
+          <label>vCPU<input v-model.number="form.hardware.cpus" type="number" min="1" max="16" required></label>
+          <label>메모리 (MiB)<input v-model.number="form.hardware.memory_mib" type="number" min="256" max="65536" required></label>
+        </div>
+        <div class="checks">
+          <label><input v-model="form.hardware.memory_stats" type="checkbox"> 게스트 메모리 사용량 계측</label>
+          <label><input v-model="form.hardware.free_page_reporting" type="checkbox"> 빈 페이지 회수</label>
+        </div>
+      </fieldset>
+    </section>
+    <section class="panel padded">
+      <h2>그래픽 및 네트워크</h2>
+      <fieldset :disabled="disabled">
+        <label class="inline-check"><input v-model="form.hardware.graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label>
+        <div class="field-grid">
+          <label v-if="form.hardware.graphics">VRAM (MiB)
+            <select v-model.number="form.hardware.vram_mib"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select>
+          </label>
+          <label v-if="form.hardware.graphics">최대 해상도
+            <select v-model="resolution"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select>
+          </label>
+          <label v-if="response.lan_editable">LAN
+            <select v-model="form.lan">
+              <option value="">네트워크 없음</option>
+              <option v-if="form.lan && !networks.some(net => net.name === form.lan)" :value="form.lan">{{form.lan}}</option>
+              <option v-for="net in networks" :key="net.name" :value="net.name">{{net.name}} ({{net.cidr}})</option>
+            </select>
+          </label>
+          <label>NIC<select v-model="form.hardware.nic"><option value="virtio-net">VirtIO 네트워크</option><option value="rtl8139">RTL8139</option></select></label>
+        </div>
+      </fieldset>
+    </section>
+    <section class="panel padded">
+      <h2>부팅 옵션</h2>
+      <fieldset :disabled="disabled">
+        <div class="field-grid">
+          <label>펌웨어<select v-model="form.boot.firmware"><option value="uefi">UEFI</option><option value="bios">BIOS</option></select></label>
+          <label>부팅 순서<select v-model="form.boot.order"><option value="disk">디스크</option><option value="cdrom">CD-ROM</option></select></label>
+          <label>디스크 컨트롤러<select v-model="form.boot.disk_controller" :disabled="response.rbd_data_disks"><option value="virtio-blk">VirtIO 블록</option><option value="ide">IDE</option></select></label>
+          <label>Seed 이미지 경로<input v-model.trim="form.boot.seed" placeholder="/srv/remu/seed.iso"></label>
+        </div>
+        <details>
+          <summary>커널 및 펌웨어 고급 설정</summary>
+          <div class="field-grid">
+            <label>사용자 정의 BIOS<input v-model.trim="form.boot.bios"></label>
+            <label>직접 부팅 커널<input v-model.trim="form.boot.kernel"></label>
+            <label>initrd<input v-model.trim="form.boot.initrd"></label>
+            <label class="wide">커널 인수<input v-model="form.boot.append"></label>
+          </div>
+          <label class="inline-check"><input v-model="form.boot.debug_firmware" type="checkbox"> 펌웨어 디버그</label>
+        </details>
+      </fieldset>
+    </section>
+    <section class="panel padded">
+      <h2>CephFS 공유</h2>
+      <fieldset :disabled="disabled">
+        <div class="field-grid">
+          <label>공유 폴더
+            <select v-model="form.share.shared_folder" @change="changeShare">
+              <option value="">연결 안 함</option>
+              <option value="remu-share">기존 공용 루트 (remu-share)</option>
+              <option v-if="form.share.shared_folder && form.share.shared_folder !== 'remu-share' && !shares.some(item => item.export === form.share.shared_folder)" :value="form.share.shared_folder">{{form.share.shared_folder}}</option>
+              <option v-for="item in shares" :key="item.export" :value="item.export">{{item.name}}</option>
+            </select>
+          </label>
+          <label v-if="form.share.shared_folder">게스트 마운트 경로
+            <input v-model.trim="form.share.shared_mount_path" maxlength="1024" placeholder="/mnt/remu-share">
+            <small>부팅 시 자동으로 마운트합니다. 일반 Linux에서는 cloud-init이 필요합니다. 수동으로 마운트하려면 비워 두세요.</small>
+          </label>
+        </div>
+        <label v-if="response.rbd_data_disks">RBD 데이터 디스크 URI (줄마다 하나)
+          <textarea v-model="diskUris" rows="2" placeholder="rbd:remu-vm/data-1"></textarea>
+        </label>
+      </fieldset>
+    </section>
+    <div class="wide">
+      <p v-if="error" class="error-banner" role="alert">{{error}}</p>
+      <p v-if="!stopped" class="muted">VM을 중지하면 설정을 변경할 수 있습니다.</p>
+      <p v-else-if="!response.editable" class="muted">이 VM의 설정은 개별 변경할 수 없습니다.</p>
+      <div v-if="auth.user.role !== 'viewer'" class="actions">
+        <button class="primary" :disabled="disabled">설정 저장</button>
+        <span class="muted">저장한 설정은 다음 시작에 적용됩니다.</span>
+      </div>
+    </div>
+  </form>
+</template>
+
+<style scoped>
+.vm-settings-form { grid-column: 1 / -1; }
+.wide { grid-column: 1 / -1; }
+fieldset { border: 0; margin: 0; min-width: 0; padding: 0; }
+details { margin-top: 12px; }
+details summary { cursor: pointer; margin-bottom: 8px; }
+</style>

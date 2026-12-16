@@ -47,6 +47,10 @@ elif ! grep -qx CONFIG_OVERLAY_FS=y "$kernel_config"; then
     echo "$kernel_release requires OverlayFS" >&2
     exit 1
 fi
+if grep -qx CONFIG_VIRTIO_FS=m "$kernel_config"; then
+    module="$packages/lib/modules/$kernel_release/kernel/fs/fuse/virtiofs.ko.zst"
+    "$packages/usr/bin/zstd" -q -d "$module" -o "$runtime/remu-virtiofs.ko"
+fi
 
 cat > "$runtime/init" <<'EOF'
 #!/bin/busybox sh

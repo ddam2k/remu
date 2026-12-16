@@ -23,6 +23,7 @@ use tokio_tungstenite::{
 };
 
 mod boot_settings;
+mod vm_settings;
 mod raw_qcow2;
 
 struct Error(StatusCode, String);
@@ -161,6 +162,10 @@ pub(super) fn router(controller: Controller) -> Router {
         .route(
             "/v1/vms/{vm}/boot",
             get(boot_settings::get_settings).put(boot_settings::update),
+        )
+        .route(
+            "/v1/vms/{vm}/settings",
+            get(vm_settings::get).put(vm_settings::update),
         )
         .route(
             "/v1/vms/{vm}/compute",
