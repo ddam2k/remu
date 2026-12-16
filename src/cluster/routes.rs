@@ -172,6 +172,10 @@ pub(super) fn router(controller: Controller) -> Router {
         )
         .route("/v1/vms/{vm}/screen/ws", get(proxy_screen_ws))
         .route("/v1/vms/{vm}/console/ws", get(proxy_console_ws))
+        .route(
+            "/v1/vms/{vm}/console/size",
+            get(proxy_console_size).put(proxy_console_size),
+        )
         .route("/v1/vms/{vm}/snapshots/{id}", get(proxy_snapshot))
         .route(
             "/v1/vms/{vm}/cdrom",
@@ -3169,6 +3173,17 @@ async fn proxy_console_ws(
     ws: WebSocketUpgrade,
 ) -> Http<Response> {
     proxy_vm_ws(controller, headers, vm, ws, Some(cursor)).await
+}
+
+async fn proxy_console_size(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(vm): Path<String>,
+    method: Method,
+    body: Bytes,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    proxy(&controller, &vm, method, "console/size", body).await
 }
 
 async fn proxy_vm_ws(

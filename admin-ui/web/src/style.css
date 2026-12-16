@@ -18,6 +18,18 @@
   background: #101d2c;
   overflow: clip;
 }
+.serial-console-panel:fullscreen {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+.serial-console-panel:fullscreen .serial-console {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+}
 .xterm-host { height: 100%; }
 .xterm-host .xterm .xterm-viewport { overflow: hidden; }
 .vm-screen{width:100%;min-height:480px;background:#090b10;border-radius:8px;display:flex;align-items:center;justify-content:center;overflow:hidden;outline:none}.vm-screen:focus-visible{box-shadow:0 0 0 3px #4777e7}.vm-screen canvas{max-width:100%;height:auto;display:block;user-select:none}.vm-screen-locked{cursor:crosshair}.vm-screen-placeholder{color:#b9c4d5;padding:50px;text-align:center}

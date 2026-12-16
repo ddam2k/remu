@@ -120,8 +120,19 @@ func TestAccessControlAndProxy(t *testing.T) {
 	if got := call("POST", "/api/remu/vms", `{"name":"x"}`, adminCookie, csrf); got.Code != 200 {
 		t.Fatalf("admin write: %d %s", got.Code, got.Body.String())
 	}
-	if *calls != 3 {
-		t.Fatalf("upstream calls=%d, want 3", *calls)
+	consoleSize := "/api/remu/vms/" + testVM + "/console/size"
+	size := `{"stream":"0123456789abcdef0123456789abcdef","cols":120,"rows":40}`
+	if got := call("GET", consoleSize, "", viewerCookie, ""); got.Code != 200 {
+		t.Fatalf("viewer console size read: %d", got.Code)
+	}
+	if got := call("PUT", consoleSize, size, viewerCookie, viewerCSRF); got.Code != 403 {
+		t.Fatalf("viewer console size update: %d", got.Code)
+	}
+	if got := call("PUT", consoleSize, size, adminCookie, csrf); got.Code != 200 {
+		t.Fatalf("admin console size update: %d %s", got.Code, got.Body.String())
+	}
+	if *calls != 5 {
+		t.Fatalf("upstream calls=%d, want 5", *calls)
 	}
 }
 

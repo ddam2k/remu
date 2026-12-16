@@ -8,14 +8,15 @@ import { auth,remu } from '../api'
 import { bytes,percent,guestMemory,rawDisk } from '../vmMetrics'
 const id=useRoute().params.id
 const router=useRouter()
-const vm=ref(null),error=ref(''),notice=ref(''),loading=ref(true),busy=ref(false),tab=ref('overview'),consoleHost=ref(null),screenCanvas=ref(null),screenHost=ref(null),screenReady=ref(false),screenWaiting=ref(true),screenFullscreen=ref(false),input=ref(''),snapshotId=ref(''),snapshot=ref(null),snapshots=ref([]),isoImages=ref([]),isoName=ref('')
-const consoleStatus=ref('connecting'),consoleError=ref('')
+const vm=ref(null),error=ref(''),notice=ref(''),loading=ref(true),busy=ref(false),tab=ref('overview'),screenCanvas=ref(null),screenHost=ref(null),screenReady=ref(false),screenWaiting=ref(true),screenFullscreen=ref(false),snapshotId=ref(''),snapshot=ref(null),snapshots=ref([]),isoImages=ref([]),isoName=ref('')
+const consolePanel=ref(null),consoleHost=ref(null),consoleFullscreen=ref(false),consoleStatus=ref('connecting'),consoleError=ref('')
 const consoleWritable=computed(()=>consoleStatus.value==='connected'&&vm.value?.state==='running'&&Boolean(auth.user)&&auth.user.role!=='viewer')
 const displayVram=ref(16),displayResolution=ref('1920x1080')
 const computeCpus=ref(1),computeMemory=ref(2048),computeMemoryStats=ref(false)
 const bootSettings=ref(null),bootError=ref(''),bootNotice=ref(''),bootAction=ref(null)
 const stopped=computed(()=>['stopped','failed'].includes(vm.value?.state))
 const bootPath='vms/'+encodeURIComponent(id)+'/boot'
+const consoleSizePath='vms/'+encodeURIComponent(id)+'/console/size'
 const resolutionOptions=[['1024x768',16],['1280x720',16],['1600x900',16],['1920x1080',16],['1920x1200',16],['2560x1440',32],['2560x1600',32],['3840x2160',64]]
 const availableResolutions=computed(()=>resolutionOptions.filter(([,minimum])=>minimum<=Number(displayVram.value)))
 watch(displayVram,()=>{if(!availableResolutions.value.some(([size])=>size===displayResolution.value))displayResolution.value='1920x1080'})
@@ -23,6 +24,7 @@ let displayReady=false,computeReady=false
 let timer,screenReconnect,screenWs,screenGeneration=0,screenRender=Promise.resolve(),terminal,firstLoad=true,mouseButtons=0
 let consoleResize
 let consoleWs,consoleReconnect,consoleStream='',consoleOffset=0n
+let consoleSizeTimer,consoleSizeSending=false,consoleSizeSupported=true
 const consoleEncoder=new TextEncoder(),consoleDecoder=new TextDecoder()
 let wheelRemainder=0
 const pressedKeys=new Set()
@@ -98,7 +100,11 @@ function screenVisibility(){
   }
   else connectScreen()
 }
-function screenFullscreenChanged(){screenFullscreen.value=Boolean(screenHost.value&&document.fullscreenElement===screenHost.value)}
+function fullscreenChanged(){
+  const active=document.fullscreenElement
+  screenFullscreen.value=Boolean(active&&active===screenHost.value)
+  consoleFullscreen.value=Boolean(active&&active===consolePanel.value)
+}
 async function exitScreenFullscreen(){
   if(!screenHost.value||document.fullscreenElement!==screenHost.value)return
   try{await document.exitFullscreen()}catch(e){error.value='전체 화면을 종료할 수 없습니다.'}
@@ -167,6 +173,7 @@ function ctrlAltDel(){
 }
 function stopConsole(){
   clearTimeout(consoleReconnect)
+  clearTimeout(consoleSizeTimer)
   const socket=consoleWs
   consoleWs=null
   socket?.close()
@@ -201,8 +208,10 @@ function connectConsole(){
     if(consoleStream&&(stream!==consoleStream||offset!==consoleOffset))terminal.reset()
     const output=bytes.subarray(40)
     if(output.length)terminal.write(output)
+    const streamChanged=stream!==consoleStream
     consoleStream=stream
     consoleOffset=offset+BigInt(output.length)
+    if(streamChanged)scheduleConsoleSize()
   }
   socket.onerror=()=>socket.close()
   socket.onclose=event=>{
@@ -222,20 +231,51 @@ function connectConsole(){
   }
 }
 function sendRaw(data){
-  if(!data||!consoleWritable.value||consoleWs?.readyState!==WebSocket.OPEN)return false
+  if(!data||!consoleWritable.value||consoleWs?.readyState!==WebSocket.OPEN)return
   const bytes=consoleEncoder.encode(data)
   if(consoleWs.bufferedAmount+bytes.length>256*1024){
     consoleError.value='입력 대기열이 가득 찼습니다. 입력을 나눠 다시 보내 주세요.'
-    return false
+    return
   }
   try{
     for(let start=0;start<bytes.length;start+=4096)consoleWs.send(bytes.subarray(start,start+4096))
   }catch{
     consoleError.value='연결이 끊겨 입력 전송을 완료하지 못했습니다.'
-    return false
+    return
   }
   consoleError.value=''
-  return true
+}
+async function toggleConsoleFullscreen(){
+  const panel=consolePanel.value
+  if(!panel)return
+  try{
+    if(document.fullscreenElement===panel)await document.exitFullscreen()
+    else await panel.requestFullscreen()
+    terminal?.focus()
+  }catch{
+    consoleError.value='전체 화면을 전환할 수 없습니다.'
+  }
+}
+function scheduleConsoleSize(){
+  clearTimeout(consoleSizeTimer)
+  if(consoleWritable.value&&terminal&&consoleStream&&consoleSizeSupported){
+    consoleSizeTimer=setTimeout(reportConsoleSize,200)
+  }
+}
+async function reportConsoleSize(){
+  if(!consoleWritable.value||!terminal||!consoleStream||consoleSizeSending||!consoleSizeSupported)return
+  const socket=consoleWs
+  const stream=consoleStream
+  const {cols,rows}=terminal
+  consoleSizeSending=true
+  try{
+    await remu(consoleSizePath,{method:'PUT',body:{stream,cols,rows}})
+  }catch(e){
+    if(e.status===404||e.status===405)consoleSizeSupported=false
+  }finally{
+    consoleSizeSending=false
+    if(terminal&&(socket!==consoleWs||stream!==consoleStream||cols!==terminal.cols||rows!==terminal.rows))scheduleConsoleSize()
+  }
 }
 function mountConsole(){
   const host=consoleHost.value
@@ -248,6 +288,7 @@ function mountConsole(){
   consoleResize=new ResizeObserver(()=>fitAddon.fit())
   consoleResize.observe(host)
   terminal.onData(sendRaw)
+  terminal.onResize(scheduleConsoleSize)
   terminal.focus()
 }
 function unmountConsole(){
@@ -259,6 +300,7 @@ function unmountConsole(){
 }
 function reloadConsole(){
   stopConsole()
+  consoleSizeSupported=true
   consoleStream=''
   consoleOffset=0n
   consoleStatus.value='connecting'
@@ -266,7 +308,10 @@ function reloadConsole(){
   terminal?.reset()
   connectConsole()
 }
-watch(consoleWritable,value=>{if(terminal)terminal.options.disableStdin=!value})
+watch(consoleWritable,value=>{
+  if(terminal)terminal.options.disableStdin=!value
+  scheduleConsoleSize()
+})
 watch(vm,()=>{
   if(tab.value==='console'&&!stopped.value&&consoleStatus.value==='stopped'){
     consoleStatus.value='connecting'
@@ -325,7 +370,6 @@ async function removeVm(){
   try{await remu('vms/'+encodeURIComponent(id),{method:'DELETE'});await router.push('/vms')}
   catch(e){error.value=e.message}finally{busy.value=false}
 }
-function send(){if(input.value&&sendRaw(input.value+'\r'))input.value=''}
 async function makeSnapshot(type){busy.value=true;try{snapshot.value=await remu('vms/'+encodeURIComponent(id)+'/snapshots',{method:'POST',body:{type}});snapshotId.value=snapshot.value.id;notice.value='스냅샷 작업이 시작되었습니다.';await loadSnapshots()}catch(e){error.value=e.message}finally{busy.value=false}}
 async function checkSnapshot(){if(!snapshotId.value)return;try{snapshot.value=await remu('vms/'+encodeURIComponent(id)+'/snapshots/'+encodeURIComponent(snapshotId.value));error.value=''}catch(e){error.value=e.message}}
 async function loadSnapshots(){try{snapshots.value=(await remu('snapshots')).filter(item=>item.vm_id===(vm.value?.id||id));error.value=''}catch(e){error.value=e.message}}
@@ -337,9 +381,9 @@ async function changeIso(mount){busy.value=true;error.value='';notice.value='';t
   await load()
 }catch(e){error.value=e.message}finally{busy.value=false}}
 function snapshotDate(value){return value?new Date(value).toLocaleString('ko-KR'):'기록 없음'}
-onMounted(async()=>{document.addEventListener('pointerlockchange',graphicLockChanged);document.addEventListener('fullscreenchange',screenFullscreenChanged);document.addEventListener('visibilitychange',screenVisibility);await load();await loadIso();timer=setInterval(()=>{load();if(snapshotId.value&&snapshot.value?.state==='saving')checkSnapshot();if(tab.value==='snapshots'&&++snapshotTicks%5===0)loadSnapshots()},2000);connectScreen()})
+onMounted(async()=>{document.addEventListener('pointerlockchange',graphicLockChanged);document.addEventListener('fullscreenchange',fullscreenChanged);document.addEventListener('visibilitychange',screenVisibility);await load();await loadIso();timer=setInterval(()=>{load();if(snapshotId.value&&snapshot.value?.state==='saving')checkSnapshot();if(tab.value==='snapshots'&&++snapshotTicks%5===0)loadSnapshots()},2000);connectScreen()})
 onBeforeUnmount(()=>{exitScreenFullscreen()})
-onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock();document.removeEventListener('pointerlockchange',graphicLockChanged);document.removeEventListener('fullscreenchange',screenFullscreenChanged);document.removeEventListener('visibilitychange',screenVisibility);unmountConsole()})
+onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock();document.removeEventListener('pointerlockchange',graphicLockChanged);document.removeEventListener('fullscreenchange',fullscreenChanged);document.removeEventListener('visibilitychange',screenVisibility);unmountConsole()})
 </script>
 <template>
   <div class="page-head"><div><div class="eyebrow">VIRTUAL MACHINE</div><h1>{{vm?.name||id}}</h1><p class="mono">{{id}}</p></div><RouterLink class="button" to="/vms">← VM 목록</RouterLink></div>
@@ -382,13 +426,18 @@ onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(docum
       </section>
       <section v-if="vm.graphics" class="panel padded"><div class="eyebrow">DISPLAY</div><h2>그래픽 설정</h2><div class="field-grid"><label>VRAM (MiB)<select v-model.number="displayVram" :disabled="busy || !['stopped','failed'].includes(vm.state)"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select></label><label>최대 해상도<select v-model="displayResolution" :disabled="busy || !['stopped','failed'].includes(vm.state)"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select></label></div><div v-if="auth.user.role!=='viewer'" class="actions"><button class="primary" :disabled="busy || vm.unreachable || !['stopped','failed'].includes(vm.state)" @click="saveDisplay">설정 저장</button></div><p class="muted">변경한 값은 다음 시작에 적용됩니다. 실제 해상도는 게스트 OS가 선택합니다.</p></section></div>
     <section v-else-if="tab==='screen'" class="panel padded"><div class="panel-head"><div><div class="eyebrow">GRAPHICAL CONSOLE</div><h2>VM 화면</h2></div><div class="actions"><button class="button" @click="refreshScreen">화면 새로고침</button><button class="button" @click="toggleScreenFullscreen">{{screenFullscreen?'전체 화면 종료':'전체 화면'}}</button><button v-if="auth.user.role!=='viewer'" class="button" :disabled="vm.state!=='running'" @click="ctrlAltDel">Ctrl+Alt+Del</button></div></div><div ref="screenHost" class="vm-screen" :class="{'vm-screen-locked':auth.user.role!=='viewer'&&vm.state==='running'}" tabindex="0" @click="graphicClick" @keydown.stop="graphicKey($event,true)" @keyup.stop="graphicKey($event,false)" @blur="releaseGraphicKeys" @mousemove="graphicMove" @wheel="graphicWheel" @mousedown="graphicButton" @mouseup="graphicButton" @contextmenu.prevent><button v-if="screenFullscreen" type="button" class="button vm-screen-exit" @click.stop="exitScreenFullscreen" @mousedown.stop @mouseup.stop @keydown.stop @keyup.stop>전체 화면 종료</button><canvas ref="screenCanvas" v-show="screenReady" aria-label="VM 그래픽 화면"></canvas><div v-if="!screenReady" class="vm-screen-placeholder">{{screenWaiting?'VM 화면이 준비되는 중…':'화면을 읽을 수 없습니다.'}}</div></div><p class="muted">변경된 화면 영역과 키보드·마우스 입력을 WebSocket으로 전송합니다. 화면을 클릭하면 입력이 VM에 연결되고 Esc로 마우스를 놓을 수 있습니다.</p></section>
-    <section v-else-if="tab==='console'" class="panel padded">
-      <div class="panel-head"><div><div class="eyebrow">SERIAL / TTY S0</div><h2>시리얼 콘솔</h2></div><button class="button" @click="reloadConsole">로그 다시 읽기</button></div>
+    <section v-else-if="tab==='console'" ref="consolePanel" class="panel padded serial-console-panel">
+      <div class="panel-head">
+        <div><div class="eyebrow">SERIAL / TTY S0</div><h2>시리얼 콘솔</h2></div>
+        <div class="actions">
+          <button class="button" type="button" @click="reloadConsole">로그 다시 읽기</button>
+          <button class="button" type="button" @click="toggleConsoleFullscreen">{{consoleFullscreen?'전체 화면 종료':'전체 화면'}}</button>
+        </div>
+      </div>
       <p v-if="consoleStatus!=='connected'" class="muted" role="status">{{consoleStatus==='stopped'?'VM이 중지됐습니다.':consoleStatus==='disconnected'?'콘솔 연결이 끊겼습니다.':'콘솔 연결 중…'}}</p>
       <p v-if="consoleError" class="error-banner" role="alert">{{consoleError}}</p>
       <div class="serial-console"><div ref="consoleHost" class="xterm-host"></div></div>
-      <form v-if="auth.user.role!=='viewer'" class="console-input" @submit.prevent="send"><input v-model="input" placeholder="텍스트 입력 후 Enter" :disabled="!consoleWritable"><button class="primary" :disabled="!consoleWritable">전송</button></form>
-      <p class="muted">터미널을 클릭하면 방향키·Enter 등 키 입력을 VM으로 보낼 수 있습니다.</p>
+      <p v-if="auth.user.role!=='viewer'" class="muted">터미널을 클릭하면 방향키·Enter 등 키 입력을 VM으로 보낼 수 있습니다.</p>
     </section>
     <section v-else class="panel padded">
       <div class="panel-head"><div><div class="eyebrow">SNAPSHOTS</div><h2>스냅샷</h2></div><div class="actions"><RouterLink class="button" :to="{path:'/snapshots',query:{vm:vm.id}}">전체 관리</RouterLink><button v-if="auth.user.role!=='viewer'" class="button" :disabled="busy||!vm.can_snapshot" @click="makeSnapshot('full')">전체 생성</button><button v-if="auth.user.role!=='viewer'" class="button" :disabled="busy||!vm.can_snapshot||!vm.snapshot_base" @click="makeSnapshot('incremental')">증분 생성</button></div></div>

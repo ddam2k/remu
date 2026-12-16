@@ -1,6 +1,7 @@
-use super::{App, Entry, Http, bad};
-use crate::api::{CONSOLE_FRAME_LIMIT, CONSOLE_INPUT_LIMIT, ConsoleCursor};
+use super::{App, Entry, Http, bad, conflict};
+use crate::api::{CONSOLE_FRAME_LIMIT, CONSOLE_INPUT_LIMIT, ConsoleCursor, ConsoleSize, State};
 use axum::{
+    Json,
     extract::{
         Path as UrlPath, Query, State as AxState,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code},
@@ -10,6 +11,37 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use std::{sync::Arc, time::Duration};
+
+pub(super) async fn size(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+) -> Http<Json<Option<ConsoleSize>>> {
+    let entry = app.guest(&headers, &vm)?;
+    let size = entry.state.lock().unwrap().console_size.clone();
+    Ok(Json(size))
+}
+
+pub(super) async fn set_size(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+    Json(size): Json<ConsoleSize>,
+) -> Http<StatusCode> {
+    let entry = app.guest(&headers, &vm)?;
+    if size.cols == 0 || size.rows == 0 {
+        return Err(bad("console rows and columns must be positive"));
+    }
+    if size.stream != entry.console_id {
+        return Err(conflict("console stream changed"));
+    }
+    let mut state = entry.state.lock().unwrap();
+    if state.info.state != State::Running {
+        return Err(conflict("VM is not running"));
+    }
+    state.console_size = Some(size);
+    Ok(StatusCode::NO_CONTENT)
+}
 
 pub(super) async fn upgrade(
     AxState(app): AxState<App>,

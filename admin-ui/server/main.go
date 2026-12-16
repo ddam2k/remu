@@ -752,6 +752,9 @@ func allowedRemu(method string, p []string) bool {
 			}
 			return (p[2] == "pause" || p[2] == "resume" || p[2] == "stop") && method == "POST"
 		}
+		if len(p) == 4 && p[2] == "console" && p[3] == "size" {
+			return method == "GET" || method == "PUT"
+		}
 		return len(p) == 4 && p[2] == "snapshots" && validName(p[3]) && method == "GET"
 	case "nodes":
 		if len(p) == 1 {

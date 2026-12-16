@@ -25,6 +25,14 @@ impl ConsoleCursor {
     }
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConsoleSize {
+    pub stream: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BootProfileRequest {

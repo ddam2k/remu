@@ -14,8 +14,8 @@ mod storage;
 
 use crate::{
     api::{
-        self, Boot, Guest, LanAttachment, LanLease, NetworkStats, Request, Snapshot, SnapshotKind,
-        SnapshotState, State,
+        self, Boot, ConsoleSize, Guest, LanAttachment, LanLease, NetworkStats, Request, Snapshot,
+        SnapshotKind, SnapshotState, State,
     },
     boot,
     disk::{self, Disk},
@@ -93,6 +93,7 @@ struct EntryState {
     media_change: Option<MediaChange>,
     serial: VecDeque<u8>,
     offset: u64,
+    console_size: Option<ConsoleSize>,
     input: VecDeque<Vec<u8>>,
     input_size: usize,
     frame: Option<Arc<crate::machine::video::Frame>>,
@@ -281,6 +282,10 @@ pub async fn serve(
         .route("/v1/vms/{vm}/resume", post(resume))
         .route("/v1/vms/{vm}/stop", post(stop))
         .route("/v1/vms/{vm}/console", get(console).post(send))
+        .route(
+            "/v1/vms/{vm}/console/size",
+            get(console_ws::size).put(console_ws::set_size),
+        )
         .route("/v1/vms/{vm}/screen", get(screen))
         .route("/v1/vms/{vm}/screen/delta", post(screen_delta_stream))
         .route("/v1/vms/{vm}/screen/ws", get(screen_ws::upgrade))
@@ -708,6 +713,7 @@ fn start_guest(
             media_change: None,
             serial: VecDeque::new(),
             offset: 0,
+            console_size: None,
             input: VecDeque::new(),
             input_size: 0,
             frame: None,
