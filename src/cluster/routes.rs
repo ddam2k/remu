@@ -2584,8 +2584,40 @@ async fn vm_status(
     headers: HeaderMap,
     Path(vm): Path<String>,
 ) -> Http<Json<Guest>> {
-    let Json(list) = vm_list(State(controller), headers).await?;
-    Ok(Json(lookup(list, &vm)?))
+    auth(&controller, &headers)?;
+    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+    let mut guest = lookup(guests(&nodes, &tracked), &vm)?;
+    if !guest.serial_log
+        && let Some(node) = nodes
+            .into_iter()
+            .find(|node| node.fresh && Some(&node.endpoint.name) == guest.node.as_ref())
+    {
+        guest.serial_log = serial_log_on_node(&controller, node.endpoint, &guest.id)
+            .await
+            .unwrap_or(false);
+    }
+    Ok(Json(guest))
+}
+
+// An older controller can overwrite the shared inventory without this field.
+async fn serial_log_on_node(controller: &Controller, node: Endpoint, vm: &str) -> Http<bool> {
+    let reply = controller
+        .node_request(
+            node,
+            Method::GET,
+            format!("/v1/vms/{vm}"),
+            Bytes::new(),
+            None,
+        )
+        .await
+        .map_err(|_| unavailable("node request failed"))?;
+    match reply.status {
+        StatusCode::OK => Ok(serde_json::from_slice::<Guest>(&reply.body)
+            .map_err(internal)?
+            .serial_log),
+        StatusCode::NOT_FOUND => Ok(false),
+        _ => Err(unavailable("node VM lookup failed")),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -3333,15 +3365,15 @@ async fn proxy_vm_ws(
     };
     let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
     let guest = lookup(guests(&nodes, &tracked), &vm)?;
-    if log && !guest.serial_log {
-        return Err(missing("serial log port is disabled"));
-    }
     let node = nodes
         .into_iter()
         .find(|node| Some(&node.endpoint.name) == guest.node.as_ref())
         .ok_or_else(|| unavailable("node unavailable"))?;
     if !node.fresh {
         return Err(unavailable("node unreachable"));
+    }
+    if log && !serial_log_on_node(&controller, node.endpoint.clone(), &guest.id).await? {
+        return Err(missing("serial log port is disabled"));
     }
     let base = node.endpoint.url.trim_end_matches('/');
     let url = if let Some(rest) = base.strip_prefix("http://") {
@@ -3552,15 +3584,15 @@ async fn proxy(
 ) -> Http<Response> {
     let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
     let guest = lookup(guests(&nodes, &tracked), vm)?;
-    if log && !guest.serial_log {
-        return Err(missing("serial log port is disabled"));
-    }
     let node = nodes
         .into_iter()
         .find(|node| Some(&node.endpoint.name) == guest.node.as_ref())
         .ok_or_else(|| unavailable("node unavailable"))?;
     if !node.fresh {
         return Err(unavailable("node unreachable"));
+    }
+    if log && !serial_log_on_node(controller, node.endpoint.clone(), &guest.id).await? {
+        return Err(missing("serial log port is disabled"));
     }
     if method == Method::POST
         && path == "stop"
