@@ -69,7 +69,9 @@ remu --token-file /var/lib/remu/api.token vm start --name app-b --node node-b \
 
 REmu Ubuntu OCI 및 Docker 이미지 VM은 노드가 부팅 시 준비한 initramfs에서 마운트한다. Docker 이미지의 ENTRYPOINT는 마운트가 성공한 뒤 실행되며, 실패하면 시리얼 콘솔에 `REMU_SHARE_MOUNT_FAILED`가 표시된다. 이 경로에는 VirtIO 블록 컨트롤러와 디스크 부팅 순서가 필요하다. 기존 UKI에 VirtIO-fs 모듈이 없다면 노드에 해당 게스트 커널 릴리스의 Ubuntu `linux-modules-<release>` 패키지를 준비한다. 기본 모듈 경로는 `/lib/modules`이며 `REMU_GUEST_MODULES`로 바꿀 수 있다.
 
-자동 마운트가 성공하면 공유 디렉터리에서 실제 GID를 읽어 기본 계정의 보조 그룹에 추가한다. 일반 Linux VM에서는 cloud-init의 배포판 기본 계정에 적용한다. Docker 이미지 VM에서는 이미지의 `USER`에 적용하며, passwd 항목이 없는 숫자 UID도 워크로드 실행 시 보조 GID를 받는다. REmu Ubuntu OCI의 콘솔 기본 계정은 `root`다. 기존 기본 GID와 보조 그룹은 유지된다. 앱이 시작된 뒤 별도 계정으로 권한을 내리면 그 계정의 그룹 구성은 앱 이미지에서 관리한다. 다음 콜드 부팅 때 적용된다.
+자동 마운트가 성공하면 공유 디렉터리에서 실제 GID를 읽어 기본 계정의 보조 그룹에 추가한다. 일반 Linux VM에서는 cloud-init의 배포판 기본 계정에 적용한다. Docker 이미지 VM에서는 이미지의 `USER`에 적용하며, passwd 항목이 없는 숫자 UID도 워크로드 실행 시 보조 GID를 받는다. REmu Ubuntu OCI의 콘솔 기본 계정은 `root`다.
+
+**VM 생성** 또는 중지된 VM의 **설정 → CephFS 공유 → 공유 그룹에 추가할 게스트 사용자**에 `nginx`, `deploy`처럼 게스트에 있는 계정 이름을 입력할 수 있다. 다음 콜드 부팅에서 기본 계정과 등록된 계정에 공유 GID를 추가한다. 기존 기본 GID와 보조 그룹은 유지된다. 게스트에 없는 계정은 `REMU_SHARE_GROUP_SKIPPED`를 로그에 남기고 건너뛴다. 설정에서 계정을 지워도 이미 게스트에 추가한 그룹 멤버십은 유지된다.
 
 마운트 경로를 생략하면 VM에서 태그를 직접 마운트할 수 있다. 이 경우 사용자 그룹도 게스트에서 설정한다.
 
