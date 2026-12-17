@@ -1,0 +1,4 @@
+::once:/bin/remu-start
+ttyS0::respawn:-/bin/remu-console
+::ctrlaltdel:/bin/busybox reboot
+::shutdown:/bin/busybox sync

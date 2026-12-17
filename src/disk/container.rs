@@ -20,6 +20,12 @@ use std::{
 mod registry;
 
 pub const BASE: &str = "container-base";
+pub(crate) const ROOT_LABEL: &str = "remu-container";
+pub(crate) const CONSOLE: &[u8] = include_bytes!("container/console.sh");
+pub(crate) const INITTAB: &[u8] = include_bytes!("container/inittab");
+pub(crate) const START: &[u8] = include_bytes!("container/start.sh");
+pub(crate) const PREPARE_CONSOLE: &str =
+    "/bin/remu-console prepare || echo REMU_CONTAINER_CONSOLE_PREPARE_FAILED\n";
 const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
 const UKI: &str = "::/EFI/BOOT/BOOTX64.EFI";
@@ -225,7 +231,10 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
     let directories = ["bin", "etc", "dev", "proc", "sys", "guest"];
     initramfs_tree(&runtime, &directories)?;
     let busybox = unpack(build, dir, &["bin/busybox", "./bin/busybox"])?;
-    ensure!(!busybox.is_empty(), "busybox is missing from the base initramfs");
+    ensure!(
+        !busybox.is_empty(),
+        "busybox is missing from the base initramfs"
+    );
     add(&runtime, "bin/busybox", &busybox, 0o755)?;
     add(&runtime, "init", INIT, 0o755)?;
     add(
@@ -234,18 +243,9 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
         include_bytes!("container/dhcp.sh"),
         0o755,
     )?;
-    add(
-        &runtime,
-        "bin/remu-start",
-        include_bytes!("container/start.sh"),
-        0o755,
-    )?;
-    add(
-        &runtime,
-        "etc/inittab",
-        b"::once:/bin/remu-start\n::ctrlaltdel:/bin/busybox reboot\n::shutdown:/bin/busybox sync\n",
-        0o644,
-    )?;
+    add(&runtime, "bin/remu-start", START, 0o755)?;
+    add(&runtime, "bin/remu-console", CONSOLE, 0o755)?;
+    add(&runtime, "etc/inittab", INITTAB, 0o644)?;
     fs::write(
         dir.join("workload.c"),
         include_bytes!("container/workload.c"),
@@ -273,6 +273,7 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
         "bin/busybox",
         "bin/remu-dhcp",
         "bin/remu-start",
+        "bin/remu-console",
         "bin/remu-workload",
         "etc/inittab",
     ]);
@@ -487,7 +488,7 @@ fn prepare_root(build: &Build, path: &Path, table: Layout, size: u64) -> Result<
                 "-q",
                 "-F",
                 "-L",
-                "remu-container",
+                ROOT_LABEL,
                 "-b",
                 "4096",
                 "-E",

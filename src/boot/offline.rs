@@ -451,7 +451,8 @@ pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
             }
         }
     }
-    if let Some(image) = found {
+    if let Some(mut image) = found {
+        image.runtime_initrd("")?;
         return publish(path, &image.args, |kernel, initrd, hash| {
             image.write(kernel, initrd, hash)
         });
@@ -462,21 +463,36 @@ pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
     bail!("no GRUB boot entry or fallback UKI was found")
 }
 
-pub(crate) struct SharedUki {
+pub(crate) struct RuntimeUki {
     _files: tempfile::TempDir,
     pub config: Boot,
 }
 
-/// Prepare an ephemeral boot image for the REmu initramfs, including legacy
-/// container bases and overlays. The selected disk remains open throughout.
-pub(crate) fn shared_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<SharedUki>)> {
+fn container_root(disk: &DiskImage, regions: &[Region]) -> bool {
+    let [esp, root] = regions else {
+        return false;
+    };
+    // The Docker importer formats partition 2 with this ext4 volume name.
+    let mut superblock = [0; 0x88];
+    esp.esp
+        && !root.esp
+        && root.len >= 1024 + superblock.len() as u64
+        && disk.read_at(root.offset + 1024, &mut superblock).is_ok()
+        && superblock[0x38..0x3a] == [0x53, 0xef]
+        && superblock[0x78..0x88].split(|&byte| byte == 0).next()
+            == Some(disk::container::ROOT_LABEL.as_bytes())
+}
+
+/// Extend the REmu initramfs for this boot while preserving the original disk.
+pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<RuntimeUki>)> {
     let len = disk.len;
     let disk = Arc::new(DiskImage::Overlay(Box::new(disk)));
     let mut prepared = None;
-    for region in partition_table::read(&disk, len)
-        .unwrap_or_default()
+    let regions = partition_table::read(&disk, len).unwrap_or_default();
+    let needs_runtime = !config.shared_mount_path.is_empty() || container_root(&disk, &regions);
+    for region in regions
         .into_iter()
-        .filter(|region| region.esp)
+        .filter(|region| needs_runtime && region.esp)
     {
         let Ok(Some(mut image)) = uki::load(Partition {
             disk: disk.clone(),
@@ -485,14 +501,14 @@ pub(crate) fn shared_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Shar
         }) else {
             continue;
         };
-        if image.share_initrd(&config.shared_mount_path)? {
+        if image.runtime_initrd(&config.shared_mount_path)? {
             ensure!(prepared.is_none(), "more than one REmu UKI found");
             ensure!(
                 config.order == "disk" && config.disk_controller == "virtio-blk",
-                "REmu UKI automatic shares require virtio-blk and disk boot order"
+                "REmu UKI runtime requires virtio-blk and disk boot order"
             );
             let files = tempfile::Builder::new()
-                .prefix("remu-shared-uki-")
+                .prefix("remu-runtime-uki-")
                 .tempdir()?;
             let kernel = files.path().join("kernel");
             let initrd = files.path().join("initrd");
@@ -506,14 +522,14 @@ pub(crate) fn shared_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Shar
             config.initrd = initrd.to_string_lossy().into_owned();
             config.append = image.args;
             config.fast_boot = false;
-            prepared = Some(SharedUki {
+            prepared = Some(RuntimeUki {
                 _files: files,
                 config,
             });
         }
     }
     let DiskImage::Overlay(disk) =
-        Arc::into_inner(disk).context("shared disk is still referenced")?
+        Arc::into_inner(disk).context("boot disk is still referenced")?
     else {
         unreachable!()
     };

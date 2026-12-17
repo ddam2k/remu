@@ -1,4 +1,5 @@
 use super::{MAX_INITRD, MAX_KERNEL, Partition};
+use crate::disk::container;
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use object::{Architecture, LittleEndian, Object, ObjectSection, pe, read::pe::PeFile64};
@@ -83,43 +84,60 @@ struct OciInit {
     release: Option<String>,
     script: String,
     has_virtiofs: bool,
+    needs_console: bool,
 }
 
 impl Image {
-    pub(super) fn share_initrd(&mut self, mount_path: &str) -> Result<bool> {
+    pub(super) fn runtime_initrd(&mut self, mount_path: &str) -> Result<bool> {
         let Some(init) = &self.oci_init else {
             return Ok(false);
         };
+        let mount_share = !mount_path.is_empty();
+        if !mount_share && !init.needs_console {
+            return Ok(false);
+        }
         const START: &str = "trap - EXIT\nexec \"$bb\" init";
         ensure!(
             init.script.matches(START).count() == 1,
             "unsupported REmu OCI init sequence"
         );
-        let script = init.script.replace(
-            START,
-            "/bin/remu-mount-share\ntrap - EXIT\nexec \"$bb\" init",
-        );
+        let mut hooks = String::new();
+        if mount_share {
+            hooks.push_str("/bin/remu-mount-share\n");
+        }
+        if init.needs_console {
+            hooks.push_str(container::PREPARE_CONSOLE);
+        }
+        hooks.push_str(START);
+        let script = init.script.replace(START, &hooks);
         let mut extra = Vec::new();
         cpio_entry(&mut extra, DIRECT_INIT, 0o100755, script.as_bytes());
-        cpio_entry(
-            &mut extra,
-            "bin/remu-mount-share",
-            0o100755,
-            include_bytes!("../../disk/container/mount-share.sh"),
-        );
-        cpio_entry(
-            &mut extra,
-            "remu-share-path",
-            0o100644,
-            mount_path.as_bytes(),
-        );
-        if !init.has_virtiofs {
-            let module = virtiofs_module(
-                init.release
-                    .as_deref()
-                    .context("REmu UKI has no kernel release")?,
-            )?;
-            cpio_entry(&mut extra, "remu-virtiofs.ko", 0o100644, &module);
+        if init.needs_console {
+            cpio_entry(&mut extra, "bin/remu-console", 0o100755, container::CONSOLE);
+            cpio_entry(&mut extra, "bin/remu-start", 0o100755, container::START);
+            cpio_entry(&mut extra, "etc/inittab", 0o100644, container::INITTAB);
+        }
+        if mount_share {
+            cpio_entry(
+                &mut extra,
+                "bin/remu-mount-share",
+                0o100755,
+                include_bytes!("../../disk/container/mount-share.sh"),
+            );
+            cpio_entry(
+                &mut extra,
+                "remu-share-path",
+                0o100644,
+                mount_path.as_bytes(),
+            );
+            if !init.has_virtiofs {
+                let module = virtiofs_module(
+                    init.release
+                        .as_deref()
+                        .context("REmu UKI has no kernel release")?,
+                )?;
+                cpio_entry(&mut extra, "remu-virtiofs.ko", 0o100644, &module);
+            }
         }
         cpio_entry(&mut extra, "TRAILER!!!", 0, &[]);
         self.legacy_init = compress(&extra)?;
@@ -222,6 +240,8 @@ fn parse(data: Vec<u8>) -> Result<Option<Image>> {
             release,
             script: init.replace(LEGACY_EFI_CHECK, ""),
             has_virtiofs: cpio_range(&archive, "remu-virtiofs.ko")?.is_some(),
+            needs_console: cpio_range(&archive, "bin/remu-workload")?.is_some()
+                && cpio_range(&archive, "bin/remu-console")?.is_none(),
         });
     }
     ensure!(
@@ -459,10 +479,11 @@ mod tests {
                 release: None,
                 script: include_str!("../../disk/container/init.sh").into(),
                 has_virtiofs: true,
+                needs_console: false,
             }),
             args: "console=ttyS0 rdinit=/init".into(),
         };
-        assert!(image.share_initrd("/srv/team share")?);
+        assert!(image.runtime_initrd("/srv/team share")?);
         assert_eq!(image.args, "console=ttyS0 rdinit=/remu-direct-init");
         let archive = decompress(&image.legacy_init)?;
         let path = cpio_range(&archive, "remu-share-path")?.unwrap();
@@ -472,6 +493,44 @@ mod tests {
         let mount = init.find("/bin/remu-mount-share\n").unwrap();
         assert!(init.find("mount -t ext4").unwrap() < mount);
         assert!(mount < init.find("exec \"$bb\" init").unwrap());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_container_gets_a_serial_shell_with_or_without_a_share() -> Result<()> {
+        for mount_path in ["", "/srv/share"] {
+            let mut image = Image {
+                data: Vec::new(),
+                kernel: 0..0,
+                initrd: 0..0,
+                microcode: 0..0,
+                legacy_init: Vec::new(),
+                oci_init: Some(OciInit {
+                    release: None,
+                    script: "#!/bin/busybox sh\ntrap - EXIT\nexec \"$bb\" init\n".into(),
+                    has_virtiofs: true,
+                    needs_console: true,
+                }),
+                args: "console=ttyS0 rdinit=/init".into(),
+            };
+            assert!(image.runtime_initrd(mount_path)?);
+            assert_eq!(image.args, "console=ttyS0 rdinit=/remu-direct-init");
+            let archive = decompress(&image.legacy_init)?;
+            let inittab = cpio_range(&archive, "etc/inittab")?.unwrap();
+            assert_eq!(&archive[inittab], container::INITTAB);
+            let start = cpio_range(&archive, "bin/remu-start")?.unwrap();
+            assert!(std::str::from_utf8(&archive[start])?.contains("remu-workload </dev/null"));
+            let init = cpio_range(&archive, DIRECT_INIT)?.unwrap();
+            let script = std::str::from_utf8(&archive[init])?;
+            assert!(
+                script.find(container::PREPARE_CONSOLE).unwrap()
+                    < script.find("exec \"$bb\" init").unwrap()
+            );
+            assert_eq!(
+                script.contains("/bin/remu-mount-share"),
+                !mount_path.is_empty()
+            );
+        }
         Ok(())
     }
 }

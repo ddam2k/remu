@@ -1295,25 +1295,27 @@ fn work(
                     Some(disk)
                 }
             };
-            let (disk, shared_uki) = match disk {
+            let (disk, runtime_uki) = match disk {
                 Some(disk)
-                    if !active.shared_mount_path.is_empty()
-                        && original.kernel.is_empty()
-                        && !crate::rbd::is_uri(&active.disk) =>
+                    if original.kernel.is_empty()
+                        && restore_cpu.is_none()
+                        && !disk.is_rbd()
+                        && (!active.shared_mount_path.is_empty()
+                            || (active.order == "disk" && active.disk_controller == "virtio-blk")) =>
                 {
-                    let (disk, uki) = boot::offline::shared_uki(disk, &active)?;
+                    let (disk, uki) = boot::offline::runtime_uki(disk, &active)?;
                     (Some(disk), uki)
                 }
                 disk => (disk, None),
             };
-            uki_share = shared_uki.is_some();
-            if uki_share && boot_slot.is_none() {
+            uki_share = runtime_uki.is_some() && !active.shared_mount_path.is_empty();
+            if runtime_uki.is_some() && boot_slot.is_none() {
                 boot_slot = Some(
                     reserve_boot(inner, entry, active.cpus, runtime)
                         .context("VM stopped while waiting for its direct boot slot")?,
                 );
             }
-            let active = shared_uki.as_ref().map_or(&active, |uki| &uki.config);
+            let active = runtime_uki.as_ref().map_or(&active, |uki| &uki.config);
             let rom = boot::rom(active)?;
             let memory = kvm::ram(active, &rom, backing)?;
             let mut ports = lans.iter();

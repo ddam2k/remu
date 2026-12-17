@@ -41,5 +41,6 @@ for device in /sys/class/net/*; do
         break
     fi
 done
+/bin/remu-console prepare || echo REMU_CONTAINER_CONSOLE_PREPARE_FAILED
 trap - EXIT
 exec "$bb" init
