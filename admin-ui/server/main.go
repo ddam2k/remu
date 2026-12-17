@@ -812,14 +812,24 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		fail(w, 403, "operator required")
 		return
 	}
-	if r.URL.RawQuery != "" && !(len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" && r.Method == "GET" && r.URL.Query().Has("offset") && len(r.URL.Query()) == 1) {
+	readConsole := len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" && r.Method == "GET"
+	if r.URL.RawQuery != "" && !readConsole {
 		fail(w, 400, "unsupported query")
 		return
 	}
-	if len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" && r.Method == "GET" {
-		if _, err := strconv.ParseUint(r.URL.Query().Get("offset"), 10, 64); err != nil {
-			fail(w, 400, "invalid offset")
+	if readConsole {
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		ports := query["port"]
+		if err != nil || len(query) != len(query["offset"])+len(ports) || len(query["offset"]) > 1 ||
+			len(ports) > 1 || (len(ports) == 1 && ports[0] != "0" && ports[0] != "1") {
+			fail(w, 400, "invalid console query")
 			return
+		}
+		if raw, ok := query["offset"]; ok {
+			if _, err := strconv.ParseUint(raw[0], 10, 64); err != nil {
+				fail(w, 400, "invalid offset")
+				return
+			}
 		}
 	}
 	var body io.Reader

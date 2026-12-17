@@ -95,6 +95,7 @@ onMounted(async () => {
         <div class="checks">
           <label><input v-model="form.hardware.memory_stats" type="checkbox"> 게스트 메모리 사용량 계측</label>
           <label><input v-model="form.hardware.free_page_reporting" type="checkbox"> 빈 페이지 회수</label>
+          <label v-if="form.hardware.serial_log!==undefined"><input v-model="form.hardware.serial_log" type="checkbox"> 추가 시리얼 로그 포트 (ttyS1)</label>
         </div>
       </fieldset>
     </section>

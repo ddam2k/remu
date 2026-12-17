@@ -11,7 +11,9 @@ const id=useRoute().params.id
 const router=useRouter()
 const vm=ref(null),error=ref(''),notice=ref(''),loading=ref(true),busy=ref(false),tab=ref('overview'),screenCanvas=ref(null),screenHost=ref(null),screenReady=ref(false),screenWaiting=ref(true),screenFullscreen=ref(false),snapshotId=ref(''),snapshot=ref(null),snapshots=ref([]),isoImages=ref([]),isoName=ref('')
 const consolePanel=ref(null),consoleHost=ref(null),consoleFullscreen=ref(false),consoleStatus=ref('connecting'),consoleError=ref('')
-const consoleWritable=computed(()=>consoleStatus.value==='connected'&&vm.value?.state==='running'&&Boolean(auth.user)&&auth.user.role!=='viewer')
+const serialLogOpen=computed(()=>tab.value==='serialLog')
+const consoleOpen=computed(()=>tab.value==='console'||serialLogOpen.value)
+const consoleWritable=computed(()=>tab.value==='console'&&consoleStatus.value==='connected'&&vm.value?.state==='running'&&Boolean(auth.user)&&auth.user.role!=='viewer')
 const bootSettings=ref(null),bootError=ref(''),bootNotice=ref(''),bootAction=ref(null)
 const stopped=computed(()=>['stopped','failed'].includes(vm.value?.state))
 const bootPath='vms/'+encodeURIComponent(id)+'/boot'
@@ -174,10 +176,11 @@ function stopConsole(){
   socket?.close()
 }
 function connectConsole(){
-  if(tab.value!=='console'||!terminal||consoleWs)return
+  if(!consoleOpen.value||!terminal||consoleWs)return
   clearTimeout(consoleReconnect)
   const url=new URL('/api/remu/vms/'+encodeURIComponent(id)+'/console/ws',location.href)
   url.protocol=url.protocol==='https:'?'wss:':'ws:'
+  if(serialLogOpen.value)url.searchParams.set('port','1')
   if(consoleStream){
     url.searchParams.set('stream',consoleStream)
     url.searchParams.set('offset',consoleOffset.toString())
@@ -193,7 +196,7 @@ function connectConsole(){
   socket.onmessage=event=>{
     if(consoleWs!==socket||!terminal)return
     if(!(event.data instanceof ArrayBuffer)||event.data.byteLength<40){
-      consoleError.value='시리얼 콘솔 응답 형식이 올바르지 않습니다.'
+      consoleError.value='시리얼 응답 형식이 올바르지 않습니다.'
       socket.close()
       return
     }
@@ -218,7 +221,7 @@ function connectConsole(){
     }
     if(event.code===1008){
       consoleStatus.value='disconnected'
-      consoleError.value='시리얼 콘솔 연결이 종료됐습니다. 다시 연결해 주세요.'
+      consoleError.value='시리얼 연결이 종료됐습니다. 다시 연결해 주세요.'
       return
     }
     consoleStatus.value='connecting'
@@ -275,7 +278,7 @@ async function reportConsoleSize(){
 function mountConsole(){
   const host=consoleHost.value
   if(!host||terminal)return
-  terminal=new Terminal({disableStdin:!consoleWritable.value,cursorBlink:true,fontFamily:'ui-monospace,SFMono-Regular,monospace',fontSize:13,scrollback:10000,theme:{background:'#101d2c',foreground:'#b7d9c3'}})
+  terminal=new Terminal({disableStdin:!consoleWritable.value,cursorBlink:!serialLogOpen.value,fontFamily:'ui-monospace,SFMono-Regular,monospace',fontSize:13,scrollback:10000,theme:{background:'#101d2c',foreground:'#b7d9c3'}})
   const fitAddon=new FitAddon()
   terminal.loadAddon(fitAddon)
   terminal.open(host)
@@ -308,14 +311,20 @@ watch(consoleWritable,value=>{
   scheduleConsoleSize()
 })
 watch(vm,()=>{
-  if(tab.value==='console'&&!stopped.value&&consoleStatus.value==='stopped'){
+  if(serialLogOpen.value&&!vm.value?.serial_log){tab.value='console';return}
+  if(consoleOpen.value&&!stopped.value&&consoleStatus.value==='stopped'){
     consoleStatus.value='connecting'
     connectConsole()
   }
 })
 watch(tab,async value=>{
-  if(value==='console'){await nextTick();mountConsole();reloadConsole()}
-  else unmountConsole()
+  unmountConsole()
+  if(consoleOpen.value){
+    await nextTick()
+    if(tab.value!==value)return
+    mountConsole()
+    reloadConsole()
+  }
   if(value==='screen'){await nextTick();connectScreen()}
   else{exitScreenFullscreen();stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock()}
 })
@@ -382,7 +391,7 @@ onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(docum
   <p v-if="error" class="error-banner">{{error}}</p><p v-if="notice" class="success-banner">{{notice}}</p><div v-if="loading" class="empty">불러오는 중…</div>
   <template v-else-if="vm"><div class="vm-summary"><span :class="['badge',vm.state==='running'?'good':vm.state==='failed'?'bad':'neutral']">{{vm.state}}</span><span>{{vm.node||'노드 미확인'}}</span><span>{{vm.cpus??'—'}} vCPU</span><span>{{vm.memory_mib??'—'}} MiB RAM</span><span v-if="vm.graphics">{{vm.vram_mib??16}} MiB VRAM · 최대 {{vm.max_width??1920}}×{{vm.max_height??1200}}</span><span v-if="vm.unreachable" class="badge bad">노드 연결 끊김</span></div>
     <div v-if="auth.user.role!=='viewer'" class="actions vm-actions"><button class="button" :disabled="busy||vm.state!=='running'" @click="action('pause')">Ⅱ 일시 정지</button><button class="button" :disabled="busy||vm.unreachable||!['paused','stopped','failed'].includes(vm.state)" @click="action(vm.state==='paused'?'resume':'start')">{{vm.state==='paused'?'▶ 재개':'▶ 시작'}}</button><button class="danger" :disabled="busy||['stopped','failed','stopping'].includes(vm.state)" @click="action('stop')">■ 중지</button><button class="danger" :disabled="busy||vm.unreachable||!['stopped','failed'].includes(vm.state)" @click="removeVm">VM 삭제</button></div>
-    <div class="tabs"><button v-for="t in [['overview','개요'],...(vm.graphics?[['screen','화면·입력']]:[]),['console','시리얼 콘솔'],['snapshots','스냅샷'],['settings','설정']]" :key="t[0]" :class="{active:tab===t[0]}" :disabled="busy" @click="tab=t[0];if(t[0]==='snapshots')loadSnapshots()">{{t[1]}}</button></div>
+    <div class="tabs"><button v-for="t in [['overview','개요'],...(vm.graphics?[['screen','화면·입력']]:[]),['console','시리얼 콘솔'],...(vm.serial_log?[['serialLog','시리얼 로그']]:[]),['snapshots','스냅샷'],['settings','설정']]" :key="t[0]" :class="{active:tab===t[0]}" :disabled="busy" @click="tab=t[0];if(t[0]==='snapshots')loadSnapshots()">{{t[1]}}</button></div>
     <div v-if="tab==='overview'" class="grid-two"><section class="panel padded"><div class="eyebrow">COMPUTE</div><h2>자원 상태</h2><div class="kv"><div v-for="[key,value] in [['상태',vm.state],['vCPU',vm.cpus],['CPU 사용률',vm.state==='running'&&!vm.unreachable?percent(vm.cpu_percent):'—'],['할당 메모리',vm.memory_mib==null?'—':vm.memory_mib+' MiB'],['게스트 메모리 사용 / 전체',vm.state==='running'&&!vm.unreachable?guestMemory(vm):'—'],['게스트 메모리 사용률',vm.state==='running'&&!vm.unreachable?percent(vm.memory_percent):'—'],['호스트 상주 RAM',vm.state==='running'&&!vm.unreachable?bytes(vm.host_memory_resident_bytes):'—'],['RAW 디스크 할당 / 용량',vm.unreachable?'—':rawDisk(vm)],['디스크 가상 용량',bytes(vm.disk_bytes)] ]" :key="key" class="kv-row"><span>{{key}}</span><strong>{{value}}</strong></div></div><p class="muted">CPU는 할당된 vCPU 전체 대비 사용률입니다. 게스트 메모리는 VirtIO 통계를 켠 경우에만 표시됩니다. 호스트 상주 RAM에는 파일 캐시가 포함됩니다. RAW 디스크 할당량은 호스트 파일 블록 사용량이며 게스트 파일시스템 사용량과 다릅니다. RBD 할당량은 표시하지 않습니다.</p></section><section class="panel padded"><div class="eyebrow">NETWORK</div><h2>네트워크</h2><div class="kv"><div v-for="l in (vm.lans?.length?vm.lans:vm.lan?[vm.lan]:[])" :key="l.name" class="kv-row"><span>{{l.name||l.lan||'LAN'}}</span><strong>{{l.address||'—'}}</strong></div><div class="kv-row"><span>RX</span><strong>{{vm.network_stats?.rx_bytes??0}} bytes</strong></div><div class="kv-row"><span>TX</span><strong>{{vm.network_stats?.tx_bytes??0}} bytes</strong></div></div><p v-if="vm.error" class="error-banner">{{vm.error}}</p></section></div>
     <div v-else-if="tab==='settings'" class="grid-two">
       <VMSettings :id="id" :stopped="stopped" :unreachable="vm.unreachable" :busy="busy" @busy="busy=$event" @saved="settingsSaved" />
@@ -411,18 +420,19 @@ onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(docum
       </section>
     </div>
     <section v-else-if="tab==='screen'" class="panel padded"><div class="panel-head"><div><div class="eyebrow">GRAPHICAL CONSOLE</div><h2>VM 화면</h2></div><div class="actions"><button class="button" @click="refreshScreen">화면 새로고침</button><button class="button" @click="toggleScreenFullscreen">{{screenFullscreen?'전체 화면 종료':'전체 화면'}}</button><button v-if="auth.user.role!=='viewer'" class="button" :disabled="vm.state!=='running'" @click="ctrlAltDel">Ctrl+Alt+Del</button></div></div><div ref="screenHost" class="vm-screen" :class="{'vm-screen-locked':auth.user.role!=='viewer'&&vm.state==='running'}" tabindex="0" @click="graphicClick" @keydown.stop="graphicKey($event,true)" @keyup.stop="graphicKey($event,false)" @blur="releaseGraphicKeys" @mousemove="graphicMove" @wheel="graphicWheel" @mousedown="graphicButton" @mouseup="graphicButton" @contextmenu.prevent><button v-if="screenFullscreen" type="button" class="button vm-screen-exit" @click.stop="exitScreenFullscreen" @mousedown.stop @mouseup.stop @keydown.stop @keyup.stop>전체 화면 종료</button><canvas ref="screenCanvas" v-show="screenReady" aria-label="VM 그래픽 화면"></canvas><div v-if="!screenReady" class="vm-screen-placeholder">{{screenWaiting?'VM 화면이 준비되는 중…':'화면을 읽을 수 없습니다.'}}</div></div><p class="muted">변경된 화면 영역과 키보드·마우스 입력을 WebSocket으로 전송합니다. 화면을 클릭하면 입력이 VM에 연결되고 Esc로 마우스를 놓을 수 있습니다.</p></section>
-    <section v-else-if="tab==='console'" ref="consolePanel" class="panel padded serial-console-panel">
+    <section v-else-if="consoleOpen" ref="consolePanel" class="panel padded serial-console-panel">
       <div class="panel-head">
-        <div><div class="eyebrow">SERIAL / TTY S0</div><h2>시리얼 콘솔</h2></div>
+        <div><div class="eyebrow">{{serialLogOpen?'ttyS1':'ttyS0'}}</div><h2>{{serialLogOpen?'시리얼 로그':'시리얼 콘솔'}}</h2></div>
         <div class="actions">
           <button class="button" type="button" @click="reloadConsole">로그 다시 읽기</button>
           <button class="button" type="button" @click="toggleConsoleFullscreen">{{consoleFullscreen?'전체 화면 종료':'전체 화면'}}</button>
         </div>
       </div>
-      <p v-if="consoleStatus!=='connected'" class="muted" role="status">{{consoleStatus==='stopped'?'VM이 중지됐습니다.':consoleStatus==='disconnected'?'콘솔 연결이 끊겼습니다.':'콘솔 연결 중…'}}</p>
+      <p v-if="consoleStatus!=='connected'" class="muted" role="status">{{consoleStatus==='stopped'?'VM이 중지됐습니다.':consoleStatus==='disconnected'?'시리얼 연결이 끊겼습니다.':'시리얼 연결 중…'}}</p>
       <p v-if="consoleError" class="error-banner" role="alert">{{consoleError}}</p>
       <div class="serial-console"><div ref="consoleHost" class="xterm-host"></div></div>
-      <p v-if="auth.user.role!=='viewer'" class="muted">터미널을 클릭하면 방향키·Enter 등 키 입력을 VM으로 보낼 수 있습니다.</p>
+      <p v-if="serialLogOpen" class="muted">읽기 전용 로그입니다.</p>
+      <p v-else-if="auth.user.role!=='viewer'" class="muted">터미널을 클릭하면 방향키·Enter 등 키 입력을 VM으로 보낼 수 있습니다.</p>
     </section>
     <section v-else class="panel padded">
       <div class="panel-head"><div><div class="eyebrow">SNAPSHOTS</div><h2>스냅샷</h2></div><div class="actions"><RouterLink class="button" :to="{path:'/snapshots',query:{vm:vm.id}}">전체 관리</RouterLink><button v-if="auth.user.role!=='viewer'" class="button" :disabled="busy||!vm.can_snapshot" @click="makeSnapshot('full')">전체 생성</button><button v-if="auth.user.role!=='viewer'" class="button" :disabled="busy||!vm.can_snapshot||!vm.snapshot_base" @click="makeSnapshot('incremental')">증분 생성</button></div></div>

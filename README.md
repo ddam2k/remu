@@ -40,6 +40,8 @@ remu vm send alpine 'poweroff'
 
 시리얼 콘솔은 COM1 `ttyS0`, 115200 8N1입니다. ISO 부트 메뉴의 커널 인수에 `console=ttyS0,115200n8`을 추가하면 설치 화면을 시리얼에서 볼 수 있습니다. 대화형 콘솔에서 Ctrl+]는 접속을 종료하고 Ctrl+C는 게스트에 전달됩니다. 정상적인 게스트 종료에는 `poweroff`를 사용합니다. `--exit-on-reboot`를 지정하면 게스트 리셋 시 VM을 종료합니다.
 
+REMu로 가져온 Docker 이미지 VM에는 COM2 `ttyS1`이 자동으로 연결됩니다. 관리자 UI의 **시리얼 콘솔**에서 명령을 실행하고, **시리얼 로그**에서 Docker 프로세스의 표준 출력과 표준 오류를 읽을 수 있습니다. 일반 VM은 관리자 UI의 **추가 시리얼 로그 포트 (ttyS1)** 또는 `remu vm start --serial-log`로 COM2를 연결할 수 있습니다. `remu vm console --port 1 <VM>`은 로그를 이어서 읽고, `--log`를 추가하면 현재 출력만 읽습니다.
+
 ### 시리얼 콘솔 크기
 
 Linux 게스트에서 웹 시리얼 콘솔 크기를 `ttyS0`에 자동 적용하려면, 새 `remud`로 부팅한 VM에서 다음 명령을 root로 한 번 실행합니다. 실행 중인 도우미는 `top` 같은 프로그램이 열린 상태에서도 크기를 갱신합니다.
@@ -405,6 +407,7 @@ REST API에서는 `POST /v1/autoscale`로 그룹을 만들고, `GET /v1/autoscal
 | `GET /v1/vms`, `GET /v1/vms/{vm}` | 목록 및 상태 |
 | `POST /v1/vms/{vm}/pause`, `/resume`, `/stop` | 수명 주기 제어 |
 | `GET /v1/vms/{vm}/console?offset=0` | 시리얼 출력 및 `X-Remu-Console-Offset` 헤더 |
+| `GET /v1/vms/{vm}/console?port=1&offset=0` | COM2의 읽기 전용 로그와 해당 포트의 오프셋 |
 | `POST /v1/vms/{vm}/console` | 시리얼에 1~4096 바이트 입력 |
 | `POST /v1/vms/{vm}/snapshots` | `{"type":"full"}` 또는 `{"type":"incremental"}` |
 | `GET /v1/vms/{vm}/snapshots/{id}` | 진행 상태, 일시정지 시간, 부모, 증분 크기 |

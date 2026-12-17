@@ -59,6 +59,8 @@ pub struct Devices {
     pci_addr: u32,
     cmos: Cmos,
     uart: uart::Uart,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log_uart: Option<uart::Uart>,
     #[serde(default)]
     ps2: ps2::Ps2,
     pm: [u8; 12],
@@ -111,7 +113,11 @@ impl Devices {
                 })
                 && self.cmos.bytes.len() == 128
                 && self.cmos.index < 128
-                && self.uart.input.len() <= SERIAL_CAPACITY,
+                && self.uart.input.len() <= SERIAL_CAPACITY
+                && self
+                    .log_uart
+                    .as_ref()
+                    .is_none_or(|uart| uart.input.len() <= SERIAL_CAPACITY),
             "invalid snapshot device state"
         );
         Ok(())
@@ -151,7 +157,7 @@ pub struct Machine {
     wake_worker: bool,
     block_pending: bool,
     extra_block_pending: Vec<bool>,
-    console_at: Option<u64>,
+    serial_at: [Option<u64>; 2],
     input_needed: usize,
     next_memory_sample: u64,
     stats_primed: bool,
@@ -354,6 +360,7 @@ impl Machine {
             pci_addr: 0,
             cmos,
             uart: uart::Uart::default(),
+            log_uart: cfg.serial_log.then(uart::Uart::default),
             ps2: ps2::Ps2::default(),
             pm: [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
             reset: 0,
@@ -383,8 +390,9 @@ impl Machine {
             devices.extra_nics.len() == extra_networks.len()
                 && devices.extra_blocks.len() == extra_disks.len()
                 && devices.virtiofs == virtiofs.is_some()
-                && devices.video.is_some() == video.is_some(),
-            "snapshot device count does not match the attached disks and networks"
+                && devices.video.is_some() == video.is_some()
+                && devices.log_uart.is_some() == cfg.serial_log,
+            "snapshot devices do not match the VM configuration"
         );
         let irq_applied = devices.irq;
         let firmware = boot::firmware_data_with_nics(&cfg, &memory, extra_networks.len());
@@ -424,7 +432,7 @@ impl Machine {
             irq_applied,
             wake_worker: false,
             block_pending: false,
-            console_at: None,
+            serial_at: [None; 2],
             input_needed: 0,
             next_memory_sample: 0,
             stats_primed: false,
@@ -653,16 +661,32 @@ impl Machine {
             .sync_calendar(self.devices.elapsed, seconds);
     }
     pub fn take_output(&mut self) -> Vec<u8> {
-        self.console_at = None;
+        self.serial_at[0] = None;
         std::mem::take(&mut self.devices.uart.output)
     }
 
-    pub(crate) fn ready_output(&mut self) -> Vec<u8> {
-        if self.console_at.is_some_and(|at| self.now() < at) {
-            Vec::new()
-        } else {
-            self.take_output()
-        }
+    pub(crate) fn take_log_output(&mut self) -> Vec<u8> {
+        self.serial_at[1] = None;
+        self.devices
+            .log_uart
+            .as_mut()
+            .map_or_else(Vec::new, |uart| std::mem::take(&mut uart.output))
+    }
+
+    pub(crate) fn ready_serial_output(&mut self) -> [Vec<u8>; 2] {
+        let now = self.now();
+        [
+            if self.serial_at[0].is_none_or(|at| now >= at) {
+                self.take_output()
+            } else {
+                Vec::new()
+            },
+            if self.serial_at[1].is_none_or(|at| now >= at) {
+                self.take_log_output()
+            } else {
+                Vec::new()
+            },
+        ]
     }
 
     pub(crate) fn take_wakeup(&mut self) -> bool {
@@ -701,8 +725,14 @@ impl Machine {
             .uart
             .deadline()
             .into_iter()
+            .chain(
+                self.devices
+                    .log_uart
+                    .as_ref()
+                    .and_then(uart::Uart::deadline),
+            )
             .chain(self.devices.cmos.deadline(now))
-            .chain(self.console_at)
+            .chain(self.serial_at.into_iter().flatten())
             .chain(self.cfg.memory_stats.then_some(self.next_memory_sample))
             .chain(
                 self.network
@@ -791,6 +821,7 @@ impl Machine {
         d.cmos.bytes[0xc] = d.cmos.bytes[0xc] & 0x7f | (u8::from(rtc) << 7);
         d.irq = (u16::from(d.ps2.irq_keyboard()) << 1)
             | (u16::from(d.ps2.irq_mouse()) << 12)
+            | (u16::from(d.log_uart.as_ref().is_some_and(uart::Uart::irq)) << 3)
             | (u16::from(d.uart.irq()) << 4)
             | (u16::from(rtc) << 8)
             | (u16::from(nic) << NIC_IRQ)
@@ -857,6 +888,9 @@ impl Machine {
         }
         self.devices.cmos.poll(now);
         self.devices.uart.advance(now);
+        if let Some(uart) = &mut self.devices.log_uart {
+            uart.advance(now);
+        }
         if let Some(network) = &mut self.network {
             network.poll();
             let cmd = self.devices.pci[3][4];
@@ -1108,7 +1142,7 @@ impl Machine {
     }
 
     fn byte(&mut self, port: u16, value: u8, write: bool) -> u8 {
-        let now = if matches!(port, 0x3f8..=0x3ff | 0x71) {
+        let now = if matches!(port, 0x3f8..=0x3ff | 0x2f8..=0x2ff | 0x71) {
             self.now()
         } else {
             0
@@ -1127,28 +1161,35 @@ impl Machine {
                 }
                 result
             }
-            0x3f8..=0x3ff => {
-                let old_deadline = d.uart.deadline();
-                d.uart.advance(now);
+            0x3f8..=0x3ff | 0x2f8..=0x2ff => {
+                let (index, uart) = if port >= 0x3f8 {
+                    (0, &mut d.uart)
+                } else if let Some(uart) = &mut d.log_uart {
+                    (1, uart)
+                } else {
+                    return 0xff;
+                };
+                let old_deadline = uart.deadline();
+                uart.advance(now);
                 let result = if write {
-                    d.uart.write(port - 0x3f8, value, now);
-                    if self.console_at.is_none() && !d.uart.output.is_empty() {
-                        self.console_at = Some(now.saturating_add(CONSOLE_BATCH_NS));
+                    uart.write(port & 7, value, now);
+                    if self.serial_at[index].is_none() && !uart.output.is_empty() {
+                        self.serial_at[index] = Some(now.saturating_add(CONSOLE_BATCH_NS));
                         self.wake_worker = true;
                     }
                     0
                 } else {
-                    let value = d.uart.read(port - 0x3f8);
-                    if self.input_needed != 0
-                        && d.uart.input.len() + self.input_needed <= SERIAL_CAPACITY
+                    let value = uart.read(port & 7);
+                    if index == 0
+                        && self.input_needed != 0
+                        && uart.input.len() + self.input_needed <= SERIAL_CAPACITY
                     {
                         self.input_needed = 0;
                         self.wake_worker = true;
                     }
                     value
                 };
-                self.wake_worker |= d
-                    .uart
+                self.wake_worker |= uart
                     .deadline()
                     .is_some_and(|at| old_deadline.is_none_or(|old| at < old));
                 result

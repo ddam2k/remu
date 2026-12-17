@@ -29,6 +29,8 @@ struct Hardware {
     memory_mib: u32,
     memory_stats: bool,
     free_page_reporting: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    serial_log: Option<bool>,
     graphics: bool,
     vram_mib: u16,
     max_width: u16,
@@ -74,6 +76,7 @@ fn settings(request: Request, guest: &Guest, editable: bool) -> Settings {
                 memory_mib: boot.memory_mib,
                 memory_stats: boot.memory_stats,
                 free_page_reporting: boot.free_page_reporting,
+                serial_log: Some(boot.serial_log),
                 graphics: boot.graphics,
                 vram_mib: boot.vram_mib,
                 max_width: boot.max_width,
@@ -275,6 +278,9 @@ fn apply(
     boot.memory_mib = hardware.memory_mib;
     boot.memory_stats = hardware.memory_stats;
     boot.free_page_reporting = hardware.free_page_reporting;
+    if let Some(enabled) = hardware.serial_log {
+        boot.serial_log = enabled;
+    }
     boot.graphics = hardware.graphics;
     boot.vram_mib = hardware.vram_mib;
     boot.max_width = hardware.max_width;

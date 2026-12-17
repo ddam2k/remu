@@ -464,7 +464,7 @@ pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
 }
 
 pub(crate) struct RuntimeUki {
-    _files: tempfile::TempDir,
+    _files: Option<tempfile::TempDir>,
     pub config: Boot,
 }
 
@@ -501,8 +501,19 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
         }) else {
             continue;
         };
-        if image.runtime_initrd(&config.shared_mount_path)? {
+        let serial_log = config.serial_log || image.is_container();
+        let patch = image.runtime_initrd(&config.shared_mount_path)?;
+        if patch || serial_log != config.serial_log {
             ensure!(prepared.is_none(), "more than one REmu UKI found");
+            let mut config = config.clone();
+            config.serial_log = serial_log;
+            if !patch {
+                prepared = Some(RuntimeUki {
+                    _files: None,
+                    config,
+                });
+                continue;
+            }
             ensure!(
                 config.order == "disk" && config.disk_controller == "virtio-blk",
                 "REmu UKI runtime requires virtio-blk and disk boot order"
@@ -517,13 +528,12 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
                 &mut File::create(&initrd)?,
                 &mut Sha256::new(),
             )?;
-            let mut config = config.clone();
             config.kernel = kernel.to_string_lossy().into_owned();
             config.initrd = initrd.to_string_lossy().into_owned();
             config.append = image.args;
             config.fast_boot = false;
             prepared = Some(RuntimeUki {
-                _files: files,
+                _files: Some(files),
                 config,
             });
         }

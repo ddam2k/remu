@@ -78,8 +78,8 @@ struct Inner {
 }
 struct Entry {
     state: Mutex<EntryState>,
-    console_id: String,
-    console_changed: watch::Sender<()>,
+    serial_ids: [String; 2],
+    serial_changed: [watch::Sender<()>; 2],
     screen_watchers: AtomicUsize,
     changed: Condvar,
     worker: OnceLock<thread::Thread>,
@@ -92,8 +92,7 @@ struct EntryState {
     snapshots: HashMap<String, Snapshot>,
     pending: Option<String>,
     media_change: Option<MediaChange>,
-    serial: VecDeque<u8>,
-    offset: u64,
+    serial: [SerialBuffer; 2],
     console_size: Option<ConsoleSize>,
     input: VecDeque<Vec<u8>>,
     input_size: usize,
@@ -103,6 +102,18 @@ struct EntryState {
     routed: VecDeque<net::RoutedTcp>,
     cpu: Option<ResourceSample>,
     memory: Option<(crate::virtio::MemoryUsage, Instant)>,
+}
+
+#[derive(Default)]
+struct SerialBuffer {
+    data: VecDeque<u8>,
+    offset: u64,
+}
+
+impl SerialBuffer {
+    fn oldest(&self) -> u64 {
+        self.offset - self.data.len() as u64
+    }
 }
 
 struct MediaChange {
@@ -142,16 +153,30 @@ impl Entry {
     }
 
     fn output(&self, bytes: &[u8]) {
+        self.serial_output(0, bytes);
+    }
+
+    fn serial_output(&self, port: usize, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         let mut state = self.state.lock().unwrap();
-        state.offset += bytes.len() as u64;
-        state.serial.extend(bytes);
-        let extra = state.serial.len().saturating_sub(CONSOLE_CAPACITY);
-        state.serial.drain(..extra);
+        let buffer = &mut state.serial[port];
+        buffer.offset += bytes.len() as u64;
+        buffer.data.extend(bytes);
+        let extra = buffer.data.len().saturating_sub(CONSOLE_CAPACITY);
+        buffer.data.drain(..extra);
         drop(state);
-        self.console_changed.send_replace(());
+        self.serial_changed[port].send_replace(());
+    }
+
+    fn check_serial_port(&self, port: u8) -> Http<usize> {
+        match port {
+            0 => Ok(0),
+            1 if self.state.lock().unwrap().info.serial_log => Ok(1),
+            1 => Err(missing("serial log port is disabled")),
+            _ => Err(bad("invalid serial port")),
+        }
     }
 
     fn queue_serial_input(&self, data: Bytes) -> Http<()> {
@@ -192,7 +217,9 @@ impl Entry {
         state.routed.clear();
         self.changed.notify_all();
         drop(state);
-        self.console_changed.send_replace(());
+        for changed in &self.serial_changed {
+            changed.send_replace(());
+        }
     }
 }
 
@@ -674,6 +701,7 @@ fn start_guest(
         name: request.name.clone(),
         state: State::Starting,
         can_snapshot: false,
+        serial_log: config.is_some_and(|boot| boot.serial_log),
         graphics: config.is_some_and(|boot| boot.graphics),
         vram_mib: config
             .filter(|boot| boot.graphics)
@@ -705,16 +733,18 @@ fn start_guest(
         error: String::new(),
     };
     let entry = Arc::new(Entry {
-        console_id: api::random_id().map_err(internal)?,
-        console_changed: watch::channel(()).0,
+        serial_ids: [
+            api::random_id().map_err(internal)?,
+            api::random_id().map_err(internal)?,
+        ],
+        serial_changed: std::array::from_fn(|_| watch::channel(()).0),
         state: Mutex::new(EntryState {
             info: guest.clone(),
             network_monitors: Vec::new(),
             snapshots: HashMap::new(),
             pending: None,
             media_change: None,
-            serial: VecDeque::new(),
-            offset: 0,
+            serial: Default::default(),
             console_size: None,
             input: VecDeque::new(),
             input_size: 0,
@@ -850,23 +880,20 @@ fn stop_guest(entry: &Entry) -> Guest {
     state.guest()
 }
 
-#[derive(Deserialize)]
-struct Offset {
-    #[serde(default)]
-    offset: u64,
-}
 async fn console(
     AxState(app): AxState<App>,
     headers: HeaderMap,
     UrlPath(vm): UrlPath<String>,
-    Query(query): Query<Offset>,
+    Query(query): Query<api::ConsoleRead>,
 ) -> Http<Response> {
     let entry = app.guest(&headers, &vm)?;
+    let port = entry.check_serial_port(query.port)?;
     let state = entry.state.lock().unwrap();
-    let start = state.offset - state.serial.len() as u64;
-    let skip = query.offset.clamp(start, state.offset) - start;
-    let data: Vec<u8> = state.serial.iter().skip(skip as usize).copied().collect();
-    let offset = state.offset.to_string();
+    let buffer = &state.serial[port];
+    let start = buffer.oldest();
+    let skip = query.offset.clamp(start, buffer.offset) - start;
+    let data: Vec<u8> = buffer.data.iter().skip(skip as usize).copied().collect();
+    let offset = buffer.offset.to_string();
     Ok((
         [
             (api::CONSOLE_OFFSET, offset.clone()),
@@ -881,9 +908,13 @@ async fn send(
     AxState(app): AxState<App>,
     headers: HeaderMap,
     UrlPath(vm): UrlPath<String>,
+    uri: axum::http::Uri,
     data: Bytes,
 ) -> Http<StatusCode> {
     let entry = app.guest(&headers, &vm)?;
+    if uri.query().is_some() {
+        return Err(bad("console input requires the default serial port"));
+    }
     entry.queue_serial_input(data)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1261,7 +1292,7 @@ fn work(
             return Ok(());
         }
         let mut uki_share = false;
-        let mut start = || -> Result<Vm> {
+        let mut start = || -> Result<(Vm, bool)> {
             let backing = if restore_cpu.is_some() {
                 images.as_ref().map(|images| &images.ram)
             } else {
@@ -1301,7 +1332,8 @@ fn work(
                         && restore_cpu.is_none()
                         && !disk.is_rbd()
                         && (!active.shared_mount_path.is_empty()
-                            || (active.order == "disk" && active.disk_controller == "virtio-blk")) =>
+                            || (active.order == "disk"
+                                && active.disk_controller == "virtio-blk")) =>
                 {
                     let (disk, uki) = boot::offline::runtime_uki(disk, &active)?;
                     (Some(disk), uki)
@@ -1309,7 +1341,11 @@ fn work(
                 disk => (disk, None),
             };
             uki_share = runtime_uki.is_some() && !active.shared_mount_path.is_empty();
-            if runtime_uki.is_some() && boot_slot.is_none() {
+            if runtime_uki
+                .as_ref()
+                .is_some_and(|uki| !uki.config.kernel.is_empty())
+                && boot_slot.is_none()
+            {
                 boot_slot = Some(
                     reserve_boot(inner, entry, active.cpus, runtime)
                         .context("VM stopped while waiting for its direct boot slot")?,
@@ -1359,9 +1395,10 @@ fn work(
                 restore_cpu.take(),
                 request.restore_clock.unwrap_or_default(),
             )
+            .map(|vm| (vm, active.serial_log))
         };
-        let mut vm = match start() {
-            Ok(vm) => vm,
+        let (mut vm, serial_log) = match start() {
+            Ok(started) => started,
             Err(_) if entry.state.lock().unwrap().info.state == State::Stopping => return Ok(()),
             Err(error) if active.fast_boot && images.is_none() => {
                 active = fallback(entry, &original, &error);
@@ -1369,6 +1406,7 @@ fn work(
             }
             Err(error) => return Err(error),
         };
+        active.serial_log = serial_log;
         {
             let board = vm.board.get_mut().unwrap();
             let mut state = entry.state.lock().unwrap();
@@ -1376,6 +1414,7 @@ fn work(
                 return board.flush();
             }
             state.info.state = State::Running;
+            state.info.serial_log = serial_log;
             state.info.can_snapshot = boot::can_snapshot(&active);
             state.info.disk_bytes = board.disk.as_ref().map(|disk| {
                 board
@@ -1458,7 +1497,7 @@ fn work(
             let mut previous_video_mode = None;
             let mut dirty_log_failed = false;
             let outcome = vm.run(true, |board, vm_fd, cpu| {
-                let data = board.ready_output();
+                let [data, logs] = board.ready_serial_output();
                 if !data.is_empty()
                     && boot_slot
                         .as_ref()
@@ -1485,6 +1524,7 @@ fn work(
                     }
                 }
                 entry.output(&data);
+                entry.serial_output(1, &logs);
                 let mut state = entry.state.lock().unwrap();
                 let watchers = entry.screen_watchers.load(Ordering::Acquire);
                 if watchers > 0 && !board.video_dirty_logging_enabled() && !dirty_log_failed {
@@ -1559,7 +1599,7 @@ fn work(
                     state.input.pop_front();
                 }
                 if queued != state.input_size {
-                    entry.console_changed.send_replace(());
+                    entry.serial_changed[0].send_replace(());
                 }
                 while let Some(input) = state.graphic_input.pop_front() {
                     board.graphic_input(&input);
@@ -1569,6 +1609,7 @@ fn work(
             drop(boot_slot.take());
             let board = vm.board.get_mut().unwrap();
             entry.output(&board.take_output());
+            entry.serial_output(1, &board.take_log_output());
             let mut state = entry.state.lock().unwrap();
             if state.info.state == State::Stopping {
                 break Ok(None);

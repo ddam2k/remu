@@ -31,6 +31,7 @@ func (a *App) vmWebSocket(w http.ResponseWriter, r *http.Request, session *Sessi
 		fail(w, http.StatusNotFound, "unknown VM stream")
 		return
 	}
+	readOnly := console && r.URL.Query().Get("port") == "1"
 	if r.Header.Get("Origin") == "" || !a.originOK(r) {
 		fail(w, http.StatusForbidden, "invalid origin")
 		return
@@ -115,6 +116,10 @@ func (a *App) vmWebSocket(w http.ResponseWriter, r *http.Request, session *Sessi
 		for {
 			kind, raw, err := browser.ReadMessage()
 			if err != nil || ctx.Err() != nil {
+				return
+			}
+			if readOnly {
+				closeVMWebSocket(browser, websocket.ClosePolicyViolation, "serial log is read-only")
 				return
 			}
 			if session.User.Role == "viewer" || session.ExpiresAt <= time.Now().Unix() {

@@ -84,16 +84,22 @@ struct OciInit {
     release: Option<String>,
     script: String,
     has_virtiofs: bool,
+    container: bool,
     needs_console: bool,
+    needs_log: bool,
 }
 
 impl Image {
+    pub(super) fn is_container(&self) -> bool {
+        self.oci_init.as_ref().is_some_and(|init| init.container)
+    }
+
     pub(super) fn runtime_initrd(&mut self, mount_path: &str) -> Result<bool> {
         let Some(init) = &self.oci_init else {
             return Ok(false);
         };
         let mount_share = !mount_path.is_empty();
-        if !mount_share && !init.needs_console {
+        if !mount_share && !init.needs_console && !init.needs_log {
             return Ok(false);
         }
         const START: &str = "trap - EXIT\nexec \"$bb\" init";
@@ -114,8 +120,10 @@ impl Image {
         cpio_entry(&mut extra, DIRECT_INIT, 0o100755, script.as_bytes());
         if init.needs_console {
             cpio_entry(&mut extra, "bin/remu-console", 0o100755, container::CONSOLE);
-            cpio_entry(&mut extra, "bin/remu-start", 0o100755, container::START);
             cpio_entry(&mut extra, "etc/inittab", 0o100644, container::INITTAB);
+        }
+        if init.needs_console || init.needs_log {
+            cpio_entry(&mut extra, "bin/remu-start", 0o100755, container::START);
         }
         if mount_share {
             cpio_entry(
@@ -236,12 +244,17 @@ fn parse(data: Vec<u8>) -> Result<Option<Image>> {
                 std::str::from_utf8(&data[uname]).map(|name| name.trim_end_matches('\0').to_owned())
             })
             .transpose()?;
+        let container = cpio_range(&archive, "bin/remu-workload")?.is_some();
+        let has_log = cpio_range(&archive, "bin/remu-start")?.is_some_and(|range| {
+            std::str::from_utf8(&archive[range]).is_ok_and(|start| start.contains("/dev/ttyS1"))
+        });
         oci_init = Some(OciInit {
             release,
             script: init.replace(LEGACY_EFI_CHECK, ""),
             has_virtiofs: cpio_range(&archive, "remu-virtiofs.ko")?.is_some(),
-            needs_console: cpio_range(&archive, "bin/remu-workload")?.is_some()
-                && cpio_range(&archive, "bin/remu-console")?.is_none(),
+            container,
+            needs_console: container && cpio_range(&archive, "bin/remu-console")?.is_none(),
+            needs_log: container && !has_log,
         });
     }
     ensure!(
@@ -479,7 +492,9 @@ mod tests {
                 release: None,
                 script: include_str!("../../disk/container/init.sh").into(),
                 has_virtiofs: true,
+                container: false,
                 needs_console: false,
+                needs_log: false,
             }),
             args: "console=ttyS0 rdinit=/init".into(),
         };
@@ -497,8 +512,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_container_gets_a_serial_shell_with_or_without_a_share() -> Result<()> {
-        for mount_path in ["", "/srv/share"] {
+    fn legacy_container_gets_serial_logs_with_or_without_an_existing_console() -> Result<()> {
+        for (mount_path, needs_console) in [("", true), ("/srv/share", true), ("", false)] {
             let mut image = Image {
                 data: Vec::new(),
                 kernel: 0..0,
@@ -509,23 +524,29 @@ mod tests {
                     release: None,
                     script: "#!/bin/busybox sh\ntrap - EXIT\nexec \"$bb\" init\n".into(),
                     has_virtiofs: true,
-                    needs_console: true,
+                    container: true,
+                    needs_console,
+                    needs_log: true,
                 }),
                 args: "console=ttyS0 rdinit=/init".into(),
             };
             assert!(image.runtime_initrd(mount_path)?);
             assert_eq!(image.args, "console=ttyS0 rdinit=/remu-direct-init");
             let archive = decompress(&image.legacy_init)?;
-            let inittab = cpio_range(&archive, "etc/inittab")?.unwrap();
-            assert_eq!(&archive[inittab], container::INITTAB);
+            let inittab = cpio_range(&archive, "etc/inittab")?;
+            assert_eq!(
+                inittab.map(|range| &archive[range]),
+                needs_console.then_some(container::INITTAB)
+            );
             let start = cpio_range(&archive, "bin/remu-start")?.unwrap();
-            assert!(std::str::from_utf8(&archive[start])?.contains("remu-workload </dev/null"));
+            assert_eq!(&archive[start], container::START);
             let init = cpio_range(&archive, DIRECT_INIT)?.unwrap();
             let script = std::str::from_utf8(&archive[init])?;
-            assert!(
-                script.find(container::PREPARE_CONSOLE).unwrap()
-                    < script.find("exec \"$bb\" init").unwrap()
-            );
+            let prepare = script.find(container::PREPARE_CONSOLE);
+            assert_eq!(prepare.is_some(), needs_console);
+            if let Some(prepare) = prepare {
+                assert!(prepare < script.find("exec \"$bb\" init").unwrap());
+            }
             assert_eq!(
                 script.contains("/bin/remu-mount-share"),
                 !mount_path.is_empty()

@@ -11,17 +11,30 @@ pub(crate) const SCREEN_WHEEL_HEADER: &str = "x-remu-screen-wheel";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct ConsoleRead {
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub port: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ConsoleCursor {
     #[serde(default)]
     pub offset: u64,
     #[serde(default)]
     pub stream: String,
+    #[serde(default)]
+    pub port: u8,
 }
 
 impl ConsoleCursor {
     pub fn valid(&self) -> bool {
-        self.stream.is_empty()
-            || (self.stream.len() == 32 && self.stream.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        self.port <= 1
+            && (self.stream.is_empty()
+                || (self.stream.len() == 32
+                    && self.stream.bytes().all(|byte| byte.is_ascii_hexdigit())))
     }
 }
 
@@ -129,6 +142,8 @@ pub struct Boot {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub memory_stats: bool,
     pub debug_firmware: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub serial_log: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub graphics: bool,
     pub vram_mib: u16,
@@ -164,6 +179,7 @@ impl Default for Boot {
             free_page_reporting: false,
             memory_stats: false,
             debug_firmware: false,
+            serial_log: false,
             graphics: false,
             vram_mib: 16,
             max_width: 1920,
@@ -514,6 +530,8 @@ pub struct Guest {
     pub name: String,
     pub state: State,
     pub can_snapshot: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub serial_log: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub graphics: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

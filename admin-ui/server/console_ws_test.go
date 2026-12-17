@@ -11,7 +11,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-func TestConsoleWebSocketRelaysBinaryAndKeepsViewerReadOnly(t *testing.T) {
+func TestConsoleWebSocketRelaysBinaryAndEnforcesReadOnly(t *testing.T) {
 	a, _ := testApp(t)
 	input := make(chan []byte, 2)
 	packet := append([]byte("0123456789abcdef0123456789abcdef"), make([]byte, 8)...)
@@ -19,7 +19,8 @@ func TestConsoleWebSocketRelaysBinaryAndKeepsViewerReadOnly(t *testing.T) {
 	resume := "offset=12&stream=0123456789abcdef0123456789abcdef"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/vms/"+testVM+"/console/ws" ||
-			r.URL.RawQuery != resume || r.Header.Get("Authorization") != "Bearer test-token" {
+			(r.URL.RawQuery != resume && r.URL.RawQuery != resume+"&port=1") ||
+			r.Header.Get("Authorization") != "Bearer test-token" {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -42,10 +43,10 @@ func TestConsoleWebSocketRelaysBinaryAndKeepsViewerReadOnly(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(a.api))
 	defer server.Close()
 	endpoint := "ws" + server.URL[4:] + "/api/remu/vms/" + testVM + "/console/ws?" + resume
-	dial := func(user, password string) *websocket.Conn {
+	dial := func(user, password, query string) *websocket.Conn {
 		t.Helper()
 		cookie, _ := loginTest(t, a, user, password)
-		conn, _, err := websocket.DefaultDialer.Dial(endpoint, http.Header{
+		conn, _, err := websocket.DefaultDialer.Dial(endpoint+query, http.Header{
 			"Origin": []string{server.URL}, "Cookie": []string{cookie.String()},
 		})
 		if err != nil {
@@ -60,7 +61,7 @@ func TestConsoleWebSocketRelaysBinaryAndKeepsViewerReadOnly(t *testing.T) {
 		return conn
 	}
 
-	admin := dial("admin", "admin-password-123")
+	admin := dial("admin", "admin-password-123", "")
 	key := []byte{0x1b, '[', 'A', '\r'}
 	if err := admin.WriteMessage(websocket.BinaryMessage, key); err != nil {
 		t.Fatal(err)
@@ -77,7 +78,7 @@ func TestConsoleWebSocketRelaysBinaryAndKeepsViewerReadOnly(t *testing.T) {
 		t.Fatalf("normal VM stop was not relayed: %v", err)
 	}
 
-	viewer := dial("viewer", "viewer-password-123")
+	viewer := dial("viewer", "viewer-password-123", "")
 	if err := viewer.WriteMessage(websocket.BinaryMessage, key); err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +88,18 @@ func TestConsoleWebSocketRelaysBinaryAndKeepsViewerReadOnly(t *testing.T) {
 	select {
 	case <-input:
 		t.Fatal("viewer input reached the node")
+	default:
+	}
+	logs := dial("admin", "admin-password-123", "&port=1")
+	if err := logs.WriteMessage(websocket.BinaryMessage, key); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := logs.ReadMessage(); !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+		t.Fatalf("serial log input was not rejected: %v", err)
+	}
+	select {
+	case <-input:
+		t.Fatal("serial log input reached the node")
 	default:
 	}
 }

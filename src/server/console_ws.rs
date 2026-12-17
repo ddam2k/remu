@@ -32,7 +32,7 @@ pub(super) async fn set_size(
     if size.cols == 0 || size.rows == 0 {
         return Err(bad("console rows and columns must be positive"));
     }
-    if size.stream != entry.console_id {
+    if size.stream != entry.serial_ids[0] {
         return Err(conflict("console stream changed"));
     }
     let mut state = entry.state.lock().unwrap();
@@ -54,20 +54,22 @@ pub(super) async fn upgrade(
 ) -> Http<Response> {
     let entry = app.guest(&headers, &vm)?;
     if !cursor.valid() {
-        return Err(bad("invalid console stream ID"));
+        return Err(bad("invalid console cursor"));
     }
+    let port = entry.check_serial_port(cursor.port)?;
     Ok(ws
         .max_frame_size(CONSOLE_INPUT_LIMIT)
         .max_message_size(CONSOLE_INPUT_LIMIT)
-        .on_upgrade(move |socket| stream(entry, socket, cursor))
+        .on_upgrade(move |socket| stream(entry, socket, cursor, port))
         .into_response())
 }
 
-async fn stream(entry: Arc<Entry>, socket: WebSocket, cursor: ConsoleCursor) {
+async fn stream(entry: Arc<Entry>, socket: WebSocket, cursor: ConsoleCursor, port: usize) {
     let (mut sender, mut receiver) = socket.split();
     let output = async {
-        let mut changed = entry.console_changed.subscribe();
-        let mut offset = if cursor.stream == entry.console_id {
+        let mut changed = entry.serial_changed[port].subscribe();
+        let stream_id = &entry.serial_ids[port];
+        let mut offset = if &cursor.stream == stream_id {
             cursor.offset
         } else {
             0
@@ -77,20 +79,21 @@ async fn stream(entry: Arc<Entry>, socket: WebSocket, cursor: ConsoleCursor) {
             changed.borrow_and_update();
             let (packet, next, finished) = {
                 let state = entry.state.lock().unwrap();
-                let oldest = state.offset - state.serial.len() as u64;
-                let start = if offset > state.offset {
+                let buffer = &state.serial[port];
+                let oldest = buffer.oldest();
+                let start = if offset > buffer.offset {
                     oldest
                 } else {
                     offset.max(oldest)
                 };
-                let count = (state.offset - start).min((CONSOLE_FRAME_LIMIT - 40) as u64);
+                let count = (buffer.offset - start).min((CONSOLE_FRAME_LIMIT - 40) as u64);
                 let packet = (initial || count != 0).then(|| {
                     let mut packet = Vec::with_capacity(40 + count as usize);
-                    packet.extend_from_slice(entry.console_id.as_bytes());
+                    packet.extend_from_slice(stream_id.as_bytes());
                     packet.extend_from_slice(&start.to_be_bytes());
                     packet.extend(
-                        state
-                            .serial
+                        buffer
+                            .data
                             .iter()
                             .skip((start - oldest) as usize)
                             .take(count as usize),
@@ -123,12 +126,15 @@ async fn stream(entry: Arc<Entry>, socket: WebSocket, cursor: ConsoleCursor) {
         }
     };
     let input = async {
-        let mut changed = entry.console_changed.subscribe();
+        let mut changed = entry.serial_changed[port].subscribe();
         while let Some(Ok(message)) = receiver.next().await {
             let data = match message {
-                Message::Binary(data) => data,
                 Message::Ping(_) | Message::Pong(_) => continue,
                 Message::Close(_) => return None,
+                _ if port != 0 => {
+                    return Some(close(close_code::POLICY, "serial log is read-only"));
+                }
+                Message::Binary(data) => data,
                 Message::Text(_) => {
                     return Some(close(
                         close_code::UNSUPPORTED,

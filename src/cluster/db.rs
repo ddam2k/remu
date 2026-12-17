@@ -723,6 +723,7 @@ impl Controller {
             name: request.name.clone(),
             state: State::Starting,
             can_snapshot: false,
+            serial_log: boot.serial_log,
             graphics: boot.graphics,
             vram_mib: boot.graphics.then_some(boot.vram_mib),
             max_width: boot.graphics.then_some(boot.max_width),

@@ -374,6 +374,9 @@ enum VmCommand {
     Console {
         #[arg(long)]
         log: bool,
+        /// Serial port, 0 for the console or 1 for read-only logs.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=1))]
+        port: u8,
         vm: String,
     },
     Send {
@@ -502,7 +505,12 @@ struct Start {
     #[arg(long, default_value = "")]
     shared_folder: String,
     /// Mount the shared folder automatically at this absolute guest path.
-    #[arg(long, requires = "shared_folder", conflicts_with = "snapshot_template", default_value = "")]
+    #[arg(
+        long,
+        requires = "shared_folder",
+        conflicts_with = "snapshot_template",
+        default_value = ""
+    )]
     shared_mount_path: String,
     #[arg(long, default_value = "")]
     cdrom: String,
@@ -534,6 +542,9 @@ struct Start {
     fast_boot: bool,
     #[arg(long)]
     no_fast_boot: bool,
+    /// Attach a second serial port for logs.
+    #[arg(long, conflicts_with = "snapshot_template")]
+    serial_log: bool,
     #[arg(long)]
     no_network: bool,
     #[arg(long)]
@@ -1042,6 +1053,7 @@ impl Client {
                     free_page_reporting: start.free_page_reporting,
                     memory_stats: start.memory_stats,
                     debug_firmware: start.debug_firmware,
+                    serial_log: start.serial_log,
                     graphics: false,
                     ..Boot::default()
                 });
@@ -1111,7 +1123,7 @@ impl Client {
             VmCommand::Send { vm, line } => {
                 self.send(&self.find(&vm)?.id, format!("{line}\r").as_bytes())
             }
-            VmCommand::Console { log, vm } => self.console(&self.find(&vm)?.id, log),
+            VmCommand::Console { log, port, vm } => self.console(&self.find(&vm)?.id, log, port),
             VmCommand::Snapshot {
                 incremental,
                 no_wait,
@@ -1404,20 +1416,24 @@ impl Client {
         }
     }
 
-    fn console(&self, id: &str, log: bool) -> Result<()> {
+    fn console(&self, id: &str, log: bool, port: u8) -> Result<()> {
         let tty = io::stdin().is_terminal();
-        let _raw = if tty && !log {
+        let mut input_open = port == 0 && !log;
+        let _raw = if tty && input_open {
             Some(RawTerminal::enter()?)
         } else {
             None
         };
         let mut offset = 0;
-        let mut input_open = !log;
+        let port_query = if port == 1 { "&port=1" } else { "" };
         let mut last_check = Instant::now();
         loop {
             let response = self
                 .agent
-                .get(format!("{}/v1/vms/{id}/console?offset={offset}", self.url))
+                .get(format!(
+                    "{}/v1/vms/{id}/console?offset={offset}{port_query}",
+                    self.url
+                ))
                 .header("Authorization", format!("Bearer {}", self.token))
                 .call()?;
             let mut response = checked(response)?;

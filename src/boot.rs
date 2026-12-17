@@ -639,6 +639,16 @@ fn devices(b: &Boot, extra_nics: usize) -> Vec<u8> {
             &[name(b"_HID", &integer(id)), resources(res.to_vec())].concat(),
         ));
     }
+    if b.serial_log {
+        isa.extend(device(
+            b"COM2",
+            &[
+                name(b"_HID", &integer(0x0105d041)),
+                resources(vec![0x4b, 0xf8, 2, 8, 0x22, 0x08, 0]),
+            ]
+            .concat(),
+        ));
+    }
     isa.extend(device(
         b"FWCF",
         &[

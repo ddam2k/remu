@@ -3231,19 +3231,21 @@ async fn proxy_action(
     ) {
         return Err(missing("unknown VM action"));
     }
-    let action = if action == "console" && uri.query().is_some() {
-        let query = uri.query().unwrap_or_default();
-        if !query
-            .strip_prefix("offset=")
-            .is_some_and(|offset| offset.parse::<u64>().is_ok())
-        {
-            return Err(bad("invalid console offset"));
+    let (action, log) = if action == "console" && uri.query().is_some() {
+        if method != Method::GET {
+            return Err(bad("console input requires the default serial port"));
         }
-        format!("{action}?{query}")
+        let Query(query) = Query::<api::ConsoleRead>::try_from_uri(&uri)
+            .map_err(|_| bad("invalid console query"))?;
+        match query.port {
+            0 => (format!("console?offset={}", query.offset), false),
+            1 => (format!("console?offset={}&port=1", query.offset), true),
+            _ => return Err(bad("invalid serial port")),
+        }
     } else {
-        action
+        (action, false)
     };
-    proxy(&controller, &vm, method, &action, body).await
+    proxy(&controller, &vm, method, &action, body, log).await
 }
 
 async fn proxy_snapshot(
@@ -3261,6 +3263,7 @@ async fn proxy_snapshot(
         Method::GET,
         &format!("snapshots/{id}"),
         Bytes::new(),
+        false,
     )
     .await
 }
@@ -3275,7 +3278,7 @@ async fn proxy_screen_delta(
     if body.len() > 10 + 2040 * 8 {
         return Err(bad("screen delta request too large"));
     }
-    proxy(&controller, &vm, Method::POST, "screen/delta", body).await
+    proxy(&controller, &vm, Method::POST, "screen/delta", body, false).await
 }
 
 async fn proxy_screen_ws(
@@ -3305,7 +3308,7 @@ async fn proxy_console_size(
     body: Bytes,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
-    proxy(&controller, &vm, method, "console/size", body).await
+    proxy(&controller, &vm, method, "console/size", body, false).await
 }
 
 async fn proxy_vm_ws(
@@ -3317,16 +3320,22 @@ async fn proxy_vm_ws(
 ) -> Http<Response> {
     auth(&controller, &headers)?;
     let console = cursor.is_some();
+    let log = cursor.as_ref().is_some_and(|cursor| cursor.port == 1);
     let suffix = match &cursor {
         Some(cursor) if cursor.valid() => format!(
-            "console/ws?offset={}&stream={}",
-            cursor.offset, cursor.stream
+            "console/ws?offset={}&stream={}{}",
+            cursor.offset,
+            cursor.stream,
+            if log { "&port=1" } else { "" }
         ),
-        Some(_) => return Err(bad("invalid console stream ID")),
+        Some(_) => return Err(bad("invalid console cursor")),
         None => "screen/ws".into(),
     };
     let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
     let guest = lookup(guests(&nodes, &tracked), &vm)?;
+    if log && !guest.serial_log {
+        return Err(missing("serial log port is disabled"));
+    }
     let node = nodes
         .into_iter()
         .find(|node| Some(&node.endpoint.name) == guest.node.as_ref())
@@ -3371,7 +3380,7 @@ async fn proxy_vm_ws(
     let (node_socket, node_response) = match connected {
         Ok(connected) => connected,
         Err(NodeWsError::Http(response))
-            if console && response.status() == StatusCode::NOT_FOUND =>
+            if console && !log && response.status() == StatusCode::NOT_FOUND =>
         {
             return Ok(ws
                 .max_frame_size(input_limit)
@@ -3539,9 +3548,13 @@ async fn proxy(
     method: Method,
     path: &str,
     body: Bytes,
+    log: bool,
 ) -> Http<Response> {
     let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
     let guest = lookup(guests(&nodes, &tracked), vm)?;
+    if log && !guest.serial_log {
+        return Err(missing("serial log port is disabled"));
+    }
     let node = nodes
         .into_iter()
         .find(|node| Some(&node.endpoint.name) == guest.node.as_ref())
