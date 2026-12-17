@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { auth, request } from './api'
 import AccountMenu from './components/AccountMenu.vue'
@@ -10,6 +10,10 @@ const route = useRoute(), router = useRouter()
 const username = ref(''), password = ref(''), error = ref(''), busy = ref(false)
 const accountNotice = ref('')
 const contentScroll = ref(null)
+const narrowScreen = window.matchMedia('(max-width: 700px)')
+const compactLayout = ref(narrowScreen.matches)
+const sidebar = ref(null)
+const menuOpen = ref(false)
 const uploadMessage = computed(() => {
   const upload = isoUpload.value
   if (!upload) return ''
@@ -32,8 +36,37 @@ const nav = [
   ['/ingresses', '인그레스', '⇥'],
   ['/routers', '라우터', '⬡'], ['/service-groups', '서비스 그룹', '▤']
 ]
-watch(() => route.fullPath, () => { error.value = ''; accountNotice.value = '' })
+watch(() => route.fullPath, () => {
+  error.value = ''
+  accountNotice.value = ''
+  closeMenu()
+})
 watch(() => route.path, () => contentScroll.value?.scrollTo(0, 0))
+watch(() => auth.user, closeMenu)
+
+function openMenu() {
+  sidebar.value.showModal()
+  menuOpen.value = true
+}
+
+function closeMenu() {
+  if (!menuOpen.value) return
+  sidebar.value?.close()
+  menuOpen.value = false
+}
+
+function closeOnBackdrop(event) {
+  if (menuOpen.value && event.clientX >= event.currentTarget.getBoundingClientRect().right) closeMenu()
+}
+
+function updateLayout(event) {
+  closeMenu()
+  compactLayout.value = event.matches
+}
+
+onMounted(() => narrowScreen.addEventListener('change', updateLayout))
+onUnmounted(() => narrowScreen.removeEventListener('change', updateLayout))
+
 async function login() {
   busy.value = true; error.value = ''
   try { const result = await request('/auth/login', { method: 'POST', body: { username: username.value, password: password.value } }); auth.user = result.user; auth.csrf = result.csrf; password.value = ''; router.push('/') }
@@ -57,26 +90,33 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
     <div class="login-foot">remu virtual machine manager</div>
   </div>
   <div v-else class="shell">
-    <aside class="sidebar">
-      <RouterLink class="brand" to="/"><span class="brand-mark">r</span><span>remu<small>ADMIN CONSOLE</small></span></RouterLink>
+    <component :is="compactLayout ? 'dialog' : 'aside'" id="workspace-menu" ref="sidebar" class="sidebar"
+      aria-label="탐색 메뉴" @cancel.prevent="closeMenu" @click.self="closeOnBackdrop">
+      <div class="sidebar-header">
+        <RouterLink class="brand" to="/" @click="closeMenu"><span class="brand-mark">r</span><span>remu<small>ADMIN CONSOLE</small></span></RouterLink>
+        <button v-if="compactLayout" type="button" class="drawer-close" aria-label="메뉴 닫기" autofocus @click="closeMenu">×</button>
+      </div>
       <div class="nav-label">WORKSPACE</div>
       <nav>
-        <RouterLink v-for="item in nav" :key="item[0]" :to="item[0]" :class="{ active: route.path === item[0] || (item[0] !== '/' && route.path.startsWith(item[0] + '/')) }"><span class="nav-icon">{{ item[2] }}</span>{{ item[1] }}</RouterLink>
-        <RouterLink class="mobile-ssh-keys" to="/settings/ssh-keys">SSH 키</RouterLink>
+        <RouterLink v-for="item in nav" :key="item[0]" :to="item[0]" :class="{ active: route.path === item[0] || (item[0] !== '/' && route.path.startsWith(item[0] + '/')) }" @click="closeMenu"><span class="nav-icon">{{ item[2] }}</span>{{ item[1] }}</RouterLink>
       </nav>
       <div class="sidebar-bottom">
         <div class="nav-label">SETTINGS</div>
         <nav>
-          <RouterLink to="/settings/ssh-keys">SSH 키</RouterLink>
+          <RouterLink to="/settings/ssh-keys" @click="closeMenu">SSH 키</RouterLink>
           <template v-if="auth.user.role === 'admin'">
-            <RouterLink to="/settings/users">사용자 관리</RouterLink>
-            <RouterLink to="/settings/audit">감사 기록</RouterLink>
+            <RouterLink to="/settings/users" @click="closeMenu">사용자 관리</RouterLink>
+            <RouterLink to="/settings/audit" @click="closeMenu">감사 기록</RouterLink>
           </template>
         </nav>
       </div>
-    </aside>
+    </component>
     <main class="main">
       <div class="topbar">
+        <button v-if="compactLayout" type="button" class="button menu-toggle" aria-haspopup="dialog"
+          aria-controls="workspace-menu" :aria-expanded="menuOpen" @click="openMenu">
+          <span class="menu-icon" aria-hidden="true"></span>메뉴
+        </button>
         <div class="breadcrumb">REMU <span>/</span> {{ route.path === '/' ? '대시보드' : route.path.split('/').filter(Boolean).join(' / ') }}</div>
         <div class="top-right">
           <span class="cluster-indicator"><span class="live-dot"></span> 클러스터 관리 API</span>
@@ -144,6 +184,53 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
   color: #d4deeb;
   padding: 28px 16px;
 }
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+dialog.sidebar {
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: min(280px, calc(100% - 48px));
+  height: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  overscroll-behavior: contain;
+  transform: translateX(-100%);
+  transition: transform 220ms ease, display 220ms allow-discrete, overlay 220ms allow-discrete;
+}
+dialog.sidebar:not([open]) { display: none; }
+dialog.sidebar[open] { transform: translateX(0); }
+dialog.sidebar::backdrop {
+  background: #1022378f;
+  opacity: 0;
+  transition: opacity 220ms ease, display 220ms allow-discrete, overlay 220ms allow-discrete;
+}
+dialog.sidebar[open]::backdrop { opacity: 1; }
+@starting-style {
+  dialog.sidebar[open] { transform: translateX(-100%); }
+  dialog.sidebar[open]::backdrop { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  dialog.sidebar, dialog.sidebar::backdrop { transition: none; }
+}
+.drawer-close {
+  flex-shrink: 0;
+  width: 38px;
+  height: 38px;
+  border: 1px solid #2a3d53;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font-size: 24px;
+  line-height: 1;
+}
+.drawer-close:hover { background: #1f3550; }
+dialog.sidebar > .nav-label { margin-top: 28px; }
 .main {
   display: flex;
   flex: 1;
@@ -179,20 +266,21 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
 .breadcrumb { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .top-right { flex-shrink: 0; gap: 16px; }
 .cluster-indicator { display: flex; align-items: center; gap: 8px; }
-.sidebar nav .mobile-ssh-keys {
-  display: none;
+.menu-toggle { flex-shrink: 0; min-height: 40px; padding-inline: 10px; }
+.menu-icon {
+  width: 14px;
+  height: 2px;
+  border-radius: 1px;
+  background: currentColor;
+  box-shadow: 0 -4px currentColor, 0 4px currentColor;
 }
 @media (max-width: 1000px) {
   .sidebar { flex-basis: 200px; }
 }
 @media (max-width: 700px) {
-  .shell { flex-direction: column; }
-  .sidebar { flex-basis: auto; padding: 15px; }
-  .topbar { padding: 0 18px; }
+  .topbar { gap: 12px; padding: 0 18px; }
+  .breadcrumb { flex: 1; }
   .content { padding: 25px 16px; }
   .cluster-indicator { display: none; }
-  .sidebar nav .mobile-ssh-keys {
-    display: flex;
-  }
 }
 </style>
