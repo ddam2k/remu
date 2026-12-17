@@ -1,4 +1,4 @@
-use super::{MAX_DISK, overlay, sparse_copy};
+use super::{MAX_DISK, overlay, sparse_copy, sparse_copy_range};
 use crate::api::CreateDockerRaw;
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -455,10 +455,11 @@ pub(crate) fn import(volumes: &Path, destination: &Path, request: CreateDockerRa
         BASE,
         request.size_bytes,
         |base, path| {
-            sparse_copy(base, &OpenOptions::new().write(true).open(path)?)?;
+            let base_path = format!("/proc/{}/fd/{}", std::process::id(), base.as_raw_fd());
+            let table = layout(&build, Path::new(&base_path))?;
+            copy_container_layout(base, path, &table.partitions[1])?;
             let disk = path.canonicalize()?;
             let work = disk.parent().unwrap();
-            let table = layout(&build, &disk)?;
             extract_uki(&build, &disk, &table.partitions[0], work)?;
             ensure!(
                 unpack(&build, work, &["init", "./init"])?
@@ -477,6 +478,20 @@ pub(crate) fn import(volumes: &Path, destination: &Path, request: CreateDockerRa
             install(&build, work, &config)
         },
     )
+}
+
+fn copy_container_layout(base: &File, path: &Path, root: &Partition) -> Result<()> {
+    let output = OpenOptions::new().write(true).open(path)?;
+    let size = base.metadata()?.len();
+    let root_end = (root.start + root.size) * 512;
+    ensure!(
+        root_end <= size,
+        "container base root partition exceeds disk size"
+    );
+    output.set_len(size)?;
+    // Keep the boot partition and both GPT headers. The installer reformats root.
+    sparse_copy_range(base, &output, 0..root.start * 512)?;
+    sparse_copy_range(base, &output, root_end..size)
 }
 
 fn prepare_root(build: &Build, path: &Path, table: Layout, size: u64) -> Result<()> {
@@ -596,7 +611,7 @@ fn install(build: &Build, work: &Path, config: &[u8]) -> Result<()> {
                 "-append",
                 "console=ttyS0 quiet panic=1",
                 "-drive",
-                "if=virtio,format=raw,file=image",
+                "if=virtio,format=raw,file=image,discard=unmap,detect-zeroes=unmap",
                 "-drive",
                 "if=virtio,format=raw,readonly=on,file=source.ext4",
             ]),
@@ -619,4 +634,36 @@ fn install(build: &Build, work: &Path, config: &[u8]) -> Result<()> {
             .join(" ")
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn container_layout_copy_keeps_boot_and_partition_tables_and_clears_old_root() -> Result<()> {
+        let base = tempfile::tempfile()?;
+        base.set_len(16384)?;
+        base.write_all_at(b"EFI", 4096)?;
+        base.write_all_at(b"old root", 8192)?;
+        base.write_all_at(b"backup GPT", 15360)?;
+        let target = tempfile::NamedTempFile::new()?;
+        copy_container_layout(
+            &base,
+            target.path(),
+            &Partition {
+                start: 16,
+                size: 13,
+                kind: LINUX.into(),
+                uuid: String::new(),
+            },
+        )?;
+        let image = fs::read(target.path())?;
+        assert_eq!(image.len(), 16384);
+        assert_eq!(&image[4096..4099], b"EFI");
+        assert!(image[8192..14848].iter().all(|&byte| byte == 0));
+        assert_eq!(&image[15360..15370], b"backup GPT");
+        Ok(())
+    }
 }

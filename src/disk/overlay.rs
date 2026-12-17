@@ -551,8 +551,16 @@ fn seed(disk: &mut Disk, base: &File, image: &File) -> Result<()> {
                     .zip(previous[..count].chunks(BLOCK))
                     .enumerate()
                 {
-                    if new != old {
-                        disk.write(offset + (index * BLOCK) as u64, new)?;
+                    if new == old {
+                        continue;
+                    }
+                    let start = offset + (index * BLOCK) as u64;
+                    let page = start / BLOCK as u64;
+                    if !disk.has_page(page) && new.iter().all(|&byte| byte == 0) {
+                        // The bitmap masks the base even when the delta page is a hole.
+                        disk.persistent_map.as_mut().unwrap().allocate(page);
+                    } else {
+                        disk.write(start, new)?;
                     }
                 }
                 offset += count as u64;
@@ -848,6 +856,7 @@ mod tests {
         assert_eq!(&data[BLOCK..2 * BLOCK], &[0; BLOCK]);
         assert_eq!(data[2 * BLOCK], 0x77);
         assert_eq!(&data[2 * BLOCK + 1..], &[0; BLOCK - 1]);
+        assert!(fs::metadata(path.join(DATA))?.blocks() * 512 <= BLOCK as u64);
         assert_eq!(fs::read(base)?, [0x55; 2 * BLOCK]);
         Ok(())
     }

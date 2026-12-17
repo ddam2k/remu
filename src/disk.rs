@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -511,10 +512,41 @@ pub fn sparse_copy(src: &File, dest: &File) -> Result<()> {
     if unsafe { libc::ioctl(dest.as_raw_fd(), 0x4004_9409, src.as_raw_fd()) } == 0 {
         return Ok(());
     }
+    sparse_copy_range(src, dest, 0..len)
+}
+
+pub(crate) fn nonzero_ranges(data: &[u8]) -> impl Iterator<Item = Range<usize>> {
+    let nonzero = |block: &[u8]| block.iter().any(|&byte| byte != 0);
+    let mut blocks = data.chunks(BLOCK).enumerate().peekable();
+    std::iter::from_fn(move || {
+        let (first, block) = blocks.find(|(_, block)| nonzero(block))?;
+        let start = first * BLOCK;
+        let mut end = start + block.len();
+        while let Some((_, block)) = blocks.next_if(|(_, block)| nonzero(block)) {
+            end += block.len();
+        }
+        Some(start..end)
+    })
+}
+
+pub(crate) fn write_sparse(file: &File, data: &[u8], offset: u64) -> io::Result<()> {
+    for range in nonzero_ranges(data) {
+        let start = offset + range.start as u64;
+        file.write_all_at(&data[range], start)?;
+    }
+    Ok(())
+}
+
+// The destination range must read as zero before copying.
+fn sparse_copy_range(src: &File, dest: &File, range: Range<u64>) -> Result<()> {
+    let mut offset = range.start;
+    let len = range.end;
     let mut buffer = vec![0; 1024 * 1024];
-    let mut offset = 0;
     while offset < len {
         let data = unsafe { libc::lseek(src.as_raw_fd(), offset as i64, libc::SEEK_DATA) };
+        if data >= len as i64 {
+            break;
+        }
         let (start, end) = if data < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ENXIO) {
@@ -535,11 +567,7 @@ pub fn sparse_copy(src: &File, dest: &File) -> Result<()> {
         while offset < end {
             let count = buffer.len().min((end - offset) as usize);
             src.read_exact_at(&mut buffer[..count], offset)?;
-            for (index, chunk) in buffer[..count].chunks(BLOCK).enumerate() {
-                if chunk.iter().any(|byte| *byte != 0) {
-                    dest.write_all_at(chunk, offset + (index * BLOCK) as u64)?;
-                }
-            }
+            write_sparse(dest, &buffer[..count], offset)?;
             offset += count as u64;
         }
     }

@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { auth, remu } from '../api'
 import { isoUpload, isoUploadBusy, uploadIso } from '../isoUpload'
 import { qcow2Import, qcow2ImportBusy, startQCOW2Import } from '../qcow2Import'
+import { bytes } from '../vmMetrics'
 
 const nodes = ref([]), status = ref(null), node = ref(qcow2Import.value?.node ?? '')
 const raw = ref([]), rbd = ref([]), shares = ref([]), iso = ref([])
@@ -199,7 +200,7 @@ function removeIso(item) {
   <div v-if="loading" class="empty">불러오는 중…</div>
   <template v-else>
     <div class="metrics storage-metrics">
-      <div class="metric"><span>호스트 가용량</span><strong>{{ gib(status?.available?.disk_bytes) }}</strong><small>준비된 노드의 배치 가능 용량</small></div>
+      <div class="metric"><span>VM 배치 가능 용량</span><strong>{{ gib(status?.available?.disk_bytes) }}</strong><small>준비된 노드의 디스크 예약 반영</small></div>
       <div class="metric"><span>Ceph 가용량</span><strong>{{ gib(status?.ceph?.available_bytes) }}</strong><small>RBD와 CephFS가 공유하는 공간</small></div>
       <div class="metric"><span>관리형 이미지</span><strong>{{ raw.length + rbd.length }}</strong><small>선택한 노드의 RAW와 클러스터 RBD</small></div>
     </div>
@@ -232,11 +233,11 @@ function removeIso(item) {
       <div v-if="!raw.length" class="empty">관리형 RAW 이미지가 없습니다.</div>
       <div v-else class="table-scroll">
         <table>
-          <thead><tr><th>이름</th><th>크기</th><th>실제 사용량</th><th>경로</th><th>작업</th></tr></thead>
+          <thead><tr><th>이름</th><th>가상 용량</th><th>호스트 할당량</th><th>경로</th><th>작업</th></tr></thead>
           <tbody>
             <tr v-for="item in raw" :key="item.name">
               <td><strong>{{ item.name }}</strong><small v-if="item.overlay_base">오버레이 · {{ item.snapshot_base ? '스냅샷 ' : '' }}{{ item.overlay_base }}</small></td><td>{{ gib(item.size_bytes) }}</td>
-              <td>{{ gib(item.allocated_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td>
+              <td>{{ bytes(item.allocated_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td>
               <td><div v-if="canEdit" class="actions">
                 <RouterLink class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node,rawOverlay:item.overlay_base?'1':undefined})">VM 부트로 사용</RouterLink>
                 <a v-if="qcow2Supported" class="button small" :href="`/api/remu/${path('raw', item.name)}/qcow2`"

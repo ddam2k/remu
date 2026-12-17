@@ -1,7 +1,7 @@
 //! Standalone QCOW2 conversion based on the published on-disk specification.
 //! https://www.qemu.org/docs/master/interop/qcow2.html
 
-use crate::disk::MAX_DISK;
+use crate::disk::{MAX_DISK, write_sparse};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::File,
@@ -180,7 +180,7 @@ pub(super) fn import(source: &File, raw: &File) -> Result<()> {
                 compressed.resize(compressed_size.min(file_size - host) as usize, 0);
                 source.read_exact_at(&mut compressed, host)?;
                 decompress(header.compression, &compressed, &mut data)?;
-                write_nonzero(raw, &data[..count], offset)?;
+                write_sparse(raw, &data[..count], offset)?;
             } else {
                 let zero_flag = u64::from(header.version == 3 && subclusters.is_none());
                 ensure!(
@@ -205,13 +205,13 @@ pub(super) fn import(source: &File, raw: &File) -> Result<()> {
                             if allocated & (1 << index) != 0 {
                                 let start = (index * subcluster_size) as u64;
                                 source.read_exact_at(bytes, host + start)?;
-                                write_nonzero(raw, bytes, offset + start)?;
+                                write_sparse(raw, bytes, offset + start)?;
                             }
                         }
                     }
                 } else if host != 0 && entry & zero_flag == 0 {
                     source.read_exact_at(&mut data[..count], host)?;
-                    write_nonzero(raw, &data[..count], offset)?;
+                    write_sparse(raw, &data[..count], offset)?;
                 }
             }
         }
@@ -238,24 +238,6 @@ fn decompress(compression: Compression, input: &[u8], output: &mut [u8]) -> Resu
             read_cluster(reader, output)
         }
     }
-}
-
-fn write_nonzero(raw: &File, data: &[u8], offset: u64) -> io::Result<()> {
-    // A guest cluster can be much larger than the host's filesystem blocks.
-    let mut start = 0;
-    for (index, block) in data.chunks(4096).enumerate() {
-        if block.iter().all(|&byte| byte == 0) {
-            let end = index * 4096;
-            if start < end {
-                raw.write_all_at(&data[start..end], offset + start as u64)?;
-            }
-            start = end + block.len();
-        }
-    }
-    if start < data.len() {
-        raw.write_all_at(&data[start..], offset + start as u64)?;
-    }
-    Ok(())
 }
 
 const EXPORT_CLUSTER: usize = 1 << 16;

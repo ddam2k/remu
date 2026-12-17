@@ -21,6 +21,8 @@ for dir in dev proc sys run etc; do
     "$bb" mkdir -p "/target/$dir"
 done
 "$bb" cp -p /container-config /target/.remu-container/config
+"$bb" sync
+"$bb" fstrim /target || echo REMU_CONTAINER_TRIM_UNAVAILABLE
 "$bb" umount /target
 echo REMU_CONTAINER_INSTALL_COMPLETE
 trap - EXIT

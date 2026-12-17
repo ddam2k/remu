@@ -9,13 +9,17 @@ use axum::{
 };
 use futures_util::StreamExt;
 use std::io;
-use tokio::{fs::File, io::AsyncWriteExt};
+use tokio::{
+    fs::File,
+    io::{AsyncSeekExt, AsyncWriteExt, SeekFrom},
+};
 use tokio_util::io::ReaderStream;
 
 mod format;
 
 // Allow for container metadata in addition to the guest's virtual disk.
 const MAX_UPLOAD: u64 = disk::MAX_DISK + (1 << 30);
+const UPLOAD_BATCH: usize = 1 << 20;
 
 fn import_error(error: anyhow::Error) -> ApiError {
     match error.downcast_ref::<io::Error>().map(io::Error::kind) {
@@ -55,12 +59,12 @@ pub(super) async fn import(
     let staged = tempfile::NamedTempFile::new_in(&directory).map_err(internal)?;
     let mut upload = File::from_std(staged.reopen().map_err(internal)?);
     receive(body, Some(&mut upload)).await?;
-    upload.flush().await.map_err(internal)?;
     drop(upload);
 
     let raw = tokio::task::spawn_blocking(move || -> Http<_> {
         let raw = tempfile::NamedTempFile::new_in(directory).map_err(internal)?;
         format::import(staged.as_file(), raw.as_file()).map_err(import_error)?;
+        drop(staged);
         raw.as_file().sync_all().map_err(internal)?;
         Ok(raw)
     })
@@ -79,6 +83,9 @@ pub(super) async fn import(
 async fn receive(body: Body, mut destination: Option<&mut File>) -> Http<()> {
     let mut stream = body.into_data_stream();
     let mut received = 0;
+    let mut offset = 0;
+    let mut position = 0;
+    let mut batch = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(bad)?;
         received += chunk.len() as u64;
@@ -89,8 +96,41 @@ async fn receive(body: Body, mut destination: Option<&mut File>) -> Http<()> {
             ));
         }
         if let Some(file) = &mut destination {
-            file.write_all(&chunk).await.map_err(internal)?;
+            // Accumulate whole blocks regardless of HTTP chunk boundaries.
+            let mut bytes = chunk.as_ref();
+            while !bytes.is_empty() {
+                let count = (UPLOAD_BATCH - batch.len()).min(bytes.len());
+                batch.extend_from_slice(&bytes[..count]);
+                bytes = &bytes[count..];
+                if batch.len() == UPLOAD_BATCH {
+                    write_upload_batch(file, &batch, offset, &mut position).await?;
+                    offset += UPLOAD_BATCH as u64;
+                    batch.clear();
+                }
+            }
         }
+    }
+    if let Some(file) = destination {
+        write_upload_batch(file, &batch, offset, &mut position).await?;
+        file.flush().await.map_err(internal)?;
+        file.set_len(received).await.map_err(internal)?;
+    }
+    Ok(())
+}
+
+async fn write_upload_batch(
+    file: &mut File,
+    data: &[u8],
+    offset: u64,
+    position: &mut u64,
+) -> Http<()> {
+    for range in disk::nonzero_ranges(data) {
+        let start = offset + range.start as u64;
+        if *position != start {
+            file.seek(SeekFrom::Start(start)).await.map_err(internal)?;
+        }
+        *position = start + range.len() as u64;
+        file.write_all(&data[range]).await.map_err(internal)?;
     }
     Ok(())
 }
@@ -134,4 +174,37 @@ pub(super) async fn export(
         Body::from_stream(ReaderStream::new(File::from_std(file))),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes;
+    use std::os::unix::fs::MetadataExt;
+
+    #[tokio::test]
+    async fn staged_upload_preserves_bytes_and_trailing_holes_across_chunks() {
+        let mut data = vec![0; 3 * UPLOAD_BATCH + 513];
+        data[3] = 1;
+        data[UPLOAD_BATCH - 1..=UPLOAD_BATCH].copy_from_slice(&[2, 3]);
+        data[2 * UPLOAD_BATCH + 912] = 4;
+        let chunks: Vec<_> = data
+            .chunks(32_771)
+            .map(|chunk| Ok::<_, io::Error>(Bytes::copy_from_slice(chunk)))
+            .collect();
+        let staged = tempfile::NamedTempFile::new().unwrap();
+        let mut upload = File::from_std(staged.reopen().unwrap());
+        receive(
+            Body::from_stream(futures_util::stream::iter(chunks)),
+            Some(&mut upload),
+        )
+        .await
+        .map_err(|error| error.1)
+        .unwrap();
+        drop(upload);
+        assert_eq!(std::fs::read(staged.path()).unwrap(), data);
+        let metadata = staged.as_file().metadata().unwrap();
+        assert_eq!(metadata.len(), data.len() as u64);
+        assert!(metadata.blocks() * 512 < (64 << 10));
+    }
 }
