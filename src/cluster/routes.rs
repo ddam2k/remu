@@ -23,9 +23,10 @@ use tokio_tungstenite::{
 };
 
 mod boot_settings;
-mod vm_settings;
 mod ingress;
 mod raw_qcow2;
+mod storage_attachments;
+mod vm_settings;
 
 struct Error(StatusCode, String);
 type Http<T> = std::result::Result<T, Error>;
@@ -173,6 +174,7 @@ pub(super) fn router(controller: Controller) -> Router {
             get(snapshot_show).delete(snapshot_delete),
         )
         .route("/v1/vms", get(vm_list).post(vm_start))
+        .route("/v1/storage/attachments", get(storage_attachments::list))
         .route("/v1/vms/{vm}", get(vm_status).delete(vm_delete))
         .route("/v1/vms/{vm}/start", axum::routing::post(vm_restart))
         .route(
@@ -2915,10 +2917,18 @@ async fn vm_restart(
     Ok((StatusCode::ACCEPTED, Json(restarted)))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VmDelete {
+    #[serde(default)]
+    delete_root_volume: bool,
+}
+
 async fn vm_delete(
     State(controller): State<Controller>,
     headers: HeaderMap,
     Path(vm): Path<String>,
+    Query(options): Query<VmDelete>,
 ) -> Http<StatusCode> {
     auth(&controller, &headers)?;
     let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
@@ -2933,7 +2943,7 @@ async fn vm_delete(
     controller.lock(&tx).await.map_err(internal)?;
     let row = tx
         .query_opt(
-            "SELECT node,guest,observed FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE",
+            "SELECT node,guest,observed,request->'boot'->>'disk' FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE",
             &[&controller.0.name, &guest.id],
         )
         .await
@@ -2984,9 +2994,27 @@ async fn vm_delete(
     {
         return Err(conflict("remove fixed-IP forwards before deleting the VM"));
     }
+    let root: Option<String> = row.get(3);
+    let root = root
+        .as_deref()
+        .filter(|disk| options.delete_root_volume && !disk.is_empty());
+    let rbd = root.is_some_and(crate::rbd::is_uri);
+    if let Some(disk) = root {
+        let in_use = tx
+            .query_opt(
+                "SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND id<>$2 AND ($3 OR node=$4)
+             AND (request->'boot'->>'disk'=$5 OR (request->'boot'->'data_disks') ? $5) LIMIT 1",
+                &[&controller.0.name, &guest.id, &rbd, &node_name, &disk],
+            )
+            .await
+            .map_err(internal)?;
+        if in_use.is_some() {
+            return Err(conflict("root volume is assigned to another VM"));
+        }
+    }
     let reply = controller
         .node_request(
-            node.endpoint,
+            node.endpoint.clone(),
             Method::DELETE,
             format!("/v1/vms/{}", guest.id),
             Bytes::new(),
@@ -3000,6 +3028,9 @@ async fn vm_delete(
         } else {
             unavailable(format!("VM node rejected deletion ({})", reply.status))
         });
+    }
+    if let Some(disk) = root {
+        remove_vm_root(&controller, node.endpoint, disk).await?;
     }
     tx.execute(
         "DELETE FROM remu_cluster_disk_lease WHERE cluster=$1 AND vm_id=$2",
@@ -3021,6 +3052,55 @@ async fn vm_delete(
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_vm_root(controller: &Controller, node: Endpoint, disk: &str) -> Http<()> {
+    if crate::rbd::is_uri(disk) {
+        let (pool, name) = crate::rbd::parse(disk).map_err(|error| conflict(error.to_string()))?;
+        if pool != "remu-vm" {
+            return Err(conflict("only managed RBD root volumes can be deleted"));
+        }
+        let name = name.to_owned();
+        let result = tokio::task::spawn_blocking(move || crate::rbd::remove_managed(&name))
+            .await
+            .map_err(internal)?;
+        return match result {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(conflict(error.to_string())),
+        };
+    }
+    let reply = controller
+        .node_request(
+            node,
+            Method::POST,
+            "/v1/node/storage/vm-root".into(),
+            Bytes::from(serde_json::to_vec(&json!({"path": disk})).map_err(internal)?),
+            None,
+        )
+        .await
+        .map_err(|_| unavailable("VM root volume request failed"))?;
+    match reply.status {
+        StatusCode::NO_CONTENT => Ok(()),
+        StatusCode::CONFLICT => {
+            let body: serde_json::Value = serde_json::from_slice(&reply.body).map_err(internal)?;
+            Err(conflict(
+                body["error"]
+                    .as_str()
+                    .unwrap_or("RAW root volume could not be deleted"),
+            ))
+        }
+        _ => Err(unavailable(format!(
+            "VM node rejected root volume deletion ({})",
+            reply.status
+        ))),
+    }
 }
 
 async fn vm_start(
@@ -3284,7 +3364,7 @@ async fn proxy_action(
         (&method, action.as_str()),
         (
             &Method::POST,
-            "pause" | "resume" | "stop" | "snapshots" | "console" | "input"
+            "pause" | "resume" | "stop" | "reboot" | "snapshots" | "console" | "input"
         ) | (&Method::GET, "console" | "screen")
     ) {
         return Err(missing("unknown VM action"));

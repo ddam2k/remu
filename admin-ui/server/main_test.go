@@ -423,3 +423,47 @@ func TestLastAdminAndPasswordReset(t *testing.T) {
 	}
 	loginTest(t, a, "viewer", "new-viewer-password-123")
 }
+
+func TestChangeOwnPassword(t *testing.T) {
+	a, _ := testApp(t)
+	cookie, csrf := loginTest(t, a, "viewer", "viewer-password-123")
+	other, _ := loginTest(t, a, "viewer", "viewer-password-123")
+	admin, _ := loginTest(t, a, "admin", "admin-password-123")
+	change := func(token, current string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{
+			"current_password": current, "new_password": "new-viewer-password-123",
+		})
+		r := httptest.NewRequest(http.MethodPut, "/api/auth/password", bytes.NewReader(body))
+		r.AddCookie(cookie)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-CSRF-Token", token)
+		w := httptest.NewRecorder()
+		a.api(w, r)
+		return w
+	}
+	if w := change("", "viewer-password-123"); w.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF: %d %s", w.Code, w.Body.String())
+	}
+	if w := change(csrf, "wrong-password-123"); w.Code != http.StatusForbidden {
+		t.Fatalf("wrong current password: %d %s", w.Code, w.Body.String())
+	}
+	if w := change(csrf, "viewer-password-123"); w.Code != http.StatusNoContent {
+		t.Fatalf("change password: %d %s", w.Code, w.Body.String())
+	}
+	for _, test := range []struct {
+		cookie *http.Cookie
+		status int
+	}{{cookie, http.StatusOK}, {admin, http.StatusOK}, {other, http.StatusUnauthorized}} {
+		r := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+		r.AddCookie(test.cookie)
+		w := httptest.NewRecorder()
+		a.api(w, r)
+		if w.Code != test.status {
+			t.Errorf("session status: got %d, want %d", w.Code, test.status)
+		}
+	}
+	if w := change(csrf, "viewer-password-123"); w.Code != http.StatusForbidden {
+		t.Fatalf("old password remained valid: %d %s", w.Code, w.Body.String())
+	}
+	loginTest(t, a, "viewer", "new-viewer-password-123")
+}

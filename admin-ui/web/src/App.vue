@@ -2,11 +2,13 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { auth, request } from './api'
+import AccountMenu from './components/AccountMenu.vue'
 import { cancelIsoUpload, dismissIsoUpload, isoUpload, isoUploadBusy } from './isoUpload'
 import { dismissQCOW2Import, qcow2Import, qcow2ImportBusy } from './qcow2Import'
 
 const route = useRoute(), router = useRouter()
 const username = ref(''), password = ref(''), error = ref(''), busy = ref(false)
+const accountNotice = ref('')
 const uploadMessage = computed(() => {
   const upload = isoUpload.value
   if (!upload) return ''
@@ -29,7 +31,7 @@ const nav = [
   ['/ingresses', '인그레스', '⇥'],
   ['/routers', '라우터', '⬡'], ['/service-groups', '서비스 그룹', '▤']
 ]
-watch(() => route.fullPath, () => { error.value = '' })
+watch(() => route.fullPath, () => { error.value = ''; accountNotice.value = '' })
 async function login() {
   busy.value = true; error.value = ''
   try { const result = await request('/auth/login', { method: 'POST', body: { username: username.value, password: password.value } }); auth.user = result.user; auth.csrf = result.csrf; password.value = ''; router.push('/') }
@@ -69,12 +71,18 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
             <RouterLink to="/settings/audit">감사 기록</RouterLink>
           </template>
         </nav>
-        <div class="profile"><div class="avatar">{{ auth.user.display_name[0] }}</div><div><strong>{{ auth.user.display_name }}</strong><small>{{ auth.user.role }}</small></div><button class="text-button" title="로그아웃" @click="logout">↗</button></div>
       </div>
     </aside>
     <main class="main">
-      <div class="topbar"><div class="breadcrumb">REMU <span>/</span> {{ route.path === '/' ? '대시보드' : route.path.split('/').filter(Boolean).join(' / ') }}</div><div class="top-right"><span class="live-dot"></span> 클러스터 관리 API</div></div>
+      <div class="topbar">
+        <div class="breadcrumb">REMU <span>/</span> {{ route.path === '/' ? '대시보드' : route.path.split('/').filter(Boolean).join(' / ') }}</div>
+        <div class="top-right">
+          <span class="cluster-indicator"><span class="live-dot"></span> 클러스터 관리 API</span>
+          <AccountMenu @logout="logout" @password-changed="accountNotice = '비밀번호를 변경했습니다.'" />
+        </div>
+      </div>
       <div class="content">
+        <p v-if="accountNotice" class="success-banner" role="status">{{ accountNotice }}</p>
         <div v-if="isoUpload || qcow2Import" class="storage-transfers">
           <section v-if="isoUpload" class="panel storage-transfer" aria-label="ISO 업로드 상태">
             <div class="storage-transfer-status">
@@ -118,10 +126,14 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
 </template>
 
 <style scoped>
+.breadcrumb { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.top-right { flex-shrink: 0; gap: 16px; }
+.cluster-indicator { display: flex; align-items: center; gap: 8px; }
 .sidebar nav .mobile-ssh-keys {
   display: none;
 }
 @media (max-width: 700px) {
+  .cluster-indicator { display: none; }
   .sidebar nav .mobile-ssh-keys {
     display: flex;
   }

@@ -333,6 +333,9 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/auth/me" && r.Method == "GET":
 		writeJSON(w, 200, map[string]any{"user": s.User, "csrf": s.CSRF})
 		return
+	case r.URL.Path == "/api/auth/password" && r.Method == "PUT":
+		a.changePassword(w, r, s)
+		return
 	case r.URL.Path == "/api/auth/logout" && r.Method == "POST":
 		_, _ = a.db.Exec(`DELETE FROM sessions WHERE token_hash=$1`, s.Hash)
 		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: a.cfg.SecureCookie, SameSite: http.SameSiteLaxMode})
@@ -438,6 +441,55 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	a.audit(&u, "login", "session", "ok")
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: secret, Path: "/", HttpOnly: true, Secure: a.cfg.SecureCookie, SameSite: http.SameSiteLaxMode, MaxAge: 12 * 3600})
 	writeJSON(w, 200, map[string]any{"user": u, "csrf": csrf})
+}
+
+func (a *App) changePassword(w http.ResponseWriter, r *http.Request, s *Session) {
+	var body struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if readJSON(r, &body) != nil || body.CurrentPassword == "" || len(body.CurrentPassword) > 1024 {
+		fail(w, 400, "invalid password request")
+		return
+	}
+	var currentHash string
+	if err := a.db.QueryRowContext(r.Context(), `SELECT password_hash FROM users WHERE id=$1`, s.User.ID).Scan(&currentHash); err != nil {
+		fail(w, 500, "database error")
+		return
+	}
+	if !verifyPassword(currentHash, body.CurrentPassword) {
+		a.audit(&s.User, "change_password", "self", "invalid current password")
+		fail(w, 403, "현재 비밀번호가 올바르지 않습니다.")
+		return
+	}
+	newHash, err := hashPassword(body.NewPassword)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		fail(w, 500, "database error")
+		return
+	}
+	defer tx.Rollback()
+	var id int64
+	err = tx.QueryRowContext(r.Context(), `UPDATE users SET password_hash=$1 WHERE id=$2 AND active=1 AND password_hash=$3
+		AND EXISTS (SELECT 1 FROM sessions WHERE token_hash=$4 AND expires_at>$5) RETURNING id`,
+		newHash, s.User.ID, currentHash, s.Hash, time.Now().Unix()).Scan(&id)
+	if err == sql.ErrNoRows {
+		fail(w, 409, "계정 상태가 변경되었습니다. 다시 시도해 주세요.")
+		return
+	}
+	if err == nil {
+		_, err = tx.ExecContext(r.Context(), `DELETE FROM sessions WHERE user_id=$1 AND token_hash<>$2`, id, s.Hash)
+	}
+	if err != nil || tx.Commit() != nil {
+		fail(w, 500, "database error")
+		return
+	}
+	a.audit(&s.User, "change_password", "self", "ok")
+	w.WriteHeader(204)
 }
 
 func (a *App) users(w http.ResponseWriter, r *http.Request, s *Session) {
@@ -672,6 +724,8 @@ func allowedRemu(method string, p []string) bool {
 			return false
 		}
 		switch p[1] {
+		case "attachments":
+			return len(p) == 2 && method == "GET"
 		case "iso":
 			if len(p) == 2 {
 				return method == "GET"
@@ -726,7 +780,7 @@ func allowedRemu(method string, p []string) bool {
 			return method == "GET" || method == "DELETE"
 		}
 		if len(p) == 3 {
-			if p[2] == "start" {
+			if p[2] == "start" || p[2] == "reboot" {
 				return method == "POST"
 			}
 			if p[2] == "display" {
@@ -813,7 +867,8 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		return
 	}
 	readConsole := len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" && r.Method == "GET"
-	if r.URL.RawQuery != "" && !readConsole {
+	deleteRoot := len(parts) == 2 && parts[0] == "vms" && r.Method == "DELETE" && r.URL.RawQuery == "delete_root_volume=true"
+	if r.URL.RawQuery != "" && !readConsole && !deleteRoot {
 		fail(w, 400, "unsupported query")
 		return
 	}
@@ -917,9 +972,13 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		client = &transferClient
 	}
 	resp, err := client.Do(req)
+	auditPath := up.Path
+	if deleteRoot {
+		auditPath = up.RequestURI()
+	}
 	if err != nil {
 		if r.Method != "GET" || qcow2 {
-			a.audit(&s.User, r.Method, up.Path, "upstream unavailable")
+			a.audit(&s.User, r.Method, auditPath, "upstream unavailable")
 		}
 		var tooLarge *http.MaxBytesError
 		if qcow2 && errors.As(err, &tooLarge) {
@@ -941,7 +1000,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		if resp.StatusCode >= 400 {
 			result = "HTTP " + strconv.Itoa(resp.StatusCode)
 		}
-		a.audit(&s.User, r.Method, up.Path, result)
+		a.audit(&s.User, r.Method, auditPath, result)
 	}
 	if qcow2 && r.Method == "GET" && resp.StatusCode == http.StatusOK {
 		for _, header := range []string{"Content-Disposition", "Content-Length", "Cache-Control"} {

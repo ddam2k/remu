@@ -37,3 +37,6 @@
 .vm-screen:fullscreen{width:100vw;height:100vh;min-height:0;border-radius:0;background:#090b10}
 .vm-screen:fullscreen canvas{width:100%;height:100%;max-width:none;max-height:none;object-fit:contain}
 .vm-screen-exit{position:absolute;top:16px;right:16px;z-index:2;opacity:.9}
+.vm-screen-usage{position:absolute;top:16px;left:16px;z-index:2;pointer-events:none}
+dialog.modal{border:0;color:inherit}
+dialog.modal::backdrop{background:#1022378f}

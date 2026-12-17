@@ -50,6 +50,7 @@ struct ResizeImage {
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/v1/node/storage/raw", get(list).post(create))
+        .route("/v1/node/storage/vm-root", post(remove_vm_root))
         .route(
             "/v1/node/storage/raw/{name}",
             get(show).put(resize).delete(remove),
@@ -349,15 +350,48 @@ async fn remove(
     app.auth(&headers)?;
     let directory = root(&app)?;
     let path = image_path(&directory, &name)?;
-    if disk::overlay::is_overlay(&directory, &path) {
-        disk::overlay::remove(&directory, &path)
-            .map_err(|error| conflict(&format!("{error:#}")))?;
+    remove_image(&directory, &path, name)
+}
+
+#[derive(Deserialize)]
+struct VmRoot {
+    path: PathBuf,
+}
+
+async fn remove_vm_root(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<VmRoot>,
+) -> Http<StatusCode> {
+    app.auth(&headers)?;
+    let directory = root(&app)?;
+    let name = body
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".raw"))
+        .filter(|name| valid_name(name))
+        .ok_or_else(|| conflict("only managed RAW root volumes can be deleted"))?;
+    let path = image_path(&directory, name)?;
+    if path != body.path {
+        return Err(conflict("only managed RAW root volumes can be deleted"));
+    }
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(StatusCode::NO_CONTENT),
+        Err(error) => Err(internal(error)),
+        Ok(_) => remove_image(&directory, &path, name.to_owned()),
+    }
+}
+
+fn remove_image(directory: &FsPath, path: &FsPath, name: String) -> Http<StatusCode> {
+    if disk::overlay::is_overlay(directory, path) {
+        disk::overlay::remove(directory, path).map_err(|error| conflict(&format!("{error:#}")))?;
         return Ok(StatusCode::NO_CONTENT);
     }
-    let file = locked(&path)?;
-    disk::overlay::ensure_unreferenced(&directory, &file)
+    let file = locked(path)?;
+    disk::overlay::ensure_unreferenced(directory, &file)
         .map_err(|error| conflict(&format!("{error:#}")))?;
-    describe(&path, name)?;
+    describe(path, name)?;
     fs::remove_file(path).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }

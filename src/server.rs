@@ -92,6 +92,7 @@ struct EntryState {
     snapshots: HashMap<String, Snapshot>,
     pending: Option<String>,
     media_change: Option<MediaChange>,
+    reboot_requested: bool,
     serial: [SerialBuffer; 2],
     console_size: Option<ConsoleSize>,
     input: VecDeque<Vec<u8>>,
@@ -310,6 +311,7 @@ pub async fn serve(
         .route("/v1/vms/{vm}/pause", post(pause))
         .route("/v1/vms/{vm}/resume", post(resume))
         .route("/v1/vms/{vm}/stop", post(stop))
+        .route("/v1/vms/{vm}/reboot", post(reboot))
         .route("/v1/vms/{vm}/console", get(console).post(send))
         .route(
             "/v1/vms/{vm}/console/size",
@@ -744,6 +746,7 @@ fn start_guest(
             snapshots: HashMap::new(),
             pending: None,
             media_change: None,
+            reboot_requested: false,
             serial: Default::default(),
             console_size: None,
             input: VecDeque::new(),
@@ -867,6 +870,35 @@ async fn stop(
         StatusCode::ACCEPTED
     };
     Ok((status, Json(guest)).into_response())
+}
+
+async fn reboot(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+) -> Http<(StatusCode, Json<Guest>)> {
+    let entry = app.guest(&headers, &vm)?;
+    if entry.managed {
+        return Err(conflict("VM lifecycle is owned by its autoscale group"));
+    }
+    let mut state = entry.state.lock().unwrap();
+    if state.pending.is_some() || state.media_change.is_some() {
+        return Err(conflict("snapshot or media change in progress"));
+    }
+    if !matches!(state.info.state, State::Running | State::Paused) {
+        return Err(conflict("VM must be running or paused to reboot"));
+    }
+    state.reboot_requested = true;
+    state.info.state = State::Starting;
+    state.info.can_snapshot = false;
+    state.info.host_memory_resident_bytes = None;
+    state.cpu = None;
+    state.memory = None;
+    state.input.clear();
+    state.input_size = 0;
+    state.graphic_input.clear();
+    entry.notify();
+    Ok((StatusCode::ACCEPTED, Json(state.guest())))
 }
 
 fn stop_guest(entry: &Entry) -> Guest {
@@ -1384,7 +1416,9 @@ fn work(
             if let Some(optical) = restore_optical.take() {
                 board.restore_optical(optical);
             }
-            if let Some(video) = images.as_ref().and_then(|image| image.video.as_ref()) {
+            if restore_cpu.is_some()
+                && let Some(video) = images.as_ref().and_then(|image| image.video.as_ref())
+            {
                 board.load_video(video)?;
             }
             board.monitor_network(&mut entry.state.lock().unwrap().network_monitors);
@@ -1435,10 +1469,15 @@ fn work(
         let mut line = Vec::new();
         let mut pause_start = None;
         let mut next_host_sample = Instant::now();
+        let mut commanded_reset = false;
         let transition = loop {
             let mut state = entry.state.lock().unwrap();
             if state.info.state == State::Stopping {
                 break Ok(None);
+            }
+            if std::mem::take(&mut state.reboot_requested) {
+                commanded_reset = true;
+                break Ok(Some(Event::Reset));
             }
             if let Some(change) = state.media_change.take() {
                 drop(state);
@@ -1614,6 +1653,10 @@ fn work(
             if state.info.state == State::Stopping {
                 break Ok(None);
             }
+            if std::mem::take(&mut state.reboot_requested) {
+                commanded_reset = true;
+                break Ok(Some(Event::Reset));
+            }
             if outcome.as_ref().is_ok_and(|event| event.is_none())
                 && !failure
                 && state.info.state == State::Pausing
@@ -1651,7 +1694,7 @@ fn work(
             active.shared_mount_path
         );
         match transition {
-            Ok(Some(Event::Reset)) if !request.exit_on_reboot => {
+            Ok(Some(Event::Reset)) if commanded_reset || !request.exit_on_reboot => {
                 disk = board.disk.take();
                 reboot_clear_base = true;
             }
