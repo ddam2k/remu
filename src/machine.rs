@@ -34,6 +34,7 @@ pub(crate) const FIRST_DATA_DISK: u8 = 13;
 pub(crate) const SHARE_SLOT: u8 = 20;
 pub(crate) const NIC_IRQ: u8 = 11;
 const NIC_BAR_SIZE: u32 = 32;
+const DISCARD_BLOCK_BAR_SIZE: u32 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
@@ -68,6 +69,8 @@ pub struct Devices {
     irq: u16,
     elapsed: u64,
     block: Virtio,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    discard_block_bar: bool,
     nic: Virtio,
     balloon: Virtio,
     pub mac: [u8; 6],
@@ -280,15 +283,11 @@ impl Machine {
         pci[2][0x41] = 0x80;
         pci[2][0x43] = 0x80;
         p32(&mut pci[2], 0x20, 0xc001);
+        let discard_block_bar = virt_disk && disk.as_ref().is_some_and(Disk::supports_discard);
         if virt_disk {
-            p32(&mut pci[4], 0, 0x10011af4);
-            p32(&mut pci[4], 0x10, 0xc201);
-            p32(&mut pci[4], 0x2c, 0x00021af4);
-            pci[4][4] = 1;
-            pci[4][0xa] = 0x80;
-            pci[4][0xb] = 1;
-            pci[4][0x3c] = 10;
-            pci[4][0x3d] = 1;
+            // Discard configuration extends past the original 64-byte BAR.
+            let base = if discard_block_bar { 0xc280 } else { 0xc200 };
+            virtio_block(&mut pci[4], base);
         }
         let mut rtl = None;
         if network.is_some() {
@@ -368,6 +367,7 @@ impl Machine {
             irq: 0,
             elapsed: 0,
             block: Virtio::default(),
+            discard_block_bar,
             nic: Virtio::default(),
             balloon: Virtio::default(),
             mac,
@@ -974,7 +974,7 @@ impl Machine {
                     NIC_BAR_SIZE
                 },
             ),
-            (4, Kind::Block, 64),
+            (4, Kind::Block, block_bar_size(d.discard_block_bar)),
             (
                 6,
                 Kind::Balloon {
@@ -1422,6 +1422,10 @@ fn virtio_block(config: &mut [u8], base: u32) {
     config[0x3d] = 1;
 }
 
+fn block_bar_size(discard: bool) -> u32 {
+    if discard { DISCARD_BLOCK_BAR_SIZE } else { 64 }
+}
+
 fn virtio_fs_pci(config: &mut [u8]) {
     // VirtIO device 26, modern (non-transitional) PCI transport.
     p32(config, 0, 0x105a1af4);
@@ -1520,7 +1524,8 @@ fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> 
             3 if rtl => 256,
             _ if slot == 3 || extra_nic => NIC_BAR_SIZE,
             _ if extra_block => 64,
-            4 | 6 => 64,
+            4 => block_bar_size(d.discard_block_bar),
+            6 => 64,
             _ => 0,
         };
         config[offset] = match offset {

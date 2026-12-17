@@ -40,6 +40,7 @@ pub struct Disk {
     overlay: Option<File>,
     persistent_map: Option<overlay::AllocationMap>,
     allocated: BTreeSet<u64>,
+    can_discard: bool,
     tracking: bool,
     pub dirty: BTreeSet<u64>,
     pub len: u64,
@@ -61,6 +62,7 @@ impl Disk {
             overlay: None,
             persistent_map: None,
             allocated: BTreeSet::new(),
+            can_discard: false,
             tracking: false,
             dirty: BTreeSet::new(),
         })
@@ -101,7 +103,11 @@ impl Disk {
         if unsafe { libc::flock(base.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error()).context("lock writable disk");
         }
-        Self::new(base, None, None)
+        let mut disk = Self::new(base, None, None)?;
+        // Probe beyond EOF so capability detection cannot change guest data.
+        let probe = disk.len.next_multiple_of(BLOCK as u64);
+        disk.can_discard = punch_hole(disk.base.as_ref().unwrap(), probe, BLOCK).is_ok();
+        Ok(disk)
     }
 
     pub(crate) fn open_private(path: &Path) -> Result<Self> {
@@ -153,6 +159,7 @@ impl Disk {
             persistent_map: None,
             len,
             allocated: BTreeSet::new(),
+            can_discard: false,
             tracking: false,
             dirty: BTreeSet::new(),
         })
@@ -241,6 +248,48 @@ impl Disk {
             return Ok(());
         }
         base.write_all_at(data, offset)
+    }
+
+    pub(crate) fn supports_discard(&self) -> bool {
+        self.can_discard
+    }
+
+    pub(crate) fn discard(&mut self, offset: u64, len: usize) -> io::Result<()> {
+        if !self.supports_discard() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.check(offset, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        if self.tracking {
+            // Record data that could change, including on a partial failure.
+            self.mark_discard_dirty(offset, offset + len as u64);
+        }
+        punch_hole(self.base.as_ref().unwrap(), offset, len)
+    }
+
+    fn mark_discard_dirty(&mut self, mut offset: u64, end: u64) {
+        let fd = self.base.as_ref().unwrap().as_raw_fd();
+        while offset < end {
+            let data = unsafe { libc::lseek(fd, offset as i64, libc::SEEK_DATA) };
+            if data >= end as i64
+                || data < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO)
+            {
+                return;
+            }
+            if data >= offset as i64 {
+                let hole = unsafe { libc::lseek(fd, data, libc::SEEK_HOLE) };
+                if hole > data {
+                    offset = (hole as u64).min(end);
+                    self.mark_dirty(data as u64, (offset - data as u64) as usize);
+                    continue;
+                }
+            }
+            // A filesystem may support hole punching without reporting extents.
+            self.mark_dirty(offset, (end - offset) as usize);
+            break;
+        }
     }
 
     pub(crate) fn set_tracking(&mut self, tracking: bool) {
@@ -393,6 +442,22 @@ impl Disk {
         write_delta(out, self.len, &self.dirty, |offset, data| {
             Ok(self.read(offset, data)?)
         })
+    }
+}
+
+fn punch_hole(file: &File, offset: u64, len: usize) -> io::Result<()> {
+    let result = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            offset as libc::off_t,
+            len as libc::off_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 

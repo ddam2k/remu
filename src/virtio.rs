@@ -1,6 +1,6 @@
 use crate::{
     boot::{le16, le32, le64, p32, p64},
-    disk::Disk,
+    disk::{BLOCK, Disk},
     memory::{Memory, PAGE},
     net::Network,
 };
@@ -35,7 +35,11 @@ impl MemoryUsage {
 }
 const POISON: u32 = 1 << 4;
 const FLUSH: u32 = 1 << 9;
+const DISCARD: u32 = 1 << 13;
 const EVENT_IDX: u32 = 1 << 29;
+const DISCARD_REQUEST: u32 = 11;
+const MAX_DISCARD_SECTORS: u32 = (32 << 20) / 512;
+const DISCARD_SEGMENT_SIZE: usize = 16;
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct Queue {
@@ -192,11 +196,16 @@ impl Virtio {
         command: u8,
     ) -> u32 {
         if offset >= 20 {
-            let mut config = [0; 16];
+            let mut config = [0; 48];
             let bytes = match kind {
                 Kind::Block => {
                     if let Some(disk) = disk {
                         p64(&mut config, 0, disk.len / 512);
+                        if disk.supports_discard() || self.features & DISCARD != 0 {
+                            p32(&mut config, 36, MAX_DISCARD_SECTORS);
+                            p32(&mut config, 40, 1); // One range per request.
+                            p32(&mut config, 44, (BLOCK / 512) as u32);
+                        }
                     }
                     p32(&mut config, 8, 128 << 10);
                     p32(&mut config, 12, BLOCK_SEGMENTS as u32);
@@ -223,7 +232,10 @@ impl Virtio {
             return u32::from_le_bytes(output);
         }
         let features = match kind {
-            Kind::Block => (1 << 1) | (1 << 2) | FLUSH | EVENT_IDX,
+            Kind::Block => {
+                let discard = disk.as_deref().is_some_and(Disk::supports_discard);
+                (1 << 1) | (1 << 2) | FLUSH | EVENT_IDX | if discard { DISCARD } else { 0 }
+            }
             Kind::Network => 1 << 5,
             Kind::Balloon { reporting, stats } => {
                 (if reporting { POISON | REPORTING } else { 0 })
@@ -569,7 +581,7 @@ fn block_request(
     }
     let operation = le32(&request, 0);
     // Boot frequently waits for one read at a time. Avoid a handoff in
-    // that case while keeping writes and flushes off the vCPU.
+    // that case while keeping other disk operations off the vCPU.
     if try_single_read && operation != 0 {
         return None;
     }
@@ -608,15 +620,56 @@ fn block_request(
             0
         }
         8 => 1,
+        DISCARD_REQUEST => discard_request(memory, disk, features, body),
         _ => 2,
     };
     memory.write(status.addr, &[result]);
     Some(used)
 }
 
+fn discard_request(memory: &Memory, disk: &mut Disk, features: u32, body: &[Descriptor]) -> u8 {
+    if features & DISCARD == 0 || !disk.supports_discard() {
+        return 2;
+    }
+    let mut range = [0; DISCARD_SEGMENT_SIZE];
+    let mut filled = 0;
+    for descriptor in body {
+        if descriptor.write || descriptor.len > range.len() - filled {
+            return 1;
+        }
+        let end = filled + descriptor.len;
+        if descriptor.len != 0 && !memory.read(descriptor.addr, &mut range[filled..end]) {
+            return 1;
+        }
+        filled = end;
+    }
+    if filled != range.len() {
+        return 1;
+    }
+    if le32(&range, 12) != 0 {
+        return 2;
+    }
+    let sectors = le32(&range, 8);
+    let Some(offset) = le64(&range, 0).checked_mul(512) else {
+        return 1;
+    };
+    if sectors > MAX_DISCARD_SECTORS {
+        return 1;
+    }
+    match disk.discard(offset, sectors as usize * 512) {
+        Ok(()) => u8::from(features & FLUSH == 0 && disk.flush().is_err()),
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => 2,
+        Err(_) => 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::needs_event;
+    use super::*;
+    use crate::disk::{apply_delta, create};
+    use anyhow::Result;
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
 
     #[test]
     fn event_index_checks_the_completed_batch_and_wraps() {
@@ -624,5 +677,99 @@ mod tests {
         assert!(!needs_event(5, 5, 2));
         assert!(needs_event(u16::MAX, 1, u16::MAX));
         assert!(!needs_event(1, 1, u16::MAX));
+    }
+
+    #[test]
+    fn discard_reclaims_raw_blocks_and_records_snapshot_changes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("disk.raw");
+        create(&path, 1)?;
+        let mut disk = Disk::open(&path, 0)?;
+        assert!(disk.supports_discard());
+        let start = BLOCK as u64;
+        disk.write(0, &[0x5a; 3 * BLOCK])?;
+        disk.flush()?;
+        let previous = tempfile::tempfile()?;
+        disk.full_image(&previous)?;
+        disk.set_tracking(true);
+        let before = disk.allocated_bytes()?.unwrap();
+
+        let mut memory = Memory::new(2 << 20, &[], None)?;
+        let mut header = [0; 16];
+        p32(&mut header, 0, DISCARD_REQUEST);
+        assert!(memory.write(0x1000, &header));
+        let mut range = [0; DISCARD_SEGMENT_SIZE];
+        let chain = [
+            Descriptor {
+                addr: 0x1000,
+                len: 16,
+                write: false,
+            },
+            Descriptor {
+                addr: 0x2000,
+                len: 8,
+                write: false,
+            },
+            Descriptor {
+                addr: 0x3000,
+                len: 8,
+                write: false,
+            },
+            Descriptor {
+                addr: 0x4000,
+                len: 1,
+                write: true,
+            },
+        ];
+        let mut submit = |disk: &mut Disk, sector, sectors, flags, features| {
+            p64(&mut range, 0, sector);
+            p32(&mut range, 8, sectors);
+            p32(&mut range, 12, flags);
+            assert!(memory.write(0x2000, &range[..8]));
+            assert!(memory.write(0x3000, &range[8..]));
+            assert_eq!(
+                block_request(&mut memory, disk, features, &chain, &mut Vec::new(), false),
+                Some(1)
+            );
+            let mut status = [0xff];
+            assert!(memory.read(0x4000, &mut status));
+            status[0]
+        };
+        let sectors = (BLOCK / 512) as u32;
+        let start_sector = start / 512;
+        assert_eq!(submit(&mut disk, start_sector, sectors, 0, FLUSH), 2);
+        assert_eq!(submit(&mut disk, start_sector, sectors, 1, DISCARD), 2);
+        assert_eq!(
+            submit(&mut disk, start_sector, MAX_DISCARD_SECTORS + 1, 0, DISCARD),
+            1
+        );
+        assert_eq!(submit(&mut disk, u64::MAX, sectors, 0, DISCARD), 1);
+        let end = disk.len;
+        assert_eq!(submit(&mut disk, end / 512 - 1, sectors, 0, DISCARD), 1);
+        assert_eq!(disk.allocated_bytes()?, Some(before));
+        assert!(disk.dirty.is_empty());
+
+        assert_eq!(submit(&mut disk, start_sector, sectors, 0, DISCARD), 0);
+        assert_eq!(submit(&mut disk, start_sector, sectors, 0, DISCARD), 0);
+        assert_eq!(disk.dirty.iter().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(disk.allocated_bytes()?, Some(before - BLOCK as u64));
+        assert_eq!(File::open(path)?.metadata()?.len(), end);
+
+        let delta = tempfile::tempfile()?;
+        disk.delta(delta.try_clone()?)?;
+        use std::io::{Seek, SeekFrom};
+        (&delta).seek(SeekFrom::Start(0))?;
+        apply_delta(delta, &previous)?;
+        let mut expected = [0x5a; 3 * BLOCK];
+        expected[BLOCK..2 * BLOCK].fill(0);
+        let mut actual = [0; 3 * BLOCK];
+        disk.read(0, &mut actual)?;
+        assert_eq!(actual, expected);
+        previous.read_exact_at(&mut actual, 0)?;
+        assert_eq!(actual, expected);
+        let mut restored = Disk::private(previous)?;
+        assert!(!restored.supports_discard());
+        assert_eq!(submit(&mut restored, 0, sectors, 0, DISCARD), 2);
+        Ok(())
     }
 }
