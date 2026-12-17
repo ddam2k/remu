@@ -1,21 +1,28 @@
+#[cfg(target_arch = "x86_64")]
 use crate::{
-    api::{Boot, Delta, LanLease, Snapshot, SnapshotKind, SnapshotState, valid_snapshot_id},
-    disk::{self, Disk},
+    api::Delta,
     kvm::{Saved, Vm},
-    machine::{Channel, Devices},
     memory::PAGE,
 };
+use crate::{
+    api::{Boot, LanLease, Snapshot, SnapshotKind, SnapshotState, valid_snapshot_id},
+    disk::{self, Disk},
+    machine::{Channel, Devices},
+};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(target_arch = "x86_64")]
+use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{BufReader, BufWriter, Write},
-    os::unix::fs::FileExt,
+    io::{BufReader, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::UNIX_EPOCH,
 };
+#[cfg(target_arch = "x86_64")]
+use std::{io::BufWriter, os::unix::fs::FileExt};
 
 #[derive(Deserialize)]
 pub struct Manifest {
@@ -27,6 +34,7 @@ pub struct Manifest {
     #[serde(default)]
     lans: Vec<LanLease>,
     pub parent: String,
+    #[cfg(target_arch = "x86_64")]
     pub kvm: Saved,
     pub devices: Devices,
     #[serde(default)]
@@ -39,6 +47,7 @@ pub struct SavedSeed {
     pub optical: Channel,
 }
 
+#[cfg(target_arch = "x86_64")]
 #[derive(Serialize)]
 struct SavedSeedRef<'a> {
     image: &'a [u8],
@@ -54,6 +63,7 @@ impl Manifest {
         }
     }
 }
+#[cfg(target_arch = "x86_64")]
 #[derive(Serialize)]
 struct ManifestRef<'a> {
     version: u32,
@@ -298,6 +308,7 @@ impl Store {
         Ok(image)
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub fn save(
         &self,
         job: &Snapshot,
@@ -407,6 +418,7 @@ fn allocated_bytes(dir: &Path) -> Result<u64> {
     Ok(total)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn full_ram(path: &Path, memory: &crate::memory::Memory) -> Result<()> {
     let file = File::create(path.join("ram.raw"))?;
     file.set_len(memory.len as u64)?;

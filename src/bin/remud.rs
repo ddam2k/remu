@@ -13,15 +13,19 @@ enum Role {
     Combined,
     Controller,
     Node,
+    Networkonly,
     Standalone,
 }
 
 #[derive(Parser)]
-#[command(version, about = "Manage Linux KVM virtual machines over REST")]
+#[command(
+    version,
+    about = "Manage remu virtual machines and cluster networking over REST"
+)]
 struct Options {
     #[arg(
         long,
-        help = "API listener (node default: 0.0.0.0:8080; otherwise: 127.0.0.1:8080)"
+        help = "API listener (node/networkonly: 0.0.0.0:8080; otherwise: 127.0.0.1:8080)"
     )]
     listen: Option<SocketAddr>,
     #[arg(long,default_value=api::ROOT)]
@@ -32,6 +36,12 @@ struct Options {
     token_file: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "combined")]
     role: Role,
+    #[arg(
+        long,
+        conflicts_with = "role",
+        help = "Shorthand for --role networkonly"
+    )]
+    networkonly: bool,
     #[arg(long, env = "REMU_DATABASE_URL", hide_env_values = true)]
     database_url: Option<String>,
     #[arg(long, default_value = "default")]
@@ -61,16 +71,28 @@ struct Options {
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
+    let role = if options.networkonly {
+        Role::Networkonly
+    } else {
+        options.role
+    };
     let listen = options.listen.unwrap_or_else(|| {
-        match options.role {
-            Role::Node => "0.0.0.0:8080",
+        match role {
+            Role::Node | Role::Networkonly => "0.0.0.0:8080",
             _ => api::LISTEN,
         }
         .parse()
         .expect("valid default listener")
     });
-    if matches!(options.role, Role::Node | Role::Standalone) {
-        if matches!(options.role, Role::Standalone) {
+    if matches!(role, Role::Networkonly) {
+        return server::serve_network_only(listen, options.snapshots, options.token_file).await;
+    }
+    ensure!(
+        cfg!(target_arch = "x86_64") || matches!(role, Role::Controller),
+        "VM hosting requires x86-64 Linux; use --role networkonly on this node"
+    );
+    if matches!(role, Role::Node | Role::Standalone) {
+        if matches!(role, Role::Standalone) {
             ensure!(
                 listen.ip().is_loopback(),
                 "REST listener must use a loopback IP"
@@ -94,7 +116,7 @@ async fn main() -> Result<()> {
     let token = options
         .token_file
         .unwrap_or_else(|| options.snapshots.join("api.token"));
-    if matches!(options.role, Role::Controller) {
+    if matches!(role, Role::Controller) {
         return cluster::serve(
             listen,
             token,

@@ -466,8 +466,11 @@ impl Drop for Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "x86_64")]
     use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, kvm_userspace_memory_region};
+    #[cfg(target_arch = "x86_64")]
     use kvm_ioctls::{Kvm, VcpuExit};
+    #[cfg(target_arch = "x86_64")]
     use std::hint::black_box;
 
     #[test]
@@ -534,6 +537,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn kvm_dirty_log_skips_unwritten_video_pages() {
         let Ok(kvm) = Kvm::new() else { return };
@@ -583,6 +587,7 @@ mod tests {
         unsafe { vm.set_user_memory_region(video_region) }.unwrap();
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore = "run with cargo test --release --lib benchmark_idle_video_capture -- --ignored --nocapture"]
     fn benchmark_idle_video_capture() {

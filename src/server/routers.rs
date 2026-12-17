@@ -162,6 +162,9 @@ async fn create_service(
     body: Bytes,
 ) -> Http<(StatusCode, Json<RouterServiceStatus>)> {
     app.auth(&headers)?;
+    if app.0.network_only {
+        return Err(conflict("VM hosting is disabled on this networkonly node"));
+    }
     let config: RouterServiceConfig = serde_json::from_slice(&body).map_err(bad)?;
     if !(1..=128).contains(&config.max_pending)
         || !(1..=120).contains(&config.request_timeout_secs)

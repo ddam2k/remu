@@ -64,6 +64,8 @@ pub(crate) struct DiskDemand {
 #[derive(Deserialize, Serialize)]
 pub(crate) struct NodeSample {
     pub instance: String,
+    #[serde(default)]
+    pub network_only: bool,
     pub total: Resources,
     pub memory_available_mib: u64,
     pub disk_free_bytes: u64,
@@ -248,6 +250,8 @@ pub struct NodeStatus {
     pub underlay_ip: Option<Ipv4Addr>,
     pub ingress_bind_ip: Ipv4Addr,
     pub network_ready: bool,
+    #[serde(default)]
+    pub network_only: bool,
     pub state: String,
     pub total: Resources,
     pub allocated: Resources,

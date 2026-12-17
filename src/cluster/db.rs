@@ -34,6 +34,16 @@ pub(super) enum Reservation {
 }
 
 impl StoredNode {
+    pub fn network_only(&self) -> bool {
+        self.sample
+            .as_ref()
+            .is_some_and(|sample| sample.network_only)
+    }
+
+    pub fn ready_for_vms(&self) -> bool {
+        self.fresh && !self.network_only()
+    }
+
     fn from_row(row: Row) -> Result<Self> {
         Ok(Self {
             endpoint: Endpoint {
@@ -81,7 +91,7 @@ impl StoredNode {
                     active += 1;
                 }
             }
-            if self.fresh {
+            if self.ready_for_vms() {
                 available = Resources {
                     cpus: total.cpus.saturating_sub(allocated.cpus),
                     memory_mib: total
@@ -98,6 +108,7 @@ impl StoredNode {
             underlay_ip: self.endpoint.underlay_ip,
             ingress_bind_ip: self.ingress_bind_ip,
             network_ready: self.network_ready,
+            network_only: self.network_only(),
             state: if self.fresh {
                 "ready"
             } else if self.seen.is_some() {
@@ -271,11 +282,18 @@ impl Controller {
 
     pub(super) async fn iso_node(&self, exclude: Option<&str>) -> Result<Option<Endpoint>> {
         let slot = self.db().await?;
-        let row = slot.as_ref().unwrap().query_opt(
-            &format!("SELECT name,url,token FROM remu_cluster_node
-              WHERE cluster=$1 AND {FRESH} AND name IS DISTINCT FROM $2::text ORDER BY name LIMIT 1"),
-            &[&self.0.name, &exclude],
-        ).await?;
+        let row = slot
+            .as_ref()
+            .unwrap()
+            .query_opt(
+                &format!(
+                    "SELECT name,url,token FROM remu_cluster_node
+              WHERE cluster=$1 AND {FRESH} AND name IS DISTINCT FROM $2::text
+                AND sample->>'network_only' IS DISTINCT FROM 'true' ORDER BY name LIMIT 1"
+                ),
+                &[&self.0.name, &exclude],
+            )
+            .await?;
         Ok(row.map(|row| Endpoint {
             name: row.get(0),
             url: row.get(1),
@@ -695,7 +713,7 @@ impl Controller {
                     name == &node.endpoint.name && instance == &sample.instance
                 })?;
                 let available = node.status(&tracked).available;
-                if !node.fresh
+                if !node.ready_for_vms()
                     || restart_node
                         .as_ref()
                         .is_some_and(|name| name != &node.endpoint.name)
@@ -1068,6 +1086,7 @@ mod tests {
             let client = slot.as_ref().unwrap();
             let sample = NodeSample {
                 instance: "instance".into(),
+                network_only: false,
                 total: Resources {
                     cpus: 4,
                     memory_mib: 4096,

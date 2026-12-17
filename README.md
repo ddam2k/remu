@@ -9,7 +9,7 @@ VM에서 CephFS 공유 폴더를 선택하면 `remud`의 전용 스레드가 `li
 
 ## 빌드 및 실행
 
-Linux x86-64, KVM 접근 권한, Rust 1.88 이상이 필요합니다. SeaBIOS 부팅에는 배포판의 독립 SeaBIOS ROM을 설치하거나 `--bios`를 지정합니다. 직접 부팅에는 펌웨어 파일이 필요 없으며, UEFI 부팅에는 바이너리에 포함된 OVMF를 사용합니다.
+VM 실행에는 Linux x86-64와 KVM 접근 권한이 필요합니다. Linux ARM64에서는 `networkonly` 역할로 클러스터 네트워크에 참여할 수 있습니다. 소스 빌드에는 Rust 1.88 이상이 필요합니다. SeaBIOS 부팅에는 배포판의 독립 SeaBIOS ROM을 설치하거나 `--bios`를 지정합니다. 직접 부팅에는 펌웨어 파일이 필요 없으며, UEFI 부팅에는 바이너리에 포함된 OVMF를 사용합니다.
 
 소스 빌드에는 내장 Docker 이미지 레이어 적용기를 위한 Go 1.24 이상과 컨테이너 실행기를 정적으로 링크할 수 있는 C 컴파일러가 필요합니다. 바이너리를 배포할 때는 [내장 OCI 적용기 라이선스 고지](licenses/oci-unpack-third-party-notices.txt)를 함께 제공합니다.
 
@@ -75,6 +75,8 @@ target/release/remu vm list --node lab-a
 `--role controller`와 `--role node`로 역할을 따로 실행할 수도 있습니다. 노드 API는 기본적으로 모든 IPv4 인터페이스에서 수신합니다. `node` 모드의 기본값은 `0.0.0.0:8080`이며 `--listen`으로 바꿀 수 있습니다. `combined` 모드의 노드 API는 기본값 `0.0.0.0:8081`을 사용하며 `--node-listen`으로 바꿀 수 있습니다. 예를 들어 `--node-listen 10.1.0.10:8081`은 해당 IP에서만 수신합니다. 컨트롤러 API의 기본 주소는 `127.0.0.1:8080`입니다.
 
 컨트롤러 CLI에서 `remu node add NAME --url URL --node-token-file PATH --underlay-ip 192.168.10.22`로 노드를 등록하고 `remu node delete NAME`으로 제거합니다. CLI 등록 URL은 로컬호스트 HTTP 또는 HTTPS를 사용합니다. 여러 컨트롤러를 운영하는 경우 모든 컨트롤러에서 도달할 수 있는 노드 URL을 등록합니다. `combined`의 자동 등록 주소는 기본적으로 노드 수신 주소를 사용하며, 모든 인터페이스에서 수신할 때는 루프백 주소를 사용합니다. `--node-url`로 등록 주소를 지정할 수도 있습니다. 등록 해제는 노드에 실행 중인 VM이 없을 때만 허용하며 VM 디스크 파일은 삭제하지 않습니다.
+
+`remud --role networkonly` 또는 `remud --networkonly`로 실행한 노드는 KVM 없이 VXLAN에 참여합니다. 위의 `remu node add` 명령으로 등록할 때 VXLAN에 사용할 사설 IPv4 주소를 지정합니다. `remu node show NAME`에는 `network_only: true`와 VM 배치 가능량 0이 표시됩니다. 클러스터 TCP·UDP 포트포워딩을 설정하면 이 노드도 외부 포트를 열고 다른 노드의 VM까지 트래픽을 중계합니다. ARM64 설치 및 클러스터 등록 절차는 [설치 가이드](release/arm64/INSTALL.ko.md)를 참고하세요.
 
 노드 등록 시 사설 `--underlay-ip`를 지정하면 기본망의 Linux 브리지와 VXLAN 장치, 피어별 전달 항목을 자동으로 설정합니다. 노드에는 `CAP_NET_ADMIN`, `ip`, `bridge`가 필요하며, 물리망에서는 피어 사이 UDP 4789가 통과해야 합니다. `remu network show default`에서 적용 세대와 오류를 확인할 수 있습니다. 적용에 실패하면 컨트롤러가 다시 시도합니다. underlay IP를 생략한 노드는 네트워크 없는 VM만 배치할 수 있습니다.
 

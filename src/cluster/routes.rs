@@ -219,7 +219,7 @@ pub(super) fn router(controller: Controller) -> Router {
 async fn all_snapshots(controller: &Controller) -> Http<Vec<api::Snapshot>> {
     let (nodes, _) = controller.inventory().await.map_err(internal)?;
     let mut snapshots = Vec::new();
-    for node in nodes {
+    for node in nodes.into_iter().filter(|node| !node.network_only()) {
         if !node.fresh {
             return Err(unavailable(format!(
                 "node {} is unreachable; snapshot list would be incomplete",
@@ -656,6 +656,9 @@ async fn raw_node(controller: &Controller, node: &str) -> Http<Endpoint> {
     if !selected.fresh {
         return Err(unavailable("node unreachable"));
     }
+    if selected.network_only() {
+        return Err(conflict("storage is disabled on this networkonly node"));
+    }
     Ok(selected.endpoint)
 }
 
@@ -671,7 +674,9 @@ async fn cephfs_collection(
         Method::POST => {
             let request: crate::cephfs::CreateShare =
                 serde_json::from_slice(&body).map_err(|error| bad(error.to_string()))?;
-            request.permissions().map_err(|error| bad(error.to_string()))?;
+            request
+                .permissions()
+                .map_err(|error| bad(error.to_string()))?;
             // Send the defaults explicitly so a legacy node cannot create the wrong mode.
             serde_json::to_vec(&request).map_err(internal)?.into()
         }
@@ -714,7 +719,7 @@ async fn cephfs_proxy(
         }
     }
     let (nodes, _) = controller.inventory().await.map_err(internal)?;
-    let mut ready = nodes.into_iter().filter(|node| node.fresh);
+    let mut ready = nodes.into_iter().filter(StoredNode::ready_for_vms);
     let node = ready.next().ok_or_else(|| unavailable("no ready node"))?;
     let path = format!(
         "/v1/node/storage/cephfs{}",
@@ -3175,13 +3180,15 @@ async fn vm_start(
     if !request.source_node.is_empty() {
         let source = nodes
             .iter()
-            .find(|node| node.endpoint.name == request.source_node && node.fresh)
+            .find(|node| node.endpoint.name == request.source_node && node.ready_for_vms())
             .ok_or_else(|| conflict("boot source node is unavailable"))?
             .endpoint
             .clone();
         let mut targets: Vec<_> = nodes
             .iter()
-            .filter(|node| node.fresh && target.is_none_or(|name| name == node.endpoint.name))
+            .filter(|node| {
+                node.ready_for_vms() && target.is_none_or(|name| name == node.endpoint.name)
+            })
             .collect();
         targets.sort_by_key(|node| {
             let available = node.status(&[]).available;
@@ -3289,7 +3296,7 @@ async fn vm_start(
     let mut tasks = tokio::task::JoinSet::new();
     for node in nodes
         .into_iter()
-        .filter(|node| node.fresh && target.is_none_or(|name| name == node.endpoint.name))
+        .filter(|node| node.ready_for_vms() && target.is_none_or(|name| name == node.endpoint.name))
     {
         let controller = controller.clone();
         let body = body.clone();

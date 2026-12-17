@@ -1,5 +1,8 @@
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-compile_error!("remu currently targets x86-64 Linux hosts");
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+compile_error!("remu requires x86-64 or ARM64 Linux");
 
 pub mod api;
 pub mod boot;
@@ -8,6 +11,7 @@ pub mod cephfs_virtio;
 pub mod cluster;
 pub mod disk;
 mod ingress;
+#[cfg(target_arch = "x86_64")]
 pub mod kvm;
 pub mod machine;
 pub mod memory;

@@ -74,6 +74,17 @@ pub(super) async fn resources(
     headers: HeaderMap,
 ) -> Http<Json<NodeSample>> {
     app.auth(&headers)?;
+    if app.0.network_only {
+        return Ok(Json(NodeSample {
+            instance: app.0.instance.clone(),
+            network_only: true,
+            total: Resources::default(),
+            memory_available_mib: 0,
+            disk_free_bytes: 0,
+            guests: Vec::new(),
+            forwards: app.0.lans.forward_loads(),
+        }));
+    }
     let memory = fs::read_to_string("/proc/meminfo").map_err(internal)?;
     let memory_mib = |label: &str| -> Result<u64> {
         Ok(memory
@@ -100,6 +111,7 @@ pub(super) async fn resources(
         .collect();
     Ok(Json(NodeSample {
         instance: app.0.instance.clone(),
+        network_only: false,
         total,
         memory_available_mib: memory_mib("MemAvailable:").map_err(internal)?,
         disk_free_bytes,

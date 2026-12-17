@@ -27,7 +27,15 @@ def main():
     parser.add_argument("--iso", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--snapshot", type=lambda path: Path(path).resolve())
     parser.add_argument("--forward-check", action="store_true")
+    parser.add_argument("--networkonly", action="store_true",
+        help="Run node A without VM hosting and verify remote TCP and UDP forwarding")
+    parser.add_argument("--networkonly-bin", type=lambda path: Path(path).resolve(), nargs="+",
+        help="Command to run the network-only daemon, such as an ARM64 emulator and binary")
     args = parser.parse_args()
+    if args.networkonly and args.snapshot:
+        parser.error("--snapshot requires VM storage on node A")
+    if args.networkonly_bin and not args.networkonly:
+        parser.error("--networkonly-bin requires --networkonly")
     if not os.environ.get("REMU_DATABASE_URL"):
         parser.error("set REMU_DATABASE_URL")
     cluster = "nat-" + uuid.uuid4().hex[:12]
@@ -84,14 +92,38 @@ def main():
                     "--snapshots", str(state_b)], stdout=output, stderr=output)
             processes.append(daemon_b)
             with (root / "a.log").open("w") as output:
-                daemon_a = subprocess.Popen([str(args.bin / "remud"), "--listen",
-                    api_a.removeprefix("http://"), "--node-listen", f"127.0.0.1:{local_a}",
-                    "--cluster", cluster, "--node-name", "node-a", "--underlay-ip",
-                    "10.230.0.1", "--snapshots", str(state_a)], stdout=output, stderr=output)
+                command_a = [str(args.bin / "remud"), "--listen",
+                    api_a.removeprefix("http://"), "--cluster", cluster, "--snapshots", str(state_a)]
+                if args.networkonly:
+                    command_a += ["--role", "controller"]
+                else:
+                    command_a += ["--node-listen", f"127.0.0.1:{local_a}",
+                        "--node-name", "node-a", "--underlay-ip", "10.230.0.1"]
+                daemon_a = subprocess.Popen(command_a, stdout=output, stderr=output)
             processes.append(daemon_a)
             try:
                 wait(lambda: cli("cluster", "status", check=False).returncode == 0,
                     "controller did not start", 20)
+                if args.networkonly:
+                    network_state = root / "network-a"
+                    network_url = f"http://127.0.0.1:{local_a}"
+                    node_token = network_state / "api.token"
+                    network_command = args.networkonly_bin or [args.bin / "remud"]
+                    with (root / "network-a.log").open("w") as output:
+                        processes.append(subprocess.Popen([*map(str, network_command), "--networkonly",
+                            "--listen", network_url.removeprefix("http://"),
+                            "--snapshots", str(network_state)], stdout=output, stderr=output))
+                    wait(node_token.is_file, "network-only token was not created", 20)
+                    wait(lambda: cli("node", "add", "node-a", "--url", network_url,
+                        "--node-token-file", str(node_token), "--underlay-ip", "10.230.0.1",
+                        check=False).returncode == 0, "network-only node did not join", 20)
+                    wait(lambda: json_cli("node", "show", "node-a")["network_only"],
+                        "controller did not observe network-only mode", 20)
+                    node = json_cli("node", "show", "node-a")
+                    assert node["available"] == {"cpus": 0, "memory_mib": 0, "disk_bytes": 0}
+                    rejected = cli("vm", "start", "--node", "node-a", "--name", "blocked",
+                        "--cdrom", str(args.iso), check=False)
+                    assert rejected.returncode, "controller accepted a VM on the network-only node"
                 wait(lambda: json_cli("cluster", "status")["nodes"] == 2,
                     "both nodes did not join", 20)
                 json_cli("network", "create", "egress", "--cidr", "10.42.30.0/24",
@@ -124,7 +156,7 @@ def main():
                 wait(lambda: "REMOTE_RESULT:0" in cli("vm", "console", "--log", vm).stdout
                     and "REMOTE_OK" in cli("vm", "console", "--log", vm).stdout,
                     "remote VM NAT TCP response was lost", 20)
-                if args.forward_check:
+                if args.forward_check or args.networkonly:
                     cli("vm", "send", vm,
                         "busybox nc -lk -p 8080 -e /bin/cat >/tmp/forward.log 2>&1 & echo FORWARD_STARTED")
                     wait(lambda: "FORWARD_STARTED" in cli("vm", "console", "--log", vm).stdout,
@@ -238,11 +270,16 @@ def main():
                         "copied snapshot did not cold boot on node B", 90)
                     cli("vm", "stop", cloned)
                 suffix = ", cross-node cold snapshot boot" if args.snapshot else ""
-                suffix += ", original-IP TCP and UDP forward" if args.forward_check else ""
+                if args.forward_check or args.networkonly:
+                    suffix += ", original-IP TCP and UDP forward"
+                if args.networkonly:
+                    suffix += ", network-only node A"
                 print(f"PASS {cluster}: node B Alpine VM → VXLAN → node A shared NAT → host TCP{suffix}")
             except Exception:
                 print((root / "a.log").read_text()[-3000:])
                 print((root / "b.log").read_text()[-3000:])
+                if args.networkonly and (root / "network-a.log").is_file():
+                    print((root / "network-a.log").read_text()[-3000:])
                 for label, command in [("a", ["bridge", "fdb", "show"]),
                     ("b", ["nsenter", "-t", str(peer.pid), "-n", "bridge", "fdb", "show"])]:
                     output = subprocess.check_output(command, text=True)

@@ -13,18 +13,23 @@ mod snapshot_admin;
 mod snapshots;
 mod storage;
 
+#[cfg(target_arch = "x86_64")]
 use crate::{
-    api::{
-        self, Boot, ConsoleSize, Guest, LanAttachment, LanLease, NetworkStats, Request, Snapshot,
-        SnapshotKind, SnapshotState, State,
-    },
-    boot,
+    api::Boot,
     disk::{self, Disk},
     kvm::{self, Vm},
     machine::{DEFAULT_MAC, Event, Machine, Seed},
-    net,
 };
-use anyhow::{Context, Result, ensure};
+use crate::{
+    api::{
+        self, ConsoleSize, Guest, LanAttachment, LanLease, NetworkStats, Request, Snapshot,
+        SnapshotKind, SnapshotState, State,
+    },
+    boot, net,
+};
+#[cfg(target_arch = "x86_64")]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -34,7 +39,9 @@ use axum::{
     routing::{get, post},
 };
 use serde::Deserialize;
-use snapshots::{Images, Manifest, Store};
+#[cfg(target_arch = "x86_64")]
+use snapshots::Images;
+use snapshots::{Manifest, Store};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, OpenOptions},
@@ -50,13 +57,14 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-use tokio::{
-    runtime::Handle,
-    sync::{Notify, Semaphore, watch},
-};
+use tokio::sync::{Notify, watch};
+#[cfg(target_arch = "x86_64")]
+use tokio::{runtime::Handle, sync::Semaphore};
 
 const CONSOLE_CAPACITY: usize = 256 << 10;
+#[cfg(target_arch = "x86_64")]
 const BOOT_SLOT_TIMEOUT: Duration = Duration::from_secs(4);
+#[cfg(target_arch = "x86_64")]
 const BOOT_CONSOLE_QUIET: Duration = Duration::from_millis(750);
 
 #[derive(Clone)]
@@ -64,6 +72,7 @@ struct App(Arc<Inner>);
 struct Inner {
     instance: String,
     token: String,
+    network_only: bool,
     store: Store,
     iso_root: Option<PathBuf>,
     guests: Mutex<HashMap<String, Arc<Entry>>>,
@@ -73,7 +82,9 @@ struct Inner {
     overlays: Mutex<HashMap<(String, String), crate::cluster::NetworkApply>>,
     forward_generations: Mutex<forwards::Generations>,
     shutdown: AtomicBool,
+    #[cfg(target_arch = "x86_64")]
     boot_slots: Arc<Semaphore>,
+    #[cfg(target_arch = "x86_64")]
     boot_vcpu_limit: usize,
 }
 struct Entry {
@@ -128,6 +139,7 @@ struct ResourceSample {
     at: Instant,
 }
 
+#[cfg(target_arch = "x86_64")]
 fn allocated_disk_bytes(board: &Machine) -> Option<u64> {
     let primary = board.disk.as_ref()?;
     std::iter::once(primary)
@@ -263,7 +275,30 @@ pub async fn serve(
     token: Option<PathBuf>,
     iso_root: Option<PathBuf>,
 ) -> Result<()> {
+    ensure!(
+        cfg!(target_arch = "x86_64"),
+        "VM hosting requires x86-64 Linux; use --role networkonly on this node"
+    );
+    #[cfg(target_arch = "x86_64")]
     kvm::open()?;
+    serve_node(listen, root, token, iso_root, false).await
+}
+
+pub async fn serve_network_only(
+    listen: SocketAddr,
+    root: PathBuf,
+    token: Option<PathBuf>,
+) -> Result<()> {
+    serve_node(listen, root, token, None, true).await
+}
+
+async fn serve_node(
+    listen: SocketAddr,
+    root: PathBuf,
+    token: Option<PathBuf>,
+    iso_root: Option<PathBuf>,
+    network_only: bool,
+) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()
         .recursive(true)
@@ -275,10 +310,12 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(listen).await?;
     // Reserve host capacity for already-running vCPUs and device workers
     // while a burst of new Linux guests enters early boot.
+    #[cfg(target_arch = "x86_64")]
     let boot_vcpu_limit = thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
     let app = App(Arc::new(Inner {
         instance: api::random_id()?,
         token,
+        network_only,
         store: Store::new(root),
         iso_root,
         guests: Mutex::new(HashMap::new()),
@@ -288,48 +325,26 @@ pub async fn serve(
         overlays: Mutex::new(HashMap::new()),
         forward_generations: Mutex::default(),
         shutdown: AtomicBool::new(false),
+        #[cfg(target_arch = "x86_64")]
         boot_slots: Arc::new(Semaphore::new(boot_vcpu_limit)),
+        #[cfg(target_arch = "x86_64")]
         boot_vcpu_limit,
     }));
     let router = Router::new()
-        .merge(artifacts::routes())
-        .merge(autoscale::routes())
         .merge(routers::routes())
-        .merge(storage::routes())
-        .merge(iso::routes())
-        .merge(snapshot_admin::routes())
         .route("/v1/node/resources", get(node::resources))
-        .route("/v1/node/inspect", post(node::inspect))
-        .route("/v1/node/boot-profile", post(node::boot_profile))
-        .route("/v1/node/vms/{vm}/tcp-probe", post(node::tcp_probe))
-        .route("/v1/node/vms/{vm}/tcp/{port}", get(ingress::tunnel))
         .route("/v1/node/networks/apply", post(overlay::apply))
         .route("/v1/node/network-forwards/apply", post(forwards::apply))
-        .route("/v1/node/network-forwards/delete", post(forwards::delete))
-        .route("/v1/vms", get(list).post(create))
-        .route("/v1/vms/{vm}", get(status).delete(delete))
-        .route("/v1/vms/{vm}/pause", post(pause))
-        .route("/v1/vms/{vm}/resume", post(resume))
-        .route("/v1/vms/{vm}/stop", post(stop))
-        .route("/v1/vms/{vm}/reboot", post(reboot))
-        .route("/v1/vms/{vm}/console", get(console).post(send))
-        .route(
-            "/v1/vms/{vm}/console/size",
-            get(console_ws::size).put(console_ws::set_size),
-        )
-        .route("/v1/vms/{vm}/screen", get(screen))
-        .route("/v1/vms/{vm}/screen/delta", post(screen_delta_stream))
-        .route("/v1/vms/{vm}/screen/ws", get(screen_ws::upgrade))
-        .route("/v1/vms/{vm}/console/ws", get(console_ws::upgrade))
-        .route("/v1/vms/{vm}/input", post(graphic_input))
-        .route("/v1/vms/{vm}/snapshots", post(snapshot))
-        .route("/v1/vms/{vm}/snapshots/{id}", get(snapshot_status))
-        .route(
-            "/v1/vms/{vm}/cdrom",
-            axum::routing::put(mount_iso).delete(unmount_iso),
-        )
-        .layer(DefaultBodyLimit::max(artifacts::CHUNK + (64 << 10)))
-        .with_state(app.clone());
+        .route("/v1/node/network-forwards/delete", post(forwards::delete));
+    let router = if network_only {
+        router
+            .route("/v1/vms", get(list).post(vm_disabled))
+            .route("/v1/node/inspect", post(vm_disabled))
+    } else {
+        router.merge(vm_routes())
+    }
+    .layer(DefaultBodyLimit::max(artifacts::CHUNK + (64 << 10)))
+    .with_state(app.clone());
     eprintln!("remud listening at http://{}", listener.local_addr()?);
     let on_shutdown = app.clone();
     axum::serve(listener, router)
@@ -364,6 +379,46 @@ pub async fn serve(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     Ok(())
+}
+
+fn vm_routes() -> Router<App> {
+    Router::new()
+        .merge(artifacts::routes())
+        .merge(autoscale::routes())
+        .merge(storage::routes())
+        .merge(iso::routes())
+        .merge(snapshot_admin::routes())
+        .route("/v1/node/inspect", post(node::inspect))
+        .route("/v1/node/boot-profile", post(node::boot_profile))
+        .route("/v1/node/vms/{vm}/tcp-probe", post(node::tcp_probe))
+        .route("/v1/node/vms/{vm}/tcp/{port}", get(ingress::tunnel))
+        .route("/v1/vms", get(list).post(create))
+        .route("/v1/vms/{vm}", get(status).delete(delete))
+        .route("/v1/vms/{vm}/pause", post(pause))
+        .route("/v1/vms/{vm}/resume", post(resume))
+        .route("/v1/vms/{vm}/stop", post(stop))
+        .route("/v1/vms/{vm}/reboot", post(reboot))
+        .route("/v1/vms/{vm}/console", get(console).post(send))
+        .route(
+            "/v1/vms/{vm}/console/size",
+            get(console_ws::size).put(console_ws::set_size),
+        )
+        .route("/v1/vms/{vm}/screen", get(screen))
+        .route("/v1/vms/{vm}/screen/delta", post(screen_delta_stream))
+        .route("/v1/vms/{vm}/screen/ws", get(screen_ws::upgrade))
+        .route("/v1/vms/{vm}/console/ws", get(console_ws::upgrade))
+        .route("/v1/vms/{vm}/input", post(graphic_input))
+        .route("/v1/vms/{vm}/snapshots", post(snapshot))
+        .route("/v1/vms/{vm}/snapshots/{id}", get(snapshot_status))
+        .route(
+            "/v1/vms/{vm}/cdrom",
+            axum::routing::put(mount_iso).delete(unmount_iso),
+        )
+}
+
+async fn vm_disabled(AxState(app): AxState<App>, headers: HeaderMap) -> Http<()> {
+    app.auth(&headers)?;
+    Err(conflict("VM hosting is disabled on this networkonly node"))
 }
 
 pub fn token_at(path: &Path) -> Result<String> {
@@ -647,6 +702,7 @@ fn restore_lans(request: &mut Request, saved: &[LanLease]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
 fn start_guest(
     app: &App,
     request: Request,
@@ -655,6 +711,9 @@ fn start_guest(
     reservation: Option<&str>,
     requested_id: Option<&str>,
 ) -> Http<(Guest, Arc<Entry>)> {
+    if app.0.network_only {
+        return Err(conflict("VM hosting is disabled on this networkonly node"));
+    }
     let id = match requested_id {
         Some(id) => id.to_owned(),
         None => format!("vm-{}", api::random_id().map_err(internal)?),
@@ -802,6 +861,18 @@ fn start_guest(
         return Err(internal(error));
     }
     Ok((guest, entry))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn start_guest(
+    _app: &App,
+    _request: Request,
+    _restored: Option<Manifest>,
+    _managed: bool,
+    _reservation: Option<&str>,
+    _requested_id: Option<&str>,
+) -> Http<(Guest, Arc<Entry>)> {
+    Err(conflict("VM hosting requires x86-64 Linux"))
 }
 
 async fn pause(
@@ -1222,6 +1293,7 @@ async fn change_media(entry: Arc<Entry>, path: String) -> Http<Json<Guest>> {
     Ok(Json(result))
 }
 
+#[cfg(target_arch = "x86_64")]
 fn reserve_boot(
     inner: &Inner,
     entry: &Entry,
@@ -1254,6 +1326,7 @@ fn reserve_boot(
     Some(output)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn work(
     inner: &Inner,
     entry: &Entry,
@@ -1713,6 +1786,7 @@ fn work(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn fallback(entry: &Entry, config: &Boot, error: &anyhow::Error) -> Boot {
     entry.output(
         format!(

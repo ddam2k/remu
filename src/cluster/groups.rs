@@ -379,11 +379,11 @@ impl Controller {
         }
         let source = nodes
             .iter()
-            .find(|node| node.endpoint.name == config.source_node && node.fresh)
+            .find(|node| node.endpoint.name == config.source_node && node.ready_for_vms())
             .context("service group source node is unavailable")?;
         let mut targets: Vec<_> = nodes
             .iter()
-            .filter(|node| node.fresh && ready_nodes.contains(&node.endpoint.name))
+            .filter(|node| node.ready_for_vms() && ready_nodes.contains(&node.endpoint.name))
             .collect();
         targets.sort_by_key(|node| {
             let available = node.status(&tracked).available;
