@@ -4,7 +4,7 @@ mod partition_table;
 mod uki;
 
 use crate::{
-    api::Boot,
+    api::{Boot, ContainerEnv},
     disk::{self, Disk, MAX_DISK},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -40,6 +40,7 @@ impl DiskImage {
     }
 }
 
+#[derive(Clone)]
 struct Partition {
     disk: Arc<DiskImage>,
     offset: u64,
@@ -371,13 +372,18 @@ fn publish(
     Ok(())
 }
 
-pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
-    let (disk, len) = if disk::overlay::is_overlay(volumes, path) {
+fn open_stopped_disk(path: &Path, volumes: &Path) -> Result<(DiskImage, u64)> {
+    Ok(if disk::overlay::is_overlay(volumes, path) {
         let disk = disk::overlay::open_read_only(volumes, path)?;
         let len = disk.len;
         (DiskImage::Overlay(Box::new(disk)), len)
     } else {
-        let file = File::open(path).context("open the stopped VM RAW disk")?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .context("open the stopped VM RAW disk")?;
         let metadata = file.metadata()?;
         let len = metadata.len();
         ensure!(
@@ -388,7 +394,11 @@ pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
             return Err(io::Error::last_os_error()).context("VM disk is in use");
         }
         (DiskImage::Raw(file), len)
-    };
+    })
+}
+
+pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
+    let (disk, len) = open_stopped_disk(path, volumes)?;
     let ranges = match &disk {
         DiskImage::Raw(file) => raw_partitions(file, len)?,
         DiskImage::Overlay(_) => partition_table::read(&disk, len)?,
@@ -452,7 +462,7 @@ pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
         }
     }
     if let Some(mut image) = found {
-        image.runtime_initrd("", &[])?;
+        image.runtime_initrd("", &[], None)?;
         return publish(path, &image.args, |kernel, initrd, hash| {
             image.write(kernel, initrd, hash)
         });
@@ -483,13 +493,110 @@ fn container_root(disk: &DiskImage, regions: &[Region]) -> bool {
             == Some(disk::container::ROOT_LABEL.as_bytes())
 }
 
+// Older Docker RAW imports can use a journal without the checksums required by
+// ext4-view. The importer flushes the original config before publishing the
+// disk, so its defaults can be read from the on-disk metadata in that case.
+struct ContainerPartition {
+    partition: Partition,
+    superblock: [u8; 1024],
+}
+
+impl ContainerPartition {
+    fn load(partition: Partition) -> Result<Self> {
+        const CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI);
+        let mut superblock = [0; 1024];
+        partition.read_at(1024, &mut superblock)?;
+        let uses_checksum = u32::from_le_bytes(superblock[0x64..0x68].try_into()?) & 0x400 != 0;
+        if uses_checksum {
+            let original = u32::from_le_bytes(superblock[0x3fc..].try_into()?);
+            ensure!(
+                original == !CRC.checksum(&superblock[..0x3fc]),
+                "invalid container superblock checksum"
+            );
+        }
+        // Clear EXT4_FEATURE_INCOMPAT_RECOVER in the reader's copy only.
+        superblock[0x60] &= !0x04;
+        if uses_checksum {
+            let checksum = !CRC.checksum(&superblock[..0x3fc]);
+            superblock[0x3fc..].copy_from_slice(&checksum.to_le_bytes());
+        }
+        Ok(Self {
+            partition,
+            superblock,
+        })
+    }
+}
+
+impl Ext4Read for ContainerPartition {
+    fn read(
+        &mut self,
+        offset: u64,
+        bytes: &mut [u8],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.partition.read_at(offset, bytes)?;
+        let start = offset.max(1024);
+        let end = (offset + bytes.len() as u64).min(2048);
+        if start < end {
+            bytes[(start - offset) as usize..(end - offset) as usize]
+                .copy_from_slice(&self.superblock[(start - 1024) as usize..(end - 1024) as usize]);
+        }
+        Ok(())
+    }
+}
+
+fn read_container_environment(disk: Arc<DiskImage>, root: Region) -> Result<Option<ContainerEnv>> {
+    let partition = Partition {
+        disk,
+        offset: root.offset,
+        len: root.len,
+    };
+    let fs = match ext4_view::Ext4::load(Box::new(partition.clone())) {
+        Err(ext4_view::Ext4Error::Incompatible(_)) => {
+            ext4_view::Ext4::load(Box::new(ContainerPartition::load(partition)?))?
+        }
+        result => result?,
+    };
+    let mut fs = BootFs::Ext4(fs);
+    let Some((len, file)) = fs.open_file(disk::container::CONFIG_PATH)? else {
+        return Ok(None);
+    };
+    let max = disk::container::MAX_CONFIG as u64;
+    ensure!(len <= max, "Docker process configuration exceeds 64 KiB");
+    let mut data = Vec::new();
+    file.take(max + 1).read_to_end(&mut data)?;
+    ensure!(
+        data.len() as u64 == len,
+        "invalid Docker process configuration size"
+    );
+    Ok(Some(disk::container::read_environment(&data)?))
+}
+
+pub(crate) fn container_environment(path: &Path, volumes: &Path) -> Result<Option<ContainerEnv>> {
+    let (disk, len) = open_stopped_disk(path, volumes)?;
+    let regions = partition_table::read(&disk, len).unwrap_or_default();
+    if !container_root(&disk, &regions) {
+        return Ok(None);
+    }
+    read_container_environment(Arc::new(disk), regions[1])
+}
+
 /// Extend the REmu initramfs for this boot while preserving the original disk.
 pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<RuntimeUki>)> {
     let len = disk.len;
     let disk = Arc::new(DiskImage::Overlay(Box::new(disk)));
     let mut prepared = None;
     let regions = partition_table::read(&disk, len).unwrap_or_default();
-    let needs_runtime = !config.shared_mount_path.is_empty() || container_root(&disk, &regions);
+    let docker_root = container_root(&disk, &regions);
+    let container_env = if let Some(env) = &config.container_env {
+        ensure!(
+            docker_root,
+            "container environment requires a Docker RAW image"
+        );
+        Some(env.encode()?)
+    } else {
+        None
+    };
+    let needs_runtime = !config.shared_mount_path.is_empty() || docker_root;
     for region in regions
         .into_iter()
         .filter(|region| needs_runtime && region.esp)
@@ -502,7 +609,11 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
             continue;
         };
         let serial_log = config.serial_log || image.is_container();
-        let patch = image.runtime_initrd(&config.shared_mount_path, &config.shared_group_users)?;
+        let patch = image.runtime_initrd(
+            &config.shared_mount_path,
+            &config.shared_group_users,
+            container_env.as_deref(),
+        )?;
         // Older container disks need the extracted kernel to apply a new command line.
         let direct = patch || (image.needs_quiet && config.kernel.is_empty());
         let quiet_profile = image.is_container() && !config.kernel.is_empty();
@@ -544,6 +655,10 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
             });
         }
     }
+    ensure!(
+        container_env.is_none() || prepared.is_some(),
+        "Docker image has no supported REmu container UKI"
+    );
     let DiskImage::Overlay(disk) =
         Arc::into_inner(disk).context("boot disk is still referenced")?
     else {

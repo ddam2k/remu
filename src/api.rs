@@ -107,10 +107,63 @@ pub(crate) struct BootProfileResult {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct ContainerEnv(pub std::collections::BTreeMap<String, String>);
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContainerDiskEnv {
+    pub disk: String,
+}
+
+impl std::fmt::Debug for ContainerEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContainerEnv")
+            .field("count", &self.0.len())
+            .finish()
+    }
+}
+
+impl ContainerEnv {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.0.iter().all(|(name, value)| !name.is_empty()
+                && !name.contains(['=', '\0'])
+                && !value.contains('\0')),
+            "invalid container environment variable name or value"
+        );
+        anyhow::ensure!(
+            self.0
+                .iter()
+                .map(|(name, value)| name.len() + value.len() + 2)
+                .sum::<usize>()
+                < crate::disk::container::MAX_CONFIG,
+            "container environment exceeds the configuration size limit"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn encode(&self) -> anyhow::Result<Vec<u8>> {
+        self.validate()?;
+        let mut data = Vec::new();
+        for (name, value) in &self.0 {
+            data.extend_from_slice(name.as_bytes());
+            data.push(b'=');
+            data.extend_from_slice(value.as_bytes());
+            data.push(0);
+        }
+        data.push(0);
+        Ok(data)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Boot {
     pub disk: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_env: Option<ContainerEnv>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub overlay_base: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,6 +210,7 @@ impl Default for Boot {
     fn default() -> Self {
         Self {
             disk: String::new(),
+            container_env: None,
             overlay_base: String::new(),
             overlay_size_bytes: None,
             data_disks: Vec::new(),

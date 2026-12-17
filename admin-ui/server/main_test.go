@@ -131,6 +131,13 @@ func TestAccessControlAndProxy(t *testing.T) {
 	if got := call("PUT", consoleSize, size, adminCookie, csrf); got.Code != 200 {
 		t.Fatalf("admin console size update: %d %s", got.Code, got.Body.String())
 	}
+	containerEnv := "/api/remu/vms/" + testVM + "/container-env"
+	if got := call("GET", containerEnv, "", viewerCookie, ""); got.Code != 403 {
+		t.Fatalf("viewer container environment read: %d", got.Code)
+	}
+	if got := call("GET", containerEnv, "", adminCookie, ""); got.Code != 200 {
+		t.Fatalf("admin container environment read: %d %s", got.Code, got.Body.String())
+	}
 	overlayPath := "/api/remu/storage/raw/node-a/clone/overlay"
 	overlay := `{"source":{"type":"raw","name":"base"}}`
 	if got := call("GET", overlayPath, "", adminCookie, ""); got.Code != 404 {
@@ -142,8 +149,8 @@ func TestAccessControlAndProxy(t *testing.T) {
 	if got := call("POST", overlayPath, overlay, adminCookie, csrf); got.Code != 200 {
 		t.Fatalf("admin overlay creation: %d %s", got.Code, got.Body.String())
 	}
-	if *calls != 6 {
-		t.Fatalf("upstream calls=%d, want 6", *calls)
+	if *calls != 7 {
+		t.Fatalf("upstream calls=%d, want 7", *calls)
 	}
 }
 

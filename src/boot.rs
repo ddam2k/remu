@@ -25,6 +25,18 @@ pub(crate) const FW_CFG_CONSOLE_SIZE: u16 = 0x100;
 const FW_CFG_CONSOLE_RESIZE: u16 = 0x101;
 
 pub fn validate(b: &Boot) -> Result<()> {
+    if let Some(env) = &b.container_env {
+        env.validate()?;
+        ensure!(
+            !b.disk.is_empty()
+                && !crate::rbd::is_uri(&b.disk)
+                && b.create_disk_gib == 0
+                && b.order == "disk"
+                && b.disk_controller == "virtio-blk"
+                && b.kernel.is_empty(),
+            "container environment requires an existing Docker RAW image booting from virtio-blk with its original kernel"
+        );
+    }
     ensure!(
         crate::machine::video::valid_display(b.vram_mib, b.max_width, b.max_height),
         "display requires 16/32/64 MiB VRAM and a supported maximum resolution"

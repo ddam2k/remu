@@ -129,26 +129,42 @@ static char *field(char **current, const char *end) {
     return start;
 }
 
-int main(void) {
-    char config[65536];
-    gid_t share_gid = read_share_gid();
-    if (chroot("/guest") || chdir("/"))
-        fail("enter container root");
-    int fd = open("/.remu-container/config", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0)
-        fail("open container process configuration");
+static size_t read_config(int fd, char *data, size_t size) {
     struct stat metadata;
     if (fstat(fd, &metadata))
         fail("stat container process configuration");
-    if (!S_ISREG(metadata.st_mode) || metadata.st_size <= 0 || metadata.st_size > (off_t)sizeof(config))
+    if (!S_ISREG(metadata.st_mode) || metadata.st_size <= 0 || metadata.st_size > (off_t)size)
         invalid("invalid process configuration size");
     FILE *stream = fdopen(fd, "r");
-    if (!stream || fread(config, 1, metadata.st_size, stream) != (size_t)metadata.st_size)
+    if (!stream || fread(data, 1, metadata.st_size, stream) != (size_t)metadata.st_size)
         fail("read container process configuration");
     fclose(stream);
+    return metadata.st_size;
+}
+
+static void set_default_environment(const char *home) {
+    if (setenv("HOME", *home ? home : "/", 0) ||
+        setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 0) ||
+        setenv("HOSTNAME", "remu-container", 0))
+        fail("set default container environment");
+}
+
+int main(void) {
+    char config[65536], environment[65536];
+    gid_t share_gid = read_share_gid();
+    int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    int env_fd = open("/remu-container-env", flags);
+    if (env_fd < 0 && errno != ENOENT)
+        fail("open VM container environment");
+    size_t env_size = env_fd < 0 ? 0 : read_config(env_fd, environment, sizeof(environment));
+    if (chroot("/guest") || chdir("/"))
+        fail("enter container root");
+    int fd = open("/.remu-container/config", flags);
+    if (fd < 0)
+        fail("open container process configuration");
 
     char *current = config;
-    const char *end = config + metadata.st_size;
+    const char *end = config + read_config(fd, config, sizeof(config));
     char *user = field(&current, end);
     const char *workdir = field(&current, end);
     const char *home = set_identity(user, share_gid);
@@ -156,14 +172,30 @@ int main(void) {
         fail("enter configured working directory");
     if (clearenv())
         fail("clear initramfs environment");
+    if (env_size)
+        set_default_environment(home);
     for (char *env; *(env = field(&current, end));) {
-        if (putenv(env))
+        if (env_size) {
+            char *separator = strchr(env, '=');
+            if (!separator)
+                invalid("invalid image environment variable");
+            *separator = '\0';
+            if (unsetenv(env))
+                fail("remove image environment variable");
+        } else if (putenv(env)) {
             fail("set container environment");
+        }
     }
-    if (setenv("HOME", *home ? home : "/", 0) ||
-        setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 0) ||
-        setenv("HOSTNAME", "remu-container", 0))
-        fail("set default container environment");
+    if (env_size) {
+        char *entry = environment;
+        const char *env_end = environment + env_size;
+        for (char *env; *(env = field(&entry, env_end));) {
+            if (putenv(env))
+                fail("set VM container environment");
+        }
+    } else {
+        set_default_environment(home);
+    }
 
     char **argv = calloc((end - current) + 1, sizeof(*argv));
     if (!argv)

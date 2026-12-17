@@ -23,6 +23,7 @@ use tokio_tungstenite::{
 };
 
 mod boot_settings;
+mod container_env;
 mod ingress;
 mod raw_qcow2;
 mod storage_attachments;
@@ -175,6 +176,14 @@ pub(super) fn router(controller: Controller) -> Router {
         )
         .route("/v1/vms", get(vm_list).post(vm_start))
         .route("/v1/storage/attachments", get(storage_attachments::list))
+        .route(
+            "/v1/storage/container-env/{node}",
+            axum::routing::post(container_env::disk),
+        )
+        .route(
+            "/v1/vms/{vm}/container-env",
+            get(container_env::get).put(container_env::update),
+        )
         .route("/v1/vms/{vm}", get(vm_status).delete(vm_delete))
         .route("/v1/vms/{vm}/start", axum::routing::post(vm_restart))
         .route(

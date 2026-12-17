@@ -726,6 +726,8 @@ func allowedRemu(method string, p []string) bool {
 		switch p[1] {
 		case "attachments":
 			return len(p) == 2 && method == "GET"
+		case "container-env":
+			return len(p) == 3 && validName(p[2]) && method == "POST"
 		case "iso":
 			if len(p) == 2 {
 				return method == "GET"
@@ -789,7 +791,7 @@ func allowedRemu(method string, p []string) bool {
 			if p[2] == "compute" {
 				return method == "PUT"
 			}
-			if p[2] == "boot" || p[2] == "settings" {
+			if p[2] == "boot" || p[2] == "settings" || p[2] == "container-env" {
 				return method == "GET" || method == "PUT"
 			}
 			if p[2] == "cdrom" {
@@ -862,7 +864,8 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		return
 	}
 	qcow2 := rawQCOW2Path(parts)
-	if (r.Method != "GET" || qcow2) && s.User.Role == "viewer" {
+	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && parts[2] == "container-env"
+	if (r.Method != "GET" || qcow2 || vmEnvironment) && s.User.Role == "viewer" {
 		fail(w, 403, "operator required")
 		return
 	}
@@ -898,6 +901,9 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		body = http.MaxBytesReader(w, r.Body, qcow2UploadLimit)
 	} else if r.Method != "GET" {
 		limit := int64(64 << 10)
+		if vmEnvironment || (len(parts) == 1 && parts[0] == "vms" && r.Method == "POST") {
+			limit = 512 << 10
+		}
 		if parts[0] == "ingress-certificates" || parts[0] == "ingresses" {
 			limit = 256 << 10
 		}

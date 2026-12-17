@@ -3,6 +3,8 @@ import { computed,onMounted,ref,watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useRoute } from 'vue-router'
 import { remu, request } from '../api'
+import ContainerEnvironment from '../components/ContainerEnvironment.vue'
+import { environmentRows, environmentValues } from '../containerEnv'
 const router=useRouter(),route=useRoute(),nodes=ref([]),networks=ref([]),rbdImages=ref([]),shares=ref([]),isoImages=ref([]),error=ref(''),busy=ref(false),advanced=ref(false),raw=ref('')
 let requestKey=crypto.randomUUID().replaceAll('-',''),submittedPayload=''
 const linkedSnapshot = route.query.snapshot
@@ -23,6 +25,7 @@ const overlayEnabled=ref(false), overlayBase=ref(''), overlayImages=ref([]), loa
 const overlaySizeGiB=ref('')
 const cloudInitEnabled = ref(false), cloudPassword = ref(''), cloudKey = ref(0), sshPasswordAuth = ref(false)
 const sshKeys = ref([]), loadingKeys = ref(false), sshKeysError = ref('')
+const dockerEnv = ref(null), dockerEnvRows = ref(null), dockerEnvError = ref('')
 
 async function loadSnapshots() {
   if (loadingSnapshots.value) return
@@ -79,6 +82,29 @@ watch(selectedBase, base=>{overlaySizeGiB.value=base ? base.size_bytes/bytesPerG
 const bootDisk=computed(()=>{
   if (overlayEnabled.value) return selectedBase.value?.path.replace(/[^/]+$/,diskFilename.value) ?? ''
   return creatingDisk.value ? (newDiskPath.value.trim()||suggestedDiskPath.value) : disk.value.trim()
+})
+const dockerDiskNode = computed(() => usingOverlay.value ? targetNode.value : (sourceNode.value || targetNode.value))
+const dockerDisk = computed(() => overlayEnabled.value ? selectedBase.value?.path : bootDisk.value)
+watch([source, dockerDisk, dockerDiskNode, creatingDisk], ([type, path, node, create], _, onCleanup) => {
+  dockerEnv.value = null
+  dockerEnvRows.value = null
+  dockerEnvError.value = ''
+  if (type !== 'disk' || !path || !node || create || path.startsWith('rbd:')) return
+  const request = new AbortController()
+  const timer = setTimeout(async () => {
+    try {
+      const env = await remu(`storage/container-env/${encodeURIComponent(node)}`, {
+        method: 'POST', body: { disk: path }, signal: request.signal,
+      })
+      if (!request.signal.aborted && env) {
+        dockerEnv.value = env
+        dockerEnvRows.value = environmentRows(env)
+      }
+    } catch (e) {
+      if (!request.signal.aborted && path === route.query.rawPath && e.status !== 404) dockerEnvError.value = e.message
+    }
+  }, 250)
+  onCleanup(() => { clearTimeout(timer); request.abort() })
 })
 let baseRequest=0
 watch([overlayEnabled,targetNode],async ([enabled,node])=>{
@@ -161,6 +187,15 @@ async function submit(){busy.value=true;error.value='';try{
       ssh_password_auth: sshPasswordAuth.value,
     }
   }
+  if (dockerEnvRows.value && body.boot?.disk === bootDisk.value &&
+      (body.source_node || targetNode.value) === dockerDiskNode.value && body.boot.container_env === undefined) {
+    const env = environmentValues(dockerEnvRows.value)
+    const names = Object.keys(env)
+    if (names.length !== Object.keys(dockerEnv.value).length ||
+        names.some(name => !Object.hasOwn(dockerEnv.value, name) || env[name] !== dockerEnv.value[name])) {
+      body.boot = { ...body.boot, container_env: env }
+    }
+  }
   const encoded=new TextEncoder().encode(JSON.stringify(body)+'|'+targetNode.value)
   const fingerprint=String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256',encoded)))
   if(submittedPayload&&submittedPayload!==fingerprint)requestKey=crypto.randomUUID().replaceAll('-','')
@@ -224,6 +259,14 @@ async function submit(){busy.value=true;error.value='';try{
           <p v-else-if="!snapshots.length" class="muted wide">선택할 수 있는 완료된 스냅샷이 없습니다.</p>
           <p v-else-if="linkedSnapshot && !selectedSnapshot" class="muted wide">링크의 스냅샷을 사용할 수 없습니다. 목록에서 다른 스냅샷을 선택하세요.</p>
         </div>
+      </section>
+      <section v-if="dockerEnvRows || dockerEnvError" class="panel padded">
+        <h2>Docker 환경 변수</h2>
+        <p v-if="dockerEnvError" class="error-banner" role="alert">{{ dockerEnvError }}</p>
+        <template v-if="dockerEnvRows">
+          <p class="muted">이미지의 환경 변수를 불러왔습니다. 여기서 변경한 값은 이 VM에 적용됩니다.</p>
+          <ContainerEnvironment v-model="dockerEnvRows" />
+        </template>
       </section>
       <section v-if="source==='disk'" class="panel padded">
         <h2>cloud-init</h2>

@@ -1,5 +1,5 @@
 use super::{MAX_DISK, overlay, sparse_copy, sparse_copy_range};
-use crate::api::CreateDockerRaw;
+use crate::api::{ContainerEnv, CreateDockerRaw};
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use object::{LittleEndian, Object, ObjectSection, read::pe::PeFile64};
@@ -32,7 +32,8 @@ const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
 const UKI: &str = "::/EFI/BOOT/BOOTX64.EFI";
 const INIT: &[u8] = include_bytes!("container/init.sh");
 const OCI_UNPACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/remu-oci-unpack"));
-const MAX_CONFIG: usize = 64 << 10;
+pub(crate) const MAX_CONFIG: usize = 64 << 10;
+pub(crate) const CONFIG_PATH: &str = "/.remu-container/config";
 
 pub(crate) fn default_quiet(args: &mut String) -> bool {
     if args
@@ -443,6 +444,45 @@ impl ImageConfig {
         );
         Ok(config)
     }
+}
+
+pub(crate) fn read_environment(data: &[u8]) -> Result<ContainerEnv> {
+    let config = data
+        .strip_suffix(&[0])
+        .context("truncated Docker process configuration")?;
+    let mut fields = std::str::from_utf8(config)?.split('\0');
+    fields.next().context("missing Docker user")?;
+    fields.next().context("missing Docker working directory")?;
+    let mut env = BTreeMap::new();
+    loop {
+        let entry = fields
+            .next()
+            .context("missing Docker environment terminator")?;
+        if entry.is_empty() {
+            break;
+        }
+        let (name, value) = entry
+            .split_once('=')
+            .context("invalid Docker environment entry")?;
+        ensure!(!name.is_empty(), "empty Docker environment variable name");
+        env.insert(name.to_owned(), value.to_owned());
+    }
+    ensure!(
+        fields.next().is_some_and(|command| !command.is_empty()),
+        "Docker image has no entrypoint or command"
+    );
+    Ok(ContainerEnv(env))
+}
+
+#[cfg(test)]
+#[test]
+fn docker_environment_keeps_empty_values_and_preserves_value_bytes() -> Result<()> {
+    let config = b"1000:1000\0/app\0EMPTY=\0UPDATE=a=b\nnext\0\0/bin/app\0";
+    let env = read_environment(config)?;
+    assert_eq!(env.encode()?, b"EMPTY=\0UPDATE=a=b\nnext\0\0");
+    assert_eq!(ContainerEnv::default().encode()?, b"\0");
+    assert!(read_environment(b"root\0/\0KEY=value\0/bin/app\0").is_err());
+    Ok(())
 }
 
 pub(crate) fn import(volumes: &Path, destination: &Path, request: CreateDockerRaw) -> Result<()> {

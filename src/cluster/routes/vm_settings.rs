@@ -127,11 +127,11 @@ fn lan_settings(request: &Request) -> (Option<String>, bool) {
     (Some(name), true)
 }
 
-const SELECT: &str = "SELECT v.request, v.guest, v.observed,
-    EXISTS (SELECT 1 FROM remu_cluster_service_member m WHERE m.cluster=v.cluster AND m.vm_id=v.id)
+pub(super) const SELECT: &str = "SELECT v.request, v.guest, v.observed,
+    EXISTS (SELECT 1 FROM remu_cluster_service_member m WHERE m.cluster=v.cluster AND m.vm_id=v.id), v.node
     FROM remu_cluster_vm v WHERE v.cluster=$1 AND v.id=$2";
 
-fn read_row(row: tokio_postgres::Row) -> Http<(Request, Guest, bool)> {
+pub(super) fn read_row(row: tokio_postgres::Row) -> Http<(Request, Guest, bool)> {
     let request = serde_json::from_value(row.get(0)).map_err(internal)?;
     let guest: Guest = serde_json::from_value(row.get(1)).map_err(internal)?;
     let editable = row.get::<_, bool>(2) && guest.state.finished() && !row.get::<_, bool>(3);
