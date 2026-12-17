@@ -503,11 +503,17 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
         };
         let serial_log = config.serial_log || image.is_container();
         let patch = image.runtime_initrd(&config.shared_mount_path)?;
-        if patch || serial_log != config.serial_log {
+        // Older container disks need the extracted kernel to apply a new command line.
+        let direct = patch || (image.needs_quiet && config.kernel.is_empty());
+        let quiet_profile = image.is_container() && !config.kernel.is_empty();
+        if direct || quiet_profile || serial_log != config.serial_log {
             ensure!(prepared.is_none(), "more than one REmu UKI found");
             let mut config = config.clone();
             config.serial_log = serial_log;
-            if !patch {
+            if !direct {
+                if quiet_profile {
+                    disk::container::default_quiet(&mut config.append);
+                }
                 prepared = Some(RuntimeUki {
                     _files: None,
                     config,

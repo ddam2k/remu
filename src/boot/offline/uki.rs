@@ -78,6 +78,7 @@ pub(super) struct Image {
     legacy_init: Vec<u8>,
     oci_init: Option<OciInit>,
     pub args: String,
+    pub(super) needs_quiet: bool,
 }
 
 struct OciInit {
@@ -234,6 +235,7 @@ fn parse(data: Vec<u8>) -> Result<Option<Image>> {
     });
     let mut legacy_init = Vec::new();
     let mut oci_init = None;
+    let mut needs_quiet = false;
     if is_oci {
         let archive = decompress(&data[initrd.clone()])?;
         let range = cpio_range(&archive, "init")?.context("REmu OCI initramfs has no /init")?;
@@ -245,6 +247,7 @@ fn parse(data: Vec<u8>) -> Result<Option<Image>> {
             })
             .transpose()?;
         let container = cpio_range(&archive, "bin/remu-workload")?.is_some();
+        needs_quiet = container && container::default_quiet(&mut args);
         let has_log = cpio_range(&archive, "bin/remu-start")?.is_some_and(|range| {
             std::str::from_utf8(&archive[range]).is_ok_and(|start| start.contains("/dev/ttyS1"))
         });
@@ -269,6 +272,7 @@ fn parse(data: Vec<u8>) -> Result<Option<Image>> {
         legacy_init,
         oci_init,
         args,
+        needs_quiet,
     }))
 }
 
@@ -452,6 +456,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn container_quiet_respects_explicit_kernel_verbosity() {
+        for (args, expected) in [
+            (
+                "console=ttyS0 rdinit=/init",
+                "quiet console=ttyS0 rdinit=/init",
+            ),
+            ("console=ttyS0 quiet", "console=ttyS0 quiet"),
+            ("console=ttyS0 debug", "console=ttyS0 debug"),
+            ("console=ttyS0 loglevel=7", "console=ttyS0 loglevel=7"),
+            (
+                "console=ttyS0 ignore_loglevel",
+                "console=ttyS0 ignore_loglevel",
+            ),
+            ("console=ttyS0 -- quiet", "quiet console=ttyS0 -- quiet"),
+        ] {
+            let mut effective = args.to_owned();
+            assert_eq!(container::default_quiet(&mut effective), args != expected);
+            assert_eq!(effective, expected);
+        }
+    }
+
+    #[test]
     fn adapts_only_the_legacy_efi_check() -> Result<()> {
         for init in [
             "#!/bin/busybox sh\necho ready\n",
@@ -497,6 +523,7 @@ mod tests {
                 needs_log: false,
             }),
             args: "console=ttyS0 rdinit=/init".into(),
+            needs_quiet: false,
         };
         assert!(image.runtime_initrd("/srv/team share")?);
         assert_eq!(image.args, "console=ttyS0 rdinit=/remu-direct-init");
@@ -529,6 +556,7 @@ mod tests {
                     needs_log: true,
                 }),
                 args: "console=ttyS0 rdinit=/init".into(),
+                needs_quiet: false,
             };
             assert!(image.runtime_initrd(mount_path)?);
             assert_eq!(image.args, "console=ttyS0 rdinit=/remu-direct-init");

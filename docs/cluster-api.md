@@ -51,11 +51,11 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`, CephFS 생성 본�
 
 관리 UI에서는 **디스크 및 공유 스토리지 → RAW → Docker 이미지 가져오기**를 사용한다. 반환된 `path`를 대상 노드 VM의 `boot.disk`에 지정하고 UEFI와 `virtio-blk`로 부팅한다. 이미지의 `ENTRYPOINT` 뒤에 `CMD`가 이어지고, `ENTRYPOINT`가 비어 있으면 `CMD`를 실행한다. 이미지의 `WORKDIR`, `USER`, `ENV` 설정이 적용된다. 컨테이너 프로세스는 부팅마다 한 번 실행되며 출력과 종료 상태는 VM 시리얼 콘솔에 기록된다. 루트 파일시스템은 오버레이에 쓰고, 환경변수 설정도 디스크에 저장된다.
 
-시리얼 콘솔 `ttyS0`는 별도의 BusyBox 루트 셸을 연다. 이미지에 셸이 없어도 이미지의 루트 파일시스템에서 명령을 실행할 수 있다. 콘솔 입력과 Ctrl+C는 시리얼 셸의 포그라운드 작업에 전달되고, 이미지의 실행 프로그램은 표준 입력으로 EOF를 받는다. 셸에서 `exit`하면 새 프롬프트가 열린다. 기존 Docker 이미지 VM에도 새 노드 데몬에서 다시 부팅할 때 적용된다.
+시리얼 콘솔 `ttyS0`는 별도의 BusyBox 루트 셸을 열고 부팅 실패 메시지를 표시한다. 기본 커널 인수 `quiet`는 일반 커널 부팅 메시지를 줄인다. 이미지에 셸이 없어도 이미지의 루트 파일시스템에서 명령을 실행할 수 있다. 콘솔 입력과 Ctrl+C는 시리얼 셸의 포그라운드 작업에 전달되고, 이미지의 실행 프로그램은 표준 입력으로 EOF를 받는다. 셸에서 `exit`하면 새 프롬프트가 열린다. 워크로드 출력은 읽기 전용 `ttyS1`에서 확인할 수 있다. 기존 Docker 이미지 VM에도 새 노드 데몬에서 콜드 부팅할 때 적용된다.
 
 노드 서비스는 OCI 레지스트리에서 매니페스트와 SHA-256으로 검증한 이미지 레이어를 직접 내려받는다. `remud`에 내장된 적용기가 격리된 설치 VM에서 OCI 레이어의 추가·교체·삭제를 처리한다. 레지스트리는 HTTPS로 접속하며 루프백 주소에는 HTTP를 사용한다. 사설 레지스트리의 자격 증명은 `remud` 서비스 계정의 `$DOCKER_CONFIG/config.json` 또는 `~/.docker/config.json`에서 읽는다. 자격 증명 도우미를 설정했다면 서비스의 `PATH`에서 해당 실행 파일을 찾을 수 있어야 한다.
 
-노드에 `container-base`가 없으면 같은 노드의 `ubuntu-24.04-uki-base` 또는 기존 이름인 `ubuntu-oci-24-04-uki-base`를 사용해 등록한다. 노드에서 `remu disk container-base /var/lib/remu/volumes`로 미리 등록할 수도 있다. 가져오기는 GNU coreutils, `qemu-system-x86_64`, `sfdisk`, `sgdisk`, `mkfs.ext4`, `mtools`, GNU `objcopy`, `cpio`가 필요하다. 베이스 최초 등록 시 정적 링크를 지원하는 `cc`도 필요하다.
+노드에 `container-base`가 없으면 같은 노드의 `ubuntu-24.04-uki-base` 또는 기존 이름인 `ubuntu-oci-24-04-uki-base`를 사용해 등록한다. 노드에서 `remu disk container-base /var/lib/remu/volumes`로 미리 등록할 수도 있다. 가져오기는 GNU coreutils, `qemu-system-x86_64`, `sfdisk`, `sgdisk`, `mkfs.ext4`, `mtools`, GNU `objcopy`, `cpio`가 필요하다. 베이스 최초 등록 시 정적 링크를 지원하는 `cc`도 필요하다. [새 Ubuntu 노드에서 베이스 만들기](container-base-build.md)
 
 변환은 공개 QCOW2 명세를 바탕으로 `remud`에 구현되어 있다. 압축 해제에는 `flate2`(`MIT OR Apache-2.0`)와 `ruzstd`(MIT)를 사용한다. `remud`를 재배포할 때는 [QCOW2 압축 라이선스 고지](qcow2-third-party-notices.txt)를 함께 제공한다.
 

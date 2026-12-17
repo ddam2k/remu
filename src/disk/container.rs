@@ -33,6 +33,20 @@ const INIT: &[u8] = include_bytes!("container/init.sh");
 const OCI_UNPACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/remu-oci-unpack"));
 const MAX_CONFIG: usize = 64 << 10;
 
+pub(crate) fn default_quiet(args: &mut String) -> bool {
+    if args
+        .split_ascii_whitespace()
+        .take_while(|&arg| arg != "--")
+        .any(|arg| {
+            matches!(arg, "quiet" | "debug" | "ignore_loglevel") || arg.starts_with("loglevel=")
+        })
+    {
+        return false;
+    }
+    args.insert_str(0, "quiet ");
+    true
+}
+
 struct Build {
     deadline: Instant,
 }
@@ -283,7 +297,7 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
         files.push("remu-virtiofs.ko");
     }
     pack(build, &runtime, &files, &dir.join("container.gz"))?;
-    replace_initrd(build, dir)?;
+    replace_uki_runtime(build, dir)?;
     run(
         build.command("mcopy")?.current_dir(dir).args([
             "-o",
@@ -309,9 +323,24 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
     Ok(base)
 }
 
-fn replace_initrd(build: &Build, dir: &Path) -> Result<()> {
+fn replace_uki_runtime(build: &Build, dir: &Path) -> Result<()> {
     let original = fs::read(dir.join("original.efi"))?;
     let image = PeFile64::parse(original.as_slice())?;
+    let cmdline = image
+        .section_by_name(".cmdline")
+        .context("Ubuntu UKI has no embedded kernel command line")?;
+    let mut args = std::str::from_utf8(cmdline.data()?)?
+        .trim_end_matches('\0')
+        .trim()
+        .to_owned();
+    ensure!(
+        !args.is_empty() && !args.contains('\0'),
+        "invalid Ubuntu UKI kernel command line"
+    );
+    default_quiet(&mut args);
+    args.push('\0');
+    let cmdline_size = args.len() as u64;
+    fs::write(dir.join("cmdline"), args)?;
     let alignment = u64::from(
         image
             .nt_headers()
@@ -325,28 +354,38 @@ fn replace_initrd(build: &Build, dir: &Path) -> Result<()> {
         .map(|section| section.address().saturating_add(section.size()))
         .max()
         .context("empty Ubuntu UKI")?;
-    let address = end.div_ceil(alignment) * alignment;
+    // Recreate .cmdline so its PE virtual size includes the longer command line.
+    let cmdline_address = end.div_ceil(alignment) * alignment;
+    let initrd_address = (cmdline_address + cmdline_size).div_ceil(alignment) * alignment;
     run(
         build.command("objcopy")?.current_dir(dir).args([
             "--remove-section",
             ".initrd",
+            "--remove-section",
+            ".cmdline",
             "original.efi",
-            "no-initrd.efi",
+            "stub.efi",
         ]),
-        "remove the Ubuntu initramfs from the container UKI",
+        "remove the Ubuntu initramfs and command line from the container UKI",
     )?;
     run(
         build.command("objcopy")?.current_dir(dir).args([
+            "--add-section",
+            ".cmdline=cmdline",
+            "--set-section-flags",
+            ".cmdline=contents,alloc,load,readonly,data",
+            "--change-section-vma",
+            &format!(".cmdline={cmdline_address:#x}"),
             "--add-section",
             ".initrd=container.gz",
             "--set-section-flags",
             ".initrd=contents,alloc,load,readonly,data",
             "--change-section-vma",
-            &format!(".initrd={address:#x}"),
-            "no-initrd.efi",
+            &format!(".initrd={initrd_address:#x}"),
+            "stub.efi",
             "container.efi",
         ]),
-        "add the container initramfs to the UKI",
+        "add the container initramfs and command line to the UKI",
     )?;
     Ok(())
 }
