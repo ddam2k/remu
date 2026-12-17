@@ -1496,8 +1496,8 @@ async fn forward_create(
         return Err(conflict("forward LAN requires a ready NAT gateway"));
     }
     tx.execute(
-        "INSERT INTO remu_cluster_forward(cluster,name,protocol,external_port,config)
-         VALUES($1,$2,$3,$4,$5)",
+        "INSERT INTO remu_cluster_forward(cluster,name,protocol,external_port,config,generation)
+         VALUES($1,$2,$3,$4,$5,nextval('remu_forward_generation'))",
         &[
             &controller.0.name,
             &config.name,
@@ -1640,7 +1640,7 @@ async fn forward_update(
     }
     if target_json != serde_json::to_value(&old.target).map_err(internal)? {
         tx.execute(
-            "UPDATE remu_cluster_forward SET config=$3,generation=generation+1
+            "UPDATE remu_cluster_forward SET config=$3,generation=nextval('remu_forward_generation')
              WHERE cluster=$1 AND name=$2",
             &[
                 &controller.0.name,
@@ -1687,7 +1687,7 @@ async fn forward_delete(
     controller.lock(&tx).await.map_err(internal)?;
     let updated = tx
         .execute(
-            "UPDATE remu_cluster_forward SET deleting=true,generation=generation+1
+            "UPDATE remu_cluster_forward SET deleting=true,generation=nextval('remu_forward_generation')
              WHERE cluster=$1 AND name=$2 AND NOT deleting",
             &[&controller.0.name, &name],
         )

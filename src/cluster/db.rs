@@ -169,6 +169,18 @@ impl Controller {
             )
             .await?;
         }
+        if version < 11 {
+            // Older node processes can still hold generations for deleted forwards.
+            tx.batch_execute(
+                "CREATE SEQUENCE remu_forward_generation AS bigint;
+                 SELECT setval('remu_forward_generation', GREATEST(COALESCE(MAX(generation),0),
+                     (extract(epoch FROM clock_timestamp()) * 1000000)::bigint))
+                 FROM remu_cluster_forward;",
+            )
+            .await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(11)", &[])
+                .await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],

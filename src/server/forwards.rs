@@ -1,11 +1,44 @@
 use super::{App, Http, bad, conflict, internal};
 use crate::{
-    cluster::{ForwardApplied, ForwardApply, ForwardDelete, valid_name},
+    cluster::{ForwardApplied, ForwardApply, ForwardDelete, ORDERED_FORWARD_HEADER, valid_name},
     net::{self, ForwardRule},
 };
 use anyhow::{Result, ensure};
 use axum::{Json, extract::State, http::HeaderMap};
-use std::net::SocketAddrV4;
+use std::{collections::HashMap, net::SocketAddrV4};
+
+#[derive(Default)]
+pub(super) struct Generations {
+    active: HashMap<(String, String), i64>,
+    // One request order per cluster fences late requests even after a rule is deleted.
+    last_ordered: HashMap<String, i64>,
+}
+
+impl Generations {
+    fn check(&self, key: &(String, String), generation: i64, ordered: bool) -> Result<()> {
+        ensure!(
+            self.active.get(key).is_none_or(|old| *old <= generation)
+                && (!ordered
+                    || self
+                        .last_ordered
+                        .get(&key.0)
+                        .is_none_or(|old| *old < generation)),
+            "stale forward generation"
+        );
+        Ok(())
+    }
+
+    fn record(&mut self, key: (String, String), generation: i64, ordered: bool, deleted: bool) {
+        if ordered {
+            self.last_ordered.insert(key.0.clone(), generation);
+        }
+        if deleted {
+            self.active.remove(&key);
+        } else {
+            self.active.insert(key, generation);
+        }
+    }
+}
 
 pub(super) async fn apply(
     State(app): State<App>,
@@ -27,6 +60,7 @@ pub(super) async fn apply(
     }
     let task = app.clone();
     let generation = wanted.generation;
+    let ordered = headers.contains_key(ORDERED_FORWARD_HEADER);
     tokio::task::spawn_blocking(move || -> Result<()> {
         let overlays = task.0.overlays.lock().unwrap();
         let network = overlays
@@ -42,10 +76,7 @@ pub(super) async fn apply(
         );
         let mut generations = task.0.forward_generations.lock().unwrap();
         let key = (wanted.cluster, wanted.name.clone());
-        ensure!(
-            generations.get(&key).is_none_or(|old| *old <= generation),
-            "stale forward generation"
-        );
+        generations.check(&key, generation, ordered)?;
         task.0.lans.upsert_forward(
             &wanted.lan,
             ForwardRule {
@@ -56,7 +87,7 @@ pub(super) async fn apply(
                 request_timeout_secs: wanted.request_timeout_secs,
             },
         )?;
-        generations.insert(key, generation);
+        generations.record(key, generation, ordered, false);
         Ok(())
     })
     .await
@@ -83,15 +114,13 @@ pub(super) async fn delete(
     }
     let task = app.clone();
     let generation = wanted.generation;
+    let ordered = headers.contains_key(ORDERED_FORWARD_HEADER);
     tokio::task::spawn_blocking(move || -> Result<()> {
         let mut generations = task.0.forward_generations.lock().unwrap();
         let key = (wanted.cluster, wanted.name.clone());
-        ensure!(
-            generations.get(&key).is_none_or(|old| *old <= generation),
-            "stale forward generation"
-        );
+        generations.check(&key, generation, ordered)?;
         task.0.lans.delete_forward(&wanted.lan, &wanted.name)?;
-        generations.insert(key, generation);
+        generations.record(key, generation, ordered, true);
         Ok(())
     })
     .await
@@ -101,4 +130,40 @@ pub(super) async fn delete(
         generation,
         ready: false,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleting_a_forward_forgets_its_legacy_generation() -> Result<()> {
+        let key = ("test".into(), "nginx".into());
+        let mut generations = Generations::default();
+        generations.record(key.clone(), 2, false, false);
+        assert!(generations.check(&key, 1, false).is_err());
+
+        generations.check(&key, 3, false)?;
+        generations.record(key.clone(), 3, false, true);
+        assert!(!generations.active.contains_key(&key));
+        generations.check(&key, 1, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_requests_cannot_revive_or_delete_a_recreated_forward() -> Result<()> {
+        let key = ("test".into(), "nginx".into());
+        let mut generations = Generations::default();
+        generations.record(key.clone(), 6, true, false);
+
+        generations.check(&key, 8, true)?;
+        generations.record(key.clone(), 8, true, true);
+        assert!(!generations.active.contains_key(&key));
+        assert!(generations.check(&key, 7, true).is_err());
+
+        generations.check(&key, 10, true)?;
+        generations.record(key.clone(), 10, true, false);
+        assert!(generations.check(&key, 9, true).is_err());
+        Ok(())
+    }
 }

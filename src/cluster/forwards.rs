@@ -141,6 +141,22 @@ impl Controller {
                     continue;
                 }
             }
+            // Allocate the request order while the desired generation is still current.
+            // A retried request gets a new order, without changing the desired generation.
+            let Some(order) = ({
+                let slot = self.db().await?;
+                slot.as_ref()
+                    .unwrap()
+                    .query_opt(
+                        "SELECT nextval('remu_forward_generation') FROM remu_cluster_forward
+                     WHERE cluster=$1 AND name=$2 AND generation=$3 AND deleting=$4 FOR SHARE",
+                        &[&self.0.name, &config.name, &generation, &deleting],
+                    )
+                    .await?
+                    .map(|row| row.get::<_, i64>(0))
+            }) else {
+                return Ok(());
+            };
             let (path, body) = if deleting {
                 (
                     "/v1/node/network-forwards/delete",
@@ -148,7 +164,7 @@ impl Controller {
                         cluster: self.0.name.clone(),
                         name: config.name.clone(),
                         lan: lan.clone(),
-                        generation,
+                        generation: order,
                     })?,
                 )
             } else {
@@ -158,7 +174,7 @@ impl Controller {
                         cluster: self.0.name.clone(),
                         name: config.name.clone(),
                         lan: lan.clone(),
-                        generation,
+                        generation: order,
                         bind_ip: node.ingress_bind_ip,
                         external_port: config.external_port,
                         protocol: config.protocol.clone(),
@@ -179,9 +195,7 @@ impl Controller {
             let error = match result {
                 Ok(reply) if reply.status.is_success() => {
                     match serde_json::from_slice::<ForwardApplied>(&reply.body) {
-                        Ok(applied)
-                            if applied.generation == generation && applied.ready != deleting =>
-                        {
+                        Ok(applied) if applied.generation == order && applied.ready != deleting => {
                             None
                         }
                         _ => Some("invalid node forward response".to_owned()),

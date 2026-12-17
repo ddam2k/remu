@@ -24,6 +24,7 @@ use tokio_postgres::{Client, Config};
 
 pub const VM_ID_HEADER: &str = "x-remu-vm-id";
 pub const INSTANCE_HEADER: &str = "x-remu-node-instance";
+pub(crate) const ORDERED_FORWARD_HEADER: &str = "x-remu-ordered-forward";
 
 pub(crate) fn valid_vm_id(id: &str) -> bool {
     id.strip_prefix("vm-")
@@ -426,6 +427,9 @@ impl Controller {
                         request = request
                             .header(VM_ID_HEADER, id)
                             .header(INSTANCE_HEADER, instance);
+                    }
+                    if path.starts_with("/v1/node/network-forwards/") {
+                        request = request.header(ORDERED_FORWARD_HEADER, "1");
                     }
                     request.send(body.as_ref())?
                 }
