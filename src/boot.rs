@@ -56,6 +56,24 @@ pub fn validate(b: &Boot) -> Result<()> {
         );
     }
     ensure!(
+        b.shared_group_users.is_empty() || !b.shared_mount_path.is_empty(),
+        "shared_group_users requires automatic shared folder mounting"
+    );
+    ensure!(
+        b.shared_group_users.len() <= 32
+            && b.shared_group_users.iter().all(|user| {
+                let name = user.strip_suffix('$').unwrap_or(user);
+                !name.is_empty()
+                    && name.len() <= 63
+                    && !name.starts_with('-')
+                    && !user.bytes().all(|byte| byte.is_ascii_digit())
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+            }),
+        "shared_group_users must contain at most 32 Linux account names"
+    );
+    ensure!(
         b.data_disks.len() <= 7,
         "a VM supports at most seven data disks"
     );
@@ -930,6 +948,25 @@ mod rbd_tests {
         }
         boot.shared_mount_path = "/data/team".into();
         boot.shared_folder.clear();
+        assert!(validate(&boot).is_err());
+    }
+
+    #[test]
+    fn share_group_users_are_names_and_require_an_automatic_mount() {
+        let mut boot = Boot {
+            disk: "test.raw".into(),
+            shared_folder: "remu-share/team".into(),
+            shared_mount_path: "/mnt/team".into(),
+            shared_group_users: vec!["nginx".into(), "service-account$".into()],
+            ..Boot::default()
+        };
+        validate(&boot).unwrap();
+        for name in ["", "42", "nginx:root", "guest\nroot", "-g"] {
+            boot.shared_group_users = vec![name.into()];
+            assert!(validate(&boot).is_err(), "accepted {name:?}");
+        }
+        boot.shared_group_users = vec!["nginx".into()];
+        boot.shared_mount_path.clear();
         assert!(validate(&boot).is_err());
     }
 }

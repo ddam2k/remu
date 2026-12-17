@@ -12,6 +12,7 @@ const loading = ref(false)
 const shares = ref([])
 const networks = ref([])
 const diskUris = ref('')
+const shareGroupUsers = ref('')
 const resolution = ref('')
 const disabled = computed(() => !props.stopped || !response.value?.editable ||
   props.unreachable || props.busy || auth.user.role === 'viewer')
@@ -23,6 +24,7 @@ function show(result) {
   response.value = result
   if (!result.settings) return
   diskUris.value = result.settings.data_disks.join('\n')
+  shareGroupUsers.value = (result.settings.share.shared_group_users ?? []).join('\n')
   resolution.value = `${result.settings.hardware.max_width}x${result.settings.hardware.max_height}`
 }
 
@@ -41,7 +43,10 @@ async function load() {
 }
 
 function changeShare() {
-  if (!form.value.share.shared_folder) form.value.share.shared_mount_path = ''
+  if (!form.value.share.shared_folder) {
+    form.value.share.shared_mount_path = ''
+    shareGroupUsers.value = ''
+  }
   else if (!form.value.share.shared_mount_path) form.value.share.shared_mount_path = '/mnt/remu-share'
 }
 
@@ -52,6 +57,13 @@ async function save() {
     ...form.value,
     hardware: { ...form.value.hardware, max_width, max_height },
     data_disks: diskUris.value.split('\n').map(uri => uri.trim()).filter(Boolean),
+  }
+  const share = form.value.share
+  const users = share.shared_folder && share.shared_mount_path
+    ? [...new Set(shareGroupUsers.value.split(/[,\s]+/).filter(Boolean))]
+    : []
+  if (users.length || share.shared_group_users !== undefined) {
+    body.share = { ...share, shared_group_users: users }
   }
   error.value = ''
   emit('busy', true)
@@ -157,6 +169,10 @@ onMounted(async () => {
           <label v-if="form.share.shared_folder">게스트 마운트 경로
             <input v-model.trim="form.share.shared_mount_path" maxlength="1024" placeholder="/mnt/remu-share">
             <small>부팅 시 자동으로 마운트합니다. 일반 Linux에서는 cloud-init이 필요합니다. 수동으로 마운트하려면 비워 두세요.</small>
+          </label>
+          <label v-if="form.share.shared_folder && form.share.shared_mount_path" class="wide">공유 그룹에 추가할 게스트 사용자
+            <textarea v-model="shareGroupUsers" rows="2" placeholder="nginx, deploy"></textarea>
+            <small>쉼표나 줄바꿈으로 구분하세요. 게스트에 없는 계정은 건너뜁니다.</small>
           </label>
         </div>
         <label v-if="response.rbd_data_disks">RBD 데이터 디스크 URI (줄마다 하나)

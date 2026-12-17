@@ -73,6 +73,7 @@ pub(crate) fn image(
     config: Option<&CloudInit>,
     instance_id: &str,
     mount_path: &str,
+    group_users: &[String],
 ) -> Result<Vec<u8>> {
     let mut user = json!({});
     if let Some(config) = config {
@@ -91,14 +92,16 @@ pub(crate) fn image(
     if !mount_path.is_empty() {
         let mount = "mkdir -p -- \"$1\"; if ! findmnt -n -t virtiofs -S remu-share -M \"$1\" >/dev/null; then mount -t virtiofs remu-share \"$1\"; fi";
         let group = include_str!("cloud-share-group.sh");
-        user["bootcmd"] = json!([[
-            "sh",
-            "-ec",
-            format!("{mount}\n{group}"),
-            "remu-share",
-            mount_path
-        ]]);
-        user["runcmd"] = json!([["sh", "-ec", group, "remu-share", mount_path]]);
+        let command = |script: &str| {
+            let args = ["sh", "-ec", script, "remu-share", mount_path]
+                .into_iter()
+                .chain(group_users.iter().map(String::as_str))
+                .collect::<Vec<_>>();
+            json!([args])
+        };
+        let mount_and_group = format!("{mount}\n{group}");
+        user["bootcmd"] = command(&mount_and_group);
+        user["runcmd"] = command(group);
     }
     let user = format!("#cloud-config\n{user}\n");
     let meta = format!("{}\n", json!({ "instance-id": instance_id }));
@@ -231,8 +234,8 @@ mod tests {
     fn seed_contains_default_account_settings_and_preserves_instance_identity() -> Result<()> {
         let config = config();
         let id = "vm-11111111111111111111111111111111";
-        let data = image(Some(&config), id, "")?;
-        assert_eq!(data, image(Some(&config), id, "")?);
+        let data = image(Some(&config), id, "", &[])?;
+        assert_eq!(data, image(Some(&config), id, "", &[])?);
         assert_eq!(&data[PRIMARY as usize * SECTOR + 40..][..6], b"CIDATA");
         let meta = &data[FIRST_FILE as usize * SECTOR..][..SECTOR];
         let meta_end = meta.iter().position(|&b| b == 0).unwrap();
@@ -275,13 +278,19 @@ mod tests {
     #[test]
     fn mount_only_seed_needs_no_login_configuration() -> Result<()> {
         let path = "/mnt/공유 디렉터리";
-        let data = image(None, "vm-test", path)?;
+        let data = image(None, "vm-test", path, &["nginx".into(), "missing".into()])?;
         let user = &data[(FIRST_FILE as usize + 1) * SECTOR..];
         let end = user.iter().position(|&b| b == 0).unwrap();
         let user: serde_json::Value =
             serde_json::from_slice(user[..end].strip_prefix(b"#cloud-config\n").unwrap())?;
         assert_eq!(user["bootcmd"][0][4], path);
         assert_eq!(user["runcmd"][0][4], path);
+        for key in ["bootcmd", "runcmd"] {
+            assert_eq!(
+                &user[key][0].as_array().unwrap()[5..],
+                &["nginx", "missing"]
+            );
+        }
         assert!(
             user["bootcmd"][0][2]
                 .as_str()

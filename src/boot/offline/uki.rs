@@ -95,7 +95,11 @@ impl Image {
         self.oci_init.as_ref().is_some_and(|init| init.container)
     }
 
-    pub(super) fn runtime_initrd(&mut self, mount_path: &str) -> Result<bool> {
+    pub(super) fn runtime_initrd(
+        &mut self,
+        mount_path: &str,
+        group_users: &[String],
+    ) -> Result<bool> {
         let Some(init) = &self.oci_init else {
             return Ok(false);
         };
@@ -153,6 +157,16 @@ impl Image {
                 0o100644,
                 mount_path.as_bytes(),
             );
+            if !group_users.is_empty() {
+                let mut users = group_users.join("\n");
+                users.push('\n');
+                cpio_entry(
+                    &mut extra,
+                    "remu-share-group-users",
+                    0o100644,
+                    users.as_bytes(),
+                );
+            }
             if !init.has_virtiofs {
                 let module = virtiofs_module(
                     init.release
@@ -539,10 +553,12 @@ mod tests {
             args: "console=ttyS0 rdinit=/init".into(),
             needs_quiet: false,
         };
-        assert!(image.runtime_initrd("/srv/team share")?);
+        assert!(image.runtime_initrd("/srv/team share", &["nginx".into(), "missing".into()])?);
         assert_eq!(image.args, "console=ttyS0 rdinit=/remu-direct-init");
         let archive = decompress(&image.legacy_init)?;
         let path = cpio_range(&archive, "remu-share-path")?.unwrap();
+        let users = cpio_range(&archive, "remu-share-group-users")?.unwrap();
+        assert_eq!(&archive[users], b"nginx\nmissing\n");
         assert_eq!(&archive[path], b"/srv/team share");
         assert!(cpio_range(&archive, "bin/remu-share-group")?.is_some());
         let init = cpio_range(&archive, DIRECT_INIT)?.unwrap();
@@ -573,7 +589,7 @@ mod tests {
                 args: "console=ttyS0 rdinit=/init".into(),
                 needs_quiet: false,
             };
-            assert!(image.runtime_initrd(mount_path)?);
+            assert!(image.runtime_initrd(mount_path, &[])?);
             assert_eq!(image.args, "console=ttyS0 rdinit=/remu-direct-init");
             let archive = decompress(&image.legacy_init)?;
             let inittab = cpio_range(&archive, "etc/inittab")?;

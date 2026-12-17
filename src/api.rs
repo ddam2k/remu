@@ -121,6 +121,8 @@ pub struct Boot {
     pub shared_folder: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub shared_mount_path: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_group_users: Vec<String>,
     pub disk_controller: String,
     pub create_disk_gib: u16,
     pub cdrom: String,
@@ -160,6 +162,7 @@ impl Default for Boot {
             data_disks: Vec::new(),
             shared_folder: String::new(),
             shared_mount_path: String::new(),
+            shared_group_users: Vec::new(),
             disk_controller: "ide".into(),
             create_disk_gib: 0,
             cdrom: String::new(),

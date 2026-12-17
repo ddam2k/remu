@@ -27,12 +27,21 @@ gid=$("$bb" stat -c %g "$target") || { echo 'REMU_SHARE_GROUP_FAILED: cannot rea
 printf '%s\n' "$gid" > /remu-share-gid
 login=0
 if [ -x /bin/remu-workload ]; then
+    login=
     config=/guest/.remu-container/config
-    [ ! -L /guest/.remu-container ] && [ ! -L "$config" ] && [ -f "$config" ] || exit 0
-    user=$("$bb" tr '\000' '\n' < "$config" | "$bb" head -n 1) || exit 0
-    login=${user%%:*}
+    if [ ! -L /guest/.remu-container ] && [ ! -L "$config" ] && [ -f "$config" ]; then
+        user=$("$bb" tr '\000' '\n' < "$config" | "$bb" head -n 1) || user=
+        login=${user%%:*}
+        login=${login:-0}
+    fi
+fi
+set -- "$login"
+if [ -f /remu-share-group-users ]; then
+    while IFS= read -r account; do
+        set -- "$@" "$account"
+    done < /remu-share-group-users
 fi
 case "$path" in
     /etc|/etc/passwd|/etc/group|/etc/gshadow) echo 'REMU_SHARE_GROUP_FAILED: mount covers the account database' ;;
-    *) "$bb" sh /bin/remu-share-group "$bb" /guest "$gid" "$login" || echo "REMU_SHARE_GROUP_FAILED: GID $gid" ;;
+    *) "$bb" sh /bin/remu-share-group "$bb" /guest "$gid" "$@" || echo "REMU_SHARE_GROUP_FAILED: GID $gid" ;;
 esac

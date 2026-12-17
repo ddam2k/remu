@@ -452,7 +452,7 @@ pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
         }
     }
     if let Some(mut image) = found {
-        image.runtime_initrd("")?;
+        image.runtime_initrd("", &[])?;
         return publish(path, &image.args, |kernel, initrd, hash| {
             image.write(kernel, initrd, hash)
         });
@@ -502,7 +502,7 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
             continue;
         };
         let serial_log = config.serial_log || image.is_container();
-        let patch = image.runtime_initrd(&config.shared_mount_path)?;
+        let patch = image.runtime_initrd(&config.shared_mount_path, &config.shared_group_users)?;
         // Older container disks need the extracted kernel to apply a new command line.
         let direct = patch || (image.needs_quiet && config.kernel.is_empty());
         let quiet_profile = image.is_container() && !config.kernel.is_empty();

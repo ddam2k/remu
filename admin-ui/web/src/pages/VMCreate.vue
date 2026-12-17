@@ -11,6 +11,7 @@ const linkedSnapshot = route.query.snapshot
 const source=ref(linkedSnapshot ? 'snapshot' : 'disk'),targetNode=ref(''),sourceNode=ref(''),name=ref(''),disk=ref(''),newDiskPath=ref(''),lan=ref('default'),cpus=ref(1),memory=ref(2048),firmware=ref('uefi'),cdrom=ref(''),seed=ref(''),kernel=ref(''),initrd=ref(''),append=ref(''),graphics=ref(true),serialLog=ref(false),vram=ref(16),maxResolution=ref('1920x1080'),shared=ref(false),shareExport=ref('remu-share'),dataDisks=ref(''),noNetwork=ref(false),fastBoot=ref(false),freePages=ref(false),memoryStats=ref(true),debugFirmware=ref(false),diskController=ref('virtio-blk'),nic=ref('virtio-net'),order=ref('disk'),createDisk=ref(0)
 const snapshots = ref([]), snapshotChoice = ref('')
 const shareMountPath = ref('/mnt/remu-share')
+const shareGroupUsers = ref('')
 const snapshotKey = item => `${item.node}/${item.id}`
 const selectedSnapshot = computed(() => snapshots.value.find(item => snapshotKey(item) === snapshotChoice.value))
 const loadingSnapshots = ref(false), snapshotsError = ref('')
@@ -122,7 +123,11 @@ const payload=computed(()=>{
   }
   if(sourceNode.value&&!creatingDisk.value&&!usingOverlay.value)request.source_node=sourceNode.value
   request.boot={disk:bootDisk.value,data_disks:usingOverlay.value?[]:dataDisks.value.split('\n').map(s=>s.trim()).filter(Boolean),shared_folder:shared.value?shareExport.value:'',disk_controller:diskController.value,create_disk_gib:creatingDisk.value?Number(createDisk.value):0,cdrom:cdrom.value,seed:seed.value,order:order.value,firmware:firmware.value,bios:'',kernel:kernel.value,initrd:initrd.value,append:append.value,fast_boot:fastBoot.value&&!usingOverlay.value,memory_mib:Number(memory.value),cpus:Number(cpus.value),nic:nic.value,no_network:noNetwork.value,free_page_reporting:freePages.value,memory_stats:memoryStats.value,debug_firmware:debugFirmware.value,graphics:graphics.value,...(serialLog.value?{serial_log:true}:{}),vram_mib:Number(vram.value),max_width:Number(maxResolution.value.split('x')[0]),max_height:Number(maxResolution.value.split('x')[1])}
-  if(shared.value&&shareMountPath.value)request.boot.shared_mount_path=shareMountPath.value
+  if (shared.value && shareMountPath.value) {
+    request.boot.shared_mount_path = shareMountPath.value
+    const users = [...new Set(shareGroupUsers.value.split(/[,\s]+/).filter(Boolean))]
+    if (users.length) request.boot.shared_group_users = users
+  }
   if(overlayEnabled.value){
     request.boot.overlay_base=overlayBase.value
     if(overlaySizeBytes.value!==selectedBase.value?.size_bytes)request.boot.overlay_size_bytes=overlaySizeBytes.value
@@ -249,6 +254,10 @@ async function submit(){busy.value=true;error.value='';try{
         <label v-if="shared" class="storage-share-label">게스트 마운트 경로
           <input v-model.trim="shareMountPath" maxlength="1024" placeholder="/mnt/remu-share">
           <small>부팅 시 자동으로 마운트합니다. 일반 Linux에서는 cloud-init이 필요합니다. 수동으로 마운트하려면 비워 두세요.</small>
+        </label>
+        <label v-if="shared && shareMountPath" class="storage-share-label">공유 그룹에 추가할 게스트 사용자
+          <textarea v-model="shareGroupUsers" rows="2" placeholder="nginx, deploy"></textarea>
+          <small>쉼표나 줄바꿈으로 구분하세요. 게스트에 없는 계정은 건너뜁니다.</small>
         </label>
       </section>
       <section class="panel padded"><div class="eyebrow">03 / NETWORK & PLACEMENT</div><h2>네트워크와 배치</h2><div class="field-grid"><label>LAN<select v-model="lan" :disabled="noNetwork"><option v-for="n in networks" :key="n.name" :value="n.name">{{n.name}} ({{n.cidr}})</option></select></label><label v-if="!usingOverlay">배치 노드<select v-model="targetNode"><option value="">자동 배치</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label v-if="source==='disk'&&!creatingDisk&&!usingOverlay">부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label></div><div class="checks"><label><input v-model="noNetwork" type="checkbox"> 네트워크 없음</label></div><p class="muted">외부 포트는 VM 생성 후 포트 포워딩 메뉴에서 설정합니다.</p></section>

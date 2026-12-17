@@ -1035,6 +1035,7 @@ impl Client {
                     data_disks: start.data_disk,
                     shared_folder: start.shared_folder,
                     shared_mount_path: start.shared_mount_path,
+                    shared_group_users: Vec::new(),
                     order,
                     fast_boot: fast,
                     disk_controller: start.disk_controller,

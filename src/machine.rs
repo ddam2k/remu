@@ -209,10 +209,11 @@ impl Machine {
                     cfg.cloud_init.as_ref(),
                     vm_id,
                     &cfg.shared_mount_path,
+                    &cfg.shared_group_users,
                 )?))
             }
             Seed::Uki(vm_id) if cfg.cloud_init.is_some() => Some(Cd::from_image(
-                boot::cloud_init::image(cfg.cloud_init.as_ref(), vm_id, "")?,
+                boot::cloud_init::image(cfg.cloud_init.as_ref(), vm_id, "", &[])?,
             )),
             _ => Cd::open(&cfg.seed)?,
         };

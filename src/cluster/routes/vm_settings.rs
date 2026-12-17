@@ -57,6 +57,8 @@ struct BootOptions {
 struct Share {
     shared_folder: String,
     shared_mount_path: String,
+    #[serde(default)]
+    shared_group_users: Option<Vec<String>>,
 }
 
 fn settings(request: Request, guest: &Guest, editable: bool) -> Settings {
@@ -101,6 +103,7 @@ fn settings(request: Request, guest: &Guest, editable: bool) -> Settings {
             share: Share {
                 shared_folder: boot.shared_folder,
                 shared_mount_path: boot.shared_mount_path,
+                shared_group_users: Some(boot.shared_group_users),
             },
             data_disks: boot.data_disks,
             lan,
@@ -297,6 +300,11 @@ fn apply(
     boot.debug_firmware = options.debug_firmware;
     boot.shared_folder = share.shared_folder;
     boot.shared_mount_path = share.shared_mount_path;
+    if let Some(users) = share.shared_group_users {
+        boot.shared_group_users = users;
+    } else if boot.shared_mount_path.is_empty() {
+        boot.shared_group_users.clear();
+    }
     boot.data_disks = data_disks;
     boot.create_disk_gib = 0;
     boot.overlay_base.clear();
