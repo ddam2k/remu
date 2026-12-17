@@ -22,3 +22,17 @@ done
 "$bb" mount -t virtiofs remu-share "$target"
 trap - EXIT
 printf 'REMU_SHARE_MOUNTED %s\n' "$path"
+
+gid=$("$bb" stat -c %g "$target") || { echo 'REMU_SHARE_GROUP_FAILED: cannot read GID'; exit 0; }
+printf '%s\n' "$gid" > /remu-share-gid
+login=0
+if [ -x /bin/remu-workload ]; then
+    config=/guest/.remu-container/config
+    [ ! -L /guest/.remu-container ] && [ ! -L "$config" ] && [ -f "$config" ] || exit 0
+    user=$("$bb" tr '\000' '\n' < "$config" | "$bb" head -n 1) || exit 0
+    login=${user%%:*}
+fi
+case "$path" in
+    /etc|/etc/passwd|/etc/group|/etc/gshadow) echo 'REMU_SHARE_GROUP_FAILED: mount covers the account database' ;;
+    *) "$bb" sh /bin/remu-share-group "$bb" /guest "$gid" "$login" || echo "REMU_SHARE_GROUP_FAILED: GID $gid" ;;
+esac

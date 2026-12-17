@@ -89,13 +89,16 @@ pub(crate) fn image(
         user["users"] = json!([]);
     }
     if !mount_path.is_empty() {
+        let mount = "mkdir -p -- \"$1\"; if ! findmnt -n -t virtiofs -S remu-share -M \"$1\" >/dev/null; then mount -t virtiofs remu-share \"$1\"; fi";
+        let group = include_str!("cloud-share-group.sh");
         user["bootcmd"] = json!([[
             "sh",
             "-ec",
-            "mkdir -p -- \"$1\"; if ! findmnt -n -t virtiofs -S remu-share -M \"$1\" >/dev/null; then mount -t virtiofs remu-share \"$1\"; fi",
+            format!("{mount}\n{group}"),
             "remu-share",
             mount_path
         ]]);
+        user["runcmd"] = json!([["sh", "-ec", group, "remu-share", mount_path]]);
     }
     let user = format!("#cloud-config\n{user}\n");
     let meta = format!("{}\n", json!({ "instance-id": instance_id }));
@@ -278,6 +281,13 @@ mod tests {
         let user: serde_json::Value =
             serde_json::from_slice(user[..end].strip_prefix(b"#cloud-config\n").unwrap())?;
         assert_eq!(user["bootcmd"][0][4], path);
+        assert_eq!(user["runcmd"][0][4], path);
+        assert!(
+            user["bootcmd"][0][2]
+                .as_str()
+                .unwrap()
+                .contains("usermod -a -G")
+        );
         assert_eq!(user["users"], json!([]));
         assert!(user.get("password").is_none());
         Ok(())

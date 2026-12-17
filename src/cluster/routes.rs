@@ -664,9 +664,17 @@ async fn cephfs_collection(
     body: Bytes,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
-    if !matches!(method, Method::GET | Method::POST) {
-        return Err(missing("unsupported CephFS action"));
-    }
+    let body = match method {
+        Method::GET => body,
+        Method::POST => {
+            let request: crate::cephfs::CreateShare =
+                serde_json::from_slice(&body).map_err(|error| bad(error.to_string()))?;
+            request.permissions().map_err(|error| bad(error.to_string()))?;
+            // Send the defaults explicitly so a legacy node cannot create the wrong mode.
+            serde_json::to_vec(&request).map_err(internal)?.into()
+        }
+        _ => return Err(missing("unsupported CephFS action")),
+    };
     cephfs_proxy(&controller, None, method, body).await
 }
 
@@ -704,18 +712,36 @@ async fn cephfs_proxy(
         }
     }
     let (nodes, _) = controller.inventory().await.map_err(internal)?;
-    let node = nodes
-        .into_iter()
-        .find(|node| node.fresh)
-        .ok_or_else(|| unavailable("no ready node"))?;
+    let mut ready = nodes.into_iter().filter(|node| node.fresh);
+    let node = ready.next().ok_or_else(|| unavailable("no ready node"))?;
     let path = format!(
         "/v1/node/storage/cephfs{}",
         name.map(|name| format!("/{name}")).unwrap_or_default()
     );
-    let reply = controller
-        .node_request(node.endpoint, method, path, body, None)
+    let mut reply = controller
+        .node_request(
+            node.endpoint,
+            method.clone(),
+            path.clone(),
+            body.clone(),
+            None,
+        )
         .await
         .map_err(internal)?;
+    // Older nodes reject the expanded creation body before touching CephFS.
+    while method == Method::POST && reply.status == StatusCode::UNPROCESSABLE_ENTITY {
+        let Some(node) = ready.next() else { break };
+        reply = controller
+            .node_request(
+                node.endpoint,
+                method.clone(),
+                path.clone(),
+                body.clone(),
+                None,
+            )
+            .await
+            .map_err(internal)?;
+    }
     let mut response = (reply.status, reply.body).into_response();
     if let Some(value) = reply.headers.get(header::CONTENT_TYPE) {
         response

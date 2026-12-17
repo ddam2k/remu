@@ -135,6 +135,20 @@ impl Image {
             );
             cpio_entry(
                 &mut extra,
+                "bin/remu-share-group",
+                0o100755,
+                include_bytes!("../../disk/container/share-group.sh"),
+            );
+            if init.container {
+                cpio_entry(
+                    &mut extra,
+                    "bin/remu-workload",
+                    0o100755,
+                    container::WORKLOAD,
+                );
+            }
+            cpio_entry(
+                &mut extra,
                 "remu-share-path",
                 0o100644,
                 mount_path.as_bytes(),
@@ -530,6 +544,7 @@ mod tests {
         let archive = decompress(&image.legacy_init)?;
         let path = cpio_range(&archive, "remu-share-path")?.unwrap();
         assert_eq!(&archive[path], b"/srv/team share");
+        assert!(cpio_range(&archive, "bin/remu-share-group")?.is_some());
         let init = cpio_range(&archive, DIRECT_INIT)?.unwrap();
         let init = std::str::from_utf8(&archive[init])?;
         let mount = init.find("/bin/remu-mount-share\n").unwrap();
@@ -578,6 +593,11 @@ mod tests {
             assert_eq!(
                 script.contains("/bin/remu-mount-share"),
                 !mount_path.is_empty()
+            );
+            let workload = cpio_range(&archive, "bin/remu-workload")?;
+            assert_eq!(
+                workload.map(|range| &archive[range]),
+                (!mount_path.is_empty()).then_some(container::WORKLOAD)
             );
         }
         Ok(())

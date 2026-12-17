@@ -30,7 +30,25 @@ static int numeric_id(const char *name, unsigned int *id) {
     return 1;
 }
 
-static const char *set_identity(char *user) {
+static gid_t read_share_gid(void) {
+    FILE *input = fopen("/remu-share-gid", "re");
+    if (!input) {
+        if (errno == ENOENT)
+            return (gid_t)-1;
+        fail("open shared folder group");
+    }
+    char group[32];
+    if (!fgets(group, sizeof(group), input))
+        invalid("missing shared folder group ID");
+    fclose(input);
+    group[strcspn(group, "\n")] = '\0';
+    gid_t gid;
+    if (!numeric_id(group, &gid))
+        invalid("invalid shared folder group ID");
+    return gid;
+}
+
+static const char *set_identity(char *user, gid_t share_gid) {
     char *group = strchr(user, ':');
     if (group)
         *group++ = '\0';
@@ -86,6 +104,16 @@ static const char *set_identity(char *user) {
     }
     if (named_group)
         invalid("configured group is missing from /etc/group");
+    if (share_gid != (gid_t)-1 && share_gid != gid) {
+        size_t index = 0;
+        while (index < count && supplementary[index] != share_gid)
+            ++index;
+        if (index == count) {
+            if (count == sizeof(supplementary) / sizeof(*supplementary))
+                invalid("configured user has too many supplementary groups");
+            supplementary[count++] = share_gid;
+        }
+    }
     if (setgroups(count, supplementary) || setgid(gid) || setuid(uid))
         fail("set container user and group");
     free(account_name);
@@ -103,6 +131,7 @@ static char *field(char **current, const char *end) {
 
 int main(void) {
     char config[65536];
+    gid_t share_gid = read_share_gid();
     if (chroot("/guest") || chdir("/"))
         fail("enter container root");
     int fd = open("/.remu-container/config", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -122,7 +151,7 @@ int main(void) {
     const char *end = config + metadata.st_size;
     char *user = field(&current, end);
     const char *workdir = field(&current, end);
-    const char *home = set_identity(user);
+    const char *home = set_identity(user, share_gid);
     if (chdir(workdir))
         fail("enter configured working directory");
     if (clearenv())

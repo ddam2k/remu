@@ -1,6 +1,7 @@
 use super::{App, Http, bad, conflict, internal, missing};
 use crate::{
     api::{CreateDockerRaw, CreateOverlay, NodeOverlaySource},
+    cephfs::{CephFs, CreateShare},
     disk,
 };
 use axum::{
@@ -75,12 +76,6 @@ struct Share {
     export: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateShare {
-    name: String,
-}
-
 fn share(name: String) -> Share {
     Share {
         export: format!("remu-share/{name}"),
@@ -122,17 +117,15 @@ async fn share_create(
     Json(body): Json<CreateShare>,
 ) -> Http<(StatusCode, Json<Share>)> {
     app.auth(&headers)?;
-    if !crate::cephfs::CephFs::valid_share(&body.name) {
-        return Err(bad("invalid CephFS share name"));
-    }
+    let permissions = body.permissions().map_err(bad)?;
     let name = body.name;
     tokio::task::spawn_blocking({
         let name = name.clone();
-        move || crate::cephfs::CephFs::create_share(&name)
+        move || CephFs::create_share_with_permissions(&name, permissions)
     })
     .await
     .map_err(internal)?
-    .map_err(|error| conflict(&error.to_string()))?;
+    .map_err(|error| conflict(&format!("{error:#}")))?;
     Ok((StatusCode::CREATED, Json(share(name))))
 }
 

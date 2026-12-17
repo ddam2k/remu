@@ -24,6 +24,7 @@ pub(crate) const ROOT_LABEL: &str = "remu-container";
 pub(crate) const CONSOLE: &[u8] = include_bytes!("container/console.sh");
 pub(crate) const INITTAB: &[u8] = include_bytes!("container/inittab");
 pub(crate) const START: &[u8] = include_bytes!("container/start.sh");
+pub(crate) const WORKLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/remu-workload"));
 pub(crate) const PREPARE_CONSOLE: &str =
     "/bin/remu-console prepare || echo REMU_CONTAINER_CONSOLE_PREPARE_FAILED\n";
 const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
@@ -260,27 +261,7 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
     add(&runtime, "bin/remu-start", START, 0o755)?;
     add(&runtime, "bin/remu-console", CONSOLE, 0o755)?;
     add(&runtime, "etc/inittab", INITTAB, 0o644)?;
-    fs::write(
-        dir.join("workload.c"),
-        include_bytes!("container/workload.c"),
-    )?;
-    run(
-        build.command("cc")?.current_dir(dir).args([
-            "-static",
-            "-Os",
-            "-s",
-            "-Wall",
-            "-Wextra",
-            "workload.c",
-            "-o",
-            "runtime/bin/remu-workload",
-        ]),
-        "compile container workload launcher",
-    )?;
-    fs::set_permissions(
-        runtime.join("bin/remu-workload"),
-        fs::Permissions::from_mode(0o755),
-    )?;
+    add(&runtime, "bin/remu-workload", WORKLOAD, 0o755)?;
     let mut files = directories.to_vec();
     files.extend([
         "init",

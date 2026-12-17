@@ -31,7 +31,7 @@ VM 응답의 `cdrom`은 현재 연결된 ISO 경로다. 비어 있으면 필드�
 | CephFS 공유 | `GET/POST /v1/storage/cephfs` | `GET/DELETE /v1/storage/cephfs/{name}` | `{name,export}`. 기존 `remu-share` 파일시스템의 `/vm-shared/{name}` 디렉터리 |
 | ISO 이미지 | `GET /v1/storage/iso` | `GET/DELETE /v1/storage/iso/{name}` | `{name,path,size_bytes}`. 모든 노드가 공유하는 CephFS ISO 볼륨에 저장 |
 
-RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`, CephFS 생성 본문은 `{"name":"team-01"}`이다. 크기 변경은 `{"size_gib":16}`을 PUT으로 전송한다. 생성은 `201`, 목록·상세·변경은 `200`, 삭제는 `204`를 반환한다. 사용 중인 RAW 파일과 RBD 이미지는 삭제할 수 없고, RBD 사용 중에는 확장도 거부한다. RAW의 파일 잠금은 사용 중 확장·삭제를 거부한다. CephFS는 빈 공유 폴더만 삭제할 수 있으며 활성 VM이 연결한 폴더는 삭제할 수 없다. 노드에 접근할 수 없으면 호스트 RAW 작업은 `503`을 반환한다.
+RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`이다. CephFS 생성 예시는 `{"name":"team-01","uid":1000,"gid":1000,"mode":"2770"}`이다. `uid`, `gid`, `mode`는 각각 생략할 수 있으며 기본값은 `1000`, `1000`, `"2770"`이다. `mode`는 8진수 숫자 3~4자리 문자열이다. 크기 변경은 `{"size_gib":16}`을 PUT으로 전송한다. 생성은 `201`, 목록·상세·변경은 `200`, 삭제는 `204`를 반환한다. 사용 중인 RAW 파일과 RBD 이미지는 삭제할 수 없고, RBD 사용 중에는 확장도 거부한다. RAW의 파일 잠금은 사용 중 확장·삭제를 거부한다. CephFS는 빈 공유 폴더만 삭제할 수 있으며 활성 VM이 연결한 폴더는 삭제할 수 없다. 노드에 접근할 수 없으면 호스트 RAW 작업은 `503`을 반환한다.
 
 `POST /v1/storage/raw/{node}/{name}/qcow2`에 QCOW2 파일을 `application/octet-stream` 본문으로 전송하면 같은 이름의 새 희소 RAW 이미지가 생성되고 `201`과 RAW 메타데이터를 반환한다. 업로드는 최대 129 GiB이고, 가상 디스크 크기는 512바이트의 배수이면서 최대 128 GiB여야 한다. 독립형 비암호화 QCOW2 v2·v3의 현재 디스크 내용을 읽으며, 압축 클러스터(Deflate·Zstandard)와 확장 L2 항목을 처리한다. `GET`은 사용 중이지 않은 RAW 디스크를 희소 QCOW2 v3 첨부 파일로 반환한다. 이미 이름이 존재하거나 내보낼 디스크를 사용 중이면 `409`를 반환한다.
 
@@ -55,7 +55,7 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`, CephFS 생성 본�
 
 노드 서비스는 OCI 레지스트리에서 매니페스트와 SHA-256으로 검증한 이미지 레이어를 직접 내려받는다. `remud`에 내장된 적용기가 격리된 설치 VM에서 OCI 레이어의 추가·교체·삭제를 처리한다. 레지스트리는 HTTPS로 접속하며 루프백 주소에는 HTTP를 사용한다. 사설 레지스트리의 자격 증명은 `remud` 서비스 계정의 `$DOCKER_CONFIG/config.json` 또는 `~/.docker/config.json`에서 읽는다. 자격 증명 도우미를 설정했다면 서비스의 `PATH`에서 해당 실행 파일을 찾을 수 있어야 한다.
 
-노드에 `container-base`가 없으면 같은 노드의 `ubuntu-24.04-uki-base` 또는 기존 이름인 `ubuntu-oci-24-04-uki-base`를 사용해 등록한다. 노드에서 `remu disk container-base /var/lib/remu/volumes`로 미리 등록할 수도 있다. 가져오기는 GNU coreutils, `qemu-system-x86_64`, `sfdisk`, `sgdisk`, `mkfs.ext4`, `mtools`, GNU `objcopy`, `cpio`가 필요하다. 베이스 최초 등록 시 정적 링크를 지원하는 `cc`도 필요하다. [새 Ubuntu 노드에서 베이스 만들기](container-base-build.md)
+노드에 `container-base`가 없으면 같은 노드의 `ubuntu-24.04-uki-base` 또는 기존 이름인 `ubuntu-oci-24-04-uki-base`를 사용해 등록한다. 노드에서 `remu disk container-base /var/lib/remu/volumes`로 미리 등록할 수도 있다. 가져오기는 GNU coreutils, `qemu-system-x86_64`, `sfdisk`, `sgdisk`, `mkfs.ext4`, `mtools`, GNU `objcopy`, `cpio`가 필요하다. REmu 빌드 시에는 컨테이너 실행기를 정적으로 링크할 수 있는 `cc`가 필요하다. [새 Ubuntu 노드에서 베이스 만들기](container-base-build.md)
 
 변환은 공개 QCOW2 명세를 바탕으로 `remud`에 구현되어 있다. 압축 해제에는 `flate2`(`MIT OR Apache-2.0`)와 `ruzstd`(MIT)를 사용한다. `remud`를 재배포할 때는 [QCOW2 압축 라이선스 고지](qcow2-third-party-notices.txt)를 함께 제공한다.
 

@@ -11,7 +11,7 @@ VM에서 CephFS 공유 폴더를 선택하면 `remud`의 전용 스레드가 `li
 
 Linux x86-64, KVM 접근 권한, Rust 1.88 이상이 필요합니다. SeaBIOS 부팅에는 배포판의 독립 SeaBIOS ROM을 설치하거나 `--bios`를 지정합니다. 직접 부팅에는 펌웨어 파일이 필요 없으며, UEFI 부팅에는 바이너리에 포함된 OVMF를 사용합니다.
 
-소스 빌드에는 Docker 이미지 레이어 적용기를 정적으로 링크하기 위한 Go 1.24 이상이 필요합니다. 바이너리를 배포할 때는 [내장 OCI 적용기 라이선스 고지](licenses/oci-unpack-third-party-notices.txt)를 함께 제공합니다.
+소스 빌드에는 내장 Docker 이미지 레이어 적용기를 위한 Go 1.24 이상과 컨테이너 실행기를 정적으로 링크할 수 있는 C 컴파일러가 필요합니다. 바이너리를 배포할 때는 [내장 OCI 적용기 라이선스 고지](licenses/oci-unpack-third-party-notices.txt)를 함께 제공합니다.
 
 ```sh
 cargo build --release --locked

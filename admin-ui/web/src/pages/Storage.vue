@@ -13,6 +13,8 @@ const storageTabs = [['raw', 'RAW'], ['rbd', 'RBD'], ['cephfs', 'CephFS'], ['iso
 const resizing = ref(null), newSize = ref(8)
 const createDialog = ref(null), creation = ref(''), createError = ref('')
 const createName = ref(''), createSize = ref(8), createFile = ref(null)
+const defaultSharePermissions = { uid: 1000, gid: 1000, mode: '2770' }
+const sharePermissions = ref({ ...defaultSharePermissions })
 const dockerImage = ref(''), dockerEnv = ref('')
 const overlayType = ref('raw'), rawBase = ref(''), snapshotChoice = ref('')
 const snapshots = ref([]), snapshotsLoading = ref(false), snapshotsError = ref('')
@@ -109,6 +111,7 @@ async function loadSnapshots() {
 async function openCreate(kind) {
   creation.value = kind
   createName.value = ''; createFile.value = null; createError.value = ''
+  sharePermissions.value = { ...defaultSharePermissions }
   dockerImage.value = ''; dockerEnv.value = ''
   createSize.value = kind === 'overlay' ? '' : kind === 'docker' ? Math.max(8, Math.ceil((containerBase.value?.size_bytes || 0) / bytesPerGiB)) : 8
   overlayType.value = kind === 'overlay' && !rawBases.value.length ? 'snapshot' : 'raw'
@@ -163,7 +166,7 @@ async function submitCreate() {
     await change(() => remu(path('raw', name) + '/docker', { method: 'POST', body }), `${name} Docker RAW 생성 완료`, true)
     return
   }
-  const body = kind === 'cephfs' ? { name } : { name, size_gib: Number(createSize.value) }
+  const body = kind === 'cephfs' ? { name, ...sharePermissions.value } : { name, size_gib: Number(createSize.value) }
   const collection = kind === 'raw' ? `storage/raw/${encodeURIComponent(node.value)}` : `storage/${kind}`
   await change(() => remu(collection, { method: 'POST', body }), `${name} 생성 완료`, true)
 }
@@ -275,6 +278,13 @@ function removeIso(item) {
       <label>{{ creation === 'cephfs' ? '공유 폴더 이름' : '이름' }}
         <input v-model.trim="createName" :pattern="creation === 'rbd' ? rbdNamePattern : rawNamePattern" :maxlength="creation === 'rbd' ? 128 : 48" :autofocus="!uploadCreation" :disabled="busy" required>
       </label>
+      <div v-if="creation === 'cephfs'" class="field-grid">
+        <label>UID <input v-model.number="sharePermissions.uid" type="number" min="0" max="4294967294" step="1" :disabled="busy" required></label>
+        <label>GID <input v-model.number="sharePermissions.gid" type="number" min="0" max="4294967294" step="1" :disabled="busy" required></label>
+        <label class="wide">디렉터리 모드 (8진수)
+          <input v-model.trim="sharePermissions.mode" type="text" inputmode="numeric" pattern="[0-7]{3,4}" maxlength="4" :disabled="busy" required>
+        </label>
+      </div>
       <label v-if="creation === 'raw' || creation === 'rbd'">크기 (GiB)
         <input v-model.number="createSize" type="number" min="1" :max="maxSizeGiB" :disabled="busy" required>
       </label>

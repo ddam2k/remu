@@ -55,6 +55,8 @@ CephFS `remu-share`에 게스트 공유 폴더 `/vm-shared`와 분리된 `remu-i
 
 RAW 또는 RBD 부트 디스크와 함께 사용할 수 있다. 관리 API `POST /v1/storage/cephfs`로 만든 공유는 `boot.shared_folder: "remu-share/NAME"`으로 선택한다. `"remu-share"`를 지정하면 공용 루트가 연결된다. `boot.shared_mount_path`에 게스트의 절대 디렉터리 경로를 지정하면 부팅할 때 디렉터리를 만들어 마운트한다. 관리 UI에서는 **VM 생성** 또는 중지된 VM의 **설정 → CephFS 공유**에서 지정할 수 있다.
 
+**스토리지 → CephFS → 폴더 생성**에서 새 공유의 UID, GID와 8진수 디렉터리 모드를 지정한다. 기본값은 `1000:1000`과 `2770`이다. `2770`의 setgid 비트는 새 파일과 하위 폴더가 상위 디렉터리의 그룹을 상속하게 한다. 사용자 지정 UID/GID는 CephFS의 디렉터리 메타데이터에 적용된다. 마운트 후 게스트의 파일 작업 권한은 계속 서비스 UID/GID `1000:1000`으로 평가되므로, 다른 소유자를 지정할 때는 의도한 읽기·쓰기와 경로 탐색 권한을 함께 부여해야 한다.
+
 ```sh
 remu --token-file /var/lib/remu/api.token vm start --name app-a --node node-a \
   --boot-disk rbd:remu-vm/app-a-root --shared-folder remu-share \
@@ -67,7 +69,9 @@ remu --token-file /var/lib/remu/api.token vm start --name app-b --node node-b \
 
 REmu Ubuntu OCI 및 Docker 이미지 VM은 노드가 부팅 시 준비한 initramfs에서 마운트한다. Docker 이미지의 ENTRYPOINT는 마운트가 성공한 뒤 실행되며, 실패하면 시리얼 콘솔에 `REMU_SHARE_MOUNT_FAILED`가 표시된다. 이 경로에는 VirtIO 블록 컨트롤러와 디스크 부팅 순서가 필요하다. 기존 UKI에 VirtIO-fs 모듈이 없다면 노드에 해당 게스트 커널 릴리스의 Ubuntu `linux-modules-<release>` 패키지를 준비한다. 기본 모듈 경로는 `/lib/modules`이며 `REMU_GUEST_MODULES`로 바꿀 수 있다.
 
-마운트 경로를 생략하면 VM에서 태그를 직접 마운트할 수 있다.
+자동 마운트가 성공하면 공유 디렉터리에서 실제 GID를 읽어 기본 계정의 보조 그룹에 추가한다. 일반 Linux VM에서는 cloud-init의 배포판 기본 계정에 적용한다. Docker 이미지 VM에서는 이미지의 `USER`에 적용하며, passwd 항목이 없는 숫자 UID도 워크로드 실행 시 보조 GID를 받는다. REmu Ubuntu OCI의 콘솔 기본 계정은 `root`다. 기존 기본 GID와 보조 그룹은 유지된다. 앱이 시작된 뒤 별도 계정으로 권한을 내리면 그 계정의 그룹 구성은 앱 이미지에서 관리한다. 다음 콜드 부팅 때 적용된다.
+
+마운트 경로를 생략하면 VM에서 태그를 직접 마운트할 수 있다. 이 경우 사용자 그룹도 게스트에서 설정한다.
 
 ```sh
 modprobe virtiofs

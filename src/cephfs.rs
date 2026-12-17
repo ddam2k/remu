@@ -2,6 +2,7 @@
 //! No path is handed to the host VFS: libcephfs is mounted at /vm-shared.
 
 use anyhow::Context as _;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -19,6 +20,80 @@ const STATS: u32 = 0x7ff;
 const TIMEOUT: Duration = Duration::ZERO;
 const MAX_IO: u32 = 16 * 1024 * 1024;
 const MAX_XATTR: u32 = 64 * 1024;
+const SERVICE_ID: u32 = 1000;
+const SETATTR_MODE: c_int = 1 << 0;
+const SETATTR_UID: c_int = 1 << 1;
+const SETATTR_GID: c_int = 1 << 2;
+const SETATTR_MTIME: c_int = 1 << 3;
+const SETATTR_ATIME: c_int = 1 << 4;
+const SETATTR_SIZE: c_int = 1 << 5;
+static SHARE_MUTATIONS: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy)]
+pub(crate) struct SharePermissions {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u16,
+}
+
+impl Default for SharePermissions {
+    fn default() -> Self {
+        Self {
+            uid: SERVICE_ID,
+            gid: SERVICE_ID,
+            mode: 0o2770,
+        }
+    }
+}
+
+impl SharePermissions {
+    fn valid(self) -> bool {
+        self.uid != u32::MAX && self.gid != u32::MAX && self.mode <= 0o7777
+    }
+
+    fn matches(self, attr: Statx) -> bool {
+        self.uid == attr.uid && self.gid == attr.gid && self.mode == attr.mode & 0o7777
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct CreateShare {
+    pub name: String,
+    uid: u32,
+    gid: u32,
+    mode: String,
+}
+
+impl Default for CreateShare {
+    fn default() -> Self {
+        let permissions = SharePermissions::default();
+        Self {
+            name: String::new(),
+            uid: permissions.uid,
+            gid: permissions.gid,
+            mode: format!("{:04o}", permissions.mode),
+        }
+    }
+}
+
+impl CreateShare {
+    pub fn permissions(&self) -> anyhow::Result<SharePermissions> {
+        anyhow::ensure!(CephFs::valid_share(&self.name), "invalid CephFS share name");
+        anyhow::ensure!(
+            (3..=4).contains(&self.mode.len())
+                && self.mode.bytes().all(|digit| matches!(digit, b'0'..=b'7')),
+            "CephFS directory mode must be 3 or 4 octal digits"
+        );
+        let permissions = SharePermissions {
+            uid: self.uid,
+            gid: self.gid,
+            mode: u16::from_str_radix(&self.mode, 8)?,
+        };
+        anyhow::ensure!(permissions.valid(), "invalid CephFS UID or GID");
+        Ok(permissions)
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -269,7 +344,11 @@ struct Perm(*mut c_void);
 impl Perm {
     fn service() -> io::Result<Self> {
         // All VMs share one CephFS export identity. Guest UIDs never become host credentials.
-        let p = unsafe { ceph_userperm_new(1000, 1000, 0, ptr::null()) };
+        Self::new(SERVICE_ID, SERVICE_ID)
+    }
+
+    fn new(uid: u32, gid: u32) -> io::Result<Self> {
+        let p = unsafe { ceph_userperm_new(uid, gid, 0, ptr::null()) };
         if p.is_null() {
             Err(io::Error::other("CephFS UserPerm allocation failed"))
         } else {
@@ -535,19 +614,31 @@ impl CephFs {
     }
 
     pub fn create_share(name: &str) -> anyhow::Result<()> {
+        Self::create_share_with_permissions(name, SharePermissions::default())
+    }
+
+    pub(crate) fn create_share_with_permissions(
+        name: &str,
+        permissions: SharePermissions,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(Self::valid_share(name), "invalid CephFS share name");
+        anyhow::ensure!(permissions.valid(), "invalid CephFS share permissions");
+        let _mutation = SHARE_MUTATIONS.lock().unwrap();
         let fs = Self::connect()?;
         let state = fs.state.lock().unwrap();
+        let parent = state.inode(1)?;
         let perm = Perm::service()?;
         let mut inode = ptr::null_mut();
         let mut st = Statx::default();
         let name = CString::new(name)?;
+        let same_owner = permissions.uid == SERVICE_ID && permissions.gid == SERVICE_ID;
+        let initial_mode = if same_owner { permissions.mode } else { 0 };
         ok(unsafe {
             ceph_ll_mkdir(
                 state.mount,
-                state.inode(1)?,
+                parent,
                 name.as_ptr(),
-                0o700,
+                initial_mode.into(),
                 &mut inode,
                 &mut st,
                 STATS,
@@ -555,14 +646,75 @@ impl CephFs {
                 perm.0,
             )
         })?;
-        if !inode.is_null() {
+        anyhow::ensure!(!inode.is_null(), "CephFS mkdir did not return an inode");
+        let result: anyhow::Result<()> = (|| {
+            if permissions.matches(st) {
+                return Ok(());
+            }
+            // Only managed share creation can submit ownership changes as UID 0.
+            let admin = Perm::new(0, 0)?;
+            let mut attr = Statx {
+                uid: permissions.uid,
+                gid: permissions.gid,
+                mode: permissions.mode,
+                ..Statx::default()
+            };
+            ok(unsafe {
+                ceph_ll_setattr(
+                    state.mount,
+                    inode,
+                    &mut attr,
+                    SETATTR_MODE | SETATTR_UID | SETATTR_GID,
+                    admin.0,
+                )
+            })
+            .context("set CephFS share owner and mode")?;
+            ok(unsafe { ceph_ll_getattr(state.mount, inode, &mut attr, STATS, 0, admin.0) })?;
+            anyhow::ensure!(
+                permissions.matches(attr),
+                "CephFS did not apply the requested share permissions"
+            );
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let mut current = ptr::null_mut();
+            let mut attr = Statx::default();
+            let cleanup: io::Result<()> = (|| {
+                ok(unsafe {
+                    ceph_ll_lookup(
+                        state.mount,
+                        parent,
+                        name.as_ptr(),
+                        &mut current,
+                        &mut attr,
+                        STATS,
+                        0,
+                        perm.0,
+                    )
+                })?;
+                unsafe { ceph_ll_forget(state.mount, current, 1) };
+                if attr.ino == st.ino {
+                    ok(unsafe { ceph_ll_rmdir(state.mount, parent, name.as_ptr(), perm.0) })?;
+                }
+                Ok(())
+            })();
             unsafe { ceph_ll_forget(state.mount, inode, 1) };
+            if let Err(cleanup) = cleanup
+                && cleanup.kind() != io::ErrorKind::NotFound
+            {
+                return Err(error.context(format!(
+                    "could not remove incomplete CephFS share: {cleanup}"
+                )));
+            }
+            return Err(error);
         }
+        unsafe { ceph_ll_forget(state.mount, inode, 1) };
         Ok(())
     }
 
     pub fn delete_share(name: &str) -> anyhow::Result<()> {
         anyhow::ensure!(Self::valid_share(name), "invalid CephFS share name");
+        let _mutation = SHARE_MUTATIONS.lock().unwrap();
         let fs = Self::connect()?;
         let state = fs.state.lock().unwrap();
         let perm = Perm::service()?;
@@ -640,33 +792,33 @@ impl FileSystem for CephFs {
         let mut mask = 0;
         if valid.contains(SetattrValid::MODE) {
             st.mode = attr.st_mode as _;
-            mask |= 1;
+            mask |= SETATTR_MODE;
         }
         if valid.contains(SetattrValid::UID) {
             st.uid = attr.st_uid;
-            mask |= 4;
+            mask |= SETATTR_UID;
         }
         if valid.contains(SetattrValid::GID) {
             st.gid = attr.st_gid;
-            mask |= 8;
+            mask |= SETATTR_GID;
         }
         if valid.contains(SetattrValid::SIZE) {
             st.size = attr.st_size as _;
-            mask |= 0x200;
+            mask |= SETATTR_SIZE;
         }
         if valid.contains(SetattrValid::ATIME) {
             st.atime = libc::timespec {
                 tv_sec: attr.st_atime,
                 tv_nsec: attr.st_atime_nsec,
             };
-            mask |= 0x20;
+            mask |= SETATTR_ATIME;
         }
         if valid.contains(SetattrValid::MTIME) {
             st.mtime = libc::timespec {
                 tv_sec: attr.st_mtime,
                 tv_nsec: attr.st_mtime_nsec,
             };
-            mask |= 0x40;
+            mask |= SETATTR_MTIME;
         }
         if valid.intersects(SetattrValid::ATIME_NOW | SetattrValid::MTIME_NOW) {
             let mut now: libc::timespec = unsafe { mem::zeroed() };
@@ -675,11 +827,11 @@ impl FileSystem for CephFs {
             }
             if valid.contains(SetattrValid::ATIME_NOW) {
                 st.atime = now;
-                mask |= 0x20;
+                mask |= SETATTR_ATIME;
             }
             if valid.contains(SetattrValid::MTIME_NOW) {
                 st.mtime = now;
-                mask |= 0x40;
+                mask |= SETATTR_MTIME;
             }
         }
         ok(unsafe { ceph_ll_setattr(s.mount, s.inode(id)?, &mut st, mask, p.0) })?;
@@ -1159,22 +1311,84 @@ mod storage_tests {
     use super::*;
 
     #[test]
+    fn share_creation_parses_octal_permissions() -> anyhow::Result<()> {
+        let defaults: CreateShare = serde_json::from_str(r#"{"name":"share"}"#)?;
+        let permissions = defaults.permissions()?;
+        assert_eq!(
+            (permissions.uid, permissions.gid, permissions.mode),
+            (1000, 1000, 0o2770)
+        );
+
+        let custom: CreateShare =
+            serde_json::from_str(r#"{"name":"share","uid":0,"gid":101,"mode":"750"}"#)?;
+        let permissions = custom.permissions()?;
+        assert_eq!(
+            (permissions.uid, permissions.gid, permissions.mode),
+            (0, 101, 0o750)
+        );
+        for invalid in ["778", "77777", "+770", "77"] {
+            let request: CreateShare =
+                serde_json::from_value(serde_json::json!({"name":"share","mode":invalid}))?;
+            assert!(request.permissions().is_err());
+        }
+        let invalid_id: CreateShare = serde_json::from_str(r#"{"name":"share","gid":4294967295}"#)?;
+        assert!(invalid_id.permissions().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn managed_share_round_trip_when_requested() -> anyhow::Result<()> {
         if std::env::var_os("REMU_CEPHFS_STORAGE_TEST").is_none() {
             return Ok(());
         }
-        let name = format!("remu_test_{}", std::process::id());
-        CephFs::create_share(&name)?;
-        let result = (|| {
-            anyhow::ensure!(
-                CephFs::list_shares()?.contains(&name),
-                "share absent from list"
-            );
-            let _mounted = CephFs::connect_share(&format!("remu-share/{name}"))?;
-            Ok(())
-        })();
-        let cleanup = CephFs::delete_share(&name);
-        result?;
-        cleanup
+        for (tag, permissions) in [
+            ("default", SharePermissions::default()),
+            (
+                "custom",
+                SharePermissions {
+                    uid: 12345,
+                    gid: 23456,
+                    mode: 0o2755,
+                },
+            ),
+        ] {
+            let name = format!("test_{tag}_{}", crate::api::random_id()?);
+            CephFs::create_share_with_permissions(&name, permissions)?;
+            let result = (|| -> anyhow::Result<()> {
+                anyhow::ensure!(
+                    CephFs::list_shares()?.contains(&name),
+                    "share absent from list"
+                );
+                anyhow::ensure!(
+                    CephFs::create_share(&name).is_err(),
+                    "duplicate share was accepted"
+                );
+                let fs = CephFs::connect()?;
+                let perm = Perm::service()?;
+                let stat = fs
+                    .state
+                    .lock()
+                    .unwrap()
+                    .lookup(1, &CString::new(name.as_str())?, perm.0)?
+                    .attr;
+                anyhow::ensure!(
+                    (stat.st_uid, stat.st_gid, stat.st_mode & 0o7777)
+                        == (
+                            permissions.uid,
+                            permissions.gid,
+                            u32::from(permissions.mode)
+                        ),
+                    "unexpected CephFS owner or mode for {tag}: {}:{} {:04o}",
+                    stat.st_uid,
+                    stat.st_gid,
+                    stat.st_mode & 0o7777
+                );
+                Ok(())
+            })();
+            let cleanup = CephFs::delete_share(&name);
+            cleanup?;
+            result?;
+        }
+        Ok(())
     }
 }

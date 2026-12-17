@@ -1,6 +1,21 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let workload = "src/disk/container/workload.c";
+    println!("cargo:rerun-if-changed={workload}");
+    println!("cargo:rerun-if-env-changed=CC");
+    let cc = env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let status = Command::new(cc)
+        .args(["-static", "-Os", "-s", "-Wall", "-Wextra", workload, "-o"])
+        .arg(out.join("remu-workload"))
+        .status()
+        .expect("start C compiler for the embedded container workload launcher");
+    assert!(
+        status.success(),
+        "failed to statically link the container workload launcher"
+    );
+
     let unpack = "src/disk/container/unpack";
     for file in ["main.go", "go.mod", "go.sum"] {
         println!("cargo:rerun-if-changed={unpack}/{file}");
@@ -16,7 +31,7 @@ fn main() {
         .expect("resolve the Go compiler path");
     println!("cargo:rerun-if-changed={}", go.display());
     // The installer always runs under the linux/amd64 container UKI.
-    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("remu-oci-unpack");
+    let output = out.join("remu-oci-unpack");
     let status = Command::new(go)
         .current_dir(unpack)
         .env("CGO_ENABLED", "0")
