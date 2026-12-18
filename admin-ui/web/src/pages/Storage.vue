@@ -280,7 +280,8 @@ async function submitCreate() {
   }
   const body = kind === 'cephfs' ? { name, ...sharePermissions.value, ...(groupAccess.enabled?{quota_bytes:Number(createSize.value)*bytesPerGiB}:{}) } : { name, size_gib: Number(createSize.value) }
   const collection = kind === 'raw' ? `storage/raw/${encodeURIComponent(createNode.value)}` : `storage/${kind}`
-  await change(() => remu(collection, { method: 'POST', headers:createHeaders(), body }), `${name} 생성 완료`, true)
+  await change(() => remu(collection, { method: 'POST', headers:createHeaders(), body }),
+    kind === 'cephfs' ? `${name} 생성 및 연결 확인 완료` : `${name} 생성 완료`, true)
 }
 function minimumResizeSize(item) {
   const current = item.size_bytes / bytesPerGiB
