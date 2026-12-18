@@ -798,7 +798,7 @@ func allowedRemu(method string, p []string) bool {
 		switch p[1] {
 		case "attachments":
 			return len(p) == 2 && method == "GET"
-		case "container-env":
+		case "container-env", "autostart":
 			return len(p) == 3 && validName(p[2]) && method == "POST"
 		case "iso":
 			if len(p) == 2 {
@@ -863,7 +863,7 @@ func allowedRemu(method string, p []string) bool {
 			if p[2] == "compute" {
 				return method == "PUT"
 			}
-			if p[2] == "boot" || p[2] == "settings" || p[2] == "container-env" {
+			if p[2] == "boot" || p[2] == "settings" || p[2] == "container-env" || p[2] == "autostart" {
 				return method == "GET" || method == "PUT"
 			}
 			if p[2] == "cdrom" {
@@ -936,7 +936,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		return
 	}
 	qcow2 := rawQCOW2Path(parts)
-	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && parts[2] == "container-env"
+	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && (parts[2] == "container-env" || parts[2] == "autostart")
 	if (r.Method != "GET" || qcow2 || vmEnvironment) && s.User.Role == "viewer" && r.Header.Get("X-Remu-Group-Mode") != "true" && !s.APIToken {
 		groups := a.sessionGroups(r.Context(), s)
 		if groups == nil || !groups.Enabled {

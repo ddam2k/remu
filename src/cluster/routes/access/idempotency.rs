@@ -133,6 +133,7 @@ pub(super) async fn invoke(
         || method == Method::GET
         || path.contains("/chunks/")
         || path.contains("/container-env")
+        || path.contains("/autostart")
         || path.ends_with("/input")
         || path.contains("/console")
         || path.contains("/screen")

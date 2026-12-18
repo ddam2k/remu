@@ -178,18 +178,33 @@ impl Machine {
         devices: Option<Devices>,
         seed: Seed<'_>,
     ) -> Result<Self> {
+        let autostart = cfg
+            .autostart
+            .as_ref()
+            .filter(|startup| startup.enabled && !startup.container && cfg.seed.is_empty());
         let seed = match seed {
-            Seed::Boot(vm_id) if cfg.cloud_init.is_some() || !cfg.shared_mount_path.is_empty() => {
+            Seed::Boot(vm_id)
+                if cfg.cloud_init.is_some()
+                    || !cfg.shared_mount_path.is_empty()
+                    || autostart.is_some() =>
+            {
                 Some(Cd::from_image(boot::cloud_init::image(
                     cfg.cloud_init.as_ref(),
                     vm_id,
                     &cfg.shared_mount_path,
                     &cfg.shared_group_users,
+                    autostart,
                 )?))
             }
-            Seed::Uki(vm_id) if cfg.cloud_init.is_some() => Some(Cd::from_image(
-                boot::cloud_init::image(cfg.cloud_init.as_ref(), vm_id, "", &[])?,
-            )),
+            Seed::Uki(vm_id) if cfg.cloud_init.is_some() || autostart.is_some() => {
+                Some(Cd::from_image(boot::cloud_init::image(
+                    cfg.cloud_init.as_ref(),
+                    vm_id,
+                    "",
+                    &[],
+                    autostart,
+                )?))
+            }
             _ => Cd::open(&cfg.seed)?,
         };
         let cd = [Cd::open(&cfg.cdrom)?, seed];

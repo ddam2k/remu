@@ -3119,7 +3119,8 @@ async fn guard(
         if context.actor.viewer
             && (request.method() != Method::GET
                 || path.ends_with("/qcow2")
-                || path.ends_with("/container-env"))
+                || path.ends_with("/container-env")
+                || path.ends_with("/autostart"))
         {
             return Err(forbidden("operator required"));
         }
@@ -3291,7 +3292,8 @@ async fn guard(
         })
         .await;
     }
-    if parts.get(0..2) == Some(&["storage", "container-env"])
+    if parts.first() == Some(&"storage")
+        && matches!(parts.get(1), Some(&"container-env" | &"autostart"))
         && method == Method::POST
         && !context.actor.admin
     {

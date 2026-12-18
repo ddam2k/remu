@@ -29,7 +29,10 @@ const MAX_METADATA: u64 = 4 << 20;
 const MAX_BLOBS: u64 = MAX_DISK + (128 << 20);
 const OCI_ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
 
-pub(super) async fn pull(work: &Path, request: CreateDockerRaw) -> Result<(Vec<u8>, u64)> {
+pub(super) async fn pull(
+    work: &Path,
+    request: CreateDockerRaw,
+) -> Result<(Vec<u8>, crate::api::Autostart, u64)> {
     let reference: Reference = request
         .image
         .parse()
@@ -71,7 +74,7 @@ pub(super) async fn pull(work: &Path, request: CreateDockerRaw) -> Result<(Vec<u
         image.os == "linux" && image.architecture == "amd64",
         "Docker image must target linux/amd64"
     );
-    let config = image.config.encode(request.env)?;
+    let (config, startup) = image.config.encode(request.env)?;
 
     let mut config_blob = manifest.config;
     config_blob.media_type = IMAGE_CONFIG_MEDIA_TYPE.to_owned();
@@ -123,7 +126,11 @@ pub(super) async fn pull(work: &Path, request: CreateDockerRaw) -> Result<(Vec<u
             }],
         }))?,
     )?;
-    Ok((config, MAX_BLOBS - remaining + manifest.len() as u64))
+    Ok((
+        config,
+        startup,
+        MAX_BLOBS - remaining + manifest.len() as u64,
+    ))
 }
 
 fn registry_auth(reference: &Reference) -> RegistryAuth {

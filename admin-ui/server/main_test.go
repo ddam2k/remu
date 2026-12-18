@@ -142,6 +142,23 @@ func TestAccessControlAndProxy(t *testing.T) {
 	if got := call("GET", containerEnv, "", adminCookie, ""); got.Code != 200 {
 		t.Fatalf("admin container environment read: %d %s", got.Code, got.Body.String())
 	}
+	autostart := "/api/remu/vms/" + testVM + "/autostart"
+	startup := `{"enabled":true,"container":false,"entrypoint":[],"command":["/opt/app"]}`
+	if got := call("GET", autostart, "", viewerCookie, ""); got.Code != 403 {
+		t.Fatalf("viewer autostart read: %d", got.Code)
+	}
+	if got := call("PUT", autostart, startup, viewerCookie, viewerCSRF); got.Code != 403 {
+		t.Fatalf("viewer autostart update: %d", got.Code)
+	}
+	if got := call("GET", autostart, "", adminCookie, ""); got.Code != 200 {
+		t.Fatalf("admin autostart read: %d %s", got.Code, got.Body.String())
+	}
+	if got := call("PUT", autostart, startup, adminCookie, csrf); got.Code != 200 {
+		t.Fatalf("admin autostart update: %d %s", got.Code, got.Body.String())
+	}
+	if got := call("POST", "/api/remu/storage/autostart/node-a", `{"disk":"/test.raw"}`, adminCookie, csrf); got.Code != 200 {
+		t.Fatalf("admin disk autostart read: %d %s", got.Code, got.Body.String())
+	}
 	overlayPath := "/api/remu/storage/raw/node-a/clone/overlay"
 	overlay := `{"source":{"type":"raw","name":"base"}}`
 	if got := call("GET", overlayPath, "", adminCookie, ""); got.Code != 404 {
@@ -153,8 +170,8 @@ func TestAccessControlAndProxy(t *testing.T) {
 	if got := call("POST", overlayPath, overlay, adminCookie, csrf); got.Code != 200 {
 		t.Fatalf("admin overlay creation: %d %s", got.Code, got.Body.String())
 	}
-	if *calls != 7 {
-		t.Fatalf("upstream calls=%d, want 7", *calls)
+	if *calls != 10 {
+		t.Fatalf("upstream calls=%d, want 10", *calls)
 	}
 }
 

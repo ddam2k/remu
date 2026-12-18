@@ -298,6 +298,13 @@ enum VmCommand {
     Status {
         vm: String,
     },
+    /// View or update the program that runs when a VM boots.
+    Autostart {
+        vm: String,
+        /// JSON autostart settings, applied on the next boot of a stopped VM.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     Pause {
         vm: String,
     },
@@ -467,6 +474,9 @@ struct Start {
     memory_stats: bool,
     #[arg(long)]
     debug_firmware: bool,
+    /// JSON autostart settings for the new VM.
+    #[arg(long, conflicts_with = "snapshot_template")]
+    autostart: Option<PathBuf>,
 }
 fn main() -> Result<()> {
     let options = Options::parse();
@@ -1060,6 +1070,12 @@ impl Client {
                 }
                 request.boot = Some(Boot {
                     disk,
+                    autostart: start
+                        .autostart
+                        .map(|path| -> Result<api::Autostart> {
+                            Ok(serde_json::from_reader(fs::File::open(path)?)?)
+                        })
+                        .transpose()?,
                     data_disks: start.data_disk,
                     shared_folder: start.shared_folder,
                     shared_mount_path: start.shared_mount_path,
@@ -1143,6 +1159,22 @@ impl Client {
             VmCommand::Status { vm } => {
                 let guest = self.find(&vm)?;
                 let value: serde_json::Value = self.get(&format!("/v1/vms/{}", guest.id))?;
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                Ok(())
+            }
+            VmCommand::Autostart { vm, config } => {
+                let path = format!("/v1/vms/{}/autostart", self.find(&vm)?.id);
+                let value: Option<api::Autostart> = if let Some(config) = config {
+                    let startup: api::Autostart = serde_json::from_reader(fs::File::open(config)?)?;
+                    let response = self
+                        .agent
+                        .put(format!("{}{path}", self.url))
+                        .header("Authorization", format!("Bearer {}", self.token))
+                        .send_json(&startup)?;
+                    Some(checked(response)?.body_mut().read_json()?)
+                } else {
+                    self.get(&path)?
+                };
                 println!("{}", serde_json::to_string_pretty(&value)?);
                 Ok(())
             }

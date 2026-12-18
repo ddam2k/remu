@@ -51,6 +51,37 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`이다. CephFS 생성
 
 관리 UI에서는 **디스크 및 공유 스토리지 → RAW → Docker 이미지 가져오기**를 사용한다. 반환된 `path`를 대상 노드 VM의 `boot.disk`에 지정하고 UEFI와 `virtio-blk`로 부팅한다. 이미지의 `ENTRYPOINT` 뒤에 `CMD`가 이어지고, `ENTRYPOINT`가 비어 있으면 `CMD`를 실행한다. 이미지의 `WORKDIR`, `USER`, `ENV` 설정이 적용된다. 컨테이너 프로세스는 부팅마다 한 번 실행되며 출력과 종료 상태는 VM 시리얼 콘솔에 기록된다. 루트 파일시스템은 오버레이에 쓰고, 환경변수 설정도 디스크에 저장된다.
 
+`POST /v1/storage/autostart/{node}`에 `{"disk":"/path/to/disk.raw"}`를 보내면 사용 중이지 않은 Docker RAW의 기본 자동 실행 설정을 반환한다. 새로 가져오는 이미지의 `ENTRYPOINT`와 `CMD`는 별도 배열로 보관한다. 이전 이미지의 실행 파일과 인수는 합쳐진 형태로 `command`에 반환한다. 일반 디스크는 비활성화된 기본 설정을 반환한다.
+
+`GET /v1/vms/{vm}/autostart`는 저장된 설정 또는 중지된 VM의 디스크 기본값을 조회한다. 실행 중인 VM에서 저장된 설정이 없는 경우 `null`을 반환한다. 중지된 개별 VM의 `PUT /v1/vms/{vm}/autostart` 및 VM 생성 요청의 `boot.autostart`는 다음 형식을 사용한다.
+
+```json
+{
+  "enabled": true,
+  "container": true,
+  "entrypoint": ["/docker-entrypoint.sh"],
+  "command": ["nginx", "-g", "daemon off;"]
+}
+```
+
+각 배열 요소는 실행 파일 또는 인수 하나다. `enabled: false`면 부팅 후 기본 OCI 프로세스 실행도 생략한다. 변경한 설정은 해당 VM에 적용되며 이미지 디스크의 기본 설정을 변경하지 않는다. 일반 Linux VM에는 `container: false`, 빈 `entrypoint`, 실행 파일과 인수를 담은 `command`를 지정한다. Linux의 자동 실행은 systemd 또는 OpenRC 게스트 서비스에서 `qemu_fw_cfg` 또는 REmu가 만든 NoCloud Seed의 실행 파일을 읽는다. cloud-init의 마지막 설정 단계에서 서비스를 설치하며, 기존 게스트의 경우 아래 명령을 자동 실행이 설정된 부팅에서 root로 한 번 실행한다.
+
+```sh
+mkdir -p /mnt/remu-seed
+mount -o ro /dev/sr1 /mnt/remu-seed
+sh /mnt/remu-seed/remu-install.sh
+umount /mnt/remu-seed
+```
+
+별도 Seed를 지정한 VM에는 펌웨어 경로를 사용한다. 이 경우 게스트의 `qemu_fw_cfg` 드라이버가 필요하다.
+
+```sh
+modprobe qemu_fw_cfg
+sh /sys/firmware/qemu_fw_cfg/by_name/opt/remu/autostart-install.sh/raw
+```
+
+CLI에서는 `remu vm autostart VM`으로 조회하고, 위 JSON 형식의 파일을 `remu vm autostart VM --config startup.json`으로 저장하거나 `remu vm start --autostart startup.json ...`으로 생성 시 지정한다.
+
 시리얼 콘솔 `ttyS0`는 별도의 BusyBox 루트 셸을 열고 부팅 실패 메시지를 표시한다. 기본 커널 인수 `quiet`는 일반 커널 부팅 메시지를 줄인다. 이미지에 셸이 없어도 이미지의 루트 파일시스템에서 명령을 실행할 수 있다. 콘솔 입력과 Ctrl+C는 시리얼 셸의 포그라운드 작업에 전달되고, 이미지의 실행 프로그램은 표준 입력으로 EOF를 받는다. 셸에서 `exit`하면 새 프롬프트가 열린다. 워크로드 출력은 읽기 전용 `ttyS1`에서 확인할 수 있다. 기존 Docker 이미지 VM에도 새 노드 데몬에서 콜드 부팅할 때 적용된다.
 
 노드 서비스는 OCI 레지스트리에서 매니페스트와 SHA-256으로 검증한 이미지 레이어를 직접 내려받는다. `remud`에 내장된 적용기가 격리된 설치 VM에서 OCI 레이어의 추가·교체·삭제를 처리한다. 레지스트리는 HTTPS로 접속하며 루프백 주소에는 HTTP를 사용한다. 사설 레지스트리의 자격 증명은 `remud` 서비스 계정의 `$DOCKER_CONFIG/config.json` 또는 `~/.docker/config.json`에서 읽는다. 자격 증명 도우미를 설정했다면 서비스의 `PATH`에서 해당 실행 파일을 찾을 수 있어야 한다.

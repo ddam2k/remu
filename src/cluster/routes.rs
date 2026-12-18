@@ -23,6 +23,7 @@ use tokio_tungstenite::{
 };
 
 pub(super) mod access;
+mod autostart;
 mod boot_settings;
 mod container_env;
 mod ingress;
@@ -202,6 +203,14 @@ pub(super) fn router(controller: Controller) -> Router {
         .route(
             "/v1/vms/{vm}/container-env",
             get(container_env::get).put(container_env::update),
+        )
+        .route(
+            "/v1/storage/autostart/{node}",
+            axum::routing::post(autostart::disk),
+        )
+        .route(
+            "/v1/vms/{vm}/autostart",
+            get(autostart::get).put(autostart::update),
         )
         .route("/v1/vms/{vm}", get(vm_status).delete(vm_delete))
         .route("/v1/vms/{vm}/start", axum::routing::post(vm_restart))

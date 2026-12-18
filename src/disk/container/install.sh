@@ -21,6 +21,7 @@ for dir in dev proc sys run etc; do
     "$bb" mkdir -p "/target/$dir"
 done
 "$bb" cp -p /container-config /target/.remu-container/config
+"$bb" cp -p /container-autostart /target/.remu-container/autostart.json
 "$bb" sync
 "$bb" fstrim /target || echo REMU_CONTAINER_TRIM_UNAVAILABLE
 "$bb" umount /target

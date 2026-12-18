@@ -100,20 +100,26 @@ impl Image {
         mount_path: &str,
         group_users: &[String],
         container_env: Option<&[u8]>,
+        container_autostart: Option<&[u8]>,
     ) -> Result<bool> {
         let Some(init) = &self.oci_init else {
             ensure!(
-                container_env.is_none(),
+                container_env.is_none() && container_autostart.is_none(),
                 "Docker image has no REmu container initramfs"
             );
             return Ok(false);
         };
         ensure!(
-            container_env.is_none() || init.container,
+            (container_env.is_none() && container_autostart.is_none()) || init.container,
             "Docker image has no REmu workload runner"
         );
         let mount_share = !mount_path.is_empty();
-        if !mount_share && !init.needs_console && !init.needs_log && container_env.is_none() {
+        if !mount_share
+            && !init.needs_console
+            && !init.needs_log
+            && container_env.is_none()
+            && container_autostart.is_none()
+        {
             return Ok(false);
         }
         const START: &str = "trap - EXIT\nexec \"$bb\" init";
@@ -139,7 +145,10 @@ impl Image {
         if init.needs_console || init.needs_log {
             cpio_entry(&mut extra, "bin/remu-start", 0o100755, container::START);
         }
-        if (mount_share && init.container) || container_env.is_some() {
+        if (mount_share && init.container)
+            || container_env.is_some()
+            || container_autostart.is_some()
+        {
             cpio_entry(
                 &mut extra,
                 "bin/remu-workload",
@@ -149,6 +158,9 @@ impl Image {
         }
         if let Some(env) = container_env {
             cpio_entry(&mut extra, "remu-container-env", 0o100600, env);
+        }
+        if let Some(startup) = container_autostart {
+            cpio_entry(&mut extra, "remu-container-autostart", 0o100600, startup);
         }
         if mount_share {
             cpio_entry(
@@ -568,6 +580,7 @@ mod tests {
         assert!(image.runtime_initrd(
             "/srv/team share",
             &["nginx".into(), "missing".into()],
+            None,
             None
         )?);
         assert_eq!(image.args, "console=ttyS0 rdinit=/remu-direct-init");
@@ -605,7 +618,7 @@ mod tests {
                 args: "console=ttyS0 rdinit=/init".into(),
                 needs_quiet: false,
             };
-            assert!(image.runtime_initrd(mount_path, &[], None)?);
+            assert!(image.runtime_initrd(mount_path, &[], None, None)?);
             assert_eq!(image.args, "console=ttyS0 rdinit=/remu-direct-init");
             let archive = decompress(&image.legacy_init)?;
             let inittab = cpio_range(&archive, "etc/inittab")?;

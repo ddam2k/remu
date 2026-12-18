@@ -150,13 +150,21 @@ static void set_default_environment(const char *home) {
 }
 
 int main(void) {
-    char config[65536], environment[65536];
+    char config[65536], environment[65536], startup[65536];
     gid_t share_gid = read_share_gid();
     int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
     int env_fd = open("/remu-container-env", flags);
     if (env_fd < 0 && errno != ENOENT)
         fail("open VM container environment");
     size_t env_size = env_fd < 0 ? 0 : read_config(env_fd, environment, sizeof(environment));
+    int startup_fd = open("/remu-container-autostart", flags);
+    if (startup_fd < 0 && errno != ENOENT)
+        fail("open VM autostart configuration");
+    size_t startup_size = startup_fd < 0 ? 0 : read_config(startup_fd, startup, sizeof(startup));
+    if (startup_size && startup[0] == 0)
+        return 0;
+    if (startup_size && startup[0] != 1)
+        invalid("invalid VM autostart configuration");
     if (chroot("/guest") || chdir("/"))
         fail("enter container root");
     int fd = open("/.remu-container/config", flags);
@@ -197,6 +205,10 @@ int main(void) {
         set_default_environment(home);
     }
 
+    if (startup_size) {
+        current = startup + 1;
+        end = startup + startup_size;
+    }
     char **argv = calloc((end - current) + 1, sizeof(*argv));
     if (!argv)
         fail("allocate container arguments");

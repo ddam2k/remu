@@ -158,10 +158,62 @@ impl ContainerEnv {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Autostart {
+    pub enabled: bool,
+    pub container: bool,
+    pub entrypoint: Vec<String>,
+    pub command: Vec<String>,
+}
+
+impl Autostart {
+    pub(crate) fn linux_script(&self) -> String {
+        let command = self
+            .command
+            .iter()
+            .map(|arg| format!("'{}'", arg.replace('\'', "'\"'\"'")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("#!/bin/sh\nexec {command}\n")
+    }
+
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.container || self.entrypoint.is_empty(),
+            "ENTRYPOINT requires a Docker image"
+        );
+        let args = self.entrypoint.iter().chain(&self.command);
+        anyhow::ensure!(
+            !self.enabled || args.clone().next().is_some_and(|arg| !arg.is_empty()),
+            "autostart requires an executable"
+        );
+        anyhow::ensure!(
+            args.clone().all(|arg| !arg.contains('\0'))
+                && args.clone().map(|arg| arg.len() + 1).sum::<usize>()
+                    < crate::disk::container::MAX_CONFIG,
+            "invalid or oversized autostart command"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn encode(&self) -> anyhow::Result<Vec<u8>> {
+        self.validate()?;
+        let mut data = vec![u8::from(self.enabled)];
+        for arg in self.entrypoint.iter().chain(&self.command) {
+            data.extend_from_slice(arg.as_bytes());
+            data.push(0);
+        }
+        Ok(data)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Boot {
     pub disk: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autostart: Option<Autostart>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container_env: Option<ContainerEnv>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -210,6 +262,7 @@ impl Default for Boot {
     fn default() -> Self {
         Self {
             disk: String::new(),
+            autostart: None,
             container_env: None,
             overlay_base: String::new(),
             overlay_size_bytes: None,

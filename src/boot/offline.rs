@@ -4,7 +4,7 @@ mod partition_table;
 mod uki;
 
 use crate::{
-    api::{Boot, ContainerEnv},
+    api::{Autostart, Boot, ContainerEnv},
     disk::{self, Disk, MAX_DISK},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -462,7 +462,7 @@ pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
         }
     }
     if let Some(mut image) = found {
-        image.runtime_initrd("", &[], None)?;
+        image.runtime_initrd("", &[], None, None)?;
         return publish(path, &image.args, |kernel, initrd, hash| {
             image.write(kernel, initrd, hash)
         });
@@ -544,7 +544,11 @@ impl Ext4Read for ContainerPartition {
     }
 }
 
-fn read_container_environment(disk: Arc<DiskImage>, root: Region) -> Result<Option<ContainerEnv>> {
+fn read_container_config(
+    disk: Arc<DiskImage>,
+    root: Region,
+    read_startup: bool,
+) -> Result<Option<(ContainerEnv, Autostart)>> {
     let partition = Partition {
         disk,
         offset: root.offset,
@@ -568,16 +572,47 @@ fn read_container_environment(disk: Arc<DiskImage>, root: Region) -> Result<Opti
         data.len() as u64 == len,
         "invalid Docker process configuration size"
     );
-    Ok(Some(disk::container::read_environment(&data)?))
+    let (env, mut startup) = disk::container::read_config(&data)?;
+    if read_startup && let Some((len, file)) = fs.open_file(disk::container::AUTOSTART_PATH)? {
+        let max = 6 * max + 4096;
+        ensure!(len <= max, "Docker autostart metadata exceeds size limit");
+        let mut metadata = Vec::new();
+        file.take(max + 1).read_to_end(&mut metadata)?;
+        if let Ok(saved) = serde_json::from_slice::<Autostart>(&metadata)
+            && saved.enabled
+            && saved.container
+            && saved.validate().is_ok()
+            && saved
+                .entrypoint
+                .iter()
+                .chain(&saved.command)
+                .eq(startup.command.iter())
+        {
+            startup = saved;
+        }
+    }
+    Ok(Some((env, startup)))
 }
 
 pub(crate) fn container_environment(path: &Path, volumes: &Path) -> Result<Option<ContainerEnv>> {
+    Ok(container_config(path, volumes, false)?.map(|(env, _)| env))
+}
+
+pub(crate) fn container_autostart(path: &Path, volumes: &Path) -> Result<Option<Autostart>> {
+    Ok(container_config(path, volumes, true)?.map(|(_, startup)| startup))
+}
+
+fn container_config(
+    path: &Path,
+    volumes: &Path,
+    read_startup: bool,
+) -> Result<Option<(ContainerEnv, Autostart)>> {
     let (disk, len) = open_stopped_disk(path, volumes)?;
     let regions = partition_table::read(&disk, len).unwrap_or_default();
     if !container_root(&disk, &regions) {
         return Ok(None);
     }
-    read_container_environment(Arc::new(disk), regions[1])
+    read_container_config(Arc::new(disk), regions[1], read_startup)
 }
 
 /// Extend the REmu initramfs for this boot while preserving the original disk.
@@ -587,6 +622,19 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
     let mut prepared = None;
     let regions = partition_table::read(&disk, len).unwrap_or_default();
     let docker_root = container_root(&disk, &regions);
+    let container_autostart = if let Some(startup) = &config.autostart {
+        ensure!(
+            startup.container == docker_root,
+            "autostart type does not match the boot disk"
+        );
+        if startup.container {
+            Some(startup.encode()?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let container_env = if let Some(env) = &config.container_env {
         ensure!(
             docker_root,
@@ -613,6 +661,7 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
             &config.shared_mount_path,
             &config.shared_group_users,
             container_env.as_deref(),
+            container_autostart.as_deref(),
         )?;
         // Older container disks need the extracted kernel to apply a new command line.
         let direct = patch || (image.needs_quiet && config.kernel.is_empty());
@@ -656,7 +705,7 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
         }
     }
     ensure!(
-        container_env.is_none() || prepared.is_some(),
+        (container_env.is_none() && container_autostart.is_none()) || prepared.is_some(),
         "Docker image has no supported REmu container UKI"
     );
     let DiskImage::Overlay(disk) =

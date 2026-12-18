@@ -54,6 +54,7 @@ pub(super) fn routes() -> Router<App> {
         .route("/v1/node/storage/vm-root", post(remove_vm_root))
         .route("/v1/node/storage/vm-root/check", post(check_vm_root))
         .route("/v1/node/storage/container-env", post(container_env))
+        .route("/v1/node/storage/autostart", post(autostart))
         .route(
             "/v1/node/storage/raw/{name}",
             get(show).put(resize).delete(remove),
@@ -96,6 +97,25 @@ async fn container_env(
     let volumes = root(&app)?;
     tokio::task::spawn_blocking(move || {
         crate::boot::offline::container_environment(FsPath::new(&body.disk), &volumes)
+            .map(Json)
+            .map_err(|error| conflict(&format!("{error:#}")))
+    })
+    .await
+    .map_err(internal)?
+}
+
+async fn autostart(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<ContainerDiskEnv>,
+) -> Http<Json<Option<crate::api::Autostart>>> {
+    app.auth(&headers)?;
+    if body.disk.is_empty() || crate::rbd::is_uri(&body.disk) {
+        return Ok(Json(None));
+    }
+    let volumes = root(&app)?;
+    tokio::task::spawn_blocking(move || {
+        crate::boot::offline::container_autostart(FsPath::new(&body.disk), &volumes)
             .map(Json)
             .map_err(|error| conflict(&format!("{error:#}")))
     })

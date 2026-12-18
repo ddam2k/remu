@@ -25,6 +25,24 @@ pub(crate) const FW_CFG_CONSOLE_SIZE: u16 = 0x100;
 const FW_CFG_CONSOLE_RESIZE: u16 = 0x101;
 
 pub fn validate(b: &Boot) -> Result<()> {
+    if let Some(startup) = &b.autostart {
+        startup.validate()?;
+        ensure!(
+            !startup.enabled || !b.disk.is_empty(),
+            "autostart requires a boot disk"
+        );
+        if startup.container {
+            ensure!(
+                !b.disk.is_empty()
+                    && !crate::rbd::is_uri(&b.disk)
+                    && b.create_disk_gib == 0
+                    && b.order == "disk"
+                    && b.disk_controller == "virtio-blk"
+                    && b.kernel.is_empty(),
+                "Docker autostart requires an existing Docker RAW image booting from virtio-blk with its original kernel"
+            );
+        }
+    }
     if let Some(env) = &b.container_env {
         env.validate()?;
         ensure!(
@@ -806,7 +824,7 @@ pub(crate) fn firmware_data_with_nics(
         (15, vec![b.cpus, 0]),
         (0x8002, vec![1]),
     ]);
-    let console_files = [
+    let mut console_files = vec![
         (
             FW_CFG_CONSOLE_SIZE,
             "opt/remu/console-size",
@@ -818,6 +836,21 @@ pub(crate) fn firmware_data_with_nics(
             include_bytes!("../scripts/remu-console-resize.sh").to_vec(),
         ),
     ];
+    if let Some(startup) = &b.autostart
+        && !startup.container
+        && startup.enabled
+    {
+        console_files.push((
+            0x102,
+            "opt/remu/autostart-install.sh",
+            include_bytes!("../scripts/remu-autostart-install.sh").to_vec(),
+        ));
+        console_files.push((
+            0x103,
+            "opt/remu/autostart.sh",
+            startup.linux_script().into_bytes(),
+        ));
+    }
     let mut dir = ((files.len() + console_files.len()) as u32)
         .to_be_bytes()
         .to_vec();

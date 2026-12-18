@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { useRoute } from 'vue-router'
 import { groupAccess, remu, request } from '../api'
 import ContainerEnvironment from '../components/ContainerEnvironment.vue'
+import AutostartFields from '../components/AutostartFields.vue'
 import QuotaTable from '../components/QuotaTable.vue'
 import PublicationPreview from '../components/PublicationPreview.vue'
 import { useSnapshotDemand } from '../snapshotDemand'
@@ -43,6 +44,8 @@ const overlaySizeGiB=ref('')
 const cloudInitEnabled = ref(false), cloudPassword = ref(''), cloudKey = ref(0), sshPasswordAuth = ref(false)
 const sshKeys = ref([]), loadingKeys = ref(false), sshKeysError = ref('')
 const dockerEnv = ref(null), dockerEnvRows = ref(null), dockerEnvError = ref('')
+const defaultStartup = () => ({ enabled: false, container: false, entrypoint: [], command: [] })
+const startup = ref(defaultStartup()), startupError = ref(''), startupLoading = ref(false)
 
 let snapshotRequest=0
 async function loadSnapshots() {
@@ -105,13 +108,28 @@ const bootDisk=computed(()=>{
 })
 const dockerDiskNode = computed(() => usingOverlay.value ? targetNode.value : (sourceNode.value || targetNode.value))
 const dockerDisk = computed(() => overlayEnabled.value ? selectedBase.value?.path : bootDisk.value)
-watch([source, dockerDisk, dockerDiskNode, creatingDisk], ([type, path, node, create], _, onCleanup) => {
+watch([source, dockerDisk, dockerDiskNode, creatingDisk, ownerGroup], ([type, path, node, create], _, onCleanup) => {
   dockerEnv.value = null
   dockerEnvRows.value = null
   dockerEnvError.value = ''
+  startup.value = defaultStartup()
+  startupError.value = ''
+  startupLoading.value = false
   if (type !== 'disk' || !path || !node || create || path.startsWith('rbd:')) return
+  startupLoading.value = true
   const request = new AbortController()
   const timer = setTimeout(async () => {
+    try {
+      const config = await remu(`storage/autostart/${encodeURIComponent(node)}`, {
+        method: 'POST', body: { disk: path }, headers: groupHeaders(), signal: request.signal,
+      })
+      if (!request.signal.aborted && config) startup.value = config
+    } catch (e) {
+      if (!request.signal.aborted && e.status !== 404) startupError.value = e.message
+    } finally {
+      if (!request.signal.aborted) startupLoading.value = false
+    }
+    if (request.signal.aborted) return
     try {
       const env = await remu(`storage/container-env/${encodeURIComponent(node)}`, {
         method: 'POST', body: { disk: path }, signal: request.signal,
@@ -215,10 +233,12 @@ const payload=computed(()=>{
     request.boot.overlay_base=overlayBase.value
     if(overlaySizeBytes.value!==selectedBase.value?.size_bytes)request.boot.overlay_size_bytes=overlaySizeBytes.value
   }
+  if(startup.value.enabled || startup.value.container) request.boot.autostart = startup.value
   return request
 })
 watch(advanced,on=>{if(on)raw.value=JSON.stringify(payload.value,null,2)})
 async function submit(){busy.value=true;error.value='';try{
+  if(!advanced.value && startupLoading.value)throw new Error('디스크의 실행 설정을 불러오는 중입니다.')
   const body=advanced.value?JSON.parse(raw.value):{...payload.value}
   if(!body.name?.trim())throw new Error('VM 이름을 입력하세요.')
   if(!advanced.value&&source.value==='snapshot'&&!selectedSnapshot.value)throw new Error('완료된 스냅샷을 선택하세요.')
@@ -326,6 +346,12 @@ async function submit(){busy.value=true;error.value='';try{
           <p class="muted">이미지의 환경 변수를 불러왔습니다. 여기서 변경한 값은 이 VM에 적용됩니다.</p>
           <ContainerEnvironment v-model="dockerEnvRows" />
         </template>
+      </section>
+      <section v-if="source==='disk'" class="panel padded">
+        <h2>자동 실행</h2>
+        <p v-if="startupError" class="error-banner" role="alert">{{ startupError }}</p>
+        <p v-if="startupLoading" class="muted">디스크의 실행 설정을 불러오는 중…</p>
+        <AutostartFields v-else v-model="startup" />
       </section>
       <section v-if="source==='disk'" class="panel padded">
         <h2>cloud-init</h2>

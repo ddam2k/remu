@@ -225,7 +225,8 @@ impl Store {
                     manifest.boot.cloud_init.is_none()
                         && manifest.boot.seed.is_empty()
                         && manifest.boot.cdrom.is_empty()
-                        && (2048..=(128 << 10)).contains(&seed.image.len())
+                        && (2048..=crate::boot::cloud_init::MAX_SEED_IMAGE)
+                            .contains(&seed.image.len())
                         && seed.image.len() % 2048 == 0,
                     "invalid snapshot cloud-init seed"
                 );

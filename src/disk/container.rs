@@ -34,6 +34,7 @@ const INIT: &[u8] = include_bytes!("container/init.sh");
 const OCI_UNPACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/remu-oci-unpack"));
 pub(crate) const MAX_CONFIG: usize = 64 << 10;
 pub(crate) const CONFIG_PATH: &str = "/.remu-container/config";
+pub(crate) const AUTOSTART_PATH: &str = "/.remu-container/autostart.json";
 
 pub(crate) fn default_quiet(args: &mut String) -> bool {
     if args
@@ -392,17 +393,24 @@ struct ImageConfig {
 }
 
 impl ImageConfig {
-    fn encode(self, overrides: BTreeMap<String, String>) -> Result<Vec<u8>> {
-        let argv = self
-            .entrypoint
-            .into_iter()
-            .flatten()
-            .chain(self.cmd.into_iter().flatten())
-            .collect::<Vec<_>>();
+    fn encode(
+        self,
+        overrides: BTreeMap<String, String>,
+    ) -> Result<(Vec<u8>, crate::api::Autostart)> {
+        let startup = crate::api::Autostart {
+            enabled: true,
+            container: true,
+            entrypoint: self.entrypoint.unwrap_or_default(),
+            command: self.cmd.unwrap_or_default(),
+        };
+        let argv = startup.entrypoint.iter().chain(&startup.command);
         ensure!(
-            argv.first().is_some_and(|command| !command.is_empty()),
+            argv.clone()
+                .next()
+                .is_some_and(|command| !command.is_empty()),
             "Docker image has no entrypoint or command"
         );
+        startup.validate()?;
         let mut env = BTreeMap::new();
         for value in self.env.into_iter().flatten() {
             let (name, value) = value
@@ -428,7 +436,7 @@ impl ImageConfig {
                     .map(|(name, value)| format!("{name}={value}")),
             )
             .chain([String::new()])
-            .chain(argv);
+            .chain(argv.cloned());
         let mut config = Vec::new();
         for value in values {
             ensure!(
@@ -442,11 +450,11 @@ impl ImageConfig {
             config.len() <= MAX_CONFIG,
             "Docker process configuration exceeds 64 KiB"
         );
-        Ok(config)
+        Ok((config, startup))
     }
 }
 
-pub(crate) fn read_environment(data: &[u8]) -> Result<ContainerEnv> {
+pub(crate) fn read_config(data: &[u8]) -> Result<(ContainerEnv, crate::api::Autostart)> {
     let config = data
         .strip_suffix(&[0])
         .context("truncated Docker process configuration")?;
@@ -467,11 +475,25 @@ pub(crate) fn read_environment(data: &[u8]) -> Result<ContainerEnv> {
         ensure!(!name.is_empty(), "empty Docker environment variable name");
         env.insert(name.to_owned(), value.to_owned());
     }
+    let command = fields.map(str::to_owned).collect::<Vec<_>>();
     ensure!(
-        fields.next().is_some_and(|command| !command.is_empty()),
+        command.first().is_some_and(|command| !command.is_empty()),
         "Docker image has no entrypoint or command"
     );
-    Ok(ContainerEnv(env))
+    Ok((
+        ContainerEnv(env),
+        crate::api::Autostart {
+            enabled: true,
+            container: true,
+            entrypoint: vec![],
+            command,
+        },
+    ))
+}
+
+#[cfg(test)]
+fn read_environment(data: &[u8]) -> Result<ContainerEnv> {
+    Ok(read_config(data)?.0)
 }
 
 #[cfg(test)]
@@ -482,6 +504,28 @@ fn docker_environment_keeps_empty_values_and_preserves_value_bytes() -> Result<(
     assert_eq!(env.encode()?, b"EMPTY=\0UPDATE=a=b\nnext\0\0");
     assert_eq!(ContainerEnv::default().encode()?, b"\0");
     assert!(read_environment(b"root\0/\0KEY=value\0/bin/app\0").is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn docker_autostart_preserves_image_command_and_argument_boundaries() -> Result<()> {
+    let image: ImageConfig = serde_json::from_value(serde_json::json!({
+        "Entrypoint": ["/entry.sh", "two words"], "Cmd": ["program", ""],
+        "Env": ["KEY=value"], "User": "1000", "WorkingDir": "/app"
+    }))?;
+    let (bytes, startup) = image.encode(BTreeMap::new())?;
+    assert_eq!(startup.entrypoint, ["/entry.sh", "two words"]);
+    assert_eq!(startup.command, ["program", ""]);
+    let (env, legacy) = read_config(&bytes)?;
+    assert_eq!(env.0["KEY"], "value");
+    assert_eq!(legacy.command, ["/entry.sh", "two words", "program", ""]);
+    assert_eq!(startup.encode()?, b"\x01/entry.sh\0two words\0program\0\0");
+    let disabled = crate::api::Autostart {
+        enabled: false,
+        ..startup
+    };
+    assert_eq!(disabled.encode()?[0], 0);
     Ok(())
 }
 
@@ -508,14 +552,14 @@ pub(crate) fn import(volumes: &Path, destination: &Path, request: CreateDockerRa
                 "container-base has no REmu container runtime"
             );
             prepare_root(&build, &disk, table, request.size_bytes)?;
-            let (config, image_size) = tokio::runtime::Handle::current()
+            let (config, startup, image_size) = tokio::runtime::Handle::current()
                 .block_on(tokio::time::timeout_at(
                     build.deadline.into(),
                     registry::pull(work, request),
                 ))
                 .context("OCI registry download timed out")??;
             prepare_image_source(&build, work, image_size)?;
-            install(&build, work, &config)
+            install(&build, work, &config, &serde_json::to_vec(&startup)?)
         },
     )
 }
@@ -600,7 +644,7 @@ fn prepare_image_source(build: &Build, work: &Path, image_size: u64) -> Result<(
     Ok(())
 }
 
-fn install(build: &Build, work: &Path, config: &[u8]) -> Result<()> {
+fn install(build: &Build, work: &Path, config: &[u8], startup: &[u8]) -> Result<()> {
     let seed = work.join("installer");
     let dirs = ["bin", "dev", "proc", "source", "target"];
     initramfs_tree(&seed, &dirs)?;
@@ -613,6 +657,7 @@ fn install(build: &Build, work: &Path, config: &[u8]) -> Result<()> {
     add(&seed, "init", include_bytes!("container/install.sh"), 0o755)?;
     add(&seed, "bin/remu-oci-unpack", OCI_UNPACK, 0o755)?;
     add(&seed, "container-config", config, 0o600)?;
+    add(&seed, "container-autostart", startup, 0o600)?;
     let files: Vec<_> = dirs
         .into_iter()
         .chain([
@@ -620,6 +665,7 @@ fn install(build: &Build, work: &Path, config: &[u8]) -> Result<()> {
             "bin/remu-oci-unpack",
             "init",
             "container-config",
+            "container-autostart",
         ])
         .collect();
     pack(build, &seed, &files, &work.join("installer.gz"))?;

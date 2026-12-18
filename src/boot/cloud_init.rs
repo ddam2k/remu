@@ -1,4 +1,4 @@
-use crate::api::CloudInit;
+use crate::api::{Autostart, CloudInit};
 use anyhow::{Result, ensure};
 use serde_json::json;
 
@@ -7,6 +7,8 @@ const PRIMARY: u32 = 16;
 const JOLIET: u32 = 17;
 const TERMINATOR: u32 = 18;
 const FIRST_FILE: u32 = 25;
+pub(crate) const MAX_SEED_IMAGE: usize = 512 << 10;
+const AUTOSTART_INSTALL: &str = include_str!("../../scripts/remu-autostart-install.sh");
 
 pub(super) fn validate(config: &CloudInit) -> Result<()> {
     let password = &config.password_hash;
@@ -74,6 +76,7 @@ pub(crate) fn image(
     instance_id: &str,
     mount_path: &str,
     group_users: &[String],
+    autostart: Option<&Autostart>,
 ) -> Result<Vec<u8>> {
     let mut user = json!({});
     if let Some(config) = config {
@@ -103,9 +106,24 @@ pub(crate) fn image(
         user["bootcmd"] = command(&mount_and_group);
         user["runcmd"] = command(group);
     }
+    if autostart.is_some() {
+        let mut commands = user["runcmd"].as_array().cloned().unwrap_or_default();
+        commands.push(json!(["sh", "-ec", AUTOSTART_INSTALL]));
+        user["runcmd"] = json!(commands);
+    }
     let user = format!("#cloud-config\n{user}\n");
     let meta = format!("{}\n", json!({ "instance-id": instance_id }));
-    Ok(iso(meta.as_bytes(), user.as_bytes()))
+    let startup = autostart.map(Autostart::linux_script);
+    let image = iso(
+        meta.as_bytes(),
+        user.as_bytes(),
+        startup.as_deref().map(str::as_bytes),
+    );
+    ensure!(
+        image.len() <= MAX_SEED_IMAGE,
+        "cloud-init seed exceeds size limit"
+    );
+    Ok(image)
 }
 
 fn sector(image: &mut [u8], lba: u32) -> &mut [u8] {
@@ -145,7 +163,14 @@ fn ucs2(name: &str) -> Vec<u8> {
     name.encode_utf16().flat_map(u16::to_be_bytes).collect()
 }
 
-fn tree(image: &mut [u8], volume: u32, path_le: u32, sectors: u32, files: [(u32, u32); 2]) {
+fn tree(
+    image: &mut [u8],
+    volume: u32,
+    path_le: u32,
+    sectors: u32,
+    files: [(u32, u32); 2],
+    startup: Option<[(u32, u32); 2]>,
+) {
     let path_be = path_le + 1;
     let root = path_le + 2;
     // Each path table contains just the root directory with identifier 0.
@@ -198,22 +223,51 @@ fn tree(image: &mut [u8], volume: u32, path_le: u32, sectors: u32, files: [(u32,
     for ((lba, bytes), name) in files.into_iter().zip(names) {
         pos += directory_record(&mut dir[pos..], lba, bytes, false, &name);
     }
+    if let Some(files) = startup {
+        let names = if joliet {
+            [ucs2("remu-startup.sh;1"), ucs2("remu-install.sh;1")]
+        } else {
+            [b"REMU_CMD.SH;1".to_vec(), b"REMU_INS.SH;1".to_vec()]
+        };
+        for ((lba, bytes), name) in files.into_iter().zip(names) {
+            pos += directory_record(&mut dir[pos..], lba, bytes, false, &name);
+        }
+    }
 }
 
-fn iso(meta: &[u8], user: &[u8]) -> Vec<u8> {
+fn iso(meta: &[u8], user: &[u8], startup: Option<&[u8]>) -> Vec<u8> {
     let meta_start = FIRST_FILE;
     let user_start = meta_start + meta.len().div_ceil(SECTOR) as u32;
-    let sectors = user_start + user.len().div_ceil(SECTOR) as u32;
+    let startup_start = user_start + user.len().div_ceil(SECTOR) as u32;
+    let installer_start =
+        startup_start + startup.map_or(0, |data| data.len().div_ceil(SECTOR) as u32);
+    let sectors = installer_start
+        + if startup.is_some() {
+            AUTOSTART_INSTALL.len().div_ceil(SECTOR) as u32
+        } else {
+            0
+        };
     let mut image = vec![0; sectors as usize * SECTOR];
     let files = [
         (meta_start, meta.len() as u32),
         (user_start, user.len() as u32),
     ];
-    tree(&mut image, PRIMARY, 19, sectors, files);
-    tree(&mut image, JOLIET, 22, sectors, files);
+    let entry = startup.map(|data| {
+        [
+            (startup_start, data.len() as u32),
+            (installer_start, AUTOSTART_INSTALL.len() as u32),
+        ]
+    });
+    tree(&mut image, PRIMARY, 19, sectors, files, entry);
+    tree(&mut image, JOLIET, 22, sectors, files, entry);
     sector(&mut image, TERMINATOR)[..7].copy_from_slice(b"\xffCD001\x01");
     image[meta_start as usize * SECTOR..][..meta.len()].copy_from_slice(meta);
     image[user_start as usize * SECTOR..][..user.len()].copy_from_slice(user);
+    if let Some(data) = startup {
+        image[startup_start as usize * SECTOR..][..data.len()].copy_from_slice(data);
+        image[installer_start as usize * SECTOR..][..AUTOSTART_INSTALL.len()]
+            .copy_from_slice(AUTOSTART_INSTALL.as_bytes());
+    }
     image
 }
 
@@ -234,8 +288,8 @@ mod tests {
     fn seed_contains_default_account_settings_and_preserves_instance_identity() -> Result<()> {
         let config = config();
         let id = "vm-11111111111111111111111111111111";
-        let data = image(Some(&config), id, "", &[])?;
-        assert_eq!(data, image(Some(&config), id, "", &[])?);
+        let data = image(Some(&config), id, "", &[], None)?;
+        assert_eq!(data, image(Some(&config), id, "", &[], None)?);
         assert_eq!(&data[PRIMARY as usize * SECTOR + 40..][..6], b"CIDATA");
         let meta = &data[FIRST_FILE as usize * SECTOR..][..SECTOR];
         let meta_end = meta.iter().position(|&b| b == 0).unwrap();
@@ -278,7 +332,13 @@ mod tests {
     #[test]
     fn mount_only_seed_needs_no_login_configuration() -> Result<()> {
         let path = "/mnt/공유 디렉터리";
-        let data = image(None, "vm-test", path, &["nginx".into(), "missing".into()])?;
+        let data = image(
+            None,
+            "vm-test",
+            path,
+            &["nginx".into(), "missing".into()],
+            None,
+        )?;
         let user = &data[(FIRST_FILE as usize + 1) * SECTOR..];
         let end = user.iter().position(|&b| b == 0).unwrap();
         let user: serde_json::Value =
@@ -299,6 +359,39 @@ mod tests {
         );
         assert_eq!(user["users"], json!([]));
         assert!(user.get("password").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn autostart_seed_preserves_share_and_login_configuration() -> Result<()> {
+        let config = config();
+        let startup = Autostart {
+            enabled: true,
+            command: vec!["/bin/sh".into(), "quoted ' argument".into()],
+            ..Default::default()
+        };
+        let data = image(Some(&config), "vm-test", "/mnt/share", &[], Some(&startup))?;
+        let user = &data[(FIRST_FILE as usize + 1) * SECTOR..];
+        let end = user.iter().position(|&b| b == 0).unwrap();
+        let user: serde_json::Value =
+            serde_json::from_slice(user[..end].strip_prefix(b"#cloud-config\n").unwrap())?;
+        assert_eq!(user["ssh_authorized_keys"], json!([config.ssh_public_key]));
+        assert_eq!(user["bootcmd"][0][4], "/mnt/share");
+        assert!(
+            user["runcmd"][1][2]
+                .as_str()
+                .unwrap()
+                .contains("remu-autostart.service")
+        );
+        let script = startup.linux_script();
+        assert_eq!(
+            script,
+            "#!/bin/sh\nexec '/bin/sh' 'quoted '\"'\"' argument'\n"
+        );
+        assert!(
+            data.windows(script.len())
+                .any(|bytes| bytes == script.as_bytes())
+        );
         Ok(())
     }
 }

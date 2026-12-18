@@ -1,16 +1,17 @@
 use super::*;
 use crate::api::{ContainerDiskEnv, ContainerEnv};
 
-async fn inspect_disk(
+pub(super) async fn inspect_disk<T: serde::de::DeserializeOwned>(
     controller: &Controller,
     node: Endpoint,
     disk: String,
-) -> Http<Option<ContainerEnv>> {
+    setting: &str,
+) -> Http<Option<T>> {
     let reply = controller
         .node_request(
             node,
             Method::POST,
-            "/v1/node/storage/container-env".into(),
+            format!("/v1/node/storage/{setting}"),
             Bytes::from(serde_json::to_vec(&ContainerDiskEnv { disk }).map_err(internal)?),
             None,
         )
@@ -22,7 +23,7 @@ async fn inspect_disk(
             reply.status,
             body["error"]
                 .as_str()
-                .unwrap_or("Docker environment could not be read from the VM node")
+                .unwrap_or("Docker settings could not be read from the VM node")
                 .to_owned(),
             None,
         ));
@@ -38,7 +39,9 @@ pub(super) async fn disk(
 ) -> Http<Json<Option<ContainerEnv>>> {
     auth(&controller, &headers)?;
     let node = raw_node(&controller, &node).await?;
-    Ok(Json(inspect_disk(&controller, node, body.disk).await?))
+    Ok(Json(
+        inspect_disk(&controller, node, body.disk, "container-env").await?,
+    ))
 }
 
 pub(super) async fn get(
@@ -65,7 +68,9 @@ pub(super) async fn get(
         return Ok(Json(boot.container_env));
     }
     let node = raw_node(&controller, &node).await?;
-    Ok(Json(inspect_disk(&controller, node, boot.disk).await?))
+    Ok(Json(
+        inspect_disk(&controller, node, boot.disk, "container-env").await?,
+    ))
 }
 
 pub(super) async fn update(
@@ -110,9 +115,14 @@ pub(super) async fn update(
         .ok_or_else(|| conflict("VM has no editable boot settings"))?;
     boot.container_env = Some(env.clone());
     boot::validate(boot).map_err(|error| bad(error.to_string()))?;
-    if inspect_disk(&controller, node.clone(), boot.disk.clone())
-        .await?
-        .is_none()
+    if inspect_disk::<ContainerEnv>(
+        &controller,
+        node.clone(),
+        boot.disk.clone(),
+        "container-env",
+    )
+    .await?
+    .is_none()
     {
         return Err(conflict(
             "container environment requires a Docker RAW image",
