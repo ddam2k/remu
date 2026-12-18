@@ -24,6 +24,7 @@ async fn inspect_disk(
                 .as_str()
                 .unwrap_or("Docker environment could not be read from the VM node")
                 .to_owned(),
+            None,
         ));
     }
     serde_json::from_slice(&reply.body).map_err(internal)
@@ -84,6 +85,7 @@ pub(super) async fn update(
         .await
         .map_err(internal)?;
     controller.lock(&tx).await.map_err(internal)?;
+    access::require_vm_manage(&tx, cluster, &vm).await?;
     let row = tx
         .query_opt(
             &format!("{} FOR UPDATE OF v", vm_settings::SELECT),

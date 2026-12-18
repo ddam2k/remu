@@ -175,6 +175,7 @@ pub(super) async fn update(
         .await
         .map_err(internal)?;
     controller.lock(&tx).await.map_err(internal)?;
+    access::require_vm_manage(&tx, cluster, &vm).await?;
     let row = tx
         .query_opt(&format!("{SELECT} FOR UPDATE OF v"), &[cluster, &vm])
         .await

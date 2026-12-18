@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import pathlib
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -25,6 +26,7 @@ def main():
     parser.add_argument("--remud", default="target/debug/remud")
     parser.add_argument("--controller-only", action="store_true")
     parser.add_argument("--kernel", type=pathlib.Path, help="Linux bzImage for VM snapshot checks")
+    parser.add_argument("--psql", help="psql executable for simulating an interrupted durable response")
     args = parser.parse_args()
     if not os.environ.get("REMU_DATABASE_URL"):
         parser.error("set REMU_DATABASE_URL")
@@ -36,14 +38,15 @@ def main():
         secret = uuid.uuid4().hex
         token.write_text(secret + "\n")
         token.chmod(0o600)
+        cluster = "group-test-" + uuid.uuid4().hex[:12]
         command = [args.remud, "--listen", listen, "--snapshots", work,
                    "--role", "controller" if args.controller_only else "combined",
                    "--node-listen", node_listen, "--node-name", "group-node",
-                   "--cluster", "group-test-" + uuid.uuid4().hex[:12],
+                   "--cluster", cluster,
                    "--token-file", str(token), "--ingress-bind", "127.0.0.1"]
         daemon = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
-        def call(method, path, body=None, actor=None, group=None, view=None, visibility=None, status=200):
+        def call(method, path, body=None, actor=None, group=None, view=None, visibility=None, status=200, key=None):
             headers = {"Authorization": "Bearer " + secret}
             if actor:
                 headers.update({"X-Remu-Actor": actor, "X-Remu-Role": "admin" if actor == "admin" else "user"})
@@ -53,10 +56,12 @@ def main():
                 headers["X-Remu-View-Group"] = view
             if visibility:
                 headers["X-Remu-Visibility"] = visibility
+            if key:
+                headers["Idempotency-Key"] = key
             if body is not None:
-                headers["Content-Type"] = "application/json"
+                headers["Content-Type"] = "application/octet-stream" if isinstance(body, bytes) else "application/json"
             req = urllib.request.Request(f"http://{listen}/v1/{path}", method=method, headers=headers,
-                                         data=None if body is None else json.dumps(body).encode())
+                                         data=body if isinstance(body, bytes) else None if body is None else json.dumps(body).encode())
             try:
                 response = urllib.request.urlopen(req, timeout=20)
             except urllib.error.HTTPError as error:
@@ -82,7 +87,7 @@ def main():
             a = call("POST", "groups", {"name": "A", "limits": limits}, actor="admin", status=201)["id"]
             b = call("POST", "groups", {"name": "B", "limits": limits}, actor="admin", status=201)["id"]
             for group, user, role in [(a, "alice", "group_admin"), (a, "owner", "member"),
-                                      (b, "alice", "member"), (b, "bob", "group_admin")]:
+                                      (a, "new-owner", "member"), (b, "alice", "member"), (b, "bob", "group_admin")]:
                 call("PUT", f"groups/{group}/members/{user}", {"role": role}, actor="admin", status=204)
             assert len(call("GET", "groups", actor="alice")["groups"]) == 2
             call("PUT", f"groups/{a}/members/owner", {"role": "group_admin"}, actor="alice", status=403)
@@ -121,7 +126,9 @@ def main():
                     raise RuntimeError("combined test node not ready")
                 call("PUT", f"groups/{a}/nodes", {"mode": "selected", "node_ids": ["group-node"]}, actor="admin")
                 raw = call("POST", "storage/raw/group-node", {"name": "data", "size_gib": 1}, actor="alice", group=a, status=201)
-                call("POST", "storage/raw/group-node", {"name": "other", "size_gib": 1}, actor="alice", group=a, status=409)
+                denied = call("POST", "storage/raw/group-node", {"name": "other", "size_gib": 1}, actor="alice", group=a, status=409)
+                assert denied.get("details"), denied
+                call("DELETE", "nodes/group-node", actor="admin", status=409)
                 quota = call("GET", f"groups/{a}/quota", actor="alice")
                 assert quota["disk_bytes"]["allocated"] == 1 << 30 and quota["memory_mib"]["limit"] is None
                 call("DELETE", "storage/raw/group-node/" + raw["name"], actor="alice", status=204)
@@ -136,7 +143,7 @@ def main():
                                   "path": str(args.kernel.resolve()), "size_bytes": args.kernel.stat().st_size,
                                   "group_id": a, "owner_id": "alice"}, actor="admin", status=201)
                     request["boot"].update({"kernel": kernel["path"], "disk_controller": "virtio-blk", "append": "panic=0 console=ttyS0"})
-                vm = call("POST", "vms", request, actor="alice", group=a, status=202)
+                vm = call("POST", "vms", request, actor="alice", group=a, status=202, key="vm-create")
                 vm_id = vm["id"]
                 call("POST", "vms", {**request, "name": "over-quota"}, actor="alice", group=a, status=409)
                 for _ in range(120):
@@ -148,6 +155,54 @@ def main():
                     time.sleep(0.5)
                 else:
                     raise RuntimeError("test VM did not start")
+                call("PATCH", f"resources/vm/{vm_id}/visibility", {"visibility": "group"}, actor="alice", status=204)
+                call("PUT", f"resources/vm/{vm_id}/shares/{b}", {"permission": "use"}, actor="alice", status=204)
+                first_pause = call("POST", f"vms/{vm_id}/pause", actor="bob", status=(200, 202), key="pause-shared")
+                assert call("POST", f"vms/{vm_id}/pause", actor="bob", status=(200, 202), key="pause-shared") == first_pause
+                call("POST", f"vms/{vm_id}/resume", actor="alice", status=(200, 202))
+                call("DELETE", f"resources/vm/{vm_id}/shares/{b}", actor="alice", status=204)
+                call("POST", f"vms/{vm_id}/pause", actor="bob", status=(403, 404), key="pause-shared")
+                print("PASS idempotent shared VM control and permission revocation")
+                call("PATCH", f"resources/vm/{vm_id}/visibility", {"visibility": "private"}, actor="alice", status=204)
+                raw_id = next(item["id"] for item in call("GET", f"groups/{a}/resources", actor="admin") if item["kind"] == "raw")
+                bundle = [{"kind": "vm", "id": vm_id}, {"kind": "raw", "id": raw_id}]
+                private_bundle = bundle + ([{"kind": "artifact", "id": kernel["id"]}] if args.kernel else [])
+                def transfer(items, group, owner, status=204):
+                    return call("POST", "resources/transfer", {"resource_ids": items, "target_group_id": group,
+                                "target_owner_id": owner}, actor="admin", status=status)
+                transfer(private_bundle, a, "new-owner")
+                call("GET", "vms/" + vm_id, actor="alice", status=404)
+                call("POST", "vms", request, actor="alice", group=a, status=404, key="vm-create")
+                if args.psql:
+                    subprocess.run([args.psql, os.environ["REMU_DATABASE_URL"], "-X", "-v", "ON_ERROR_STOP=1"], check=True,
+                                   input=f"UPDATE remu_access_idempotency SET status=NULL,response=NULL WHERE cluster='{cluster}' AND actor_id='alice' AND request_key='vm-create';\n", text=True)
+                    call("POST", "vms", request, actor="alice", group=a, status=404, key="vm-create")
+                transfer(private_bundle, a, "alice")
+                if args.kernel:
+                    transfer(bundle, b, "bob", status=409)
+                    call("PATCH", f"resources/artifact/{kernel['id']}/visibility", {"visibility": "group"}, actor="alice", status=204)
+                    call("PUT", f"resources/artifact/{kernel['id']}/shares/{b}", {"permission": "use"}, actor="alice", status=204)
+                transfer(bundle, b, "bob")
+                assert call("GET", f"groups/{b}/quota", actor="bob")["vms"]["allocated"] == 1
+                transfer(bundle, a, "alice")
+                if args.kernel:
+                    call("PATCH", f"resources/artifact/{kernel['id']}/visibility", {"visibility": "private"}, actor="alice", status=204)
+                print("PASS private ownership transfer, retry authorization and shared dependency transfer")
+                iso_id = None
+                if shutil.which("mkisofs"):
+                    content_dir = root / "iso-content"
+                    content_dir.mkdir()
+                    (content_dir / "test.txt").write_text("test ISO media")
+                    image = root / "media.iso"
+                    subprocess.run(["mkisofs", "-quiet", "-o", str(image), str(content_dir)], check=True)
+                    content = image.read_bytes()
+                    upload = call("POST", "storage/iso/uploads", {"name":"test-media", "size_bytes":len(content)}, actor="alice", group=a, status=201)
+                    iso_id = upload["name"]
+                    call("PUT", f"storage/iso/{iso_id}/chunks/0", content, actor="alice", group=a)
+                    call("POST", f"storage/iso/{iso_id}/complete", {"size_bytes":len(content)}, actor="alice", group=a, status=(200,201))
+                    call("PUT", f"vms/{vm_id}/cdrom", {"name":iso_id}, actor="alice")
+                    call("DELETE", f"storage/iso/{iso_id}", actor="alice", status=409)
+                    call("DELETE", f"vms/{vm_id}/cdrom", actor="alice")
                 if args.kernel:
                     snapshot = call("POST", f"vms/{vm_id}/snapshots", {"type": "full"}, actor="alice", status=202)
                     snap_id = snapshot["id"]
@@ -160,13 +215,35 @@ def main():
                         time.sleep(0.5)
                     else:
                         raise RuntimeError("test snapshot did not finish")
-                call("POST", f"vms/{vm_id}/stop", actor="alice", status=(200, 202))
+                    if args.psql and saved["stored_bytes"] > 1:
+                        # Reproduce an older reservation below the actual stored
+                        # size. Completed snapshots must remain removable.
+                        subprocess.run([args.psql, os.environ["REMU_DATABASE_URL"], "-X", "-v", "ON_ERROR_STOP=1"], check=True, text=True,
+                                       input=f"UPDATE remu_access_resource SET pending=true,disk_bytes=1 WHERE cluster='{cluster}' AND kind='snapshot' AND resource_key='{snap_id}';\n"
+                                             f"UPDATE remu_access_group SET disk_bytes=(SELECT sum(disk_bytes) FROM remu_access_resource WHERE cluster='{cluster}' AND group_id='{a}') WHERE cluster='{cluster}' AND id='{a}';\n")
+                        call("GET", "snapshots/" + snap_id, actor="alice")
+                        disk_quota=call("GET", f"groups/{a}/quota", actor="alice")["disk_bytes"]
+                        assert disk_quota["reserved"]==0 and disk_quota["allocated"]>disk_quota["limit"] and disk_quota["available"]==0, disk_quota
+                        call("PUT", f"groups/{a}/quota", {**limits, "disk_bytes":4<<30}, actor="admin")
+                        print("PASS authoritative snapshot size reconciliation after reservation mismatch")
+                transfer(private_bundle, a, "new-owner")
+                stopped = call("POST", f"vms/{vm_id}/stop", actor="alice", status=(200, 202), key="private-stop")
+                assert not (set(stopped or {}) - {"id", "state"}), stopped
+                assert call("POST", f"vms/{vm_id}/stop", actor="alice", status=(200, 202), key="private-stop") == stopped
                 for _ in range(60):
-                    if call("GET", "vms/" + vm_id, actor="alice")["state"] in ("stopped", "failed"):
+                    if call("GET", "vms/" + vm_id, actor="new-owner")["state"] in ("stopped", "failed"):
                         break
                     time.sleep(0.5)
                 else:
                     raise RuntimeError("test VM did not stop")
+                transfer(private_bundle, a, "alice")
+                print("PASS private resource group administrator stop with restricted response and retry")
+                if iso_id:
+                    call("PUT", f"vms/{vm_id}/cdrom", {"name":iso_id}, actor="alice")
+                    call("DELETE", f"storage/iso/{iso_id}", actor="alice", status=409)
+                    call("DELETE", f"vms/{vm_id}/cdrom", actor="alice")
+                    call("DELETE", f"storage/iso/{iso_id}", actor="alice", status=204)
+                    print("PASS running and stopped VM ISO dependency tracking")
                 call("DELETE", "vms/" + vm_id + "?delete_root_volume=true&delete_snapshots=false", actor="alice", status=204)
                 quota = call("GET", f"groups/{a}/quota", actor="alice")
                 assert quota["vms"]["allocated"] == 0
@@ -190,6 +267,14 @@ def main():
                         time.sleep(0.5)
                     else:
                         raise RuntimeError("cascade test snapshot did not finish")
+                    incremental = call("POST", f"vms/{vm_id}/snapshots", {"type": "incremental"}, actor="alice", status=202)["id"]
+                    for _ in range(120):
+                        if call("GET", "snapshots/" + incremental, actor="alice")["state"] == "complete":
+                            break
+                        time.sleep(0.5)
+                    else:
+                        raise RuntimeError("incremental snapshot did not finish")
+                    call("DELETE", "snapshots/" + snap_id, actor="alice", status=409)
                     call("POST", f"vms/{vm_id}/stop", actor="alice", status=(200, 202))
                     for _ in range(60):
                         if call("GET", "vms/" + vm_id, actor="alice")["state"] in ("stopped", "failed"):
@@ -199,6 +284,7 @@ def main():
                         raise RuntimeError("cascade test VM did not stop")
                     call("DELETE", "vms/" + vm_id + "?delete_root_volume=true&delete_snapshots=true", actor="alice", status=204)
                     call("GET", "snapshots/" + snap_id, actor="alice", status=404)
+                    call("GET", "snapshots/" + incremental, actor="alice", status=404)
                     call("DELETE", "resources/artifacts/" + kernel["id"], actor="alice", status=204)
                     print("PASS snapshot retention, cascade deletion and artifact quota")
                 assert call("GET", f"groups/{a}/quota", actor="alice")["disk_bytes"]["allocated"] == 0

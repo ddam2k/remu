@@ -86,40 +86,50 @@ impl Controller {
     }
 
     async fn reconcile_deleting_group(&self, name: &str) -> Result<()> {
+        let rows = {
+            let slot = self.db().await?;
+            slot.as_ref()
+                .unwrap()
+                .query(
+                    "SELECT m.vm_id,vm.guest->>'state' FROM remu_cluster_service_member m
+            JOIN remu_cluster_vm vm ON vm.cluster=m.cluster AND vm.id=m.vm_id
+            WHERE m.cluster=$1 AND m.group_name=$2",
+                    &[&self.0.name, &name],
+                )
+                .await?
+        };
+        for row in rows {
+            let id: String = row.get(0);
+            let state: String = row.get(1);
+            if state == "stopped" || state == "failed" {
+                self.cleanup_group_member(name, &id).await?;
+                let slot = self.db().await?;
+                slot.as_ref()
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM remu_cluster_service_member
+                    WHERE cluster=$1 AND group_name=$2 AND vm_id=$3",
+                        &[&self.0.name, &name, &id],
+                    )
+                    .await?;
+            } else {
+                let slot = self.db().await?;
+                slot.as_ref()
+                    .unwrap()
+                    .execute(
+                        "UPDATE remu_cluster_vm
+                    SET desired='stopped',next_attempt=clock_timestamp()
+                    WHERE cluster=$1 AND id=$2",
+                        &[&self.0.name, &id],
+                    )
+                    .await?;
+            }
+        }
         let mut slot = self.db().await?;
         let tx = slot.as_mut().unwrap().transaction().await?;
         self.lock(&tx).await?;
         tx.query_one("SELECT set_config('remu.service_id',$1,true)", &[&name])
             .await?;
-        let rows = tx
-            .query(
-                "SELECT m.vm_id,vm.guest->>'state' FROM remu_cluster_service_member m
-            JOIN remu_cluster_vm vm ON vm.cluster=m.cluster AND vm.id=m.vm_id
-            WHERE m.cluster=$1 AND m.group_name=$2",
-                &[&self.0.name, &name],
-            )
-            .await?;
-        for row in rows {
-            let id: String = row.get(0);
-            let state: String = row.get(1);
-            if state == "stopped" || state == "failed" {
-                self.cleanup_group_member(&tx, name, &id).await?;
-                tx.execute(
-                    "DELETE FROM remu_cluster_service_member
-                    WHERE cluster=$1 AND group_name=$2 AND vm_id=$3",
-                    &[&self.0.name, &name, &id],
-                )
-                .await?;
-            } else {
-                tx.execute(
-                    "UPDATE remu_cluster_vm
-                    SET desired='stopped',next_attempt=clock_timestamp()
-                    WHERE cluster=$1 AND id=$2",
-                    &[&self.0.name, &id],
-                )
-                .await?;
-            }
-        }
         let remaining: i64 = tx
             .query_one(
                 "SELECT count(*) FROM remu_cluster_service_member
@@ -143,16 +153,17 @@ impl Controller {
     }
 
     // Cluster-managed members hold quota until the node confirms deletion.
-    async fn cleanup_group_member(
-        &self,
-        tx: &tokio_postgres::Transaction<'_>,
-        name: &str,
-        id: &str,
-    ) -> Result<()> {
+    async fn cleanup_group_member(&self, name: &str, id: &str) -> Result<()> {
         use super::routes::access;
+        let _operation = access::lock_vm_operation(self, id)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.1))?;
+        let mut slot = self.db().await?;
+        let tx = slot.as_mut().unwrap().transaction().await?;
+        self.lock(&tx).await?;
         tx.query_one("SELECT set_config('remu.service_id',$1,true)", &[&name])
             .await?;
-        if access::resource(tx, &self.0.name, "service_group", name)
+        if access::resource(&tx, &self.0.name, "service_group", name)
             .await?
             .is_none()
         {
@@ -167,13 +178,18 @@ impl Controller {
             "service member is not ready for cleanup"
         );
         ensure!(tx.query_opt("SELECT 1 FROM remu_access_dependency WHERE cluster=$1 AND target_kind='vm' AND target_key=$2 LIMIT 1", &[&self.0.name,&id]).await?.is_none(), "service member is in use");
+        ensure!(tx.query_opt("SELECT 1 FROM remu_access_resource WHERE cluster=$1 AND kind='snapshot' AND reference=$2 AND pending LIMIT 1", &[&self.0.name,&id]).await?.is_none(), "snapshot operation pending");
+        let marked=tx.execute("UPDATE remu_access_resource SET pending=true,deleting=true WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND (NOT pending OR deleting)", &[&self.0.name,&id]).await?;
+        ensure!(marked == 1, "service member operation pending");
         let endpoint = self
-            .nodes(tx)
+            .nodes(&tx)
             .await?
             .into_iter()
             .find(|entry| entry.fresh && entry.endpoint.name == node)
             .context("service member node is unavailable")?
             .endpoint;
+        tx.commit().await?;
+        drop(slot);
         let snapshots = self
             .node_request(
                 endpoint.clone(),
@@ -188,7 +204,7 @@ impl Controller {
             "cannot check service member snapshots"
         );
         let snapshots: Vec<crate::api::Snapshot> = serde_json::from_slice(&snapshots.body)?;
-        let retained = snapshots.iter().any(|snapshot| snapshot.vm_id == id) || tx.query_opt("SELECT 1 FROM remu_access_resource WHERE cluster=$1 AND kind='snapshot' AND reference=$2 LIMIT 1", &[&self.0.name,&id]).await?.is_some();
+        let retained = snapshots.iter().any(|snapshot| snapshot.vm_id == id);
         ensure!(
             !snapshots
                 .iter()
@@ -209,6 +225,12 @@ impl Controller {
             "service member deletion failed: {}",
             reply.status
         );
+        let mut slot = self.db().await?;
+        let tx = slot.as_mut().unwrap().transaction().await?;
+        self.lock(&tx).await?;
+        tx.query_one("SELECT set_config('remu.service_id',$1,true)", &[&name])
+            .await?;
+        let retained = retained || tx.query_opt("SELECT 1 FROM remu_access_resource WHERE cluster=$1 AND kind='snapshot' AND reference=$2 LIMIT 1", &[&self.0.name,&id]).await?.is_some();
         tx.execute("DELETE FROM remu_access_dependency WHERE cluster=$1 AND consumer_kind='vm' AND consumer_key=$2", &[&self.0.name,&id]).await?;
         tx.execute(
             "DELETE FROM remu_cluster_disk_lease WHERE cluster=$1 AND vm_id=$2",
@@ -227,10 +249,11 @@ impl Controller {
         )
         .await?;
         if retained {
-            tx.execute("UPDATE remu_access_resource SET cpus=0,memory_mib=0,disk_bytes=0,vms=0 WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&self.0.name,&id]).await?;
+            tx.execute("UPDATE remu_access_resource SET cpus=0,memory_mib=0,disk_bytes=0,vms=0,pending=false,deleting=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&self.0.name,&id]).await?;
         } else {
-            access::release_resource(tx, &self.0.name, "vm", id).await?;
+            access::release_resource(&tx, &self.0.name, "vm", id).await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -558,17 +581,16 @@ impl Controller {
             let state: String = row.get(2);
             let previous: bool = row.get(3);
             if state == "stopped" || state == "failed" {
-                let mut slot = self.db().await?;
-                let tx = slot.as_mut().unwrap().transaction().await?;
-                self.lock(&tx).await?;
-                self.cleanup_group_member(&tx, &config.name, &id).await?;
-                tx.execute(
-                    "DELETE FROM remu_cluster_service_member
+                self.cleanup_group_member(&config.name, &id).await?;
+                let slot = self.db().await?;
+                slot.as_ref()
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM remu_cluster_service_member
                     WHERE cluster=$1 AND group_name=$2 AND vm_id=$3",
-                    &[&self.0.name, &config.name, &id],
-                )
-                .await?;
-                tx.commit().await?;
+                        &[&self.0.name, &config.name, &id],
+                    )
+                    .await?;
                 continue;
             }
             let ready = if state == "running" && !row.get::<_, bool>(4) {
@@ -683,7 +705,7 @@ impl Controller {
             | Reservation::DiskInUse(error) => {
                 bail!("{error}")
             }
-            Reservation::AccessDenied(_, message) => bail!("{message}"),
+            Reservation::AccessDenied(error) => bail!("{}", error.1),
         }
         Ok(())
     }

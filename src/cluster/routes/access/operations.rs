@@ -58,7 +58,7 @@ pub(super) async fn begin(
     operation: &str,
     detail: &Value,
 ) -> Http<()> {
-    tx.execute("INSERT INTO remu_access_operation(cluster,kind,resource_key,operation,detail) VALUES($1,$2,$3,$4,$5) ON CONFLICT(cluster,kind,resource_key) DO UPDATE SET operation=EXCLUDED.operation,detail=EXCLUDED.detail,started_at=clock_timestamp(),next_attempt=clock_timestamp()",
+    tx.execute("INSERT INTO remu_access_operation(cluster,kind,resource_key,operation,detail) VALUES($1,$2,$3,$4,$5) ON CONFLICT(cluster,kind,resource_key) DO UPDATE SET operation=EXCLUDED.operation,detail=EXCLUDED.detail,started_at=clock_timestamp(),next_attempt=clock_timestamp(),attempts=0,last_error=NULL",
         &[&cluster,&item.kind,&item.key,&operation,&detail]).await.map_err(internal)?;
     super::idempotency::link(tx, cluster, &item.kind, &item.key).await?;
     Ok(())
@@ -254,8 +254,9 @@ fn allocation(item: &Resource, value: &Value) -> Http<(Option<String>, i64)> {
         _ => Some(item.amount.disk_bytes),
     }
     .ok_or_else(|| unavailable("backend allocation size unavailable"))?;
-    // Preserve the reservation if a backend reports an unexpected size.
-    if size < 0 || size > item.amount.disk_bytes {
+    // A completed snapshot is an observed allocation. Its actual size is
+    // charged even if the backend exceeded the conservative reservation.
+    if size < 0 || (item.kind != "snapshot" && size > item.amount.disk_bytes) {
         return Err(conflict("backend allocation exceeds reservation"));
     }
     Ok((reference, size))
@@ -312,11 +313,15 @@ pub(super) async fn reconcile(controller: &Controller) -> anyhow::Result<()> {
         let key: String = row.get(1);
         let operation: String = row.get(2);
         let detail: Value = row.get(3);
-        if let Err(error) = reconcile_one(controller, &kind, &key, &operation, &detail).await {
-            eprintln!("resource operation {kind}/{key}: {}", error.1);
+        let last_error = reconcile_one(controller, &kind, &key, &operation, &detail)
+            .await
+            .err()
+            .map(|error| error.1);
+        if let Some(error) = &last_error {
+            eprintln!("resource operation {kind}/{key}: {error}");
         }
         let slot = controller.db().await?;
-        slot.as_ref().unwrap().execute("UPDATE remu_access_operation SET next_attempt=clock_timestamp()+interval '10 seconds' WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND operation=$4",&[&controller.0.name,&kind,&key,&operation]).await?;
+        slot.as_ref().unwrap().execute("UPDATE remu_access_operation SET attempts=attempts+1,last_error=$5,next_attempt=clock_timestamp()+CASE WHEN attempts<6 THEN interval '10 seconds' ELSE interval '5 minutes' END WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND operation=$4",&[&controller.0.name,&kind,&key,&operation,&last_error]).await?;
     }
     Ok(())
 }
@@ -339,7 +344,13 @@ async fn reconcile_one(
             .await
             .map_err(internal)?
     };
-    let Some(item) = item else { return Ok(()) };
+    let Some(mut item) = item else { return Ok(()) };
+    if operation == "create" && kind == "artifact" && item.reference.is_none() {
+        let path = detail["path"]
+            .as_str()
+            .ok_or_else(|| bad("artifact source missing"))?;
+        return import_artifact(controller, &mut item, path).await;
+    }
     if operation == "delete" && kind == "vm" && item.amount.vms == 0 {
         let slot = controller.db().await.map_err(internal)?;
         finish(slot.as_ref().unwrap(), &controller.0.name, kind, key)
@@ -348,6 +359,38 @@ async fn reconcile_one(
         return Ok(());
     }
     if operation == "update" {
+        if kind == "vm" && detail["cdrom"] == true {
+            let node = item
+                .node
+                .as_deref()
+                .ok_or_else(|| unavailable("VM node unavailable"))?;
+            let reply = controller
+                .node_request(
+                    raw_node(controller, node).await?,
+                    Method::GET,
+                    format!("/v1/vms/{key}"),
+                    Bytes::new(),
+                    None,
+                )
+                .await
+                .map_err(internal)?;
+            if !reply.status.is_success() {
+                return Ok(());
+            }
+            let observed: Guest = serde_json::from_slice(&reply.body).map_err(internal)?;
+            let mut slot = controller.db().await.map_err(internal)?;
+            let tx = slot
+                .as_mut()
+                .unwrap()
+                .transaction()
+                .await
+                .map_err(internal)?;
+            controller.lock(&tx).await.map_err(internal)?;
+            settle_vm_media(&tx, &controller.0.name, key, &observed.cdrom).await?;
+            tx.execute("UPDATE remu_cluster_vm SET request=jsonb_set(request,'{boot,cdrom}',to_jsonb($3::text)),request_key=NULL WHERE cluster=$1 AND id=$2 AND request->'boot' IS NOT NULL", &[&controller.0.name,&key,&observed.cdrom]).await.map_err(internal)?;
+            tx.commit().await.map_err(internal)?;
+            return Ok(());
+        }
         let mut slot = controller.db().await.map_err(internal)?;
         let tx = slot
             .as_mut()

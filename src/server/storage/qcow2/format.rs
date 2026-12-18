@@ -1,4 +1,4 @@
-//! Standalone QCOW2 conversion based on the published on-disk specification.
+//! QCOW2 conversion based on the published on-disk specification.
 //! https://www.qemu.org/docs/master/interop/qcow2.html
 
 use crate::disk::{MAX_DISK, write_sparse};

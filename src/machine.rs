@@ -5,7 +5,7 @@ mod uart;
 pub(crate) mod video;
 
 use crate::{
-    api::{Boot, Request},
+    api::Boot,
     boot::{self, le16, le32, p16, p32},
     disk::Disk,
     memory::Memory,
@@ -45,7 +45,6 @@ pub enum Event {
 pub(crate) enum Seed<'a> {
     Boot(&'a str),
     Uki(&'a str),
-    Snapshot(&'a [u8]),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -168,32 +167,6 @@ pub struct Machine {
 }
 
 impl Machine {
-    pub fn new(
-        cfg: Boot,
-        memory: Memory,
-        disk: Option<Disk>,
-        request: &Request,
-        mac: [u8; 6],
-        devices: Option<Devices>,
-    ) -> Result<Self> {
-        let network = Network::open(request, cfg.no_network, mac)?;
-        let vm_id = if cfg.cloud_init.is_some() || !cfg.shared_mount_path.is_empty() {
-            crate::api::random_id()?
-        } else {
-            String::new()
-        };
-        Self::with_networks(
-            cfg,
-            memory,
-            disk,
-            network,
-            mac,
-            Vec::new(),
-            devices,
-            Seed::Boot(&vm_id),
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_networks(
         cfg: Boot,
@@ -206,7 +179,6 @@ impl Machine {
         seed: Seed<'_>,
     ) -> Result<Self> {
         let seed = match seed {
-            Seed::Snapshot(image) => Some(Cd::from_image(image.to_vec())),
             Seed::Boot(vm_id) if cfg.cloud_init.is_some() || !cfg.shared_mount_path.is_empty() => {
                 Some(Cd::from_image(boot::cloud_init::image(
                     cfg.cloud_init.as_ref(),
@@ -518,13 +490,6 @@ impl Machine {
         Ok(())
     }
 
-    pub(crate) fn load_video(&mut self, file: &std::fs::File) -> Result<()> {
-        self.video
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("snapshot has video RAM without a display"))?
-            .load(file)
-    }
-
     pub(crate) fn sync_video_mapping(&mut self, vm: &kvm_ioctls::VmFd) -> Result<()> {
         let Some(video) = &self.video else {
             return Ok(());
@@ -618,10 +583,6 @@ impl Machine {
             .as_ref()?
             .image()
             .map(|image| (image, &self.ide[1]))
-    }
-
-    pub(crate) fn restore_optical(&mut self, optical: Channel) {
-        self.ide[1] = optical;
     }
 
     pub(crate) fn lan_leases(&self) -> impl Iterator<Item = &crate::api::LanLease> {

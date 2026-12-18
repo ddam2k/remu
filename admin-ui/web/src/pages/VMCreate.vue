@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { useRoute } from 'vue-router'
 import { groupAccess, remu, request } from '../api'
 import ContainerEnvironment from '../components/ContainerEnvironment.vue'
+import QuotaTable from '../components/QuotaTable.vue'
 import { environmentRows, environmentValues } from '../containerEnv'
 const router=useRouter(),route=useRoute(),nodes=ref([]),networks=ref([]),rbdImages=ref([]),shares=ref([]),isoImages=ref([]),error=ref(''),busy=ref(false),advanced=ref(false),raw=ref('')
 let requestKey=crypto.randomUUID().replaceAll('-',''),submittedPayload=''
@@ -13,6 +14,9 @@ const linkedSnapshot = route.query.snapshot
 const source=ref(linkedSnapshot ? 'snapshot' : 'disk'),targetNode=ref(''),sourceNode=ref(''),name=ref(''),disk=ref(''),newDiskPath=ref(''),lan=ref('default'),cpus=ref(1),memory=ref(2048),firmware=ref('uefi'),cdrom=ref(''),seed=ref(''),kernel=ref(''),initrd=ref(''),append=ref(''),graphics=ref(true),serialLog=ref(false),vram=ref(16),maxResolution=ref('1920x1080'),shared=ref(false),shareExport=ref('remu-share'),dataDisks=ref(''),noNetwork=ref(false),fastBoot=ref(false),freePages=ref(false),memoryStats=ref(true),debugFirmware=ref(false),diskController=ref('virtio-blk'),nic=ref('virtio-net'),order=ref('disk'),createDisk=ref(0)
 const snapshots = ref([]), snapshotChoice = ref('')
 const ownerGroup = ref(groupAccess.selected), visibility = ref('private')
+const groupQuota=ref(null), targetNodes=computed(()=>nodes.value.filter(node=>node.placement_allowed!==false))
+const groupHeaders=()=>ownerGroup.value?{'X-Remu-View-Group':ownerGroup.value}:{}
+const availableToGroup=item=>!groupAccess.enabled||(ownerGroup.value?item.group_use===true:item.permissions?.use_resource===true)
 const artifacts = ref([])
 const shareMountPath = ref('/mnt/remu-share')
 const shareGroupUsers = ref('')
@@ -29,22 +33,25 @@ const cloudInitEnabled = ref(false), cloudPassword = ref(''), cloudKey = ref(0),
 const sshKeys = ref([]), loadingKeys = ref(false), sshKeysError = ref('')
 const dockerEnv = ref(null), dockerEnvRows = ref(null), dockerEnvError = ref('')
 
+let snapshotRequest=0
 async function loadSnapshots() {
-  if (loadingSnapshots.value) return
+  const generation=++snapshotRequest
   loadingSnapshots.value = true
   snapshotsError.value = ''
   try {
-    const items = await remu('snapshots')
-    snapshots.value = items.filter(item => item.state === 'complete' && item.node)
+    const items = await remu('snapshots',{headers:groupHeaders()})
+    if(generation!==snapshotRequest)return
+    snapshots.value = items.filter(item => item.state === 'complete' && item.node && availableToGroup(item))
+    if(!snapshots.value.some(item=>snapshotKey(item)===snapshotChoice.value))snapshotChoice.value=''
     if (linkedSnapshot) {
       const match = snapshots.value.find(item => item.id === linkedSnapshot.id &&
         (!linkedSnapshot.node || item.node === linkedSnapshot.node))
       if (match) snapshotChoice.value = snapshotKey(match)
     }
   } catch (e) {
-    snapshotsError.value = e.message
+    if(generation===snapshotRequest)snapshotsError.value = e.message
   } finally {
-    loadingSnapshots.value = false
+    if(generation===snapshotRequest)loadingSnapshots.value = false
   }
 }
 watch(source, type => {
@@ -109,7 +116,7 @@ watch([source, dockerDisk, dockerDiskNode, creatingDisk], ([type, path, node, cr
   onCleanup(() => { clearTimeout(timer); request.abort() })
 })
 let baseRequest=0
-watch([overlayEnabled,targetNode],async ([enabled,node])=>{
+watch([overlayEnabled,targetNode,ownerGroup],async ([enabled,node])=>{
   const request=++baseRequest
   const previous=overlayBase.value
   overlayImages.value=[]
@@ -118,26 +125,36 @@ watch([overlayEnabled,targetNode],async ([enabled,node])=>{
   baseError.value=''
   if(!loadingBases.value)return
   try{
-    const images=await remu(`storage/raw/${encodeURIComponent(node)}`)
+    const images=await remu(`storage/raw/${encodeURIComponent(node)}`,{headers:groupHeaders()})
     if(request!==baseRequest)return
-    overlayImages.value=images
+    overlayImages.value=images.filter(availableToGroup)
     overlayBase.value=overlayImages.value.find(image=>image.name===previous)?.name
       ?? overlayImages.value.find(image=>node===route.query.rawNode&&image.path===route.query.rawPath)?.name
       ?? ''
   }catch(e){if(request===baseRequest)baseError.value=e.message}
   finally{if(request===baseRequest)loadingBases.value=false}
 })
-onMounted(async()=>{try{
-  [nodes.value,networks.value]=await Promise.all([remu('nodes'),remu('networks')])
-  if(groupAccess.enabled)nodes.value=nodes.value.filter(n=>n.placement_allowed!==false)
-  if(groupAccess.enabled){lan.value=networks.value.find(n=>n.permissions?.use_resource)?.name||'';noNetwork.value=!lan.value;shareExport.value=''}
-  const storage=await Promise.allSettled([remu('storage/rbd'),remu('storage/cephfs'),remu('storage/iso')])
+let choiceRequest=0
+async function loadChoices(){
+  const generation=++choiceRequest, headers=groupHeaders()
+  const [nodeList,lanList,storage,registered,quota]=await Promise.all([
+    remu('nodes',{headers}),remu('networks',{headers}),Promise.allSettled(['storage/rbd','storage/cephfs','storage/iso'].map(path=>remu(path,{headers}))),
+    groupAccess.enabled?request('/resources/artifacts',{headers}):[],ownerGroup.value?request(`/groups/${encodeURIComponent(ownerGroup.value)}/quota`):null
+  ])
+  if(generation!==choiceRequest)return
+  nodes.value=nodeList;networks.value=lanList.filter(availableToGroup);groupQuota.value=quota
+  if(!targetNodes.value.some(node=>node.name===targetNode.value))targetNode.value=''
+  if(groupAccess.enabled&&!networks.value.some(item=>item.name===lan.value)){lan.value=networks.value[0]?.name||'';noNetwork.value=!lan.value}
   if(storage[0].status==='fulfilled')rbdImages.value=storage[0].value
   if(storage[1].status==='fulfilled')shares.value=storage[1].value
-  if(groupAccess.enabled){rbdImages.value=rbdImages.value.filter(i=>i.permissions?.use_resource);shares.value=shares.value.filter(i=>i.permissions?.use_resource);shareExport.value=shares.value[0]?.export||''}
   if(storage[2].status==='fulfilled')isoImages.value=storage[2].value
-  if(groupAccess.enabled)isoImages.value=isoImages.value.filter(i=>i.permissions?.use_resource)
-  if(groupAccess.enabled)artifacts.value=(await request('/resources/artifacts',{headers:groupAccess.selected?{'X-Remu-View-Group':groupAccess.selected}:{}})).filter(i=>i.permissions?.use_resource)
+  rbdImages.value=rbdImages.value.filter(availableToGroup);shares.value=shares.value.filter(availableToGroup);isoImages.value=isoImages.value.filter(availableToGroup)
+  artifacts.value=registered.filter(availableToGroup)
+  if(groupAccess.enabled&&!shares.value.some(item=>item.export===shareExport.value))shareExport.value=shares.value[0]?.export||''
+}
+watch(ownerGroup,async()=>{snapshots.value=[];snapshotChoice.value='';try{await loadChoices();if(source.value==='snapshot')await loadSnapshots()}catch(e){error.value=e.message}})
+onMounted(async()=>{try{
+  await loadChoices()
   if(route.query.rawPath){disk.value=String(route.query.rawPath);targetNode.value=String(route.query.rawNode||'')}
   if(route.query.isoPath){cdrom.value=String(route.query.isoPath);order.value='cdrom'}
   if(route.query.bootRbd)disk.value=String(route.query.bootRbd)
@@ -145,6 +162,7 @@ onMounted(async()=>{try{
   if(route.query.share){shared.value=true;shareExport.value=String(route.query.share)}
   else if(route.query.storage==='cephfs')shared.value=true
 }catch(e){error.value=e.message}})
+const requestedQuota=computed(()=>source.value==='snapshot'?{cpus:null,memory_mib:null,disk_bytes:null,vms:1}:{cpus:Number(cpus.value),memory_mib:Number(memory.value),disk_bytes:usingOverlay.value?overlaySizeBytes.value??selectedBase.value?.size_bytes??null:(creatingDisk.value?Number(createDisk.value)*bytesPerGiB:sourceNode.value?null:0),vms:1})
 const payload=computed(()=>{
   const request={name:name.value,network:noNetwork.value?'':'lan',lan:noNetwork.value?'':lan.value}
   if (source.value === 'snapshot') {
@@ -220,14 +238,14 @@ async function submit(){busy.value=true;error.value='';try{
   <p v-if="error" class="error-banner">{{error}}</p>
   <form class="form-layout" @submit.prevent="submit"><datalist id="boot-artifacts"><option v-for="item in artifacts" :key="item.id" :value="item.path">{{item.display_name}} ({{item.node}})</option></datalist>
     <div class="form-main">
-      <section v-if="groupAccess.enabled" class="panel padded"><h2>소유권 및 공개 범위</h2><div class="field-grid"><label>소유 그룹<select v-model="ownerGroup" required :disabled="!!groupAccess.selected"><option value="">그룹 선택</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label><label>공개 범위<select v-model="visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label></div></section>
+      <section v-if="groupAccess.enabled" class="panel padded"><h2>소유권 및 공개 범위</h2><div class="field-grid"><label>소유 그룹<select v-model="ownerGroup" required :disabled="!!groupAccess.selected"><option value="">그룹 선택</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label><label>공개 범위<select v-model="visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label></div><QuotaTable :quota="groupQuota" :requested="requestedQuota"/></section>
       <section class="panel padded"><div class="eyebrow">01 / SOURCE</div><h2>부팅 원본</h2><div class="field-grid"><label>VM 이름<input v-model="name" required placeholder="web-01"></label><label>원본 종류<select v-model="source"><option value="disk">디스크 / 미디어</option><option value="snapshot">스냅샷 디스크 템플릿</option></select></label></div>
         <div v-if="source==='disk'" class="field-grid">
           <label class="wide"><input v-model="overlayEnabled" type="checkbox"> 영구 RAW 오버레이 만들기</label>
           <template v-if="overlayEnabled">
             <label>원본 노드<select v-model="targetNode" required>
               <option value="">노드 선택</option>
-              <option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option>
+              <option v-for="n in targetNodes" :key="n.name" :value="n.name">{{n.name}}</option>
             </select></label>
             <label>원본 RAW 디스크<select v-model="overlayBase" required :disabled="!targetNode||loadingBases||!overlayImages.length">
               <option value="">디스크 선택</option>
@@ -312,7 +330,7 @@ async function submit(){busy.value=true;error.value='';try{
           <small>쉼표나 줄바꿈으로 구분하세요. 게스트에 없는 계정은 건너뜁니다.</small>
         </label>
       </section>
-      <section class="panel padded"><div class="eyebrow">03 / NETWORK & PLACEMENT</div><h2>네트워크와 배치</h2><div class="field-grid"><label>LAN<select v-model="lan" :disabled="noNetwork"><option v-for="n in networks" :key="n.name" :value="n.name">{{n.name}} ({{n.cidr}})</option></select></label><label v-if="!usingOverlay">배치 노드<select v-model="targetNode"><option value="">자동 배치</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label v-if="source==='disk'&&!creatingDisk&&!usingOverlay">부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label></div><div class="checks"><label><input v-model="noNetwork" type="checkbox"> 네트워크 없음</label></div><p class="muted">외부 포트는 VM 생성 후 포트 포워딩 메뉴에서 설정합니다.</p></section>
+      <section class="panel padded"><div class="eyebrow">03 / NETWORK & PLACEMENT</div><h2>네트워크와 배치</h2><div class="field-grid"><label>LAN<select v-model="lan" :disabled="noNetwork"><option v-for="n in networks" :key="n.name" :value="n.name">{{n.name}} ({{n.cidr}})</option></select></label><label v-if="!usingOverlay">배치 노드<select v-model="targetNode"><option value="">자동 배치</option><option v-for="n in targetNodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label v-if="source==='disk'&&!creatingDisk&&!usingOverlay">부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label></div><div class="checks"><label><input v-model="noNetwork" type="checkbox"> 네트워크 없음</label></div><p class="muted">외부 포트는 VM 생성 후 포트 포워딩 메뉴에서 설정합니다.</p></section>
       <section class="panel padded"><div class="panel-head"><div><div class="eyebrow">04 / REVIEW</div><h2>요청 확인</h2></div><label class="inline-check"><input v-model="advanced" type="checkbox"> JSON 직접 편집</label></div><p class="muted">생성 요청은 멱등 키와 함께 전송됩니다. 파일 복사가 오래 걸릴 수 있습니다.</p><textarea v-if="advanced" v-model="raw" class="code-input" rows="18" spellcheck="false"></textarea><pre v-else class="json-view">{{JSON.stringify(payload,null,2)}}</pre></section>
     </div><aside class="form-side"><div class="panel padded sticky"><div class="eyebrow">READY TO CREATE</div><h2>{{name||'새 가상 머신'}}</h2><p class="muted">{{targetNode||'자동 배치'}} · {{source==='snapshot'?'스냅샷 템플릿':bootDisk||'부트 원본 입력 필요'}}</p><button class="primary full" :disabled="busy">{{busy?'생성 중…':'VM 생성'}}</button></div></aside>
   </form>

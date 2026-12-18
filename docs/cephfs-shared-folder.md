@@ -83,6 +83,6 @@ mount -t virtiofs remu-share /mnt/remu-share
 
 같은 공유 폴더를 선택한 VM은 파일을 함께 읽고 쓸 수 있다. 서로 다른 관리형 하위 폴더는 VM의 VirtIO-fs 루트에서 분리되지만 CephX 클라이언트 자격 증명은 공통이다. 별도 VM별 ACL이나 용량 제한은 없다. 게스트 파일 접근은 제한된 CephX 키를 가진 `remud`를 통과한다. 이 구조에서는 백엔드 프로세스 격리가 없으므로 `remud`와 게스트가 공유 폴더를 신뢰 경계에 맞게 사용해야 한다. CephFS 연결이 끊기면 게스트 파일 작업은 실패할 수 있다. VM 스냅샷에 외부 CephFS 상태가 포함되지 않으므로 공유 폴더가 달린 VM의 remu 스냅샷은 비활성화되어 있다.
 
-연결 점검: `cargo test --test cephfs_live -- --ignored`, 실제 게스트 점검: `python3 tests/cephfs_guest.py --bin target/debug --iso <Alpine ISO> --node <노드명>`.
+연결 점검: `cargo test --test cephfs_live -- --ignored`, 실제 게스트 점검: `python3 tests/cephfs_guest.py --bin target/debug --iso <Alpine ISO> --node <노드명> --api-url <컨트롤러 URL> --token-file <토큰 파일>`. 그룹 모드에서는 `--group <그룹 ID> --share <허용된 공유 export>`를 지정한다.
 
 관련 문서: [Ceph OSD·RBD 설치](ceph-rbd-install.md), [remu RBD 연결](ceph-rbd-remu.md), [클러스터 API](cluster-api.md). 이전 호스트 마운트 방식의 성능 기록은 [2026-12-12 측정](../benchmarks/cephfs-virtiofs-optimization-20261212.md)에 보존했다.

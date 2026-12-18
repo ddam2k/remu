@@ -357,7 +357,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/auth/tokens" || strings.HasPrefix(r.URL.Path, "/api/auth/tokens/"):
 		a.apiTokens(w, r, s)
 		return
-	case r.URL.Path == "/api/groups" || strings.HasPrefix(r.URL.Path, "/api/groups/") || strings.HasPrefix(r.URL.Path, "/api/resources/") || r.URL.Path == "/api/catalog/resources":
+	case r.URL.Path == "/api/groups" || strings.HasPrefix(r.URL.Path, "/api/groups/") || strings.HasPrefix(r.URL.Path, "/api/resources/") || r.URL.Path == "/api/catalog/resources" || r.URL.Path == "/api/operations" || r.URL.Path == "/api/operations/retry":
 		a.accessProxy(w, r, s)
 		return
 	case r.URL.Path == "/api/auth/password" && r.Method == "PUT":
@@ -1022,7 +1022,31 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	up := *a.upstream
 	up.Path = "/v1/" + strings.Join(parts, "/")
 	up.RawQuery = r.URL.RawQuery
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, up.String(), body)
+	upstreamContext := r.Context()
+	if qcow2 && r.Method == "GET" {
+		var cancel context.CancelFunc
+		upstreamContext, cancel = context.WithCancel(upstreamContext)
+		defer cancel()
+		go func(ctx context.Context) {
+			ticker := time.NewTicker(2 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					check, done := context.WithTimeout(ctx, 2*time.Second)
+					current, err := a.session(r.WithContext(check))
+					done()
+					if err != nil || current.User.ID != s.User.ID || current.User.Role != s.User.Role {
+						cancel()
+						return
+					}
+				}
+			}
+		}(upstreamContext)
+	}
+	req, err := http.NewRequestWithContext(upstreamContext, r.Method, up.String(), body)
 	if err != nil {
 		fail(w, 500, "request error")
 		return

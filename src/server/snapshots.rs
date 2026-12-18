@@ -6,7 +6,7 @@ use crate::{
 };
 use crate::{
     api::{Boot, LanLease, Snapshot, SnapshotKind, SnapshotState, valid_snapshot_id},
-    disk::{self, Disk},
+    disk,
     machine::{Channel, Devices},
 };
 use anyhow::{Context, Result, ensure};
@@ -460,10 +460,6 @@ fn full_ram(path: &Path, memory: &crate::memory::Memory) -> Result<()> {
     }
     file.sync_all()?;
     Ok(())
-}
-
-pub fn restored_disk(images: &Images) -> Result<Disk> {
-    Disk::private(images.disk.try_clone()?)
 }
 
 #[cfg(test)]

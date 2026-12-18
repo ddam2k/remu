@@ -488,7 +488,6 @@ impl Lans {
                                 segment.subnet.server(),
                                 *target.ip(),
                                 segment.subnet.prefix as u8,
-                                &[],
                             ) {
                                 Ok(nat) => {
                                     ingress_nats.insert(*target.ip(), nat);
@@ -765,7 +764,6 @@ impl Lans {
         &self,
         requested: &[LanAttachment],
         saved: &[LanLease],
-        reservation: Option<&str>,
     ) -> Result<Vec<Arc<Port>>> {
         let mut lans = self.segments.lock().unwrap();
         let mut segments: Vec<Arc<Segment>> = Vec::with_capacity(requested.len());
@@ -808,7 +806,7 @@ impl Lans {
                 &entry.name,
                 saved.get(i).map(|lease| lease.address),
                 saved.get(i).and_then(|lease| lease.mtu),
-                &routers.reserved_ips(&entry.name, reservation),
+                &routers.reserved_ips(&entry.name),
                 self.routers.clone(),
             )?);
         }
@@ -1034,7 +1032,6 @@ impl Segment {
                 self.subnet.server(),
                 source,
                 self.subnet.prefix as u8,
-                &[],
             ) {
                 Ok(nat) => {
                     sessions.insert(source, (nat, Instant::now()));
@@ -1166,16 +1163,6 @@ impl Port {
                 .routers
                 .read()
                 .unwrap()
-                .service_arp(&self.lease.name, target)
-        {
-            enqueue(&self.frames, arp_reply(frame, sender, target).into());
-            return true;
-        }
-        if let Some(target) = arp_target(frame)
-            && let Some(sender) = self
-                .routers
-                .read()
-                .unwrap()
                 .interface(&self.lease.name)
                 .filter(|interface| target == interface.gateway)
                 .map(|interface| interface.mac())
@@ -1220,13 +1207,6 @@ impl Port {
         }
 
         let dest: [u8; 6] = frame[..6].try_into().unwrap();
-        if dest[..2] == router::SERVICE_MAC_PREFIX {
-            self.routers
-                .read()
-                .unwrap()
-                .service_ingress(&self.lease, frame, &self.frames);
-            return true;
-        }
         if dest[..2] == router::GATEWAY_MAC_PREFIX {
             self.routers.read().unwrap().forward(&self.lease, frame);
             return true;
@@ -1404,7 +1384,6 @@ mod uplink_tests {
                     nat: false,
                     mtu: None,
                 }],
-                None,
             )
             .unwrap()
             .remove(0);

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 
 pub const LISTEN: &str = "127.0.0.1:8080";
 pub const ROOT: &str = "remu-snapshots";
@@ -299,7 +299,6 @@ pub struct Request {
     pub exit_on_reboot: bool,
 }
 
-pub const AUTOSCALE_PATH: &str = "/v1/autoscale";
 pub const ROUTERS_PATH: &str = "/v1/routers";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -363,131 +362,6 @@ pub struct RouterRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     pub action: RouterAction,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RouterServiceConfig {
-    pub name: String,
-    pub lan: String,
-    pub address: Ipv4Addr,
-    pub port: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-    pub snapshot_id: String,
-    pub guest_port: u16,
-    #[serde(default = "service_idle_timeout")]
-    pub idle_timeout_secs: u64,
-    #[serde(default = "service_request_timeout")]
-    pub request_timeout_secs: u64,
-    #[serde(default = "service_max_pending")]
-    pub max_pending: usize,
-}
-
-fn service_idle_timeout() -> u64 {
-    60
-}
-fn service_request_timeout() -> u64 {
-    120
-}
-fn service_max_pending() -> usize {
-    64
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct RouterServiceStatus {
-    pub config: RouterServiceConfig,
-    #[serde(default)]
-    pub connections_last_second: u64,
-    #[serde(default)]
-    pub connections_total: u64,
-    pub queued: usize,
-    pub active: usize,
-    pub instances: Vec<AutoscaleInstance>,
-    pub error: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct AutoscaleConfig {
-    pub name: String,
-    pub listen: SocketAddr,
-    pub guest_port: u16,
-    pub min: u16,
-    pub max: u16,
-    pub connections_per_second: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cpu_target_percent: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub memory_target_percent: Option<u8>,
-    pub idle_timeout_secs: u64,
-    pub scale_in_delay_secs: u64,
-    pub request_timeout_secs: u64,
-    pub max_pending: usize,
-    pub boot: Option<Boot>,
-    pub snapshot_id: String,
-}
-
-impl Default for AutoscaleConfig {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            listen: ([127, 0, 0, 1], 0).into(),
-            guest_port: 0,
-            min: 0,
-            max: 4,
-            connections_per_second: 10,
-            cpu_target_percent: None,
-            memory_target_percent: None,
-            idle_timeout_secs: 60,
-            scale_in_delay_secs: 30,
-            request_timeout_secs: 120,
-            max_pending: 512,
-            boot: None,
-            snapshot_id: String::new(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct AutoscaleStatus {
-    pub name: String,
-    pub listen: SocketAddr,
-    pub guest_port: u16,
-    pub min: u16,
-    pub max: u16,
-    pub idle_timeout_secs: u64,
-    pub scale_in_delay_secs: u64,
-    pub connections_per_second: u32,
-    pub connections_last_second: u64,
-    #[serde(default)]
-    pub connections_total: u64,
-    #[serde(default)]
-    pub connection_demand: u64,
-    pub cpu_target_percent: Option<u8>,
-    pub memory_target_percent: Option<u8>,
-    pub cpu_percent: Option<f64>,
-    pub memory_percent: Option<f64>,
-    #[serde(default)]
-    pub resource_metrics_ready: bool,
-    pub queued: usize,
-    pub active: usize,
-    pub snapshot_id: String,
-    pub instances: Vec<AutoscaleInstance>,
-    pub error: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct AutoscaleInstance {
-    pub id: String,
-    pub state: State,
-    pub ready: bool,
-    #[serde(default)]
-    pub draining: bool,
-    #[serde(default)]
-    pub active: usize,
-    pub cpu_percent: Option<f64>,
-    pub memory_percent: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
@@ -586,6 +460,7 @@ pub struct Guest {
     pub id: String,
     pub name: String,
     pub state: State,
+    #[serde(default)]
     pub can_snapshot: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub serial_log: bool,

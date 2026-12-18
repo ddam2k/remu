@@ -9,10 +9,10 @@ function open(target) {
   vm.value = target
   deleteRoot.value = false
   deleteSnapshots.value = false
-  snapshotCount.value = null
+  snapshotCount.value = target.snapshot_count ?? null
   error.value = ''
   dialog.value.showModal()
-  remu('snapshots').then(items => { if (vm.value?.id===target.id) snapshotCount.value=items.filter(item=>item.vm_id===target.id).length }).catch(()=>{})
+  if (snapshotCount.value===null) remu('snapshots').then(items => { if (vm.value?.id===target.id) snapshotCount.value=items.filter(item=>item.vm_id===target.id).length }).catch(()=>{})
 }
 
 async function remove() {

@@ -200,6 +200,85 @@ func TestUserAPITokenRevocation(t *testing.T) {
 	}
 }
 
+func TestResourceOwnershipRequiresActiveUser(t *testing.T) {
+	a, calls := testApp(t)
+	cookie, csrf := loginTest(t, a, "admin", "admin-password-123")
+	var principal string
+	if err := a.db.QueryRow(`SELECT i.principal FROM user_identity i JOIN users u ON u.id=i.user_id WHERE u.username='viewer'`).Scan(&principal); err != nil {
+		t.Fatal(err)
+	}
+	call := func(path, key string) int {
+		body, _ := json.Marshal(map[string]string{key: principal})
+		r := httptest.NewRequest("POST", path, bytes.NewReader(body))
+		r.AddCookie(cookie)
+		r.Header.Set("X-CSRF-Token", csrf)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		a.api(w, r)
+		return w.Code
+	}
+	if got := call("/api/resources/transfer", "target_owner_id"); got != 200 {
+		t.Fatalf("active owner: %d", got)
+	}
+	if _, err := a.db.Exec(`UPDATE users SET active=0 WHERE username='viewer'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []struct{ path, key string }{
+		{"/api/resources/transfer", "target_owner_id"},
+		{"/api/resources/artifacts", "owner_id"},
+		{"/api/resources/vm/test/adopt", "owner_id"},
+	} {
+		if got := call(entry.path, entry.key); got != 400 {
+			t.Errorf("inactive owner %s: %d", entry.path, got)
+		}
+	}
+	if *calls != 1 {
+		t.Fatalf("inactive ownership request reached controller: calls=%d", *calls)
+	}
+}
+
+func TestQCOW2DownloadStopsWhenAccountDisabled(t *testing.T) {
+	a, _ := testApp(t)
+	cookie, _ := loginTest(t, a, "admin", "admin-password-123")
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("qcow2"))
+		w.(http.Flusher).Flush()
+		close(started)
+		select {
+		case <-r.Context().Done():
+			close(stopped)
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer up.Close()
+	a.upstream, _ = url.Parse(up.URL)
+	r := httptest.NewRequest("GET", "/api/remu/storage/raw/node-a/root/qcow2", nil)
+	r.AddCookie(cookie)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		a.api(httptest.NewRecorder(), r)
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("download did not start")
+	}
+	if _, err := a.db.Exec(`UPDATE users SET active=0 WHERE username='admin'`); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(7 * time.Second):
+		t.Fatal("upstream download continued after deactivation")
+	}
+	<-finished
+}
+
 func TestSnapshotAllowlist(t *testing.T) {
 	id := "snap-0123456789abcdef0123456789abcdef"
 	for _, tc := range []struct {

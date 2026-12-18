@@ -110,6 +110,9 @@ func accessPathAllowed(method string, parts []string) bool {
 	if len(parts) == 0 {
 		return false
 	}
+	if parts[0] == "operations" {
+		return (len(parts) == 1 && method == "GET") || (len(parts) == 2 && parts[1] == "retry" && method == "POST")
+	}
 	if parts[0] == "groups" {
 		if len(parts) == 1 {
 			return method == "GET" || method == "POST"
@@ -197,6 +200,35 @@ func (a *App) accessProxy(w http.ResponseWriter, r *http.Request, s *Session) {
 	if (r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH") && !json.Valid(body) {
 		fail(w, 400, "invalid JSON")
 		return
+	}
+	if r.Method == "POST" && parts[0] == "resources" {
+		var principal string
+		if len(parts) == 2 && parts[1] == "transfer" {
+			var payload struct {
+				Owner string `json:"target_owner_id"`
+			}
+			if json.Unmarshal(body, &payload) == nil {
+				principal = payload.Owner
+			}
+		} else if (len(parts) == 2 && parts[1] == "artifacts") || (len(parts) == 4 && parts[3] == "adopt") {
+			var payload struct {
+				Owner string `json:"owner_id"`
+			}
+			if json.Unmarshal(body, &payload) == nil {
+				principal = payload.Owner
+			}
+		}
+		if principal != "" {
+			var active bool
+			if err := a.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM user_identity i JOIN users u ON u.id=i.user_id WHERE i.principal=$1 AND u.active=1)`, principal).Scan(&active); err != nil {
+				fail(w, 500, "database error")
+				return
+			}
+			if !active {
+				fail(w, 400, "target owner must be an active user")
+				return
+			}
+		}
 	}
 	response, err := a.accessRequest(r.Context(), s, r.Method, "/v1/"+strings.Join(parts, "/"), strings.NewReader(string(body)), r.Header)
 	if err != nil {

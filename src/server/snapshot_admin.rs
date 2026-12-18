@@ -62,16 +62,6 @@ async fn remove(
         if store.image_in_use(&id) {
             return Err(conflict("snapshot image is in use"));
         }
-        if app
-            .0
-            .autoscale
-            .lock()
-            .unwrap()
-            .values()
-            .any(|group| group.view().snapshot_id == id)
-        {
-            return Err(conflict("snapshot is used by an autoscale group"));
-        }
         let guests = app.0.guests.lock().unwrap();
         for entry in guests.values() {
             let state = entry.state.lock().unwrap();

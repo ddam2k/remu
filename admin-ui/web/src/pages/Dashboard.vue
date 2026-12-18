@@ -1,10 +1,12 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { remu } from '../api'
+import { groupAccess, remu, request } from '../api'
+import QuotaTable from '../components/QuotaTable.vue'
 import { bytes, vmResourceTotals } from '../vmMetrics'
 
 const status=ref(null), nodes=ref([]), vms=ref([]), error=ref(''), loading=ref(true)
 const refreshing = ref(false)
+const quotas=ref([])
 const cpuFormat = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 2 })
 const resourceGroups = computed(() => {
   const totals = vmResourceTotals(vms.value)
@@ -36,6 +38,10 @@ async function load() {
     status.value = cluster
     nodes.value = nodeList
     vms.value = vmList
+    if(groupAccess.enabled){
+      const groups=groupAccess.groups.filter(group=>!groupAccess.selected||group.id===groupAccess.selected)
+      quotas.value=await Promise.all(groups.map(async group=>({group,quota:await request(`/groups/${encodeURIComponent(group.id)}/quota`)})))
+    }
     error.value = ''
   } catch (e) {
     error.value = e.message
@@ -62,6 +68,7 @@ function gib(bytes){return bytes==null?'—':(bytes/1073741824).toFixed(1)+' GiB
   <p v-if="error" class="error-banner">{{error}}</p>
   <div v-if="loading" class="empty">불러오는 중…</div>
   <template v-else-if="status">
+    <section v-if="groupAccess.enabled" class="panel padded"><h2>그룹별 리소스 쿼터</h2><div v-for="item in quotas" :key="item.group.id"><h3>{{item.group.name}}</h3><QuotaTable :quota="item.quota"/></div></section>
     <div class="metrics">
       <div class="metric"><span>등록 노드</span><strong>{{status.nodes}}</strong><small>{{status.ready_nodes}}개 준비됨</small></div>
       <div class="metric"><span>가상 머신</span><strong>{{status.vms}}</strong><small>{{status.active_vms}}개 실행 중</small></div>

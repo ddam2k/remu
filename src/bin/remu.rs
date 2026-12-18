@@ -2,8 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use remu::{
     api::{
-        self, AutoscaleConfig, AutoscaleStatus, Boot, Guest, LanAttachment, Request, RestoreClock,
-        RouterConfig, RouterServiceConfig, RouterServiceStatus, Snapshot, SnapshotKind,
+        self, Boot, Guest, LanAttachment, Request, RouterConfig, Snapshot, SnapshotKind,
         SnapshotState, State,
     },
     boot, cluster, disk, rbd,
@@ -12,7 +11,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs,
     io::{self, IsTerminal, Read, Write},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -56,8 +55,6 @@ enum Command {
     #[command(subcommand)]
     Cluster(ClusterCommand),
     #[command(subcommand)]
-    Autoscale(AutoscaleCommand),
-    #[command(subcommand)]
     Router(RouterCommand),
     #[command(subcommand)]
     Disk(DiskCommand),
@@ -75,6 +72,10 @@ enum ClusterCommand {
 enum GroupCommand {
     List,
     Quota { id: String },
+    Show { id: String },
+    Members { id: String },
+    Nodes { id: String },
+    Resources { id: String },
 }
 
 #[derive(Subcommand)]
@@ -272,88 +273,6 @@ enum RouterCommand {
     Delete {
         name: String,
     },
-    #[command(subcommand)]
-    Service(RouterServiceCommand),
-}
-
-#[derive(Subcommand)]
-enum RouterServiceCommand {
-    /// Register a TCP service that restores a VM from a snapshot on request.
-    Create {
-        router: String,
-        #[arg(long)]
-        config: PathBuf,
-    },
-    List {
-        router: String,
-    },
-    Status {
-        router: String,
-        service: String,
-    },
-    /// Close the endpoint and stop its managed VM.
-    Delete {
-        router: String,
-        service: String,
-    },
-}
-#[derive(Subcommand)]
-enum AutoscaleCommand {
-    /// Enable autoscaling on a TCP listener.
-    Create(AutoscaleCreate),
-    List,
-    Status {
-        name: String,
-    },
-    /// Close the listener and stop the group's VMs.
-    Delete {
-        name: String,
-    },
-}
-
-#[derive(Args)]
-struct AutoscaleCreate {
-    #[arg(long)]
-    name: String,
-    #[arg(long, default_value_t = AutoscaleConfig::default().listen)]
-    listen: SocketAddr,
-    #[arg(long)]
-    guest_port: u16,
-    #[arg(long, default_value_t = AutoscaleConfig::default().min)]
-    min: u16,
-    #[arg(long, default_value_t = AutoscaleConfig::default().max)]
-    max: u16,
-    /// Per-VM budget for recent and still-open TCP connections combined.
-    #[arg(long, default_value_t = AutoscaleConfig::default().connections_per_second)]
-    connections_per_second: u32,
-    /// Target vCPU utilization per VM (1–100%).
-    #[arg(long)]
-    cpu_target_percent: Option<u8>,
-    /// Target guest memory utilization per VM (1–100%).
-    #[arg(long)]
-    memory_target_percent: Option<u8>,
-    #[arg(long, default_value_t = AutoscaleConfig::default().idle_timeout_secs)]
-    idle_timeout_secs: u64,
-    /// How long demand must stay below serving capacity before draining one VM.
-    #[arg(long, default_value_t = AutoscaleConfig::default().scale_in_delay_secs)]
-    scale_in_delay_secs: u64,
-    #[arg(long, default_value_t = AutoscaleConfig::default().request_timeout_secs)]
-    request_timeout_secs: u64,
-    #[arg(long, default_value_t = AutoscaleConfig::default().max_pending)]
-    max_pending: usize,
-    /// Existing RAW disk with a remu direct-boot profile.
-    #[arg(
-        long,
-        required_unless_present = "snapshot",
-        conflicts_with = "snapshot"
-    )]
-    disk: Option<String>,
-    #[arg(long)]
-    snapshot: Option<String>,
-    #[arg(long, default_value_t = 512, requires = "disk")]
-    mem: u32,
-    #[arg(long, default_value_t = 1, requires = "disk")]
-    cpus: u8,
 }
 
 #[derive(Subcommand)]
@@ -372,7 +291,6 @@ enum DiskCommand {
 #[derive(Subcommand)]
 enum VmCommand {
     Start(Box<Start>),
-    Restore(Box<Restore>),
     List {
         #[arg(long)]
         node: Option<String>,
@@ -425,19 +343,6 @@ struct Network {
     /// IPv4 network for a single LAN (default 10.42.0.0/24 for a new LAN).
     #[arg(long, default_value = "")]
     lan_cidr: String,
-    /// Enable internet NAT on the primary LAN.
-    #[arg(long)]
-    lan_nat: bool,
-    #[arg(long, default_value = "")]
-    bridge_interface: String,
-    #[arg(long, default_value = "")]
-    bridge_link: String,
-    #[arg(long, default_value = "")]
-    bridge_key: String,
-    #[arg(long, default_value = "")]
-    bridge_helper: String,
-    #[arg(long)]
-    hostfwd: Vec<String>,
     #[arg(long)]
     exit_on_reboot: bool,
     #[arg(long)]
@@ -457,7 +362,7 @@ impl Network {
                 Ok(LanAttachment {
                     name: name.into(),
                     cidr: cidr.into(),
-                    nat: self.lan_nat && self.lan.first() == Some(value),
+                    nat: false,
                 })
             })
             .collect::<Result<_>>()?;
@@ -476,22 +381,12 @@ impl Network {
         } else if !lans.is_empty() {
             ensure!(lan_cidr.is_empty(), "use --lan NAME=CIDR for multiple LANs");
         }
-        ensure!(
-            !self.lan_nat || !self.lan.is_empty(),
-            "--lan-nat requires --lan"
-        );
         Ok(Request {
             name: self.name,
             network: self.network,
             lan,
             lan_cidr,
-            lan_nat: self.lan_nat && lans.is_empty(),
             lans,
-            bridge_interface: self.bridge_interface,
-            bridge_link: self.bridge_link,
-            bridge_key: self.bridge_key,
-            bridge_helper: self.bridge_helper,
-            hostfwd: self.hostfwd,
             exit_on_reboot: self.exit_on_reboot,
             ..Request::default()
         })
@@ -573,16 +468,6 @@ struct Start {
     #[arg(long)]
     debug_firmware: bool,
 }
-#[derive(Args)]
-struct Restore {
-    #[command(flatten)]
-    network: Network,
-    /// Select restore clock behavior. Defaults to rtc.
-    #[arg(long, value_enum)]
-    clock: Option<RestoreClock>,
-    snapshot_id: String,
-}
-
 fn main() -> Result<()> {
     let options = Options::parse();
     let client = || {
@@ -656,21 +541,26 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&status)?);
             Ok(())
         }
-        Command::Autoscale(command) => client()?.execute_autoscale(command),
         Command::Router(command) => client()?.execute_router(command),
         Command::Group(command) => {
             let path = match command {
                 GroupCommand::List => "/v1/groups".to_owned(),
-                GroupCommand::Quota { id } => {
-                    ensure!(cluster::valid_name(&id), "invalid group ID");
-                    format!("/v1/groups/{id}/quota")
-                }
+                GroupCommand::Quota { id } => group_path(&id, "/quota")?,
+                GroupCommand::Show { id } => group_path(&id, "")?,
+                GroupCommand::Members { id } => group_path(&id, "/members")?,
+                GroupCommand::Nodes { id } => group_path(&id, "/nodes")?,
+                GroupCommand::Resources { id } => group_path(&id, "/resources")?,
             };
             let result: serde_json::Value = client()?.get(&path)?;
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
         }
     }
+}
+
+fn group_path(id: &str, suffix: &str) -> Result<String> {
+    ensure!(cluster::valid_name(id), "invalid group ID");
+    Ok(format!("/v1/groups/{id}{suffix}"))
 }
 
 struct Client {
@@ -1213,30 +1103,27 @@ impl Client {
                     start.request_id.as_deref(),
                 )
             }
-            VmCommand::Restore(restore) => {
-                let no_wait = restore.network.no_wait;
-                let mut request = restore.network.request()?;
-                request.snapshot_id = restore.snapshot_id;
-                request.restore_clock = restore.clock;
-                self.start(request, no_wait, None, None)
-            }
             VmCommand::List { node } => {
-                let guests: Vec<Guest> = self.get("/v1/vms")?;
+                let guests: Vec<serde_json::Value> = self.get("/v1/vms")?;
                 println!(
-                    "{:<36} {:<18} {:<13} {:>4} {:>8} {:>14}  NODE",
-                    "ID", "NAME", "STATE", "VCPU", "MEM(MiB)", "DISK"
+                    "{:<36} {:<18} {:<13} {:>4} {:>8} {:>14}  {:<16} {:<25} VISIBILITY",
+                    "ID", "NAME", "STATE", "VCPU", "MEM(MiB)", "DISK", "NODE", "GROUP"
                 );
-                for guest in guests.into_iter().filter(|guest| {
-                    node.as_ref()
-                        .is_none_or(|name| guest.node.as_ref() == Some(name))
-                }) {
+                for value in guests {
+                    let guest: Guest = serde_json::from_value(value.clone())?;
+                    if node
+                        .as_ref()
+                        .is_some_and(|name| guest.node.as_ref() != Some(name))
+                    {
+                        continue;
+                    }
                     let cpus = guest.cpus.map_or_else(|| "-".into(), |n| n.to_string());
                     let memory = guest
                         .memory_mib
                         .map_or_else(|| "-".into(), |n| n.to_string());
                     let disk = guest.disk_bytes.map_or_else(|| "-".into(), disk_capacity);
                     println!(
-                        "{:<36} {:<18} {:<13} {:>4} {:>8} {:>14}  {}",
+                        "{:<36} {:<18} {:<13} {:>4} {:>8} {:>14}  {:<16} {:<25} {}",
                         guest.id,
                         guest.name,
                         if guest.unreachable {
@@ -1248,13 +1135,16 @@ impl Client {
                         memory,
                         disk,
                         guest.node.as_deref().unwrap_or("-"),
+                        value["group_id"].as_str().unwrap_or("-"),
+                        value["visibility"].as_str().unwrap_or("-"),
                     );
                 }
                 Ok(())
             }
             VmCommand::Status { vm } => {
                 let guest = self.find(&vm)?;
-                println!("{}", serde_json::to_string_pretty(&guest)?);
+                let value: serde_json::Value = self.get(&format!("/v1/vms/{}", guest.id))?;
+                println!("{}", serde_json::to_string_pretty(&value)?);
                 Ok(())
             }
             VmCommand::Pause { vm } => self.change(&vm, "pause", State::Paused),
@@ -1306,57 +1196,6 @@ impl Client {
         }
     }
 
-    fn execute_autoscale(&self, command: AutoscaleCommand) -> Result<()> {
-        let path = api::AUTOSCALE_PATH;
-        match command {
-            AutoscaleCommand::Create(options) => {
-                let config = AutoscaleConfig {
-                    name: options.name,
-                    listen: options.listen,
-                    guest_port: options.guest_port,
-                    min: options.min,
-                    max: options.max,
-                    connections_per_second: options.connections_per_second,
-                    cpu_target_percent: options.cpu_target_percent,
-                    memory_target_percent: options.memory_target_percent,
-                    idle_timeout_secs: options.idle_timeout_secs,
-                    scale_in_delay_secs: options.scale_in_delay_secs,
-                    request_timeout_secs: options.request_timeout_secs,
-                    max_pending: options.max_pending,
-                    snapshot_id: options.snapshot.unwrap_or_default(),
-                    boot: options.disk.map(|disk| Boot {
-                        disk,
-                        fast_boot: true,
-                        disk_controller: "virtio-blk".into(),
-                        nic: "virtio-net".into(),
-                        memory_mib: options.mem,
-                        cpus: options.cpus,
-                        ..Boot::default()
-                    }),
-                };
-                let status: AutoscaleStatus = self.post(path, &config)?;
-                println!("{}", serde_json::to_string_pretty(&status)?);
-            }
-            AutoscaleCommand::List => {
-                let groups: Vec<AutoscaleStatus> = self.get(path)?;
-                println!("{}", serde_json::to_string_pretty(&groups)?);
-            }
-            AutoscaleCommand::Status { name } => {
-                let status: AutoscaleStatus = self.get(&format!("{path}/{name}"))?;
-                println!("{}", serde_json::to_string_pretty(&status)?);
-            }
-            AutoscaleCommand::Delete { name } => {
-                checked(
-                    self.agent
-                        .delete(format!("{}{path}/{name}", self.url))
-                        .header("Authorization", format!("Bearer {}", self.token))
-                        .call()?,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
     fn execute_router(&self, command: RouterCommand) -> Result<()> {
         let collection = api::ROUTERS_PATH;
         let update = matches!(&command, RouterCommand::Update { .. });
@@ -1401,43 +1240,6 @@ impl Client {
                             self.url,
                             named_resource(collection, &name)?
                         ))
-                        .header("Authorization", format!("Bearer {}", self.token))
-                        .call()?,
-                )?;
-            }
-            RouterCommand::Service(command) => self.execute_router_service(command)?,
-        }
-        Ok(())
-    }
-
-    fn execute_router_service(&self, command: RouterServiceCommand) -> Result<()> {
-        let router = match &command {
-            RouterServiceCommand::Create { router, .. }
-            | RouterServiceCommand::List { router }
-            | RouterServiceCommand::Status { router, .. }
-            | RouterServiceCommand::Delete { router, .. } => router,
-        };
-        let path = format!("{}/services", named_resource(api::ROUTERS_PATH, router)?);
-        match command {
-            RouterServiceCommand::Create { config, .. } => {
-                let file = fs::File::open(&config)
-                    .with_context(|| format!("open {}", config.display()))?;
-                let config: RouterServiceConfig = serde_json::from_reader(file)?;
-                let status: RouterServiceStatus = self.post(&path, &config)?;
-                println!("{}", serde_json::to_string_pretty(&status)?);
-            }
-            RouterServiceCommand::List { .. } => {
-                let services: Vec<RouterServiceStatus> = self.get(&path)?;
-                println!("{}", serde_json::to_string_pretty(&services)?);
-            }
-            RouterServiceCommand::Status { service, .. } => {
-                let status: RouterServiceStatus = self.get(&named_resource(&path, &service)?)?;
-                println!("{}", serde_json::to_string_pretty(&status)?);
-            }
-            RouterServiceCommand::Delete { service, .. } => {
-                checked(
-                    self.agent
-                        .delete(format!("{}{}", self.url, named_resource(&path, &service)?))
                         .header("Authorization", format!("Bearer {}", self.token))
                         .call()?,
                 )?;

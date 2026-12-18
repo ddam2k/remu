@@ -17,34 +17,26 @@ def main():
     parser.add_argument("--node", required=True)
     parser.add_argument("--expect")
     parser.add_argument("--cleanup", action="store_true")
-    parser.add_argument("--api-url")
-    parser.add_argument("--token-file", type=Path)
+    parser.add_argument("--api-url", required=True)
+    parser.add_argument("--token-file", type=Path, required=True)
+    parser.add_argument("--group", help="owning resource group")
+    parser.add_argument("--share", default="remu-share", help="approved CephFS export")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="remu-cephfs-guest-") as temp:
         rig = Rig(SimpleNamespace(bin=args.bin.resolve()), temp)
         vm = None
-        standalone = not args.api_url
         try:
-            if standalone:
-                rig.start_server()
-            else:
-                rig.address = args.api_url
-                rig.token = args.token_file
-            boot = rig.config(cdrom=str(args.iso.resolve()), order="cdrom", shared_folder="remu-share", firmware="uefi")
+            rig.address = args.api_url
+            rig.token = args.token_file
+            boot = rig.config(cdrom=str(args.iso.resolve()), order="cdrom", shared_folder=args.share, firmware="uefi", no_network=True)
             boot.update(memory_mib=1024, cpus=1)
-            if standalone:
-                vm = rig.make_vm("cephfs-live", boot)
-            else:
-                request = urllib.request.Request(
-                    rig.address + "/v1/vms",
-                    data=json.dumps({"name": "cephfs-live", "boot": boot}).encode(),
-                    headers={"Authorization": "Bearer " + rig.token.read_text().strip(),
-                             "Content-Type": "application/json",
-                             "x-remu-target-node": args.node},
-                )
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    vm = json.load(response)["id"]
-                rig.state_is(vm, "running")
+            headers = {"Authorization": "Bearer " + rig.token.read_text().strip(), "Content-Type": "application/json", "x-remu-target-node": args.node}
+            if args.group:
+                headers["X-Remu-Group"] = args.group
+            request = urllib.request.Request(rig.address + "/v1/vms", data=json.dumps({"name":"cephfs-live","boot":boot}).encode(), headers=headers)
+            with urllib.request.urlopen(request, timeout=30) as response:
+                vm=json.load(response)["id"]
+            rig.state_is(vm, "running")
             rig.text(vm, r"login: ", 90)
             rig.login(vm, live=True)
             rig.cmd(vm, "modprobe virtiofs && mkdir -p /mnt/share && mount -t virtiofs remu-share /mnt/share && echo MOUNTED", "MOUNTED", 60)
@@ -66,8 +58,6 @@ def main():
         finally:
             if vm:
                 rig.stop(vm)
-            if standalone:
-                rig.stop_server()
 
 
 if __name__ == "__main__":

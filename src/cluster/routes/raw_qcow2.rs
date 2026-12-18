@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::{TryStreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use std::{
     io::{self, Read},
     time::Duration,
@@ -62,6 +62,7 @@ async fn check_qcow2(controller: &Controller, node: &Endpoint) -> Http<()> {
         Err(Error(
             StatusCode::NOT_IMPLEMENTED,
             "selected RAW storage node does not support QCOW2 transfers".into(),
+            None,
         ))
     }
 }
@@ -122,6 +123,7 @@ pub(super) async fn export(
     Path((node, name)): Path<(String, String)>,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
+    let key = format!("{node}/{name}");
     let node = raw_node(&controller, &node).await?;
     let url = node_url(&node, &name)?;
     check_qcow2(&controller, &node).await?;
@@ -169,6 +171,11 @@ pub(super) async fn export(
     let stream = stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|chunk| (chunk, receiver))
     });
+    let stream = stream.take_until(super::access::watch_export(
+        controller,
+        key,
+        super::access::current(),
+    ));
     let mut response = (head.status, Body::from_stream(stream)).into_response();
     for key in [
         header::CONTENT_TYPE,

@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+import uuid
 
 
 HZ = os.sysconf("SC_CLK_TCK")
@@ -149,8 +150,13 @@ class Remu(Guest):
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         address = f"127.0.0.1:{port}"
+        if not os.environ.get("REMU_DATABASE_URL"):
+            raise RuntimeError("REMU_DATABASE_URL is required")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            node = f"127.0.0.1:{sock.getsockname()[1]}"
         self.vmm = cleanup.enter_context(subprocess.Popen(
-            [args.remud, "--role", "standalone", "--listen", address, "--snapshots", root], stderr=subprocess.DEVNULL))
+            [args.remud, "--role", "combined", "--listen", address, "--node-listen", node, "--cluster", "benchmark-" + uuid.uuid4().hex[:12], "--node-name", "benchmark", "--snapshots", root], stderr=subprocess.DEVNULL))
         cleanup.callback(stop_process, self.vmm)
         self.addr = "http://" + address
         self.token = root / "api.token"
@@ -165,8 +171,8 @@ class Remu(Guest):
             if not self.token.is_file():
                 return False
             try:
-                self.http("/v1/vms")
-                return True
+                nodes,_=self.http("/v1/nodes")
+                return any(node["state"]=="ready" for node in json.loads(nodes))
             except OSError:
                 return False
         wait_until(ready, "remud REST server failed to start", 10)
@@ -179,7 +185,7 @@ class Remu(Guest):
             return response.read(), response.headers
 
     def start(self):
-        data, _ = self.http("/v1/vms", json.dumps({"boot": self.profile}).encode())
+        data, _ = self.http("/v1/vms", json.dumps({"name":"benchmark","boot": self.profile}).encode())
         self.vm = "/v1/vms/" + json.loads(data)["id"]
 
     def read(self):

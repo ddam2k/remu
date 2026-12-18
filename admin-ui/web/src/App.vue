@@ -64,8 +64,12 @@ function updateLayout(event) {
   compactLayout.value = event.matches
 }
 
-onMounted(() => narrowScreen.addEventListener('change', updateLayout))
-onUnmounted(() => narrowScreen.removeEventListener('change', updateLayout))
+let groupRefresh
+onMounted(() => {
+  narrowScreen.addEventListener('change', updateLayout)
+  groupRefresh=setInterval(()=>{if(auth.user)loadGroups()},10000)
+})
+onUnmounted(() => {narrowScreen.removeEventListener('change', updateLayout);clearInterval(groupRefresh)})
 
 async function login() {
   busy.value = true; error.value = ''

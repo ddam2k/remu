@@ -82,10 +82,10 @@ gzip -dc "$CHECK/initrd.gz" | cpio --quiet -it
 
 ## 4. nginx 오버레이를 가져와 콜드 부팅
 
-앞 단계와 같은 계정으로 단독 데몬을 실행한다. 예제는 관리 API에 `21890`, HTTP 확인에 `21891`을 쓴다.
+앞 단계와 같은 계정으로 PostgreSQL 연결 정보(`REMU_DATABASE_URL`)와 노드의 IPv4 언더레이 주소(`REMU_UNDERLAY_IP`)를 설정한 뒤 combined 데몬을 실행한다. 예제는 관리 API에 `21890`, HTTP 확인에 `21891`을 쓴다.
 
 ```bash
-"$REMUD" --role standalone --snapshots "$STATE" --listen 127.0.0.1:21890 \
+"$REMUD" --role combined --cluster container-smoke --node-name smoke-node --underlay-ip "$REMU_UNDERLAY_IP" --node-listen 127.0.0.1:21892 --snapshots "$STATE" --listen 127.0.0.1:21890 \
   > "$WORK/remud.log" 2>&1 &
 REMUD_PID=$!
 export REMU_API_URL=http://127.0.0.1:21890
@@ -99,15 +99,18 @@ AUTH="Authorization: Bearer $(cat "$REMU_TOKEN_FILE")"
 
 curl --fail-with-body -sS --max-time 600 -H "$AUTH" \
   --json '{"image":"nginx:alpine","size_bytes":4294967296}' \
-  "$REMU_API_URL/v1/node/storage/raw/nginx-smoke/docker" > "$WORK/nginx.json"
+  "$REMU_API_URL/v1/storage/raw/smoke-node/nginx-smoke/docker" > "$WORK/nginx.json"
 jq '{name,path,overlay_base,size_bytes}' "$WORK/nginx.json"
 NGINX_DISK=$(jq -er '.path' "$WORK/nginx.json")
 
-jq -n --arg disk "$NGINX_DISK" '{name:"nginx-smoke", hostfwd:["tcp:21891-80"],
+"$REMU" network create smoke --cidr 10.42.30.0/24 --nat-gateway-node smoke-node
+
+jq -n --arg disk "$NGINX_DISK" '{name:"nginx-smoke", network:"lan", lan:"smoke",
   boot:{disk:$disk, firmware:"uefi", disk_controller:"virtio-blk", nic:"virtio-net",
         cpus:1, memory_mib:512}}' |
   curl --fail-with-body -sS -H "$AUTH" --json @- "$REMU_API_URL/v1/vms" > "$WORK/vm.json"
 VM=$(jq -er '.id' "$WORK/vm.json")
+"$REMU" network forward create nginx-smoke --external-port 21891 --lan smoke --target "$(jq -er '.lan.address' "$WORK/vm.json"):80"
 curl --fail -sS --retry 25 --retry-all-errors --retry-delay 1 --max-time 5 \
   -o "$WORK/nginx-index.html" -w '%{http_code}\n' http://127.0.0.1:21891/
 ```

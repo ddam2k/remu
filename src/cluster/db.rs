@@ -31,7 +31,7 @@ pub(super) enum Reservation {
     InvalidNetwork(String),
     NetworkUnavailable(String),
     DiskInUse(String),
-    AccessDenied(StatusCode, String),
+    AccessDenied(routes::Error),
 }
 
 impl StoredNode {
@@ -239,6 +239,11 @@ impl Controller {
             tx.batch_execute(include_str!("access_recovery_upgrade.sql"))
                 .await?;
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(20)", &[])
+                .await?;
+        }
+        if version < 21 {
+            tx.batch_execute("ALTER TABLE remu_access_operation ADD COLUMN attempts integer NOT NULL DEFAULT 0; ALTER TABLE remu_access_operation ADD COLUMN last_error text").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(21)", &[])
                 .await?;
         }
         tx.execute(
@@ -561,7 +566,7 @@ impl Controller {
                     &[&self.0.name, &endpoint.name, &guest.id, &serde_json::to_value(guest)?, &sample.instance],
                 ).await?;
                 if updated_vm != 0 {
-                    tx.execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND NOT deleting", &[&self.0.name,&guest.id]).await?;
+                    tx.execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND NOT deleting AND NOT EXISTS(SELECT 1 FROM remu_access_operation o WHERE o.cluster=$1 AND o.kind='vm' AND o.resource_key=$2)", &[&self.0.name,&guest.id]).await?;
                     if !guest.state.finished() {
                         tx.execute("UPDATE remu_access_resource r SET pending=false FROM remu_access_dependency d WHERE d.cluster=$1 AND d.consumer_kind='vm' AND d.consumer_key=$2 AND d.target_kind='raw' AND r.cluster=d.cluster AND r.kind=d.target_kind AND r.resource_key=d.target_key",&[&self.0.name,&guest.id]).await?;
                     }
@@ -590,7 +595,7 @@ impl Controller {
                     &[&self.0.name, &id, &serde_json::to_value(guest)?],
                 )
                 .await?;
-                tx.execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND NOT deleting", &[&self.0.name,&id]).await?;
+                tx.execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND NOT deleting AND NOT EXISTS(SELECT 1 FROM remu_access_operation o WHERE o.cluster=$1 AND o.kind='vm' AND o.resource_key=$2)", &[&self.0.name,&id]).await?;
                 self.release_leases(&tx, &id).await?;
             }
         }
@@ -672,12 +677,15 @@ impl Controller {
             .await
             {
                 Ok(access) => access,
-                Err(error) => return Ok(Reservation::AccessDenied(error.0, error.1)),
+                Err(error) => return Ok(Reservation::AccessDenied(error)),
             }
         } else {
             None
         };
         let restart_node = if let Some((id, expected_request)) = restart {
+            if let Err(error) = routes::access::require_vm_control(&tx, &self.0.name, id).await {
+                return Ok(Reservation::AccessDenied(error));
+            }
             let Some(row) = tx.query_opt(
                 "SELECT node,guest,observed,request FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE",
                 &[&self.0.name, &id],
@@ -876,7 +884,7 @@ impl Controller {
                 routes::access::reserve_vm(&tx, &self.0.name, access, &guest, new_disk_bytes, boot)
                     .await
             {
-                return Ok(Reservation::AccessDenied(error.0, error.1));
+                return Ok(Reservation::AccessDenied(error));
             }
         }
         for uri in &rbd_disks {
@@ -1155,7 +1163,7 @@ impl Controller {
             )
             .await?;
         if updated != 0 {
-            slot.as_ref().unwrap().execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND NOT deleting", &[&self.0.name,&id]).await?;
+            slot.as_ref().unwrap().execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND NOT deleting AND NOT EXISTS(SELECT 1 FROM remu_access_operation o WHERE o.cluster=$1 AND o.kind='vm' AND o.resource_key=$2)", &[&self.0.name,&id]).await?;
         }
         if updated != 0 && guest.state.finished() {
             self.release_leases(slot.as_ref().unwrap(), &id).await?;

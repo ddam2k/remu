@@ -61,18 +61,15 @@ async fn authorized(
     key: Option<&str>,
     method: &Method,
     parts: &[&str],
-) -> Http<()> {
+) -> Http<Option<Rights>> {
     if context.actor.admin {
-        return Ok(());
+        return Ok(None);
     }
     let slot = controller.db().await.map_err(internal)?;
     let client = slot.as_ref().unwrap();
     let members = memberships(client, &controller.0.name, &context.actor)
         .await
         .map_err(internal)?;
-    if !identity.group.is_empty() && !members.contains_key(&identity.group) {
-        return Err(forbidden("group membership required"));
-    }
     if let (Some(kind), Some(key)) = (kind, key) {
         let item = resource(client, &controller.0.name, kind, key)
             .await
@@ -94,23 +91,28 @@ async fn authorized(
             let permissions = rights(client, &controller.0.name, context, &item)
                 .await
                 .map_err(internal)?;
-            let action = if method == Method::DELETE {
-                Action::Delete
-            } else if parts.first() == Some(&"resources") && parts.get(3) == Some(&"shares") {
+            let action = if parts.first() == Some(&"resources") && parts.get(3) == Some(&"shares") {
                 Action::Share
-            } else if method == Method::POST && parts.first() == Some(&"vms") && parts.len() > 2 {
-                action_for("vm", parts, method, true)
+            } else if let Some((route_kind, _, nested)) = resource_route(parts) {
+                action_for(route_kind, parts, method, nested)
+            } else if method == Method::DELETE {
+                Action::Delete
             } else {
                 Action::Manage
             };
             require(permissions, action)?;
+            return Ok(Some(permissions));
         } else if method != Method::DELETE {
             return Err(missing("resource not found"));
+        } else if !identity.group.is_empty() && !members.contains_key(&identity.group) {
+            return Err(forbidden("group membership required"));
         }
     } else if parts.first() == Some(&"groups") {
         context.require_group_admin(parts.get(1).copied().unwrap_or_default())?;
+    } else if !identity.group.is_empty() && !members.contains_key(&identity.group) {
+        return Err(forbidden("group membership required"));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Streaming uploads have their own offset and conversion protocol. For JSON
@@ -181,6 +183,11 @@ pub(super) async fn invoke(
         resource_target = route_key(parts[1], parts[2])
             .ok()
             .map(|key| (parts[1].into(), key));
+    } else if parts.first() == Some(&"resources")
+        && parts.get(1) == Some(&"artifacts")
+        && parts.len() == 3
+    {
+        resource_target = Some(("artifact".into(), parts[2].into()));
     }
     let group = {
         let slot = controller.db().await.map_err(internal)?;
@@ -241,7 +248,7 @@ pub(super) async fn invoke(
         let kind: Option<String> = row.get(3);
         let key: Option<String> = row.get(4);
         if let Some(status) = row.get::<_, Option<i32>>(1) {
-            authorized(
+            let permission = authorized(
                 controller,
                 context,
                 &identity,
@@ -251,9 +258,19 @@ pub(super) async fn invoke(
                 &parts,
             )
             .await?;
+            let mut value = row.get::<_, Option<Value>>(2).unwrap_or(Value::Null);
+            if let Some(permission) = permission
+                && let Some(("vm", _, true)) = resource_route(&parts)
+                && matches!(
+                    action_for("vm", &parts, &method, true),
+                    Action::Control | Action::Stop
+                )
+            {
+                restrict_vm_control_response(&mut value, permission);
+            }
             return Ok(response(
                 StatusCode::from_u16(status as u16).map_err(internal)?,
-                row.get::<_, Option<Value>>(2).unwrap_or(Value::Null),
+                value,
             ));
         }
         // If the resource was allocated before an interrupted response, the
@@ -286,10 +303,7 @@ pub(super) async fn invoke(
                     .await
                     .map_err(internal)?
             };
-            if let Some(item) = item
-                && !item.pending
-                && !matches!(kind.as_str(), "vm" | "snapshot")
-            {
+            if item.is_some() {
                 authorized(
                     controller,
                     context,
@@ -300,6 +314,11 @@ pub(super) async fn invoke(
                     &parts,
                 )
                 .await?;
+            }
+            if let Some(item) = item
+                && !item.pending
+                && !matches!(kind.as_str(), "vm" | "snapshot")
+            {
                 if let operations::Backend::Present(mut value) =
                     operations::probe(controller, &item).await?
                 {

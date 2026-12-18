@@ -10,10 +10,12 @@ export async function loadGroups() {
     groupAccess.enabled = result.enabled === true
     groupAccess.groups = result.groups || []
     if (!groupAccess.groups.some(group => group.id === groupAccess.selected)) groupAccess.selected = ''
-  } catch {
-    groupAccess.enabled = false
-    groupAccess.groups = []
-    groupAccess.selected = ''
+  } catch (error) {
+    if (error.status===401) {
+      groupAccess.enabled = false
+      groupAccess.groups = []
+      groupAccess.selected = ''
+    }
   }
 }
 
@@ -70,8 +72,23 @@ export async function request(path, { responseType, ...options } = {}) {
   const data = type.includes('application/json') ? await response.json() : await response.text()
   if (!response.ok) {
     if (response.status === 401 && path !== '/auth/login') { auth.user = null; auth.csrf = '' }
-    const error = new Error(data?.error || `${response.status} ${response.statusText}`)
+    let message=data?.error || `${response.status} ${response.statusText}`
+    if(message==='quota_exceeded'&&data.details){
+      const labels={cpus:['vCPU',1],memory_mib:['메모리 (GiB)',1024],disk_bytes:['디스크 (GiB)',2**30],vms:['VM 대수',1]}
+      const deficits=Object.entries(data.details).filter(([key])=>labels[key]).map(([key,field])=>{
+        const [label,scale]=labels[key]
+        const format=value=>Number((value/scale).toFixed(3)).toLocaleString('ko-KR')
+        return `${label}: 요청 ${format(field.requested_delta)}, 잔여 ${format(field.available)}`
+      })
+      if(deficits.length)message=`그룹 쿼터를 초과했습니다. ${deficits.join(' · ')}`
+    }
+    if(message==='node_has_resources'&&data.details?.resources?.length){
+      const ids=data.details.resources.map(item=>typeof item==='string'?item:`${item.kind}/${item.id}`)
+      message=`노드에 리소스가 남아 있습니다. ${ids.join(', ')}`
+    }
+    const error = new Error(message)
     error.status = response.status
+    error.details = data?.details
     throw error
   }
   return data

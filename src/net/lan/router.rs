@@ -1,7 +1,4 @@
 mod firewall;
-mod service;
-
-pub(super) use service::SERVICE_MAC_PREFIX;
 
 use super::{Lans, Segment, Subnet, enqueue, mac, validate};
 use crate::{
@@ -30,7 +27,6 @@ struct Router {
     config: RouterConfig,
     interfaces: BTreeMap<String, Interface>,
     firewall: Mutex<Firewall>,
-    services: BTreeMap<String, service::Service>,
 }
 
 pub(super) struct Interface {
@@ -166,32 +162,6 @@ impl Lans {
         let firewall =
             Firewall::new(&config.rules, &interfaces).context("invalid firewall rules")?;
 
-        if let Some(router) = routers.by_name.get(&config.name) {
-            for service in router.services.values() {
-                ensure!(
-                    interfaces.contains_key(&service.lan)
-                        && service
-                            .backend
-                            .as_ref()
-                            .is_none_or(|lease| interfaces.contains_key(&lease.name)),
-                    "remove services before detaching their LANs"
-                );
-                ensure!(
-                    interfaces[&service.lan].gateway != *service.endpoint.ip(),
-                    "gateway address overlaps a registered service"
-                );
-                ensure!(
-                    service
-                        .backend
-                        .as_ref()
-                        .is_none_or(|lease| interfaces[&lease.name].gateway != lease.address),
-                    "gateway address overlaps a reserved backend address"
-                );
-            }
-        }
-        let services = routers
-            .remove(&config.name)
-            .map_or_else(BTreeMap::new, |old| old.services);
         for (name, interface) in &interfaces {
             segments
                 .entry(name.clone())
@@ -204,7 +174,6 @@ impl Lans {
                 config: config.clone(),
                 interfaces,
                 firewall: Mutex::new(firewall),
-                services,
             },
         );
         Ok(Some(config))
@@ -231,18 +200,16 @@ impl Lans {
 
     pub(crate) fn remove_router(&self, name: &str) -> Result<bool> {
         let mut routers = self.routers.write().unwrap();
-        ensure!(
-            routers
-                .by_name
-                .get(name)
-                .is_none_or(|router| router.services.is_empty()),
-            "remove services before deleting the router"
-        );
         Ok(routers.remove(name).is_some())
     }
 }
 
 impl Routers {
+    pub(super) fn reserved_ips(&self, lan: &str) -> Vec<Ipv4Addr> {
+        self.interface(lan)
+            .map(|interface| vec![interface.gateway])
+            .unwrap_or_default()
+    }
     fn remove(&mut self, name: &str) -> Option<Router> {
         let router = self.by_name.remove(name)?;
         for lan in router.interfaces.keys() {

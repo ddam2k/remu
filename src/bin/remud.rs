@@ -14,7 +14,6 @@ enum Role {
     Controller,
     Node,
     Networkonly,
-    Standalone,
 }
 
 #[derive(Parser)]
@@ -91,13 +90,7 @@ async fn main() -> Result<()> {
         cfg!(target_arch = "x86_64") || matches!(role, Role::Controller),
         "VM hosting requires x86-64 Linux; use --role networkonly on this node"
     );
-    if matches!(role, Role::Node | Role::Standalone) {
-        if matches!(role, Role::Standalone) {
-            ensure!(
-                listen.ip().is_loopback(),
-                "REST listener must use a loopback IP"
-            );
-        }
+    if matches!(role, Role::Node) {
         return server::serve(
             listen,
             options.snapshots,

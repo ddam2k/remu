@@ -148,7 +148,7 @@ pub(super) async fn update(
         Action::Extract => {
             let result = match node_profile(&controller, &target, true).await {
                 Ok(profile) => profile,
-                Err(Error(_, error)) => BootProfileResult {
+                Err(Error(_, error, _)) => BootProfileResult {
                     available: false,
                     error: Some(error),
                 },
@@ -180,6 +180,7 @@ pub(super) async fn update(
         .await
         .map_err(internal)?;
     controller.lock(&tx).await.map_err(internal)?;
+    access::require_vm_manage(&tx, &controller.0.name, &vm).await?;
     let rows = tx.execute(
         "UPDATE remu_cluster_vm v
            SET request=jsonb_set(jsonb_set(v.request,'{boot,fast_boot}',to_jsonb($3::bool)),'{boot,create_disk_gib}','0'),

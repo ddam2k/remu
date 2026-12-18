@@ -1,5 +1,4 @@
 pub(crate) mod artifacts;
-mod autoscale;
 mod console_ws;
 mod forwards;
 mod ingress;
@@ -22,8 +21,8 @@ use crate::{
 };
 use crate::{
     api::{
-        self, ConsoleSize, Guest, LanAttachment, LanLease, NetworkStats, Request, Snapshot,
-        SnapshotKind, SnapshotState, State,
+        self, ConsoleSize, Guest, NetworkStats, Request, Snapshot, SnapshotKind, SnapshotState,
+        State,
     },
     boot, net,
 };
@@ -39,9 +38,7 @@ use axum::{
     routing::{get, post},
 };
 use serde::Deserialize;
-#[cfg(target_arch = "x86_64")]
-use snapshots::Images;
-use snapshots::{Manifest, Store};
+use snapshots::Store;
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, OpenOptions},
@@ -76,8 +73,6 @@ struct Inner {
     store: Store,
     iso_root: Option<PathBuf>,
     guests: Mutex<HashMap<String, Arc<Entry>>>,
-    autoscale: Mutex<HashMap<String, Arc<autoscale::Group>>>,
-    router_services: Mutex<HashMap<(String, String), Arc<routers::ManagedService>>>,
     lans: net::Lans,
     overlays: Mutex<HashMap<(String, String), crate::cluster::NetworkApply>>,
     overlay_removals: Mutex<HashMap<(String, String), i64>>,
@@ -96,7 +91,6 @@ struct Entry {
     changed: Condvar,
     worker: OnceLock<thread::Thread>,
     boot_cancel: Notify,
-    managed: bool,
 }
 struct EntryState {
     info: Guest,
@@ -320,8 +314,6 @@ async fn serve_node(
         store: Store::new(root),
         iso_root,
         guests: Mutex::new(HashMap::new()),
-        autoscale: Mutex::new(HashMap::new()),
-        router_services: Mutex::new(HashMap::new()),
         lans: net::Lans::default(),
         overlays: Mutex::new(HashMap::new()),
         overlay_removals: Mutex::new(HashMap::new()),
@@ -387,7 +379,6 @@ async fn serve_node(
 fn vm_routes() -> Router<App> {
     Router::new()
         .merge(artifacts::routes())
-        .merge(autoscale::routes())
         .merge(storage::routes())
         .merge(iso::routes())
         .merge(snapshot_admin::routes())
@@ -546,9 +537,6 @@ async fn delete(
     UrlPath(vm): UrlPath<String>,
 ) -> Http<StatusCode> {
     let entry = app.guest(&headers, &vm)?;
-    if entry.managed {
-        return Err(conflict("VM lifecycle is owned by its autoscale group"));
-    }
     let mut guests = app.0.guests.lock().unwrap();
     let state = entry.state.lock().unwrap();
     if !state.info.state.finished() {
@@ -574,85 +562,62 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
     {
         return Err(conflict("node daemon instance changed"));
     }
-    let mut request: Request = serde_json::from_slice(&body).map_err(bad)?;
-    if request.boot.is_some() == !request.snapshot_id.is_empty() {
-        return Err(bad("provide exactly one of boot or snapshot_id"));
+    let request: Request = serde_json::from_slice(&body).map_err(bad)?;
+    let id = headers
+        .get(crate::cluster::VM_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| crate::cluster::valid_vm_id(id))
+        .ok_or_else(|| bad("VMs managed by a cluster must be started through the controller"))?;
+    if headers
+        .get(crate::cluster::INSTANCE_HEADER)
+        .is_none_or(|value| value.as_bytes() != app.0.instance.as_bytes())
+    {
+        return Err(conflict("node daemon instance changed"));
+    }
+    let boot = request
+        .boot
+        .as_ref()
+        .ok_or_else(|| bad("boot settings required"))?;
+    if !request.snapshot_id.is_empty()
+        || request.restore_clock.is_some()
+        || !request.snapshot_template_id.is_empty()
+    {
+        return Err(bad(
+            "prepare a snapshot disk template through the controller",
+        ));
     }
     if request.name.len() > 128 || request.name.chars().any(char::is_control) {
         return Err(bad("invalid VM name"));
     }
-    let mut restored = None;
-    if !request.snapshot_id.is_empty() {
-        if !api::valid_snapshot_id(&request.snapshot_id) {
-            return Err(bad("invalid snapshot ID"));
-        }
-        let id = request.snapshot_id.clone();
-        let inner = app.0.clone();
-        let manifest = tokio::task::spawn_blocking(move || inner.store.manifest(&id))
-            .await
-            .map_err(internal)?
-            .map_err(bad)?;
-        if request.network.is_empty() {
-            request.network = manifest.network.clone();
-        }
-        if net::mode(&request) != manifest.network {
-            return Err(bad("restore requires the saved network mode"));
-        }
-        if manifest.network == "lan" {
-            restore_lans(&mut request, manifest.lan_leases()).map_err(bad)?;
-        }
-        net::validate(&request, manifest.boot.no_network).map_err(bad)?;
-        restored = Some(manifest);
-    } else if let Some(boot) = &request.boot {
-        if request.restore_clock.is_some() {
-            return Err(bad("restore_clock requires snapshot_id"));
-        }
-        boot::validate(boot).map_err(bad)?;
-        net::validate(&request, boot.no_network).map_err(bad)?;
+    if !matches!(request.network.as_str(), "" | "lan")
+        || !request.hostfwd.is_empty()
+        || !request.bridge_interface.is_empty()
+        || !request.bridge_link.is_empty()
+        || !request.bridge_key.is_empty()
+        || !request.bridge_helper.is_empty()
+    {
+        return Err(bad("network configuration is managed by the cluster"));
     }
-    let requested_id = headers
-        .get(crate::cluster::VM_ID_HEADER)
-        .map(|value| value.to_str().map_err(bad))
-        .transpose()?;
-    if let Some(id) = requested_id {
-        if !crate::cluster::valid_vm_id(id) {
-            return Err(bad("invalid cluster VM ID"));
-        }
-        if let Some(entry) = app.0.guests.lock().unwrap().get(id) {
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(entry.state.lock().unwrap().guest()),
-            )
-                .into_response());
-        }
+    boot::validate(boot).map_err(bad)?;
+    net::validate(&request, boot.no_network).map_err(bad)?;
+    if let Some(entry) = app.0.guests.lock().unwrap().get(id) {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(entry.state.lock().unwrap().guest()),
+        )
+            .into_response());
     }
     let overlays = app.0.overlays.lock().unwrap();
-    if requested_id.is_none() && request.boot.as_ref().is_some_and(|boot| !boot.no_network) {
-        let requested = net::lan_requests(&request).map_err(bad)?;
-        if requested
-            .iter()
-            .any(|lan| overlays.keys().any(|(_, name)| name == &lan.name))
-        {
-            return Err(conflict(
-                "LAN is managed by a cluster; start this VM through the controller",
-            ));
-        }
-    }
-    if requested_id.is_some()
-        && request.cluster_leases.iter().any(|lease| {
-            !overlays.values().any(|network| {
-                network.name == lease.name
-                    && network.cidr == lease.cidr
-                    && network.nat_enabled == lease.nat
-            })
+    if request.cluster_leases.iter().any(|lease| {
+        !overlays.values().any(|network| {
+            network.name == lease.name
+                && network.cidr == lease.cidr
+                && network.nat_enabled == lease.nat
         })
-    {
+    }) {
         return Err(conflict("cluster LAN is not applied on this node"));
     }
-    if !request.cluster_leases.is_empty() && requested_id.is_none() {
-        return Err(bad("cluster leases require a controller VM identity"));
-    }
-    let (guest, _) = start_guest(&app, request, restored, false, None, requested_id)?;
+    let (guest, _) = start_guest(&app, request, id)?;
     drop(overlays);
     Ok((
         StatusCode::ACCEPTED,
@@ -662,69 +627,13 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         .into_response())
 }
 
-fn restore_lans(request: &mut Request, saved: &[LanLease]) -> Result<()> {
-    let implicit = request.lans.is_empty() && request.lan.is_empty() && request.lan_cidr.is_empty();
-    let mut lans = if implicit {
-        saved
-            .iter()
-            .map(|lease| LanAttachment {
-                name: lease.name.clone(),
-                cidr: lease.cidr.clone(),
-                nat: lease.nat,
-            })
-            .collect()
-    } else {
-        net::lan_requests(request)?
-    };
-    if !implicit {
-        ensure!(
-            lans.len() == saved.len(),
-            "LAN restore requires the saved NIC count and order"
-        );
-        let legacy = request.lans.is_empty();
-        for (entry, lease) in lans.iter_mut().zip(saved) {
-            if legacy && entry.name.is_empty() {
-                entry.name.clone_from(&lease.name);
-            }
-            ensure!(
-                entry.cidr.is_empty() || entry.cidr == lease.cidr,
-                "LAN restore requires the saved IPv4 subnet for each NIC"
-            );
-            entry.cidr.clone_from(&lease.cidr);
-            ensure!(
-                !entry.nat || lease.nat,
-                "LAN restore requires the saved NAT setting"
-            );
-            entry.nat = lease.nat;
-        }
-    }
-    request.lan.clear();
-    request.lan_cidr.clear();
-    request.lan_nat = false;
-    request.lans = lans;
-    Ok(())
-}
-
 #[cfg(target_arch = "x86_64")]
-fn start_guest(
-    app: &App,
-    request: Request,
-    restored: Option<Manifest>,
-    managed: bool,
-    reservation: Option<&str>,
-    requested_id: Option<&str>,
-) -> Http<(Guest, Arc<Entry>)> {
+fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>)> {
     if app.0.network_only {
         return Err(conflict("VM hosting is disabled on this networkonly node"));
     }
-    let id = match requested_id {
-        Some(id) => id.to_owned(),
-        None => format!("vm-{}", api::random_id().map_err(internal)?),
-    };
-    let config = restored
-        .as_ref()
-        .map(|manifest| &manifest.boot)
-        .or(request.boot.as_ref());
+    let id = id.to_owned();
+    let config = request.boot.as_ref();
     let requested = if config.is_some_and(|boot| boot.no_network) {
         Vec::new()
     } else {
@@ -733,10 +642,8 @@ fn start_guest(
     let lans = if requested.is_empty() {
         Vec::new()
     } else {
-        let saved = restored
-            .as_ref()
-            .map_or(request.cluster_leases.as_slice(), Manifest::lan_leases);
-        if !request.cluster_leases.is_empty() {
+        let saved = request.cluster_leases.as_slice();
+        {
             if saved.len() != requested.len()
                 || saved.iter().zip(&requested).any(|(lease, entry)| {
                     lease.name != entry.name || lease.cidr != entry.cidr || lease.nat != entry.nat
@@ -749,17 +656,9 @@ fn start_guest(
         }
         app.0
             .lans
-            .attach(&requested, saved, reservation)
+            .attach(&requested, saved)
             .map_err(|error| conflict(&error.to_string()))?
     };
-    if let Some(primary) = lans.first() {
-        for rule in &request.hostfwd {
-            let destination = net::forward(rule).map_err(bad)?.guest;
-            if !destination.ip().is_unspecified() && *destination.ip() != primary.lease.address {
-                return Err(bad("host forwarding target must be this VM's LAN address"));
-            }
-        }
-    }
     let guest = Guest {
         id: id.clone(),
         name: request.name.clone(),
@@ -793,7 +692,7 @@ fn start_guest(
         lans: lans.iter().map(|port| port.lease.clone()).collect(),
         network_stats: NetworkStats::default(),
         reported_pages: 0,
-        snapshot_base: request.snapshot_id.clone(),
+        snapshot_base: String::new(),
         error: String::new(),
     };
     let entry = Arc::new(Entry {
@@ -824,7 +723,6 @@ fn start_guest(
         changed: Condvar::new(),
         worker: OnceLock::new(),
         boot_cancel: Notify::new(),
-        managed,
     });
     let mut guests = app.0.guests.lock().unwrap();
     if let Some(existing) = guests.get(&id) {
@@ -850,7 +748,7 @@ fn start_guest(
         .spawn(move || {
             let _ = worker.worker.set(thread::current());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                work(&inner, &worker, request, restored, lans, &runtime)
+                work(&inner, &worker, request, lans, &runtime)
             }));
             let error = match result {
                 Ok(Ok(())) => None,
@@ -867,14 +765,7 @@ fn start_guest(
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn start_guest(
-    _app: &App,
-    _request: Request,
-    _restored: Option<Manifest>,
-    _managed: bool,
-    _reservation: Option<&str>,
-    _requested_id: Option<&str>,
-) -> Http<(Guest, Arc<Entry>)> {
+fn start_guest(_app: &App, _request: Request, _id: &str) -> Http<(Guest, Arc<Entry>)> {
     Err(conflict("VM hosting requires x86-64 Linux"))
 }
 
@@ -903,9 +794,6 @@ async fn resume(
     )
 }
 fn action(entry: Arc<Entry>, from: State, transition: State, done: State) -> Http<Response> {
-    if entry.managed {
-        return Err(conflict("VM lifecycle is owned by its autoscale group"));
-    }
     let mut state = entry.state.lock().unwrap();
     if state.pending.is_some() {
         return Err(conflict("snapshot in progress"));
@@ -934,9 +822,6 @@ async fn stop(
     {
         return Err(conflict("node daemon instance changed"));
     }
-    if entry.managed {
-        return Err(conflict("VM lifecycle is owned by its autoscale group"));
-    }
     let guest = stop_guest(&entry);
     let status = if guest.state.finished() {
         StatusCode::OK
@@ -952,9 +837,6 @@ async fn reboot(
     UrlPath(vm): UrlPath<String>,
 ) -> Http<(StatusCode, Json<Guest>)> {
     let entry = app.guest(&headers, &vm)?;
-    if entry.managed {
-        return Err(conflict("VM lifecycle is owned by its autoscale group"));
-    }
     let mut state = entry.state.lock().unwrap();
     if state.pending.is_some() || state.media_change.is_some() {
         return Err(conflict("snapshot or media change in progress"));
@@ -1178,10 +1060,6 @@ async fn snapshot(
         .into_response())
 }
 
-fn queue_snapshot(store: &Store, entry: &Entry, kind: SnapshotKind) -> Http<Snapshot> {
-    queue_snapshot_with_id(store, entry, kind, None)
-}
-
 fn queue_snapshot_with_id(
     store: &Store,
     entry: &Entry,
@@ -1298,9 +1176,6 @@ async fn unmount_iso(
 }
 
 async fn change_media(entry: Arc<Entry>, path: String) -> Http<Json<Guest>> {
-    if entry.managed {
-        return Err(conflict("VM media is owned by its service group"));
-    }
     let (reply, receive) = tokio::sync::oneshot::channel();
     {
         let mut state = entry.state.lock().unwrap();
@@ -1359,7 +1234,6 @@ fn work(
     inner: &Inner,
     entry: &Entry,
     request: Request,
-    restored: Option<Manifest>,
     lans: Vec<Arc<net::LanPort>>,
     runtime: &Handle,
 ) -> Result<()> {
@@ -1367,44 +1241,10 @@ fn work(
     let volumes = inner.store.root.join("volumes");
     let vm_id = entry.state.lock().unwrap().info.id.clone();
     let mut disk = None;
-    let mut mac = if network == "lan" {
-        lans.first().map_or(DEFAULT_MAC, |port| port.mac())
-    } else {
-        DEFAULT_MAC
-    };
-    let mut images: Option<Arc<Images>> = None;
-    let restored = match restored {
-        None if !request.snapshot_id.is_empty() => {
-            Some(inner.store.manifest(&request.snapshot_id)?)
-        }
-        manifest => manifest,
-    };
-    let mut restore_devices = None;
-    let mut restore_cpu = None;
-    let mut restore_optical = None;
-    let mut seed_image = None;
+    let mac = lans.first().map_or(DEFAULT_MAC, |port| port.mac());
     let mut reboot_clear_base = false;
-    let original = if let Some(manifest) = restored {
-        mac = manifest.devices.mac;
-        let loaded = inner.store.images(&request.snapshot_id, &manifest)?;
-        disk = Some(snapshots::restored_disk(&loaded)?);
-        images = Some(loaded);
-        restore_devices = Some(manifest.devices);
-        restore_cpu = Some(manifest.kvm);
-        if let Some(seed) = manifest.seed {
-            restore_optical = Some(seed.optical);
-            seed_image = Some(seed.image);
-        }
-        manifest.boot
-    } else {
-        let config = request.boot.clone().context("missing boot config")?;
-        if network == "bridge" {
-            getrandom::fill(&mut mac[1..]).map_err(|e| anyhow::anyhow!("{e}"))?;
-            mac[0] = 2;
-        }
-        config
-    };
-    let mut active = if original.fast_boot && restore_cpu.is_none() {
+    let original = request.boot.clone().context("missing boot config")?;
+    let mut active = if original.fast_boot {
         match boot::profile(&original) {
             Ok(config) => config,
             Err(error) => fallback(entry, &original, &error),
@@ -1413,7 +1253,7 @@ fn work(
         original.clone()
     };
     loop {
-        let mut boot_slot = if restore_cpu.is_none() && !active.kernel.is_empty() {
+        let mut boot_slot = if !active.kernel.is_empty() {
             let Some(slot) = reserve_boot(inner, entry, active.cpus, runtime) else {
                 return Ok(());
             };
@@ -1426,11 +1266,6 @@ fn work(
         }
         let mut uki_share = false;
         let mut start = || -> Result<(Vm, bool)> {
-            let backing = if restore_cpu.is_some() {
-                images.as_ref().map(|images| &images.ram)
-            } else {
-                None
-            };
             let disk = match disk.take() {
                 Some(disk) => Some(disk),
                 None if active.disk.is_empty() => None,
@@ -1439,7 +1274,7 @@ fn work(
                     || disk::overlay::is_overlay(&volumes, Path::new(&active.disk)) =>
                 {
                     ensure!(
-                        !entry.managed && !request.template_disk && active.create_disk_gib == 0,
+                        !request.template_disk && active.create_disk_gib == 0,
                         "persistent overlays require a regular VM and use the overlay size field"
                     );
                     Some(disk::overlay::open(
@@ -1450,9 +1285,7 @@ fn work(
                         &vm_id,
                     )?)
                 }
-                None if entry.managed || request.template_disk => {
-                    Some(Disk::open_private(Path::new(&active.disk))?)
-                }
+                None if request.template_disk => Some(Disk::open_private(Path::new(&active.disk))?),
                 None => {
                     let disk = Disk::open(Path::new(&active.disk), active.create_disk_gib)?;
                     disk.protect_writable_base(&volumes)?;
@@ -1462,7 +1295,6 @@ fn work(
             let (disk, runtime_uki) = match disk {
                 Some(disk)
                     if original.kernel.is_empty()
-                        && restore_cpu.is_none()
                         && !disk.is_rbd()
                         && (!active.shared_mount_path.is_empty()
                             || (active.order == "disk"
@@ -1486,23 +1318,23 @@ fn work(
             }
             let active = runtime_uki.as_ref().map_or(&active, |uki| &uki.config);
             let rom = boot::rom(active)?;
-            let memory = kvm::ram(active, &rom, backing)?;
+            let memory = kvm::ram(active, &rom, None)?;
             let mut ports = lans.iter();
             let network = if active.no_network {
                 None
             } else if network == "lan" {
                 let port = ports.next().context("missing primary LAN attachment")?;
-                Some(net::Network::lan(port.clone(), &request.hostfwd)?)
+                Some(net::Network::lan(port.clone())?)
             } else {
-                net::Network::open_primary(&request, active.no_network, mac)?
+                anyhow::bail!("network configuration is managed by the cluster")
             };
             let extra_networks = ports
-                .map(|port| Ok((net::Network::lan(port.clone(), &[])?, port.mac())))
+                .map(|port| Ok((net::Network::lan(port.clone())?, port.mac())))
                 .collect::<Result<Vec<_>>>()?;
-            let seed = match seed_image.as_deref() {
-                Some(image) => Seed::Snapshot(image),
-                None if uki_share => Seed::Uki(&vm_id),
-                None => Seed::Boot(&vm_id),
+            let seed = if uki_share {
+                Seed::Uki(&vm_id)
+            } else {
+                Seed::Boot(&vm_id)
             };
             let mut board = Machine::with_networks(
                 active.clone(),
@@ -1511,31 +1343,17 @@ fn work(
                 network,
                 mac,
                 extra_networks,
-                restore_devices.take(),
+                None,
                 seed,
             )?;
-            if let Some(optical) = restore_optical.take() {
-                board.restore_optical(optical);
-            }
-            if restore_cpu.is_some()
-                && let Some(video) = images.as_ref().and_then(|image| image.video.as_ref())
-            {
-                board.load_video(video)?;
-            }
             board.monitor_network(&mut entry.state.lock().unwrap().network_monitors);
-            Vm::new(
-                board,
-                active,
-                rom.len(),
-                restore_cpu.take(),
-                request.restore_clock.unwrap_or_default(),
-            )
-            .map(|vm| (vm, active.serial_log))
+            Vm::new(board, active, rom.len(), None, Default::default())
+                .map(|vm| (vm, active.serial_log))
         };
         let (mut vm, serial_log) = match start() {
             Ok(started) => started,
             Err(_) if entry.state.lock().unwrap().info.state == State::Stopping => return Ok(()),
-            Err(error) if active.fast_boot && images.is_none() => {
+            Err(error) if active.fast_boot => {
                 active = fallback(entry, &original, &error);
                 continue;
             }
@@ -1645,7 +1463,7 @@ fn work(
                 {
                     boot_slot = None;
                 }
-                if uki_share || (active.fast_boot && images.is_none()) {
+                if uki_share || (active.fast_boot) {
                     for &byte in &data {
                         if byte == b'\n' {
                             let message = String::from_utf8_lossy(&line);
@@ -1800,7 +1618,7 @@ fn work(
                 reboot_clear_base = true;
             }
             Ok(_) if !failure => return Ok(()),
-            result if active.fast_boot && images.is_none() => {
+            result if active.fast_boot => {
                 disk = board.disk.take();
                 reboot_clear_base = true;
                 let error = result.err().unwrap_or_else(|| {

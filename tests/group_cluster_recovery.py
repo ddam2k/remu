@@ -338,7 +338,34 @@ def main():
 
             if args.kernel and not args.vxlan:
                 call("PUT",f"groups/{group}/quota",{**limit,"disk_bytes":4<<30},actor="admin")
+                artifact_request={"name":"interrupted-kernel","node":"node-b","path":str(args.kernel.resolve()),"size_bytes":args.kernel.stat().st_size,"group_id":group,"owner_id":"alice"}
+                with failure_lock:
+                    failure.update(method="POST",path="/v1/node/artifacts/import")
+                call("POST","resources/artifacts",artifact_request,actor="admin",key="artifact-create",addr=second,status=(500,503))
+                pending=next(item for item in call("GET","operations",actor="admin")[1] if item["kind"]=="artifact")
+                call("GET","operations",status=403)
+                call("POST","operations/retry",{"kind":pending["kind"],"id":pending["id"]},actor="admin",status=202)
+                wait(lambda: call("GET",f"groups/{group}/quota")[1]["disk_bytes"]["reserved"]==0,
+                     "interrupted artifact registration did not settle",seconds=60)
+                recovered=call("POST","resources/artifacts",artifact_request,actor="admin",key="artifact-create",status=201)[1]
+                assert call("GET",f"groups/{group}/quota")[1]["disk_bytes"]["allocated"]==args.kernel.stat().st_size
+                call("DELETE","resources/artifacts/"+recovered["id"],key="artifact-delete",status=204)
+                call("DELETE","resources/artifacts/"+recovered["id"],key="artifact-delete",addr=second,status=204)
+                print("PASS interrupted boot artifact registration and idempotent deletion")
                 kernel=call("POST","resources/artifacts",{"name":"clone-kernel","node":"node-a","path":str(args.kernel.resolve()),"size_bytes":args.kernel.stat().st_size,"group_id":group,"owner_id":"alice"},actor="admin",status=201)[1]
+                def create_vm(entry):
+                    name, controller = entry
+                    payload={"name":name,"boot":{"disk":str(root/(name+".raw")),"create_disk_gib":1,"kernel":kernel["path"],"disk_controller":"virtio-blk","firmware":"uefi","memory_mib":256,"cpus":1,"no_network":True,"append":"panic=0 console=ttyS0"}}
+                    return call("POST","vms",payload,group=group,target="node-a",addr=controller,status=(202,409))
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    vm_results=list(pool.map(create_vm,[("concurrent-a",first),("concurrent-b",second)]))
+                assert sorted(result[0] for result in vm_results)==[202,409],vm_results
+                admitted=next(result[1]["id"] for result in vm_results if result[0]==202)
+                wait(lambda:call("GET",f"vms/{admitted}")[1]["state"]=="running","admitted VM did not start")
+                call("POST",f"vms/{admitted}/stop",status=(200,202))
+                wait(lambda:call("GET",f"vms/{admitted}")[1]["state"]=="stopped","admitted VM did not stop")
+                call("DELETE",f"vms/{admitted}?delete_root_volume=true",status=204)
+                print("PASS cross-controller concurrent VM quota admission")
                 vm=call("POST","vms",{"name":"snapshot-source","boot":{"disk":str(root/"source.raw"),"create_disk_gib":1,"kernel":kernel["path"],"disk_controller":"virtio-blk","firmware":"uefi","memory_mib":256,"cpus":1,"no_network":True,"append":"panic=0 console=ttyS0"}},group=group,target="node-a",key="source-vm",status=202)[1]
                 vm_id=vm["id"]
                 wait(lambda: call("GET",f"vms/{vm_id}")[1]["state"]=="running","source VM failed to start")
