@@ -31,6 +31,7 @@ pub(super) enum Reservation {
     InvalidNetwork(String),
     NetworkUnavailable(String),
     DiskInUse(String),
+    AccessDenied(StatusCode, String),
 }
 
 impl StoredNode {
@@ -192,6 +193,37 @@ impl Controller {
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(11)", &[])
                 .await?;
         }
+        if version < 12 {
+            tx.batch_execute(include_str!("access.sql")).await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(12)", &[])
+                .await?;
+        }
+        if version < 13 {
+            tx.batch_execute(include_str!("access_dependencies.sql"))
+                .await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(13)", &[])
+                .await?;
+        }
+        if version < 14 {
+            tx.batch_execute(include_str!("access_audit.sql")).await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(14)", &[])
+                .await?;
+        }
+        if version < 15 {
+            tx.batch_execute("ALTER TABLE remu_cluster_network ADD COLUMN IF NOT EXISTS deleting boolean NOT NULL DEFAULT false").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(15)", &[])
+                .await?;
+        }
+        if version < 16 {
+            tx.batch_execute("ALTER TABLE remu_access_group ADD COLUMN nat_allowed boolean NOT NULL DEFAULT false; ALTER TABLE remu_access_group ADD COLUMN external_ports integer[] NOT NULL DEFAULT '{}'; ALTER TABLE remu_access_group ADD COLUMN ingress_domains text[] NOT NULL DEFAULT '{}'").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(16)", &[])
+                .await?;
+        }
+        if version < 17 {
+            tx.batch_execute("ALTER TABLE remu_access_resource ADD COLUMN deleting boolean NOT NULL DEFAULT false").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(17)", &[])
+                .await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],
@@ -350,7 +382,7 @@ impl Controller {
                  FROM remu_cluster_network net
                  JOIN remu_cluster_node_network nn ON nn.cluster=net.cluster AND nn.network=net.name
                  JOIN remu_cluster_node n ON n.cluster=nn.cluster AND n.name=nn.node
-                 WHERE net.cluster=$1 AND n.underlay_ip IS NOT NULL
+                 WHERE net.cluster=$1 AND NOT net.deleting AND n.underlay_ip IS NOT NULL
                  ORDER BY net.name,n.name",
                 &[&self.0.name],
             ).await?;
@@ -510,6 +542,12 @@ impl Controller {
                      AND (observed OR $4::jsonb->>'state' NOT IN ('stopped','failed'))",
                     &[&self.0.name, &endpoint.name, &guest.id, &serde_json::to_value(guest)?, &sample.instance],
                 ).await?;
+                if updated_vm != 0 {
+                    tx.execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&self.0.name,&guest.id]).await?;
+                    if !guest.state.finished() {
+                        tx.execute("UPDATE remu_access_resource r SET pending=false FROM remu_access_dependency d WHERE d.cluster=$1 AND d.consumer_kind='vm' AND d.consumer_key=$2 AND d.target_kind='raw' AND r.cluster=d.cluster AND r.kind=d.target_kind AND r.resource_key=d.target_key",&[&self.0.name,&guest.id]).await?;
+                    }
+                }
                 if updated_vm != 0 && guest.state.finished() {
                     self.release_leases(&tx, &guest.id).await?;
                 }
@@ -534,6 +572,7 @@ impl Controller {
                     &[&self.0.name, &id, &serde_json::to_value(guest)?],
                 )
                 .await?;
+                tx.execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&self.0.name,&id]).await?;
                 self.release_leases(&tx, &id).await?;
             }
         }
@@ -600,6 +639,22 @@ impl Controller {
         let tx = slot.as_mut().unwrap().transaction().await?;
         self.lock(&tx).await?;
         let restart_id = restart.map(|(id, _)| id);
+        let access = if restart_id.is_none() {
+            match routes::access::vm_admission(
+                &tx,
+                &self.0.name,
+                group.map(|(name, _)| name),
+                &request,
+                original,
+            )
+            .await
+            {
+                Ok(access) => access,
+                Err(error) => return Ok(Reservation::AccessDenied(error.0, error.1)),
+            }
+        } else {
+            None
+        };
         let restart_node = if let Some((id, expected_request)) = restart {
             let Some(row) = tx.query_opt(
                 "SELECT node,guest,observed,request FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE",
@@ -670,7 +725,7 @@ impl Controller {
                           AND nn.applied_generation=net.generation
                           AND nn.instance=n.sample->>'instance'
                           AND n.observed_at>clock_timestamp()-interval '15 seconds'),net.mtu
-                 FROM remu_cluster_network net WHERE net.cluster=$1 AND net.name=$2 AND net.kind='overlay'",
+                 FROM remu_cluster_network net WHERE net.cluster=$1 AND net.name=$2 AND net.kind='overlay' AND NOT net.deleting",
                 &[&self.0.name,&entry.name],
             ).await? else {
                 return Ok(Reservation::InvalidNetwork(format!("LAN {} does not exist", entry.name)));
@@ -714,6 +769,10 @@ impl Controller {
                 })?;
                 let available = node.status(&tracked).available;
                 if !node.ready_for_vms()
+                    || access
+                        .as_ref()
+                        .and_then(|access| access.nodes.as_ref())
+                        .is_some_and(|nodes| !nodes.contains(&node.endpoint.name))
                     || restart_node
                         .as_ref()
                         .is_some_and(|name| name != &node.endpoint.name)
@@ -781,6 +840,23 @@ impl Controller {
             snapshot_base: String::new(),
             error: String::new(),
         };
+        if let Some(access) = &access {
+            let new_disk_bytes = if request.template_disk
+                || boot.create_disk_gib != 0
+                || !boot.overlay_base.is_empty()
+                || disk_artifact(&boot.disk).is_some()
+            {
+                disk.bytes
+            } else {
+                0
+            };
+            if let Err(error) =
+                routes::access::reserve_vm(&tx, &self.0.name, access, &guest, new_disk_bytes, boot)
+                    .await
+            {
+                return Ok(Reservation::AccessDenied(error.0, error.1));
+            }
+        }
         for uri in &rbd_disks {
             tx.execute(
                 "INSERT INTO remu_cluster_disk_lease(cluster,uri,vm_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
@@ -981,11 +1057,11 @@ impl Controller {
             };
             if reply.status.is_success() {
                 let disk: WritableDisk = serde_json::from_slice(&reply.body)?;
-                request["boot"]["disk"] = serde_json::to_value(disk.path)?;
-                let slot = self.db().await?;
-                let updated = slot
-                    .as_ref()
-                    .unwrap()
+                request["boot"]["disk"] = serde_json::to_value(&disk.path)?;
+                let mut slot = self.db().await?;
+                let tx = slot.as_mut().unwrap().transaction().await?;
+                self.lock(&tx).await?;
+                let updated = tx
                     .execute(
                         "UPDATE remu_cluster_vm SET request=$5
                      WHERE cluster=$1 AND id=$2 AND instance=$3 AND request=$4
@@ -996,6 +1072,16 @@ impl Controller {
                 if updated == 0 {
                     return Ok(());
                 }
+                let old_key = format!("{}/{}", endpoint.name, id);
+                if tx.query_opt("SELECT 1 FROM remu_access_resource WHERE cluster=$1 AND kind='raw' AND resource_key=$2 AND reference IS NULL",&[&self.0.name,&old_key]).await?.is_some() {
+                    let filename=disk.path.file_stem().and_then(|name|name.to_str()).context("invalid writable volume name")?;
+                    let new_key=format!("{}/{filename}",endpoint.name);
+                    let path=disk.path.to_str().context("invalid writable volume path")?;
+                    tx.execute("DELETE FROM remu_access_dependency WHERE cluster=$1 AND consumer_kind='vm' AND consumer_key=$2 AND target_kind='raw' AND target_key=$3",&[&self.0.name,&id,&old_key]).await?;
+                    tx.execute("UPDATE remu_access_resource SET resource_key=$3,reference=$4,pending=false WHERE cluster=$1 AND kind='raw' AND resource_key=$2",&[&self.0.name,&old_key,&new_key,&path]).await?;
+                    tx.execute("INSERT INTO remu_access_dependency(cluster,consumer_kind,consumer_key,target_kind,target_key) VALUES($1,'vm',$2,'raw',$3) ON CONFLICT DO NOTHING",&[&self.0.name,&id,&new_key]).await?;
+                }
+                tx.commit().await?;
                 None
             } else {
                 Some(reply)
@@ -1046,6 +1132,9 @@ impl Controller {
                 &[&self.0.name, &id, &serde_json::to_value(&guest)?, &request],
             )
             .await?;
+        if updated != 0 {
+            slot.as_ref().unwrap().execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&self.0.name,&id]).await?;
+        }
         if updated != 0 && guest.state.finished() {
             self.release_leases(slot.as_ref().unwrap(), &id).await?;
         }

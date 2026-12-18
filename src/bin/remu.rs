@@ -30,6 +30,14 @@ struct Options {
     api_url: String,
     #[arg(long,global=true,env="REMU_TOKEN_FILE",default_value=api::TOKEN)]
     token_file: PathBuf,
+    /// Use a personal API token issued by the management UI.
+    #[arg(long, global = true, env = "REMU_USER_API")]
+    user_api: bool,
+    /// Group ID for resource creation and scoped listing.
+    #[arg(long, global = true, env = "REMU_GROUP")]
+    group: Option<String>,
+    #[arg(long,global=true,value_parser=["private","group","public"],default_value="private")]
+    visibility: String,
     #[command(subcommand)]
     command: Command,
 }
@@ -53,12 +61,20 @@ enum Command {
     Router(RouterCommand),
     #[command(subcommand)]
     Disk(DiskCommand),
+    #[command(subcommand)]
+    Group(GroupCommand),
     OvmfLicense,
 }
 
 #[derive(Subcommand)]
 enum ClusterCommand {
     Status,
+}
+
+#[derive(Subcommand)]
+enum GroupCommand {
+    List,
+    Quota { id: String },
 }
 
 #[derive(Subcommand)]
@@ -346,6 +362,8 @@ enum DiskCommand {
     Create {
         #[arg(long)]
         size: u16,
+        #[arg(long)]
+        node: Option<String>,
         path: PathBuf,
     },
     /// Register container-base from the Ubuntu UKI base on this node.
@@ -567,8 +585,42 @@ struct Restore {
 
 fn main() -> Result<()> {
     let options = Options::parse();
+    let client = || {
+        Client::new(
+            options.api_url.clone(),
+            &options.token_file,
+            options.user_api,
+            options.group.clone(),
+            options.visibility.clone(),
+        )
+    };
     match options.command {
-        Command::Disk(DiskCommand::Create { size, path }) => {
+        Command::Disk(DiskCommand::Create { size, path, node }) => {
+            if options.user_api || options.group.is_some() {
+                ensure!(
+                    options.group.is_some(),
+                    "--group is required for managed disk creation"
+                );
+                let client = client()?;
+                let value = path.to_string_lossy();
+                let (collection, name) = if let Some(name) = value.strip_prefix("rbd:remu-vm/") {
+                    ("/v1/storage/rbd".to_owned(), name.to_owned())
+                } else {
+                    let node = node.context("--node is required for managed RAW creation")?;
+                    ensure!(cluster::valid_name(&node), "invalid node name");
+                    let name = path
+                        .file_stem()
+                        .and_then(|name| name.to_str())
+                        .context("invalid RAW name")?;
+                    (format!("/v1/storage/raw/{node}"), name.to_owned())
+                };
+                let result: serde_json::Value = client.post(
+                    &collection,
+                    &serde_json::json!({"name":name,"size_gib":size}),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
             if rbd::is_uri(&path.to_string_lossy()) {
                 ensure!(
                     (1..=128).contains(&size),
@@ -582,6 +634,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Disk(DiskCommand::ContainerBase { volumes }) => {
+            ensure!(
+                !options.user_api && options.group.is_none(),
+                "container base registration is a host operation"
+            );
             println!("{}", disk::container::register_base(&volumes)?.display());
             Ok(())
         }
@@ -589,28 +645,30 @@ fn main() -> Result<()> {
             print!("{}", boot::OVMF_LICENSES);
             Ok(())
         }
-        Command::Vm(command) => Client::new(options.api_url, &options.token_file)?.execute(command),
-        Command::Node(command) => Client::new(options.api_url, &options.token_file)?.nodes(command),
-        Command::Network(command) => {
-            Client::new(options.api_url, &options.token_file)?.networks(command)
-        }
-        Command::Ingress(command) => {
-            Client::new(options.api_url, &options.token_file)?.ingress(command)
-        }
-        Command::ServiceGroup(command) => {
-            Client::new(options.api_url, &options.token_file)?.service_groups(command)
-        }
+        Command::Vm(command) => client()?.execute(command),
+        Command::Node(command) => client()?.nodes(command),
+        Command::Network(command) => client()?.networks(command),
+        Command::Ingress(command) => client()?.ingress(command),
+        Command::ServiceGroup(command) => client()?.service_groups(command),
         Command::Cluster(ClusterCommand::Status) => {
-            let client = Client::new(options.api_url, &options.token_file)?;
+            let client = client()?;
             let status: cluster::ClusterStatus = client.get("/v1/cluster/status")?;
             println!("{}", serde_json::to_string_pretty(&status)?);
             Ok(())
         }
-        Command::Autoscale(command) => {
-            Client::new(options.api_url, &options.token_file)?.execute_autoscale(command)
-        }
-        Command::Router(command) => {
-            Client::new(options.api_url, &options.token_file)?.execute_router(command)
+        Command::Autoscale(command) => client()?.execute_autoscale(command),
+        Command::Router(command) => client()?.execute_router(command),
+        Command::Group(command) => {
+            let path = match command {
+                GroupCommand::List => "/v1/groups".to_owned(),
+                GroupCommand::Quota { id } => {
+                    ensure!(cluster::valid_name(&id), "invalid group ID");
+                    format!("/v1/groups/{id}/quota")
+                }
+            };
+            let result: serde_json::Value = client()?.get(&path)?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            Ok(())
         }
     }
 }
@@ -619,6 +677,72 @@ struct Client {
     agent: ureq::Agent,
     url: String,
     token: String,
+    user_api: bool,
+    group: Option<String>,
+    visibility: String,
+}
+
+fn api_agent(
+    timeout: Duration,
+    user_api: bool,
+    group: Option<String>,
+    visibility: String,
+) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_global(Some(timeout))
+        .proxy(None)
+        .middleware(
+            move |mut request: ureq::http::Request<ureq::SendBody>,
+                  next: ureq::middleware::MiddlewareNext| {
+                if user_api {
+                    let mut uri = request.uri().clone().into_parts();
+                    let path = uri
+                        .path_and_query
+                        .as_ref()
+                        .map(|p| p.as_str())
+                        .unwrap_or("/");
+                    let suffix = path
+                        .strip_prefix("/v1")
+                        .ok_or_else(|| ureq::Error::BadUri(path.to_owned()))?;
+                    let prefix = if suffix == "/groups"
+                        || suffix.starts_with("/groups/")
+                        || suffix.starts_with("/resources/")
+                        || suffix.starts_with("/catalog/")
+                    {
+                        "/api"
+                    } else {
+                        "/api/remu"
+                    };
+                    uri.path_and_query = Some(
+                        format!("{prefix}{suffix}")
+                            .parse()
+                            .map_err(|_| ureq::Error::BadUri(path.to_owned()))?,
+                    );
+                    *request.uri_mut() = ureq::http::Uri::from_parts(uri)
+                        .map_err(|error| ureq::Error::BadUri(error.to_string()))?;
+                    request.headers_mut().insert(
+                        "x-remu-group-mode",
+                        ureq::http::HeaderValue::from_static("true"),
+                    );
+                }
+                if let Some(group) = &group {
+                    let value = ureq::http::HeaderValue::from_str(group)
+                        .map_err(|_| ureq::Error::BadUri("invalid group".into()))?;
+                    request.headers_mut().insert("x-remu-group", value.clone());
+                    request.headers_mut().insert("x-remu-view-group", value);
+                    request.headers_mut().insert(
+                        "x-remu-visibility",
+                        ureq::http::HeaderValue::from_str(&visibility)
+                            .map_err(|_| ureq::Error::BadUri("invalid visibility".into()))?,
+                    );
+                }
+                next.handle(request)
+            },
+        )
+        .build()
+        .new_agent()
 }
 
 impl Client {
@@ -976,24 +1100,39 @@ impl Client {
         Ok(())
     }
 
-    fn new(url: String, token: &Path) -> Result<Self> {
+    fn new(
+        url: String,
+        token: &Path,
+        user_api: bool,
+        group: Option<String>,
+        visibility: String,
+    ) -> Result<Self> {
         let url = url.trim_end_matches('/').to_owned();
         ensure!(
-            url.starts_with("http://"),
-            "expected an http:// remud endpoint"
+            url.starts_with("http://") || url.starts_with("https://"),
+            "expected an HTTP(S) Remu endpoint"
         );
+        if let Some(group) = &group {
+            ensure!(cluster::valid_name(group), "invalid group ID");
+        }
         let token = fs::read_to_string(token)
             .with_context(|| format!("read token {}", token.display()))?
             .trim()
             .to_owned();
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(15)))
-            .proxy(None)
-            .build()
-            .new_agent();
-        Ok(Self { agent, url, token })
+        let agent = api_agent(
+            Duration::from_secs(15),
+            user_api,
+            group.clone(),
+            visibility.clone(),
+        );
+        Ok(Self {
+            agent,
+            url,
+            token,
+            user_api,
+            group,
+            visibility,
+        })
     }
     fn execute(&self, command: VmCommand) -> Result<()> {
         match command {
@@ -1360,13 +1499,12 @@ impl Client {
         node: Option<&str>,
         request_id: Option<&str>,
     ) -> Result<()> {
-        let staging_agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(600)))
-            .proxy(None)
-            .build()
-            .new_agent();
+        let staging_agent = api_agent(
+            Duration::from_secs(600),
+            self.user_api,
+            self.group.clone(),
+            self.visibility.clone(),
+        );
         let agent = if request.source_node.is_empty() {
             &self.agent
         } else {

@@ -1,5 +1,5 @@
 import { computed, reactive, readonly, shallowRef, watch } from 'vue'
-import { auth } from './api.js'
+import { auth, groupAccess, chooseGroup } from './api.js'
 
 const current = shallowRef(null)
 
@@ -15,6 +15,7 @@ function uploadFile(file, job) {
     xhr.responseType = 'json'
     xhr.setRequestHeader('Content-Type', 'application/octet-stream')
     if (auth.csrf) xhr.setRequestHeader('X-CSRF-Token', auth.csrf)
+    if (job.group) { xhr.setRequestHeader('X-Remu-Group',job.group);xhr.setRequestHeader('X-Remu-Group-Mode','true') }
     xhr.upload.onprogress = event => {
       if (event.lengthComputable && event.total > 0) job.progress = Math.floor(event.loaded / event.total * 100)
     }
@@ -40,7 +41,8 @@ export async function startQCOW2Import(file, name, node) {
   if (!file || !node || !/^[A-Za-z0-9_-]{1,48}$/.test(name)) {
     throw new Error('노드와 QCOW2 파일을 선택하고 올바른 RAW 이름을 입력하세요.')
   }
-  const job = reactive({ name, node, phase: 'uploading', progress: 0, error: '' })
+  const group=groupAccess.enabled?await chooseGroup():''
+  const job = reactive({ name, node, group, phase: 'uploading', progress: 0, error: '' })
   current.value = job
   try {
     await uploadFile(file, job)

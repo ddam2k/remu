@@ -1,5 +1,5 @@
 import { computed, reactive, readonly, shallowRef, watch } from 'vue'
-import { auth, remu } from './api.js'
+import { auth, remu, groupAccess, chooseGroup } from './api.js'
 
 const current = shallowRef(null)
 const legacyChunk = 1 << 20
@@ -28,9 +28,15 @@ export async function uploadIso(file, name) {
     throw new Error('ISO 크기는 34 KiB 이상, 16 GiB 이하이며 2048바이트 배수여야 합니다.')
   }
 
-  const upload = reactive({ name, phase: 'uploading', progress: 0, retrying: false, error: '' })
+  let backendName=name
+  if (groupAccess.enabled) {
+    const group=await chooseGroup()
+    const upload=await remu('storage/iso/uploads',{method:'POST',body:{name,size_bytes:file.size},headers:{'X-Remu-Group':group}})
+    backendName=upload.name
+  }
+  const upload = reactive({ name, backendName, phase: 'uploading', progress: 0, retrying: false, error: '' })
   current.value = upload
-  const base = isoPath(name)
+  const base = isoPath(backendName)
   let chunkSize = 8 << 20
   let offset = 0, retries = 0
 
@@ -87,7 +93,7 @@ async function removeStage(upload) {
   upload.error = ''
   for (let retries = 0; current.value === upload; retries++) {
     try {
-      await remu(`${isoPath(upload.name)}/upload`, { method: 'DELETE', signal: AbortSignal.timeout(chunkTimeoutMs) })
+      await remu(`${isoPath(upload.backendName||upload.name)}/upload`, { method: 'DELETE', signal: AbortSignal.timeout(chunkTimeoutMs) })
       upload.phase = 'cancelled'
       return
     } catch (error) {

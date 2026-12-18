@@ -1,13 +1,14 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { auth, remu } from '../api'
+import { remu, canCreate, canResource } from '../api'
+import ResourceShare from '../components/ResourceShare.vue'
 import IngressForm from '../components/IngressForm.vue'
 
 const rules = ref([]), certificates = ref([])
 const tab = ref('rules'), editor = ref(null)
 const loading = ref(true), refreshing = ref(false), removing = ref(false)
 const loadError = ref(''), actionError = ref('')
-const canEdit = computed(() => ['admin', 'operator'].includes(auth.user?.role))
+const canEdit = computed(() => canCreate())
 const protocols = {
   http: 'HTTP', https: 'HTTPS', websocket: 'WebSocket', websocket_tls: 'WebSocket (TLS)',
   grpc: 'gRPC (h2c)', grpcs: 'gRPC (TLS)',
@@ -19,6 +20,7 @@ const resource = (kind, name) => resources[kind] + '/' + encodeURIComponent(name
 const used = name => rules.value.filter(rule => rule.certificate === name)
 
 function endpoint(rule) {
+  if (!rule.domain) return '—'
   const protocol = rule.certificate ? 'https' : 'http'
   const port = rule.external_port === (rule.certificate ? 443 : 80) ? '' : `:${rule.external_port}`
   return `${protocol}://${rule.domain}${port}${rule.path}`
@@ -106,16 +108,16 @@ onUnmounted(() => clearInterval(timer))
     <div v-if="rules.length" class="table-scroll">
       <table>
         <thead>
-          <tr><th scope="col">규칙과 주소</th><th scope="col">백엔드</th><th scope="col">상태</th><th v-if="canEdit" scope="col">관리</th></tr>
+          <tr><th scope="col">규칙과 주소</th><th scope="col">백엔드</th><th scope="col">상태</th><th scope="col">관리</th></tr>
         </thead>
         <tbody>
           <tr v-for="rule in rules" :key="rule.name">
-            <td><strong>{{ rule.name }}</strong><small class="mono">{{ endpoint(rule) }}</small></td>
+            <td><strong>{{ rule.display_name||rule.name }}</strong><small class="mono">{{ endpoint(rule) }}</small></td>
             <td>
-              <RouterLink v-if="rule.target.type === 'vm'" class="resource-link" :to="'/vms/' + rule.target.id">
+              <RouterLink v-if="rule.target?.type === 'vm'" class="resource-link" :to="'/vms/' + rule.target.id">
                 VM {{ rule.target.id }}<span class="mono">:{{ rule.target.port }}</span>
               </RouterLink>
-              <RouterLink v-else class="resource-link" :to="'/service-groups/' + encodeURIComponent(rule.target.name)">
+              <RouterLink v-else-if="rule.target" class="resource-link" :to="'/service-groups/' + encodeURIComponent(rule.target.name)">
                 서비스 그룹 {{ rule.target.name }}
               </RouterLink>
               <small>{{ protocols[rule.backend_protocol] }}</small>
@@ -124,10 +126,10 @@ onUnmounted(() => clearInterval(timer))
               <span :class="['badge', state(rule)[0]]">{{ state(rule)[1] }}</span>
               <small>{{ rule.error || `준비된 백엔드 ${rule.ready_backends}개` }}</small>
             </td>
-            <td v-if="canEdit">
+            <td>
               <div class="actions">
-                <button class="button small" @click="edit('rules', rule)">수정</button>
-                <button class="danger small" :disabled="removing" @click="remove('rules', rule.name)">삭제</button>
+                <ResourceShare kind="ingress" :item="rule" @changed="load" /><button v-if="canResource(rule,'manage')" class="button small" @click="edit('rules', rule)">수정</button>
+                <button v-if="canResource(rule,'delete')" class="danger small" :disabled="removing" @click="remove('rules', rule.name)">삭제</button>
               </div>
             </td>
           </tr>
@@ -140,17 +142,17 @@ onUnmounted(() => clearInterval(timer))
     <div v-if="certificates.length" class="table-scroll">
       <table>
         <thead>
-          <tr><th scope="col">인증서 이름</th><th scope="col">SHA-256 지문</th><th scope="col">사용 중인 규칙</th><th v-if="canEdit" scope="col">관리</th></tr>
+          <tr><th scope="col">인증서 이름</th><th scope="col">SHA-256 지문</th><th scope="col">사용 중인 규칙</th><th scope="col">관리</th></tr>
         </thead>
         <tbody>
           <tr v-for="cert in certificates" :key="cert.name">
-            <td><strong>{{ cert.name }}</strong></td>
+            <td><strong>{{ cert.display_name||cert.name }}</strong></td>
             <td class="mono fingerprint">{{ cert.fingerprint }}</td>
             <td>{{ used(cert.name).map(rule => rule.name).join(', ') || '—' }}</td>
-            <td v-if="canEdit">
+            <td>
               <div class="actions">
-                <button class="button small" @click="edit('certificates', cert)">교체</button>
-                <button class="danger small" :disabled="removing || used(cert.name).length > 0" @click="remove('certificates', cert.name)">삭제</button>
+                <ResourceShare kind="certificate" :item="cert" @changed="load" /><button v-if="canResource(cert,'manage')" class="button small" @click="edit('certificates', cert)">교체</button>
+                <button v-if="canResource(cert,'delete')" class="danger small" :disabled="removing || used(cert.name).length > 0" @click="remove('certificates', cert.name)">삭제</button>
               </div>
             </td>
           </tr>

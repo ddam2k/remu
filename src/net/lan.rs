@@ -250,6 +250,23 @@ impl Drop for Uplink {
 }
 
 impl Lans {
+    pub(crate) fn disconnect_uplink(&self, name: &str) -> Result<()> {
+        let mut uplinks = self.uplinks.lock().unwrap();
+        let mut segments = self.segments.lock().unwrap();
+        if let Some(segment) = segments.get(name) {
+            ensure!(
+                segment.switch.lock().unwrap().ports.is_empty(),
+                "LAN has attached VM ports"
+            );
+        }
+        let uplink = uplinks.remove(name);
+        segments.remove(name);
+        drop(segments);
+        drop(uplinks);
+        drop(uplink);
+        Ok(())
+    }
+
     pub(crate) fn connect_uplink(
         &self,
         name: &str,

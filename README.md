@@ -4,6 +4,8 @@
 
 Vue 3·Go 관리 UI의 실행 방법은 [관리 UI README](admin-ui/README.md), 기능 목록과 설계는 [관리 UI 설계](docs/admin-ui-design.md)에 있습니다.
 
+사용자 그룹, 리소스 쿼터, 공개 범위의 도입 계획은 [그룹과 리소스 쿼터 기획](docs/group-resource-plan.md)에 있습니다.
+
 Ceph RBD 서버 구성은 [Ceph RBD 설치 문서](docs/ceph-rbd-install.md), 모든 KVM 노드에서 RBD 부트·데이터 디스크를 사용하는 방법은 [remu–Ceph 연결 문서](docs/ceph-rbd-remu.md)에 있습니다.
 VM에서 CephFS 공유 폴더를 선택하면 `remud`의 전용 스레드가 `libcephfs`로 파일을 처리하고 VirtIO-fs 장치로 제공합니다. VM별 설정과 게스트 마운트는 [CephFS 공유 폴더 문서](docs/cephfs-shared-folder.md)에 있습니다.
 

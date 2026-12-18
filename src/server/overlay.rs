@@ -1,5 +1,5 @@
 use super::{App, Http, bad, conflict, internal};
-use crate::cluster::{NetworkApplied, NetworkApply, valid_name};
+use crate::cluster::{NetworkApplied, NetworkApply, NetworkRemove, valid_name};
 use anyhow::{Context, Result, bail, ensure};
 use axum::{Json, extract::State, http::HeaderMap};
 use serde_json::Value;
@@ -25,6 +25,16 @@ pub(super) async fn apply(
         // different generations to the same local VXLAN in reverse order.
         let mut state = app_for_worker.0.overlays.lock().unwrap();
         let key = (wanted.cluster.clone(), wanted.name.clone());
+        ensure!(
+            app_for_worker
+                .0
+                .overlay_removals
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_none_or(|generation| *generation < wanted.generation),
+            "stale deleted network generation"
+        );
         if state
             .keys()
             .any(|(cluster, name)| name == &wanted.name && cluster != &wanted.cluster)
@@ -67,6 +77,68 @@ pub(super) async fn apply(
     .map_err(internal)?
     .map_err(|error| conflict(&format!("{error:#}")))?;
     Ok(Json(applied))
+}
+
+pub(super) async fn remove(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(wanted): Json<NetworkRemove>,
+) -> Http<axum::http::StatusCode> {
+    app.auth(&headers)?;
+    if !valid_name(&wanted.cluster)
+        || !valid_name(&wanted.name)
+        || !(1..=16777215).contains(&wanted.vni)
+        || wanted.generation <= 0
+    {
+        return Err(bad("invalid network removal"));
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut overlays = app.0.overlays.lock().unwrap();
+        let key = (wanted.cluster.clone(), wanted.name.clone());
+        if let Some(old) = overlays.get(&key) {
+            ensure!(
+                old.vni == wanted.vni && old.generation <= wanted.generation,
+                "stale network removal"
+            );
+        }
+        {
+            let mut removals = app.0.overlay_removals.lock().unwrap();
+            let generation = removals.entry(key.clone()).or_default();
+            ensure!(*generation <= wanted.generation, "stale network removal");
+            *generation = wanted.generation;
+        }
+        for (tag, kind) in [('t', "tap"), ('v', "vxlan"), ('b', "bridge")] {
+            let device = name(&wanted.cluster, wanted.vni, tag);
+            if let Some(current) = link_kind(&device)? {
+                ensure!(current == kind, "network device kind mismatch");
+                let links: Vec<Value> =
+                    serde_json::from_str(&command("ip", &["-j", "link", "show", "dev", &device])?)?;
+                let expected = format!("remu:{}:{}:{kind}", wanted.cluster, wanted.vni);
+                ensure!(
+                    links.first().and_then(|link| link["ifalias"].as_str())
+                        == Some(expected.as_str()),
+                    "network device belongs to another network"
+                );
+            }
+        }
+        app.0.lans.disconnect_uplink(&wanted.name)?;
+        overlays.remove(&key);
+        for tag in ['t', 'v', 'b'] {
+            let device = name(&wanted.cluster, wanted.vni, tag);
+            if link_kind(&device)?.is_some() {
+                if tag == 't' {
+                    command("ip", &["tuntap", "del", "dev", &device, "mode", "tap"])?;
+                } else {
+                    command("ip", &["link", "delete", "dev", &device])?;
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| conflict(&format!("{error:#}")))?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 fn validate(wanted: &NetworkApply) -> Result<()> {

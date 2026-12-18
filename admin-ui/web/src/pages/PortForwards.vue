@@ -1,14 +1,15 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { auth, remu } from '../api'
+import { remu, canCreate, canResource } from '../api'
+import ResourceShare from '../components/ResourceShare.vue'
 import PortForwardForm from '../components/PortForwardForm.vue'
 
 const route = useRoute()
 const router = useRouter()
 const basePath = '/network-forwards'
 const id = computed(() => route.params.id)
-const canEdit = computed(() => ['admin', 'operator'].includes(auth.user?.role))
+const canEdit = computed(() => canCreate())
 const items = ref([])
 const detail = ref(null)
 const loading = ref(true), refreshing = ref(false), removing = ref(false)
@@ -17,15 +18,15 @@ const error = ref(''), notice = ref('')
 let timer
 
 const itemPath = name => `${basePath}/${encodeURIComponent(name)}`
-const external = rule => `${rule.protocol.toUpperCase()} ${rule.external_port}`
-const targetType = rule => rule.target.type === 'service_group' ? '서비스 그룹' : 'LAN IP'
-const targetAddress = rule => rule.target.type === 'service_group'
-  ? rule.target.name : `${rule.target.ip}:${rule.target.port}`
-const readyNodes = rule => rule.nodes.filter(node => node.ready).length
+const external = rule => `${(rule.protocol||'').toUpperCase()} ${rule.external_port}`
+const targetType = rule => rule.target?.type === 'service_group' ? '서비스 그룹' : 'LAN IP'
+const targetAddress = rule => rule.target?.type === 'service_group'
+  ? rule.target.name : `${rule.target?.ip}:${rule.target?.port}`
+const readyNodes = rule => (rule.nodes||[]).filter(node => node.ready).length
 const filtered = computed(() => {
   const query = search.value.trim().toLowerCase()
   return items.value.filter(rule =>
-    [rule.name, external(rule), targetAddress(rule), rule.target.lan, targetType(rule), ruleState(rule).label]
+    [rule.name, external(rule), targetAddress(rule), rule.target?.lan, targetType(rule), ruleState(rule).label]
       .some(value => value?.toLowerCase().includes(query)),
   )
 })
@@ -38,8 +39,8 @@ function nodeState(node) {
 
 function ruleState(rule) {
   if (rule.deleting) return { label: '삭제 중', tone: 'neutral' }
-  if (rule.nodes.some(node => node.error)) return { label: '적용 오류', tone: 'bad' }
-  if (rule.nodes.length && readyNodes(rule) === rule.nodes.length) return { label: '적용 완료', tone: 'good' }
+  if ((rule.nodes||[]).some(node => node.error)) return { label: '적용 오류', tone: 'bad' }
+  if ((rule.nodes||[]).length && readyNodes(rule) === (rule.nodes||[]).length) return { label: '적용 완료', tone: 'good' }
   return { label: '적용 대기', tone: 'warn' }
 }
 
@@ -120,12 +121,12 @@ onUnmounted(() => clearInterval(timer))
   <template v-else-if="id">
     <div class="detail-actions">
       <RouterLink class="button" :to="basePath">← 목록</RouterLink>
-      <div v-if="detail && canEdit && !detail.deleting" class="actions">
-        <button class="primary" :disabled="removing || refreshing" @click="openEditor">대상 수정</button>
-        <button class="danger" :disabled="removing || refreshing" @click="remove">삭제</button>
+      <div v-if="detail && !detail.deleting" class="actions"><ResourceShare kind="forward" :item="detail" @changed="load" />
+        <button v-if="canResource(detail,'manage')" class="primary" :disabled="removing || refreshing" @click="openEditor">대상 수정</button>
+        <button v-if="canResource(detail,'delete')" class="danger" :disabled="removing || refreshing" @click="remove">삭제</button>
       </div>
     </div>
-    <template v-if="detail">
+    <template v-if="detail?.target && detail?.nodes">
       <section class="panel">
         <div class="panel-head">
           <h2>연결 설정</h2>
@@ -178,10 +179,10 @@ onUnmounted(() => clearInterval(timer))
         <thead><tr><th scope="col">규칙 이름</th><th scope="col">수신 포트</th><th scope="col">전달 대상</th><th scope="col">상태</th></tr></thead>
         <tbody>
           <tr v-for="rule in filtered" :key="rule.name">
-            <td><RouterLink class="forward-link" :to="itemPath(rule.name)">{{ rule.name }}</RouterLink></td>
+            <td><RouterLink class="forward-link" :to="itemPath(rule.name)">{{ rule.display_name||rule.name }}</RouterLink></td>
             <td class="mono">{{ external(rule) }}</td>
-            <td><strong>{{ targetAddress(rule) }}</strong><small>{{ rule.target.lan || targetType(rule) }}</small></td>
-            <td><span :class="['badge', ruleState(rule).tone]">{{ ruleState(rule).label }}</span><small>{{ readyNodes(rule) }}/{{ rule.nodes.length }}개 노드 적용</small></td>
+            <td><strong>{{ targetAddress(rule) }}</strong><small>{{ rule.target?.lan || targetType(rule) }}</small></td>
+            <td><span :class="['badge', ruleState(rule).tone]">{{ ruleState(rule).label }}</span><small>{{ readyNodes(rule) }}/{{ (rule.nodes||[]).length }}개 노드 적용</small></td>
           </tr>
         </tbody>
       </table>

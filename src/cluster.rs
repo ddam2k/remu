@@ -104,6 +104,15 @@ pub struct NetworkApply {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct NetworkRemove {
+    pub cluster: String,
+    pub name: String,
+    pub vni: u32,
+    pub generation: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NatConfig {
     pub enabled: bool,
     #[serde(default)]

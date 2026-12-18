@@ -48,6 +48,8 @@ struct SnapshotSource {
 #[serde(deny_unknown_fields)]
 struct Import {
     path: String,
+    #[serde(default)]
+    expected_size: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -272,19 +274,23 @@ fn materialize_disk(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn import_file(root: &Path, source: &str) -> Result<Artifact> {
+fn import_file(root: &Path, source: &str, expected_size: Option<u64>) -> Result<Artifact> {
     let source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(source)?;
-    import_open_file(root, source)
+    import_open_file(root, source, expected_size)
 }
 
-fn import_open_file(root: &Path, source: File) -> Result<Artifact> {
+fn import_open_file(root: &Path, source: File, expected_size: Option<u64>) -> Result<Artifact> {
     let original = source.metadata()?;
     ensure!(
         original.is_file() && original.len() <= MAX_DISK,
         "invalid artifact source"
+    );
+    ensure!(
+        expected_size.is_none_or(|size| size == original.len()),
+        "artifact size differs from reservation"
     );
     lock(&source, libc::LOCK_SH)?;
     let temp = tempfile::NamedTempFile::new_in(root)?;
@@ -303,7 +309,10 @@ fn import_open_file(root: &Path, source: File) -> Result<Artifact> {
             temp.as_file().write_all_at(bytes, offset)?;
         }
         offset += len as u64;
-        ensure!(offset <= MAX_DISK, "artifact exceeds maximum disk size");
+        ensure!(
+            offset <= MAX_DISK && expected_size.is_none_or(|size| offset <= size),
+            "artifact exceeds reserved size"
+        );
     }
     ensure!(
         offset == original.len() && reader.metadata()?.len() == offset,
@@ -366,7 +375,7 @@ fn snapshot_disk(root: &Path, id: &str, image: impl FnOnce() -> Result<File>) ->
     {
         return Ok(disk);
     }
-    let disk = import_open_file(root, image()?)?;
+    let disk = import_open_file(root, image()?, None)?;
     let temp = tempfile::NamedTempFile::new_in(root)?;
     temp.as_file().write_all_at(disk.sha256.as_bytes(), 0)?;
     temp.as_file().sync_all()?;
@@ -385,10 +394,12 @@ async fn import(
         return Err(bad("artifact source path is empty"));
     }
     let directory = root(&app).map_err(internal)?;
-    let result = tokio::task::spawn_blocking(move || import_file(&directory, &request.path))
-        .await
-        .map_err(internal)?
-        .map_err(|error| conflict(&format!("{error:#}")))?;
+    let result = tokio::task::spawn_blocking(move || {
+        import_file(&directory, &request.path, request.expected_size)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| conflict(&format!("{error:#}")))?;
     Ok(Json(result))
 }
 

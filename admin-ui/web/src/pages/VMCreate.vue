@@ -2,7 +2,7 @@
 import { computed,onMounted,ref,watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useRoute } from 'vue-router'
-import { remu, request } from '../api'
+import { groupAccess, remu, request } from '../api'
 import ContainerEnvironment from '../components/ContainerEnvironment.vue'
 import { environmentRows, environmentValues } from '../containerEnv'
 const router=useRouter(),route=useRoute(),nodes=ref([]),networks=ref([]),rbdImages=ref([]),shares=ref([]),isoImages=ref([]),error=ref(''),busy=ref(false),advanced=ref(false),raw=ref('')
@@ -12,6 +12,8 @@ const linkedSnapshot = route.query.snapshot
   : null
 const source=ref(linkedSnapshot ? 'snapshot' : 'disk'),targetNode=ref(''),sourceNode=ref(''),name=ref(''),disk=ref(''),newDiskPath=ref(''),lan=ref('default'),cpus=ref(1),memory=ref(2048),firmware=ref('uefi'),cdrom=ref(''),seed=ref(''),kernel=ref(''),initrd=ref(''),append=ref(''),graphics=ref(true),serialLog=ref(false),vram=ref(16),maxResolution=ref('1920x1080'),shared=ref(false),shareExport=ref('remu-share'),dataDisks=ref(''),noNetwork=ref(false),fastBoot=ref(false),freePages=ref(false),memoryStats=ref(true),debugFirmware=ref(false),diskController=ref('virtio-blk'),nic=ref('virtio-net'),order=ref('disk'),createDisk=ref(0)
 const snapshots = ref([]), snapshotChoice = ref('')
+const ownerGroup = ref(groupAccess.selected), visibility = ref('private')
+const artifacts = ref([])
 const shareMountPath = ref('/mnt/remu-share')
 const shareGroupUsers = ref('')
 const snapshotKey = item => `${item.node}/${item.id}`
@@ -127,10 +129,15 @@ watch([overlayEnabled,targetNode],async ([enabled,node])=>{
 })
 onMounted(async()=>{try{
   [nodes.value,networks.value]=await Promise.all([remu('nodes'),remu('networks')])
+  if(groupAccess.enabled)nodes.value=nodes.value.filter(n=>n.placement_allowed!==false)
+  if(groupAccess.enabled){lan.value=networks.value.find(n=>n.permissions?.use_resource)?.name||'';noNetwork.value=!lan.value;shareExport.value=''}
   const storage=await Promise.allSettled([remu('storage/rbd'),remu('storage/cephfs'),remu('storage/iso')])
   if(storage[0].status==='fulfilled')rbdImages.value=storage[0].value
   if(storage[1].status==='fulfilled')shares.value=storage[1].value
+  if(groupAccess.enabled){rbdImages.value=rbdImages.value.filter(i=>i.permissions?.use_resource);shares.value=shares.value.filter(i=>i.permissions?.use_resource);shareExport.value=shares.value[0]?.export||''}
   if(storage[2].status==='fulfilled')isoImages.value=storage[2].value
+  if(groupAccess.enabled)isoImages.value=isoImages.value.filter(i=>i.permissions?.use_resource)
+  if(groupAccess.enabled)artifacts.value=(await request('/resources/artifacts',{headers:groupAccess.selected?{'X-Remu-View-Group':groupAccess.selected}:{}})).filter(i=>i.permissions?.use_resource)
   if(route.query.rawPath){disk.value=String(route.query.rawPath);targetNode.value=String(route.query.rawNode||'')}
   if(route.query.isoPath){cdrom.value=String(route.query.isoPath);order.value='cdrom'}
   if(route.query.bootRbd)disk.value=String(route.query.bootRbd)
@@ -201,6 +208,7 @@ async function submit(){busy.value=true;error.value='';try{
   if(submittedPayload&&submittedPayload!==fingerprint)requestKey=crypto.randomUUID().replaceAll('-','')
   submittedPayload=fingerprint
   const headers={'Idempotency-Key':requestKey}
+  if(groupAccess.enabled){if(!ownerGroup.value)throw new Error('소유 그룹을 선택하세요.');headers['X-Remu-Group']=ownerGroup.value;headers['X-Remu-Visibility']=visibility.value}
   if(targetNode.value)headers['X-Remu-Target-Node']=targetNode.value
   const result=await remu('vms',{method:'POST',body,headers})
   cloudPassword.value=''
@@ -210,8 +218,9 @@ async function submit(){busy.value=true;error.value='';try{
 <template>
   <div class="page-head"><div><div class="eyebrow">NEW WORKLOAD</div><h1>VM 생성</h1><p>부팅 원본과 자원을 정하고 클러스터에 배치합니다.</p></div><RouterLink class="button" to="/vms">← 목록</RouterLink></div>
   <p v-if="error" class="error-banner">{{error}}</p>
-  <form class="form-layout" @submit.prevent="submit">
+  <form class="form-layout" @submit.prevent="submit"><datalist id="boot-artifacts"><option v-for="item in artifacts" :key="item.id" :value="item.path">{{item.display_name}} ({{item.node}})</option></datalist>
     <div class="form-main">
+      <section v-if="groupAccess.enabled" class="panel padded"><h2>소유권 및 공개 범위</h2><div class="field-grid"><label>소유 그룹<select v-model="ownerGroup" required :disabled="!!groupAccess.selected"><option value="">그룹 선택</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label><label>공개 범위<select v-model="visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label></div></section>
       <section class="panel padded"><div class="eyebrow">01 / SOURCE</div><h2>부팅 원본</h2><div class="field-grid"><label>VM 이름<input v-model="name" required placeholder="web-01"></label><label>원본 종류<select v-model="source"><option value="disk">디스크 / 미디어</option><option value="snapshot">스냅샷 디스크 템플릿</option></select></label></div>
         <div v-if="source==='disk'" class="field-grid">
           <label class="wide"><input v-model="overlayEnabled" type="checkbox"> 영구 RAW 오버레이 만들기</label>
@@ -238,7 +247,7 @@ async function submit(){busy.value=true;error.value='';try{
           <label v-if="!overlayEnabled&&!creatingDisk">관리형 RBD 부트 이미지<select v-model="disk"><option value="">직접 입력 / 선택 안 함</option><option v-for="image in rbdImages" :key="image.uri" :value="image.uri">{{image.name}} · {{(image.size_bytes/1073741824).toFixed(1)}} GiB</option></select></label>
           <label v-if="!usingOverlay">새 RAW 디스크 용량 (GiB)<input v-model.number="createDisk" type="number" min="0" max="128"></label>
           <label v-if="creatingDisk" class="wide">새 RAW 디스크 경로<input v-model.trim="newDiskPath" :placeholder="suggestedDiskPath"><small>비워두면 {{suggestedDiskPath}}에 생성합니다.</small></label>
-          <label>CD-ROM ISO 경로<input v-model="cdrom" placeholder="/var/lib/remu/iso/installer.iso"></label><label>공유 ISO<select v-model="cdrom"><option value="">없음 / 직접 입력</option><option v-for="image in isoImages" :key="image.name" :value="image.path">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB</option></select></label><label>Seed 이미지<input v-model="seed" placeholder="/srv/remu/seed.iso" :disabled="cloudInitEnabled"></label><label v-if="!usingOverlay" class="wide">RBD 데이터 디스크 URI (줄마다 하나, 최대 7개)<textarea v-model="dataDisks" rows="2" placeholder="rbd:remu-vm/data-1"></textarea></label><p class="muted wide">공유 ISO는 모든 노드에서 사용할 수 있습니다. CD-ROM에서 설치하려면 부팅 순서를 CD-ROM으로 지정합니다.</p></div>
+          <label>CD-ROM ISO 경로<input v-model="cdrom" placeholder="/var/lib/remu/iso/installer.iso"></label><label>공유 ISO<select v-model="cdrom"><option value="">없음 / 직접 입력</option><option v-for="image in isoImages" :key="image.name" :value="image.path">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB</option></select></label><label>Seed 이미지<input v-model="seed" list="boot-artifacts" placeholder="/srv/remu/seed.iso" :disabled="cloudInitEnabled"></label><label v-if="!usingOverlay" class="wide">RBD 데이터 디스크 URI (줄마다 하나, 최대 7개)<textarea v-model="dataDisks" rows="2" placeholder="rbd:remu-vm/data-1"></textarea></label><p class="muted wide">공유 ISO는 모든 노드에서 사용할 수 있습니다. CD-ROM에서 설치하려면 부팅 순서를 CD-ROM으로 지정합니다.</p></div>
         <div v-else class="field-grid">
           <label>스냅샷 ID
             <select v-model="snapshotChoice" :required="!advanced" :disabled="loadingSnapshots || !snapshots.length">
@@ -293,7 +302,7 @@ async function submit(){busy.value=true;error.value='';try{
           </div>
         </template>
       </section>
-      <section v-if="source==='disk'" class="panel padded"><div class="eyebrow">02 / COMPUTE</div><h2>컴퓨팅과 부팅</h2><div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" max="16"></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536"></label><label v-if="graphics">VRAM (MiB)<select v-model.number="vram"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select></label><label v-if="graphics">최대 해상도<select v-model="maxResolution"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select></label><label>펌웨어<select v-model="firmware"><option value="uefi">UEFI</option><option value="bios">BIOS</option></select></label><label>디스크 컨트롤러<select v-model="diskController"><option value="virtio-blk">VirtIO 블록</option><option value="ide">IDE</option></select></label><label>부팅 순서<select v-model="order"><option value="disk">디스크</option><option value="cdrom">CD-ROM</option></select></label><label>NIC<select v-model="nic"><option value="virtio-net">VirtIO 네트워크</option><option value="rtl8139">RTL8139</option></select></label><label>직접 부팅 커널<input v-model="kernel" placeholder="선택 사항"></label><label>initrd<input v-model="initrd" placeholder="선택 사항"></label><label class="wide">커널 인수<input v-model="append" placeholder="직접 커널 부팅에서만 사용"></label></div><div class="checks"><label><input v-model="graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label><label><input v-model="serialLog" type="checkbox"> 추가 시리얼 로그 포트 (ttyS1)</label><label v-if="!usingOverlay"><input v-model="fastBoot" type="checkbox"> 빠른 부팅</label><label><input v-model="freePages" type="checkbox"> 빈 페이지 회수</label><label><input v-model="memoryStats" type="checkbox"> 메모리 통계</label><label><input v-model="debugFirmware" type="checkbox"> 펌웨어 디버그</label><label><input v-model="shared" type="checkbox"> CephFS 공유 폴더</label></div><p v-if="graphics" class="muted">최대 해상도는 VM이 사용할 수 있는 상한입니다. 실제 화면 크기는 게스트 OS가 선택합니다.</p><label v-if="shared" class="storage-share-label">CephFS 공유 폴더<select v-model="shareExport"><option value="remu-share">기존 공용 루트 (remu-share)</option><option v-for="item in shares" :key="item.export" :value="item.export">{{item.name}}</option></select></label>
+      <section v-if="source==='disk'" class="panel padded"><div class="eyebrow">02 / COMPUTE</div><h2>컴퓨팅과 부팅</h2><div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" max="16"></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536"></label><label v-if="graphics">VRAM (MiB)<select v-model.number="vram"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select></label><label v-if="graphics">최대 해상도<select v-model="maxResolution"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select></label><label>펌웨어<select v-model="firmware"><option value="uefi">UEFI</option><option value="bios">BIOS</option></select></label><label>디스크 컨트롤러<select v-model="diskController"><option value="virtio-blk">VirtIO 블록</option><option value="ide">IDE</option></select></label><label>부팅 순서<select v-model="order"><option value="disk">디스크</option><option value="cdrom">CD-ROM</option></select></label><label>NIC<select v-model="nic"><option value="virtio-net">VirtIO 네트워크</option><option value="rtl8139">RTL8139</option></select></label><label>직접 부팅 커널<input v-model="kernel" list="boot-artifacts" placeholder="선택 사항"></label><label>initrd<input v-model="initrd" list="boot-artifacts" placeholder="선택 사항"></label><label class="wide">커널 인수<input v-model="append" placeholder="직접 커널 부팅에서만 사용"></label></div><div class="checks"><label><input v-model="graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label><label><input v-model="serialLog" type="checkbox"> 추가 시리얼 로그 포트 (ttyS1)</label><label v-if="!usingOverlay"><input v-model="fastBoot" type="checkbox"> 빠른 부팅</label><label><input v-model="freePages" type="checkbox"> 빈 페이지 회수</label><label><input v-model="memoryStats" type="checkbox"> 메모리 통계</label><label><input v-model="debugFirmware" type="checkbox"> 펌웨어 디버그</label><label><input v-model="shared" type="checkbox"> CephFS 공유 폴더</label></div><p v-if="graphics" class="muted">최대 해상도는 VM이 사용할 수 있는 상한입니다. 실제 화면 크기는 게스트 OS가 선택합니다.</p><label v-if="shared" class="storage-share-label">CephFS 공유 폴더<select v-model="shareExport"><option v-if="!groupAccess.enabled" value="remu-share">기존 공용 루트 (remu-share)</option><option v-for="item in shares" :key="item.export" :value="item.export">{{item.name}}</option></select></label>
         <label v-if="shared" class="storage-share-label">게스트 마운트 경로
           <input v-model.trim="shareMountPath" maxlength="1024" placeholder="/mnt/remu-share">
           <small>부팅 시 자동으로 마운트합니다. 일반 Linux에서는 cloud-init이 필요합니다. 수동으로 마운트하려면 비워 두세요.</small>

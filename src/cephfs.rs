@@ -60,6 +60,7 @@ impl SharePermissions {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct CreateShare {
     pub name: String,
+    pub quota_bytes: Option<u64>,
     uid: u32,
     gid: u32,
     mode: String,
@@ -70,6 +71,7 @@ impl Default for CreateShare {
         let permissions = SharePermissions::default();
         Self {
             name: String::new(),
+            quota_bytes: None,
             uid: permissions.uid,
             gid: permissions.gid,
             mode: format!("{:04o}", permissions.mode),
@@ -613,6 +615,47 @@ impl CephFs {
         Ok(out)
     }
 
+    pub(crate) fn set_share_quota(name: &str, bytes: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Self::valid_share(name) && bytes > 0 && bytes <= i64::MAX as u64,
+            "invalid CephFS share quota"
+        );
+        let _mutation = SHARE_MUTATIONS.lock().unwrap();
+        let fs = Self::connect_share(&format!("remu-share/{name}"))?;
+        let state = fs.state.lock().unwrap();
+        let inode = state.inode(1)?;
+        let admin = Perm::new(0, 0)?;
+        let quota = c"ceph.quota.max_bytes";
+        let value = bytes.to_string();
+        ok(unsafe {
+            ceph_ll_setxattr(
+                state.mount,
+                inode,
+                quota.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                admin.0,
+            )
+        })?;
+        let mut actual = [0u8; 32];
+        let len = result(unsafe {
+            ceph_ll_getxattr(
+                state.mount,
+                inode,
+                quota.as_ptr(),
+                actual.as_mut_ptr().cast(),
+                actual.len(),
+                admin.0,
+            )
+        })?;
+        anyhow::ensure!(
+            std::str::from_utf8(&actual[..len])?.trim().parse::<u64>()? == bytes,
+            "CephFS did not apply the requested quota"
+        );
+        Ok(())
+    }
+
     pub fn create_share(name: &str) -> anyhow::Result<()> {
         Self::create_share_with_permissions(name, SharePermissions::default())
     }
@@ -621,8 +664,20 @@ impl CephFs {
         name: &str,
         permissions: SharePermissions,
     ) -> anyhow::Result<()> {
+        Self::create_share_with_quota(name, permissions, None)
+    }
+
+    pub(crate) fn create_share_with_quota(
+        name: &str,
+        permissions: SharePermissions,
+        quota_bytes: Option<u64>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(Self::valid_share(name), "invalid CephFS share name");
         anyhow::ensure!(permissions.valid(), "invalid CephFS share permissions");
+        anyhow::ensure!(
+            quota_bytes.is_none_or(|bytes| bytes > 0 && bytes <= i64::MAX as u64),
+            "invalid CephFS quota"
+        );
         let _mutation = SHARE_MUTATIONS.lock().unwrap();
         let fs = Self::connect()?;
         let state = fs.state.lock().unwrap();
@@ -648,6 +703,38 @@ impl CephFs {
         })?;
         anyhow::ensure!(!inode.is_null(), "CephFS mkdir did not return an inode");
         let result: anyhow::Result<()> = (|| {
+            if let Some(bytes) = quota_bytes {
+                let admin = Perm::new(0, 0)?;
+                let value = bytes.to_string();
+                let name = c"ceph.quota.max_bytes";
+                ok(unsafe {
+                    ceph_ll_setxattr(
+                        state.mount,
+                        inode,
+                        name.as_ptr(),
+                        value.as_ptr().cast(),
+                        value.len(),
+                        0,
+                        admin.0,
+                    )
+                })
+                .context("set CephFS share quota")?;
+                let mut actual = [0u8; 32];
+                let len = result(unsafe {
+                    ceph_ll_getxattr(
+                        state.mount,
+                        inode,
+                        name.as_ptr(),
+                        actual.as_mut_ptr().cast(),
+                        actual.len(),
+                        admin.0,
+                    )
+                })?;
+                anyhow::ensure!(
+                    std::str::from_utf8(&actual[..len])?.trim().parse::<u64>()? == bytes,
+                    "CephFS did not apply the requested quota"
+                );
+            }
             if permissions.matches(st) {
                 return Ok(());
             }
@@ -1231,6 +1318,9 @@ impl FileSystem for CephFs {
         _: SetxattrFlags,
     ) -> io::Result<()> {
         valid_name(name)?;
+        if name.to_bytes().starts_with(b"ceph.") {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
         bounded(
             value
                 .len()
@@ -1300,6 +1390,9 @@ impl FileSystem for CephFs {
     }
     fn removexattr(&self, _: Context, id: u64, name: &CStr) -> io::Result<()> {
         valid_name(name)?;
+        if name.to_bytes().starts_with(b"ceph.") {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
         let p = Perm::service()?;
         let s = self.state.lock().unwrap();
         ok(unsafe { ceph_ll_removexattr(s.mount, s.inode(id)?, name.as_ptr(), p.0) })

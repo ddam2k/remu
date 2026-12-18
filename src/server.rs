@@ -80,6 +80,7 @@ struct Inner {
     router_services: Mutex<HashMap<(String, String), Arc<routers::ManagedService>>>,
     lans: net::Lans,
     overlays: Mutex<HashMap<(String, String), crate::cluster::NetworkApply>>,
+    overlay_removals: Mutex<HashMap<(String, String), i64>>,
     forward_generations: Mutex<forwards::Generations>,
     shutdown: AtomicBool,
     #[cfg(target_arch = "x86_64")]
@@ -323,6 +324,7 @@ async fn serve_node(
         router_services: Mutex::new(HashMap::new()),
         lans: net::Lans::default(),
         overlays: Mutex::new(HashMap::new()),
+        overlay_removals: Mutex::new(HashMap::new()),
         forward_generations: Mutex::default(),
         shutdown: AtomicBool::new(false),
         #[cfg(target_arch = "x86_64")]
@@ -334,6 +336,7 @@ async fn serve_node(
         .merge(routers::routes())
         .route("/v1/node/resources", get(node::resources))
         .route("/v1/node/networks/apply", post(overlay::apply))
+        .route("/v1/node/networks/remove", post(overlay::remove))
         .route("/v1/node/network-forwards/apply", post(forwards::apply))
         .route("/v1/node/network-forwards/delete", post(forwards::delete));
     let router = if network_only {

@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,6 +54,7 @@ type App struct {
 
 type User struct {
 	ID          int64  `json:"id"`
+	Principal   string `json:"principal"`
 	Username    string `json:"username"`
 	DisplayName string `json:"display_name"`
 	Role        string `json:"role"`
@@ -66,6 +68,7 @@ type Session struct {
 	CSRF      string
 	Hash      string
 	ExpiresAt int64
+	APIToken  bool
 }
 
 func main() {
@@ -201,8 +204,23 @@ func createUser(db *sql.DB, username, displayName, role, password string) error 
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec(`INSERT INTO users(username,display_name,password_hash,role,active,created_at) VALUES($1,$2,$3,$4,1,$5)`, username, displayName, hash, role, time.Now().UTC().Format(time.RFC3339))
-	return err
+	principal, err := randomToken()
+	if err != nil {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var id int64
+	if err := tx.QueryRow(`INSERT INTO users(username,display_name,password_hash,role,active,created_at) VALUES($1,$2,$3,$4,1,$5) RETURNING id`, username, displayName, hash, role, time.Now().UTC().Format(time.RFC3339)).Scan(&id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO user_identity(user_id,principal) VALUES($1,$2)`, id, principal); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 func validRole(s string) bool { return s == "admin" || s == "operator" || s == "viewer" }
 
@@ -274,6 +292,9 @@ func readJSON(r *http.Request, v any) error {
 	return nil
 }
 func (a *App) session(r *http.Request) (*Session, error) {
+	if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
+		return a.tokenSession(r, strings.TrimPrefix(header, "Bearer "))
+	}
 	c, err := r.Cookie(cookieName)
 	if err != nil {
 		return nil, err
@@ -281,7 +302,7 @@ func (a *App) session(r *http.Request) (*Session, error) {
 	hash := hashToken(c.Value)
 	var s Session
 	var active int
-	err = a.db.QueryRowContext(r.Context(), `SELECT u.id,u.username,u.display_name,u.role,u.active,u.created_at,COALESCE(u.last_login,''),s.csrf,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1`, hash).Scan(&s.User.ID, &s.User.Username, &s.User.DisplayName, &s.User.Role, &active, &s.User.CreatedAt, &s.User.LastLogin, &s.CSRF, &s.ExpiresAt)
+	err = a.db.QueryRowContext(r.Context(), `SELECT u.id,i.principal,u.username,u.display_name,u.role,u.active,u.created_at,COALESCE(u.last_login,''),s.csrf,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id JOIN user_identity i ON i.user_id=u.id WHERE s.token_hash=$1`, hash).Scan(&s.User.ID, &s.User.Principal, &s.User.Username, &s.User.DisplayName, &s.User.Role, &active, &s.User.CreatedAt, &s.User.LastLogin, &s.CSRF, &s.ExpiresAt)
 	if err != nil || active != 1 || s.ExpiresAt <= time.Now().Unix() {
 		return nil, errors.New("session expired")
 	}
@@ -323,7 +344,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "login required")
 		return
 	}
-	if r.Method != "GET" && r.Method != "HEAD" {
+	if !s.APIToken && r.Method != "GET" && r.Method != "HEAD" {
 		if !a.originOK(r) || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(s.CSRF)) != 1 {
 			fail(w, 403, "invalid CSRF token or origin")
 			return
@@ -332,6 +353,12 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/api/auth/me" && r.Method == "GET":
 		writeJSON(w, 200, map[string]any{"user": s.User, "csrf": s.CSRF})
+		return
+	case r.URL.Path == "/api/auth/tokens" || strings.HasPrefix(r.URL.Path, "/api/auth/tokens/"):
+		a.apiTokens(w, r, s)
+		return
+	case r.URL.Path == "/api/groups" || strings.HasPrefix(r.URL.Path, "/api/groups/") || strings.HasPrefix(r.URL.Path, "/api/resources/") || r.URL.Path == "/api/catalog/resources":
+		a.accessProxy(w, r, s)
 		return
 	case r.URL.Path == "/api/auth/password" && r.Method == "PUT":
 		a.changePassword(w, r, s)
@@ -355,11 +382,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 		a.sshKeys(w, r, s)
 		return
 	case r.URL.Path == "/api/audit" && r.Method == "GET":
-		if s.User.Role != "admin" {
-			fail(w, 403, "admin required")
-			return
-		}
-		a.auditList(w)
+		a.auditList(w, s)
 		return
 	case strings.HasPrefix(r.URL.Path, "/api/remu/"):
 		a.remu(w, r, s)
@@ -398,7 +421,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	var u User
 	var hash string
 	var active int
-	err := a.db.QueryRow(`SELECT id,username,display_name,role,active,created_at,COALESCE(last_login,''),password_hash FROM users WHERE username=$1`, body.Username).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &active, &u.CreatedAt, &u.LastLogin, &hash)
+	err := a.db.QueryRow(`SELECT u.id,i.principal,u.username,u.display_name,u.role,u.active,u.created_at,COALESCE(u.last_login,''),u.password_hash FROM users u JOIN user_identity i ON i.user_id=u.id WHERE u.username=$1`, body.Username).Scan(&u.ID, &u.Principal, &u.Username, &u.DisplayName, &u.Role, &active, &u.CreatedAt, &u.LastLogin, &hash)
 	if err != nil || active != 1 || !verifyPassword(hash, body.Password) {
 		a.loginMu.Lock()
 		a.loginFails[ip] = append(a.loginFails[ip], time.Now())
@@ -500,7 +523,7 @@ func (a *App) users(w http.ResponseWriter, r *http.Request, s *Session) {
 	if r.URL.Path == "/api/users" {
 		switch r.Method {
 		case "GET":
-			rows, err := a.db.Query(`SELECT id,username,display_name,role,active,created_at,COALESCE(last_login,'') FROM users ORDER BY id`)
+			rows, err := a.db.Query(`SELECT u.id,i.principal,u.username,u.display_name,u.role,u.active,u.created_at,COALESCE(u.last_login,'') FROM users u JOIN user_identity i ON i.user_id=u.id ORDER BY u.id`)
 			if err != nil {
 				fail(w, 500, "database error")
 				return
@@ -510,7 +533,7 @@ func (a *App) users(w http.ResponseWriter, r *http.Request, s *Session) {
 			for rows.Next() {
 				var u User
 				var active int
-				if rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &active, &u.CreatedAt, &u.LastLogin) == nil {
+				if rows.Scan(&u.ID, &u.Principal, &u.Username, &u.DisplayName, &u.Role, &active, &u.CreatedAt, &u.LastLogin) == nil {
 					u.Active = active == 1
 					out = append(out, u)
 				}
@@ -594,6 +617,9 @@ func (a *App) users(w http.ResponseWriter, r *http.Request, s *Session) {
 		if err == nil && (!b.Active || b.Role != role) {
 			_, err = tx.Exec(`DELETE FROM sessions WHERE user_id=$1`, id)
 		}
+		if err == nil && !b.Active {
+			_, err = tx.Exec(`DELETE FROM api_tokens WHERE user_id=$1`, id)
+		}
 		if err != nil || tx.Commit() != nil {
 			fail(w, 500, "database error")
 			return
@@ -651,8 +677,14 @@ func (a *App) users(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	fail(w, 404, "not found")
 }
-func (a *App) auditList(w http.ResponseWriter) {
-	rows, err := a.db.Query(`SELECT id,at,COALESCE(username,''),action,resource,result FROM audit ORDER BY id DESC LIMIT 300`)
+func (a *App) auditList(w http.ResponseWriter, s *Session) {
+	var rows *sql.Rows
+	var err error
+	if s.User.Role == "admin" {
+		rows, err = a.db.Query(`SELECT id,at,COALESCE(username,''),action,resource,result FROM audit ORDER BY id DESC LIMIT 300`)
+	} else {
+		rows, err = a.db.Query(`SELECT id,at,COALESCE(username,''),action,resource,result FROM audit WHERE user_id=$1 ORDER BY id DESC LIMIT 300`, s.User.ID)
+	}
 	if err != nil {
 		fail(w, 500, "database error")
 		return
@@ -671,6 +703,29 @@ func (a *App) auditList(w http.ResponseWriter) {
 		var e event
 		if rows.Scan(&e.ID, &e.At, &e.Username, &e.Action, &e.Resource, &e.Result) == nil {
 			out = append(out, e)
+		}
+	}
+	rows.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if response, err := a.accessRequest(ctx, s, "GET", "/v1/access-audit", nil); err == nil {
+		defer response.Body.Close()
+		var events []event
+		if response.StatusCode == 200 && json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(&events) == nil {
+			for _, entry := range events {
+				entry.ID = -entry.ID
+				var name string
+				if a.db.QueryRow(`SELECT u.username FROM users u JOIN user_identity i ON i.user_id=u.id WHERE i.principal=$1`, entry.Username).Scan(&name) == nil {
+					entry.Username = name
+				}
+				out = append(out, entry)
+			}
+			sort.SliceStable(out, func(i, j int) bool {
+				return strings.Replace(out[i].At, " ", "T", 1) > strings.Replace(out[j].At, " ", "T", 1)
+			})
+			if len(out) > 300 {
+				out = out[:300]
+			}
 		}
 	}
 	writeJSON(w, 200, out)
@@ -733,7 +788,7 @@ func allowedRemu(method string, p []string) bool {
 				return method == "GET"
 			}
 			if len(p) == 3 && validName(p[2]) {
-				return method == "GET" || method == "DELETE"
+				return method == "GET" || method == "DELETE" || (p[2] == "uploads" && method == "POST")
 			}
 			if len(p) == 4 && validName(p[2]) {
 				return (p[3] == "complete" && method == "POST") || (p[3] == "upload" && method == "DELETE")
@@ -824,7 +879,7 @@ func allowedRemu(method string, p []string) bool {
 		if len(p) == 1 {
 			return method == "GET" || method == "POST"
 		}
-		return len(p) == 2 && validName(p[1]) && method == "GET"
+		return len(p) == 2 && validName(p[1]) && (method == "GET" || method == "DELETE")
 	case "routers":
 		if len(p) == 1 {
 			return method == "GET" || method == "POST"
@@ -865,15 +920,28 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	qcow2 := rawQCOW2Path(parts)
 	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && parts[2] == "container-env"
-	if (r.Method != "GET" || qcow2 || vmEnvironment) && s.User.Role == "viewer" {
+	if (r.Method != "GET" || qcow2 || vmEnvironment) && s.User.Role == "viewer" && r.Header.Get("X-Remu-Group-Mode") != "true" && !s.APIToken {
 		fail(w, 403, "operator required")
 		return
 	}
 	readConsole := len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" && r.Method == "GET"
-	deleteRoot := len(parts) == 2 && parts[0] == "vms" && r.Method == "DELETE" && r.URL.RawQuery == "delete_root_volume=true"
-	if r.URL.RawQuery != "" && !readConsole && !deleteRoot {
+	deleteOptions := len(parts) == 2 && parts[0] == "vms" && r.Method == "DELETE"
+	if r.URL.RawQuery != "" && !readConsole && !deleteOptions {
 		fail(w, 400, "unsupported query")
 		return
+	}
+	if deleteOptions {
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			fail(w, 400, "invalid delete options")
+			return
+		}
+		for name, values := range query {
+			if (name != "delete_root_volume" && name != "delete_snapshots") || len(values) != 1 || (values[0] != "true" && values[0] != "false") {
+				fail(w, 400, "invalid delete options")
+				return
+			}
+		}
 	}
 	if readConsole {
 		query, err := url.ParseQuery(r.URL.RawQuery)
@@ -953,6 +1021,16 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		return
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	actorHeaders(req.Header, s)
+	for _, name := range []string{"X-Remu-Group", "X-Remu-View-Group", "X-Remu-Visibility"} {
+		if value := r.Header.Get(name); value != "" {
+			if !validName(value) {
+				fail(w, 400, "invalid access header")
+				return
+			}
+			req.Header.Set(name, value)
+		}
+	}
 	if r.Method != "GET" {
 		req.Header.Set("Content-Type", r.Header.Get("Content-Type"))
 	}
@@ -979,7 +1057,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	resp, err := client.Do(req)
 	auditPath := up.Path
-	if deleteRoot {
+	if deleteOptions && r.URL.RawQuery != "" {
 		auditPath = up.RequestURI()
 	}
 	if err != nil {

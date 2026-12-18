@@ -186,6 +186,7 @@ pub(super) async fn update(
             "only stopped VMs managed individually can change settings",
         ));
     }
+    let original_name = request.name.clone();
     let (current_lan, _) = lan_settings(&request);
     let changed_lan = update.lan.filter(|lan| current_lan.as_ref() != Some(lan));
     let boot = request
@@ -253,6 +254,9 @@ pub(super) async fn update(
     guest.max_width = boot.graphics.then_some(boot.max_width);
     guest.max_height = boot.graphics.then_some(boot.max_height);
     crate::net::validate(&request, no_network).map_err(|error| bad(error.to_string()))?;
+    access::validate_vm_settings(&tx, cluster, &vm, &original_name, &mut request, &mut guest)
+        .await?;
+    access::update_vm_usage(&tx, cluster, &vm, &guest).await?;
     tx.execute(
         "UPDATE remu_cluster_vm SET name=$3,request=$4,guest=$5,desired='stopped',request_key=NULL
         WHERE cluster=$1 AND id=$2",

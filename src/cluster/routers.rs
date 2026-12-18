@@ -140,16 +140,26 @@ impl Controller {
                 )
                 .await?;
         }
-        let slot = self.db().await?;
-        slot.as_ref()
-            .unwrap()
-            .execute(
+        let mut slot = self.db().await?;
+        let tx = slot.as_mut().unwrap().transaction().await?;
+        self.lock(&tx).await?;
+        let removed = tx.query(
                 "DELETE FROM remu_cluster_router r WHERE r.cluster=$1 AND r.deleting
              AND NOT EXISTS (SELECT 1 FROM remu_cluster_node_router nr
-                 WHERE nr.cluster=r.cluster AND nr.router=r.name AND NOT nr.ready)",
+                 WHERE nr.cluster=r.cluster AND nr.router=r.name AND NOT nr.ready) RETURNING r.name",
                 &[&self.0.name],
             )
             .await?;
+        for row in removed {
+            super::routes::access::release_resource(
+                &tx,
+                &self.0.name,
+                "router",
+                &row.get::<_, String>(0),
+            )
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 }

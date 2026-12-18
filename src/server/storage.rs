@@ -50,6 +50,7 @@ struct ResizeImage {
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/v1/node/storage/raw", get(list).post(create))
+        .route("/v1/node/storage/raw-root", get(raw_root))
         .route("/v1/node/storage/vm-root", post(remove_vm_root))
         .route("/v1/node/storage/container-env", post(container_env))
         .route(
@@ -68,8 +69,14 @@ pub(super) fn routes() -> Router<App> {
         )
         .route(
             "/v1/node/storage/cephfs/{name}",
-            get(share_show).delete(share_remove),
+            get(share_show).put(share_quota).delete(share_remove),
         )
+}
+
+async fn raw_root(State(app): State<App>, headers: HeaderMap) -> Http<Json<serde_json::Value>> {
+    app.auth(&headers)?;
+    let path = fs::canonicalize(root(&app)?).map_err(internal)?;
+    Ok(Json(serde_json::json!({"path":path})))
 }
 
 async fn container_env(
@@ -139,10 +146,11 @@ async fn share_create(
 ) -> Http<(StatusCode, Json<Share>)> {
     app.auth(&headers)?;
     let permissions = body.permissions().map_err(bad)?;
+    let quota = body.quota_bytes;
     let name = body.name;
     tokio::task::spawn_blocking({
         let name = name.clone();
-        move || CephFs::create_share_with_permissions(&name, permissions)
+        move || CephFs::create_share_with_quota(&name, permissions, quota)
     })
     .await
     .map_err(internal)?
@@ -164,6 +172,27 @@ async fn share_remove(
         .map_err(internal)?
         .map_err(|error| conflict(&error.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ShareQuota {
+    quota_bytes: u64,
+}
+
+async fn share_quota(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<ShareQuota>,
+) -> Http<Json<Share>> {
+    app.auth(&headers)?;
+    let quota = body.quota_bytes;
+    let name_copy = name.clone();
+    tokio::task::spawn_blocking(move || CephFs::set_share_quota(&name_copy, quota))
+        .await
+        .map_err(internal)?
+        .map_err(|error| conflict(&error.to_string()))?;
+    Ok(Json(share(name)))
 }
 
 fn valid_name(name: &str) -> bool {

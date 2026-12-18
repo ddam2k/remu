@@ -22,6 +22,7 @@ use tokio_tungstenite::{
     },
 };
 
+pub(super) mod access;
 mod boot_settings;
 mod container_env;
 mod ingress;
@@ -29,7 +30,7 @@ mod raw_qcow2;
 mod storage_attachments;
 mod vm_settings;
 
-struct Error(StatusCode, String);
+pub(super) struct Error(pub(super) StatusCode, pub(super) String);
 type Http<T> = std::result::Result<T, Error>;
 
 impl IntoResponse for Error {
@@ -71,7 +72,7 @@ fn auth(controller: &Controller, headers: &HeaderMap) -> Http<()> {
 }
 
 pub(super) fn router(controller: Controller) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/v1/cluster/status", get(cluster_status))
         .route("/v1/nodes", get(node_list).post(node_add))
         .route(
@@ -79,7 +80,10 @@ pub(super) fn router(controller: Controller) -> Router {
             get(node_show).put(node_update).delete(node_delete),
         )
         .route("/v1/networks", get(network_list).post(network_create))
-        .route("/v1/networks/{network}", get(network_show))
+        .route(
+            "/v1/networks/{network}",
+            get(network_show).delete(network_delete),
+        )
         .route("/v1/routers", get(router_list).post(router_create))
         .route(
             "/v1/routers/{name}",
@@ -221,7 +225,12 @@ pub(super) fn router(controller: Controller) -> Router {
             "/v1/vms/{vm}/cdrom",
             axum::routing::put(proxy_cdrom).delete(proxy_cdrom),
         )
-        .layer(DefaultBodyLimit::max((1 << 20) + (64 << 10)))
+        .layer(DefaultBodyLimit::max((1 << 20) + (64 << 10)));
+    access::routes(router)
+        .layer(axum::middleware::from_fn_with_state(
+            controller.clone(),
+            access::middleware,
+        ))
         .with_state(controller)
 }
 
@@ -263,6 +272,7 @@ async fn all_snapshots(controller: &Controller) -> Http<Vec<api::Snapshot>> {
             .cmp(&a.created_at_unix_ms)
             .then_with(|| b.id.cmp(&a.id))
     });
+    access::reconcile_snapshots(controller, &snapshots).await?;
     Ok(snapshots)
 }
 
@@ -288,6 +298,7 @@ async fn snapshot_show(
         .into_iter()
         .find(|item| item.id == id)
         .ok_or_else(|| missing("snapshot not found"))?;
+    access::check_resource(&controller, "vm", &item.vm_id, "view").await?;
     Ok(Json(item))
 }
 
@@ -305,7 +316,17 @@ async fn snapshot_delete(
         .into_iter()
         .find(|item| item.id == id)
         .ok_or_else(|| missing("snapshot not found"))?;
+    access::check_resource(&controller, "vm", &item.vm_id, "delete").await?;
     let slot = controller.db().await.map_err(internal)?;
+    if let Some(record) =
+        access::resource(slot.as_ref().unwrap(), &controller.0.name, "snapshot", &id)
+            .await
+            .map_err(internal)?
+    {
+        if access::has_dependents(slot.as_ref().unwrap(), &controller.0.name, &record).await? {
+            return Err(conflict("snapshot_in_use"));
+        }
+    }
     let in_group = slot
         .as_ref()
         .unwrap()
@@ -358,6 +379,7 @@ async fn snapshot_delete(
             .unwrap_or_else(|| "snapshot deletion failed".into());
         return Err(Error(reply.status, message));
     }
+    access::remove_snapshot_record(&controller, &id, &item.vm_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -983,6 +1005,7 @@ async fn proxy_cdrom(
         if !crate::server::iso::valid_name(&mount.name) {
             return Err(bad("invalid ISO name"));
         }
+        access::check_vm_reference(&controller, &guest.id, "iso", &mount.name).await?;
         let reply = controller
             .node_request(
                 node.endpoint.clone(),
@@ -2130,8 +2153,8 @@ async fn network_create(
         return Err(conflict("no VXLAN VNI available"));
     }
     let gateway_text = gateway.map(|ip| ip.to_string());
-    tx.execute("INSERT INTO remu_cluster_network(cluster,name,vni,mtu,cidr,nat_enabled,gateway_ip,gateway_node)
-                VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,'')::inet,$8)",
+    tx.execute("INSERT INTO remu_cluster_network(cluster,name,vni,mtu,cidr,nat_enabled,gateway_ip,gateway_node,generation)
+                VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,'')::inet,$8,(extract(epoch FROM clock_timestamp())*1000000)::bigint)",
         &[&controller.0.name,&body.name,&vni,&(body.mtu as i32),&body.cidr,&nat.enabled,&gateway_text,&nat.owner_node])
         .await.map_err(internal)?;
     tx.execute("INSERT INTO remu_cluster_node_network(cluster,node,network)
@@ -2159,6 +2182,78 @@ async fn network_show(
         .find(|network| network.name == name)
         .map(Json)
         .ok_or_else(|| missing("network not found"))
+}
+
+async fn network_delete(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<StatusCode> {
+    auth(&controller, &headers)?;
+    if name == "default" {
+        return Err(conflict("default cluster network cannot be deleted"));
+    }
+    let cluster = &controller.0.name;
+    let (nodes, remove) = {
+        let mut slot = controller.db().await.map_err(internal)?;
+        let tx = slot
+            .as_mut()
+            .unwrap()
+            .transaction()
+            .await
+            .map_err(internal)?;
+        controller.lock(&tx).await.map_err(internal)?;
+        let row=tx.query_opt("SELECT vni,generation,deleting FROM remu_cluster_network WHERE cluster=$1 AND name=$2",&[cluster,&name]).await.map_err(internal)?.ok_or_else(||missing("network not found"))?;
+        if tx.query_one("SELECT EXISTS(SELECT 1 FROM remu_cluster_network_lease WHERE cluster=$1 AND network=$2) OR EXISTS(SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND (request->>'lan'=$2 OR EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(request->'lans','[]'::jsonb)) AS l WHERE l->>'name'=$2))) OR EXISTS(SELECT 1 FROM remu_cluster_router WHERE cluster=$1 AND EXISTS(SELECT 1 FROM jsonb_array_elements(config->'interfaces') AS i WHERE i->>'lan'=$2)) OR EXISTS(SELECT 1 FROM remu_cluster_forward WHERE cluster=$1 AND config->'target'->>'lan'=$2) OR EXISTS(SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND config->>'lan'=$2)",&[cluster,&name]).await.map_err(internal)?.get::<_,bool>(0){return Err(conflict("network_in_use"));}
+        let generation = if row.get::<_, bool>(2) {
+            row.get(1)
+        } else {
+            tx.query_one("UPDATE remu_cluster_network SET deleting=true,generation=GREATEST(generation+1,(extract(epoch FROM clock_timestamp())*1000000)::bigint) WHERE cluster=$1 AND name=$2 RETURNING generation",&[cluster,&name]).await.map_err(internal)?.get(0)
+        };
+        let nodes = controller.nodes(&tx).await.map_err(internal)?;
+        let remove = NetworkRemove {
+            cluster: cluster.clone(),
+            name: name.clone(),
+            vni: row.get::<_, i32>(0) as u32,
+            generation,
+        };
+        tx.commit().await.map_err(internal)?;
+        (nodes, remove)
+    };
+    for node in nodes
+        .into_iter()
+        .filter(|node| node.endpoint.underlay_ip.is_some())
+    {
+        if !node.fresh {
+            return Err(unavailable(
+                "network cleanup is awaiting an unreachable node",
+            ));
+        }
+        let reply = controller
+            .node_request(
+                node.endpoint,
+                Method::POST,
+                "/v1/node/networks/remove".into(),
+                Bytes::from(serde_json::to_vec(&remove).map_err(internal)?),
+                None,
+            )
+            .await
+            .map_err(internal)?;
+        if reply.status != StatusCode::NO_CONTENT {
+            return Err(unavailable("network cleanup is incomplete"));
+        }
+    }
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    tx.execute("DELETE FROM remu_cluster_network WHERE cluster=$1 AND name=$2 AND deleting AND generation=$3",&[cluster,&name,&remove.generation]).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn endpoint(body: RegisterNode, local_listen: Option<SocketAddr>) -> Http<Endpoint> {
@@ -2429,6 +2524,30 @@ async fn node_delete(
     }
     if node.status(&tracked).active_vms > 0 {
         return Err(conflict("stop the node's active VMs before removing it"));
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_access_resource WHERE cluster=$1 AND node=$2 LIMIT 1",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict("node_has_resources"));
+    }
+    if tx
+        .query_opt(
+            "SELECT 1 FROM remu_access_node WHERE cluster=$1 AND node=$2 LIMIT 1",
+            &[&controller.0.name, &name],
+        )
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict(
+            "remove group node assignments before unregistering the node",
+        ));
     }
     let owns_gateway = tx
         .query_opt(
@@ -2795,6 +2914,7 @@ async fn vm_compute_update(
     guest.cpus = Some(update.cpus);
     guest.memory_mib = Some(update.memory_mib);
     guest.memory_stats_enabled = boot.memory_stats;
+    access::update_vm_usage(&tx, &controller.0.name, &vm, &guest).await?;
     tx.execute(
         "UPDATE remu_cluster_vm SET request=$3,guest=$4,desired='stopped',request_key=NULL WHERE cluster=$1 AND id=$2",
         &[&controller.0.name, &vm, &serde_json::to_value(&request).map_err(internal)?,
@@ -2927,6 +3047,7 @@ async fn vm_restart(
         Reservation::DiskInUse(uri) => {
             return Err(conflict(format!("RBD image is already attached: {uri}")));
         }
+        Reservation::AccessDenied(status, message) => return Err(Error(status, message)),
     };
     Ok((StatusCode::ACCEPTED, Json(restarted)))
 }
@@ -2936,6 +3057,8 @@ async fn vm_restart(
 struct VmDelete {
     #[serde(default)]
     delete_root_volume: bool,
+    #[serde(default)]
+    delete_snapshots: bool,
 }
 
 async fn vm_delete(
@@ -2947,6 +3070,21 @@ async fn vm_delete(
     auth(&controller, &headers)?;
     let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
     let guest = lookup(guests(&nodes, &tracked), &vm)?;
+    let owned_vm = {
+        let slot = controller.db().await.map_err(internal)?;
+        access::resource(slot.as_ref().unwrap(), &controller.0.name, "vm", &guest.id)
+            .await
+            .map_err(internal)?
+    };
+    let snapshots = if options.delete_snapshots || owned_vm.is_some() {
+        all_snapshots(&controller)
+            .await?
+            .into_iter()
+            .filter(|snapshot| snapshot.vm_id == guest.id)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let mut slot = controller.db().await.map_err(internal)?;
     let tx = slot
         .as_mut()
@@ -3013,6 +3151,11 @@ async fn vm_delete(
         .as_deref()
         .filter(|disk| options.delete_root_volume && !disk.is_empty());
     let rbd = root.is_some_and(crate::rbd::is_uri);
+    let root_record = if let Some(disk) = root {
+        access::check_root_delete(&tx, &controller.0.name, &node_name, disk).await?
+    } else {
+        None
+    };
     if let Some(disk) = root {
         let in_use = tx
             .query_opt(
@@ -3024,6 +3167,57 @@ async fn vm_delete(
             .map_err(internal)?;
         if in_use.is_some() {
             return Err(conflict("root volume is assigned to another VM"));
+        }
+    }
+    if snapshots
+        .iter()
+        .any(|snapshot| snapshot.state == api::SnapshotState::Saving)
+    {
+        return Err(conflict("snapshot_in_progress"));
+    }
+    if tx.query_opt("SELECT 1 FROM remu_access_resource WHERE cluster=$1 AND kind='snapshot' AND reference=$2 AND pending LIMIT 1", &[&controller.0.name,&guest.id]).await.map_err(internal)?.is_some() {
+        return Err(conflict("snapshot_in_progress"));
+    }
+    if options.delete_snapshots {
+        for snapshot in &snapshots {
+            if let Some(record) =
+                access::resource(&tx, &controller.0.name, "snapshot", &snapshot.id)
+                    .await
+                    .map_err(internal)?
+            {
+                if access::has_dependents(&tx, &controller.0.name, &record).await? {
+                    return Err(conflict("snapshot_in_use"));
+                }
+            }
+            if tx.query_opt("SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND config->>'snapshot_id'=$2 AND NOT deleting LIMIT 1", &[&controller.0.name,&snapshot.id]).await.map_err(internal)?.is_some() || tx.query_opt("SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND id<>$3 AND (request->>'snapshot_template_id'=$2 OR source_request->>'snapshot_template_id'=$2) LIMIT 1", &[&controller.0.name,&snapshot.id,&guest.id]).await.map_err(internal)?.is_some() {
+                return Err(conflict("snapshot_in_use"));
+            }
+        }
+        let mut remaining = snapshots.clone();
+        while !remaining.is_empty() {
+            let Some(index) = remaining
+                .iter()
+                .position(|snapshot| !remaining.iter().any(|child| child.parent == snapshot.id))
+            else {
+                return Err(conflict("snapshot dependency cycle"));
+            };
+            let snapshot = remaining.remove(index);
+            let reply = controller
+                .node_request(
+                    node.endpoint.clone(),
+                    Method::DELETE,
+                    format!("/v1/node/snapshots/{}", snapshot.id),
+                    Bytes::new(),
+                    None,
+                )
+                .await
+                .map_err(|_| unavailable("snapshot deletion failed"))?;
+            if !matches!(reply.status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND) {
+                return Err(Error(reply.status, "snapshot deletion failed".into()));
+            }
+            access::release_resource(&tx, &controller.0.name, "snapshot", &snapshot.id)
+                .await
+                .map_err(internal)?;
         }
     }
     let reply = controller
@@ -3043,8 +3237,14 @@ async fn vm_delete(
             unavailable(format!("VM node rejected deletion ({})", reply.status))
         });
     }
+    tx.execute("DELETE FROM remu_access_dependency WHERE cluster=$1 AND consumer_kind='vm' AND consumer_key=$2", &[&controller.0.name,&guest.id]).await.map_err(internal)?;
     if let Some(disk) = root {
         remove_vm_root(&controller, node.endpoint, disk).await?;
+        if let Some(record) = root_record {
+            access::release_resource(&tx, &controller.0.name, &record.kind, &record.key)
+                .await
+                .map_err(internal)?;
+        }
     }
     tx.execute(
         "DELETE FROM remu_cluster_disk_lease WHERE cluster=$1 AND vm_id=$2",
@@ -3064,6 +3264,15 @@ async fn vm_delete(
     )
     .await
     .map_err(internal)?;
+    if owned_vm.is_some() {
+        if snapshots.is_empty() || options.delete_snapshots {
+            access::release_resource(&tx, &controller.0.name, "vm", &guest.id)
+                .await
+                .map_err(internal)?;
+        } else {
+            tx.execute("UPDATE remu_access_resource SET cpus=0,memory_mib=0,vms=0,pending=false,deleting=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&controller.0.name,&guest.id]).await.map_err(internal)?;
+        }
+    }
     tx.commit().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3120,7 +3329,7 @@ async fn remove_vm_root(controller: &Controller, node: Endpoint, disk: &str) -> 
 async fn vm_start(
     State(controller): State<Controller>,
     headers: HeaderMap,
-    Json(request): Json<Request>,
+    Json(mut request): Json<Request>,
 ) -> Http<(StatusCode, Json<Guest>)> {
     auth(&controller, &headers)?;
     let template = !request.snapshot_template_id.is_empty();
@@ -3168,6 +3377,26 @@ async fn vm_start(
     if target.is_some_and(|name| !valid_name(name)) {
         return Err(bad("invalid node name"));
     }
+    let original = request.clone();
+    let requested_target = target;
+    let request_key = headers
+        .get("idempotency-key")
+        .map(|value| value.to_str().map_err(|_| bad("invalid request ID")))
+        .transpose()?;
+    if request_key.is_some_and(|key| !valid_name(key)) {
+        return Err(bad("invalid request ID"));
+    }
+    if let Some(key) = request_key {
+        let slot = controller.db().await.map_err(internal)?;
+        if let Some(row)=slot.as_ref().unwrap().query_opt("SELECT COALESCE(source_request,request),requested_node,guest,node FROM remu_cluster_vm WHERE cluster=$1 AND request_key=$2",&[&controller.0.name,&key]).await.map_err(internal)? {
+            if row.get::<_,serde_json::Value>(0)!=serde_json::to_value(&original).map_err(internal)?||row.get::<_,Option<&str>>(1)!=requested_target {return Err(conflict("request ID is already used by a different VM request"));}
+            let mut guest:Guest=serde_json::from_value(row.get(2)).map_err(internal)?;guest.node=Some(row.get(3));
+            return Ok((StatusCode::ACCEPTED,Json(guest)));
+        }
+    }
+    let managed_target = access::prepare_inline_volume(&controller, &mut request, target).await?;
+    let target = managed_target.as_deref().or(target);
+    let allowed_nodes = access::validate_vm_request(&controller, &mut request, target).await?;
     if request
         .boot
         .as_ref()
@@ -3177,13 +3406,6 @@ async fn vm_start(
         return Err(bad(
             "overlay creation requires the base's target node and no separate source node",
         ));
-    }
-    let request_key = headers
-        .get("idempotency-key")
-        .map(|value| value.to_str().map_err(|_| bad("invalid request ID")))
-        .transpose()?;
-    if request_key.is_some_and(|key| !valid_name(key)) {
-        return Err(bad("invalid request ID"));
     }
     let (nodes, _) = controller.inventory().await.map_err(internal)?;
     if !request.source_node.is_empty() {
@@ -3196,7 +3418,11 @@ async fn vm_start(
         let mut targets: Vec<_> = nodes
             .iter()
             .filter(|node| {
-                node.ready_for_vms() && target.is_none_or(|name| name == node.endpoint.name)
+                node.ready_for_vms()
+                    && target.is_none_or(|name| name == node.endpoint.name)
+                    && allowed_nodes
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(&node.endpoint.name))
             })
             .collect();
         targets.sort_by_key(|node| {
@@ -3274,9 +3500,9 @@ async fn vm_start(
                     prepared,
                     &candidates,
                     request_key,
-                    target,
+                    requested_target,
                     None,
-                    Some(&request),
+                    Some(&original),
                     None,
                 )
                 .await
@@ -3294,6 +3520,7 @@ async fn vm_start(
                 Reservation::DiskInUse(uri) => {
                     return Err(conflict(format!("RBD image is already attached: {uri}")));
                 }
+                Reservation::AccessDenied(status, message) => return Err(Error(status, message)),
             }
         }
         return Err(conflict(last_error.unwrap_or_else(|| {
@@ -3303,10 +3530,13 @@ async fn vm_start(
     let boot = request.boot.as_ref().unwrap();
     let body = Bytes::from(serde_json::to_vec(boot).map_err(internal)?);
     let mut tasks = tokio::task::JoinSet::new();
-    for node in nodes
-        .into_iter()
-        .filter(|node| node.ready_for_vms() && target.is_none_or(|name| name == node.endpoint.name))
-    {
+    for node in nodes.into_iter().filter(|node| {
+        node.ready_for_vms()
+            && target.is_none_or(|name| name == node.endpoint.name)
+            && allowed_nodes
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&node.endpoint.name))
+    }) {
         let controller = controller.clone();
         let body = body.clone();
         let instance = node
@@ -3343,7 +3573,15 @@ async fn vm_start(
         }
     }
     let guest = match controller
-        .reserve(request, &candidates, request_key, target, None, None, None)
+        .reserve(
+            request,
+            &candidates,
+            request_key,
+            requested_target,
+            None,
+            Some(&original),
+            None,
+        )
         .await
         .map_err(internal)?
     {
@@ -3363,6 +3601,7 @@ async fn vm_start(
         Reservation::DiskInUse(uri) => {
             return Err(conflict(format!("RBD image is already attached: {uri}")));
         }
+        Reservation::AccessDenied(status, message) => return Err(Error(status, message)),
     };
     Ok((StatusCode::ACCEPTED, Json(guest)))
 }
@@ -3399,6 +3638,14 @@ async fn proxy_action(
     } else {
         (action, false)
     };
+    if action == "snapshots" && method == Method::POST {
+        let reservation = access::reserve_snapshot(&controller, &vm).await?;
+        let response = proxy(&controller, &vm, method, &action, body, log).await?;
+        if let Some(key) = reservation {
+            return access::finish_snapshot(&controller, key, response).await;
+        }
+        return Ok(response);
+    }
     proxy(&controller, &vm, method, &action, body, log).await
 }
 
@@ -3536,19 +3783,37 @@ async fn proxy_vm_ws(
         Err(NodeWsError::Http(response))
             if console && !log && response.status() == StatusCode::NOT_FOUND =>
         {
-            return Ok(ws
+            let watch_controller = controller.clone();
+            let watch_vm = guest.id.clone();
+            let context = access::current();
+            let group_mode = context.as_ref().is_some_and(|ctx| ctx.enabled);
+            let mut response=ws
                 .max_frame_size(input_limit)
                 .max_message_size(input_limit)
-                .on_upgrade(move |socket| legacy_console(socket, controller, node.endpoint, guest))
-                .into_response());
+                .on_upgrade(move |socket| async move {tokio::select! { _=legacy_console(socket,controller,node.endpoint,guest)=>{},_=access::watch_vm(watch_controller,watch_vm,context)=>{} }})
+                .into_response();
+            if group_mode {
+                response
+                    .headers_mut()
+                    .insert("X-Remu-Use-Granted", "true".parse().unwrap());
+            }
+            return Ok(response);
         }
         Err(_) => return Err(unavailable("node WebSocket unavailable")),
     };
+    let watch_vm = guest.id.clone();
+    let context = access::current();
+    let group_mode = context.as_ref().is_some_and(|ctx| ctx.enabled);
     let mut response = ws
         .max_frame_size(input_limit)
         .max_message_size(input_limit)
-        .on_upgrade(move |browser| relay_vm_ws(browser, node_socket, console))
+        .on_upgrade(move |browser| async move {tokio::select! { _=relay_vm_ws(browser,node_socket,console)=>{},_=access::watch_vm(controller,watch_vm,context)=>{} }})
         .into_response();
+    if group_mode {
+        response
+            .headers_mut()
+            .insert("X-Remu-Use-Granted", "true".parse().unwrap());
+    }
     if let Some(wheel) = node_response.headers().get(api::SCREEN_WHEEL_HEADER) {
         response
             .headers_mut()

@@ -88,6 +88,7 @@ impl Controller {
     async fn reconcile_deleting_group(&self, name: &str) -> Result<()> {
         let mut slot = self.db().await?;
         let tx = slot.as_mut().unwrap().transaction().await?;
+        self.lock(&tx).await?;
         let rows = tx
             .query(
                 "SELECT m.vm_id,vm.guest->>'state' FROM remu_cluster_service_member m
@@ -100,6 +101,7 @@ impl Controller {
             let id: String = row.get(0);
             let state: String = row.get(1);
             if state == "stopped" || state == "failed" {
+                self.cleanup_group_member(&tx, name, &id).await?;
                 tx.execute(
                     "DELETE FROM remu_cluster_service_member
                     WHERE cluster=$1 AND group_name=$2 AND vm_id=$3",
@@ -131,8 +133,100 @@ impl Controller {
                 &[&self.0.name, &name],
             )
             .await?;
+            super::routes::access::release_resource(&tx, &self.0.name, "service_group", name)
+                .await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    // Cluster-managed members hold quota until the node confirms deletion.
+    async fn cleanup_group_member(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        name: &str,
+        id: &str,
+    ) -> Result<()> {
+        use super::routes::access;
+        if access::resource(tx, &self.0.name, "service_group", name)
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let row = tx.query_one("SELECT node, observed, guest->>'state' FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE", &[&self.0.name,&id]).await?;
+        let node: String = row.get(0);
+        let observed: bool = row.get(1);
+        let state: String = row.get(2);
+        ensure!(
+            observed && matches!(state.as_str(), "stopped" | "failed"),
+            "service member is not ready for cleanup"
+        );
+        ensure!(tx.query_opt("SELECT 1 FROM remu_access_dependency WHERE cluster=$1 AND target_kind='vm' AND target_key=$2 LIMIT 1", &[&self.0.name,&id]).await?.is_none(), "service member is in use");
+        let endpoint = self
+            .nodes(tx)
+            .await?
+            .into_iter()
+            .find(|entry| entry.fresh && entry.endpoint.name == node)
+            .context("service member node is unavailable")?
+            .endpoint;
+        let snapshots = self
+            .node_request(
+                endpoint.clone(),
+                Method::GET,
+                "/v1/node/snapshots".into(),
+                Bytes::new(),
+                None,
+            )
+            .await?;
+        ensure!(
+            snapshots.status.is_success(),
+            "cannot check service member snapshots"
+        );
+        let snapshots: Vec<crate::api::Snapshot> = serde_json::from_slice(&snapshots.body)?;
+        let retained = snapshots.iter().any(|snapshot| snapshot.vm_id == id) || tx.query_opt("SELECT 1 FROM remu_access_resource WHERE cluster=$1 AND kind='snapshot' AND reference=$2 LIMIT 1", &[&self.0.name,&id]).await?.is_some();
+        ensure!(
+            !snapshots
+                .iter()
+                .any(|s| s.vm_id == id && s.state == crate::api::SnapshotState::Saving),
+            "snapshot capture is pending"
+        );
+        let reply = self
+            .node_request(
+                endpoint,
+                Method::DELETE,
+                format!("/v1/vms/{id}"),
+                Bytes::new(),
+                None,
+            )
+            .await?;
+        ensure!(
+            matches!(reply.status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND),
+            "service member deletion failed: {}",
+            reply.status
+        );
+        tx.execute("DELETE FROM remu_access_dependency WHERE cluster=$1 AND consumer_kind='vm' AND consumer_key=$2", &[&self.0.name,&id]).await?;
+        tx.execute(
+            "DELETE FROM remu_cluster_disk_lease WHERE cluster=$1 AND vm_id=$2",
+            &[&self.0.name, &id],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM remu_cluster_network_lease WHERE cluster=$1 AND vm_id=$2",
+            &[&self.0.name, &id],
+        )
+        .await?;
+        tx.execute("DELETE FROM remu_cluster_service_member WHERE cluster=$1 AND group_name=$2 AND vm_id=$3", &[&self.0.name,&name,&id]).await?;
+        tx.execute(
+            "DELETE FROM remu_cluster_vm WHERE cluster=$1 AND id=$2",
+            &[&self.0.name, &id],
+        )
+        .await?;
+        if retained {
+            tx.execute("UPDATE remu_access_resource SET cpus=0,memory_mib=0,disk_bytes=0,vms=0 WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&self.0.name,&id]).await?;
+        } else {
+            access::release_resource(tx, &self.0.name, "vm", id).await?;
+        }
         Ok(())
     }
 
@@ -439,15 +533,17 @@ impl Controller {
             let state: String = row.get(2);
             let previous: bool = row.get(3);
             if state == "stopped" || state == "failed" {
-                let slot = self.db().await?;
-                slot.as_ref()
-                    .unwrap()
-                    .execute(
-                        "DELETE FROM remu_cluster_service_member
+                let mut slot = self.db().await?;
+                let tx = slot.as_mut().unwrap().transaction().await?;
+                self.lock(&tx).await?;
+                self.cleanup_group_member(&tx, &config.name, &id).await?;
+                tx.execute(
+                    "DELETE FROM remu_cluster_service_member
                     WHERE cluster=$1 AND group_name=$2 AND vm_id=$3",
-                        &[&self.0.name, &config.name, &id],
-                    )
-                    .await?;
+                    &[&self.0.name, &config.name, &id],
+                )
+                .await?;
+                tx.commit().await?;
                 continue;
             }
             let ready = if state == "running" && !row.get::<_, bool>(4) {
@@ -562,6 +658,7 @@ impl Controller {
             | Reservation::DiskInUse(error) => {
                 bail!("{error}")
             }
+            Reservation::AccessDenied(_, message) => bail!("{message}"),
         }
         Ok(())
     }

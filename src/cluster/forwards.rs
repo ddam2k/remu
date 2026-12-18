@@ -222,8 +222,10 @@ impl Controller {
             .await?;
         }
         if deleting {
-            let slot = self.db().await?;
-            let client = slot.as_ref().unwrap();
+            let mut slot = self.db().await?;
+            let tx = slot.as_mut().unwrap().transaction().await?;
+            self.lock(&tx).await?;
+            let client = &tx;
             let pending: i64 = client
                 .query_one(
                     "SELECT count(*) FROM remu_cluster_node_forward
@@ -240,6 +242,15 @@ impl Controller {
                         &[&self.0.name, &config.name, &generation],
                     )
                     .await?;
+                if removed != 0 {
+                    super::routes::access::release_resource(
+                        client,
+                        &self.0.name,
+                        "forward",
+                        &config.name,
+                    )
+                    .await?;
+                }
                 if removed != 0
                     && let ForwardTarget::LanIp { lan, ip, .. } = &config.target
                 {
@@ -258,6 +269,7 @@ impl Controller {
                         .await?;
                 }
             }
+            tx.commit().await?;
         }
         Ok(())
     }

@@ -1,0 +1,65 @@
+<script setup>
+import { computed, onMounted, ref } from 'vue'
+import { auth, groupAccess, loadGroups, request } from '../api'
+
+const selected = ref(''), name = ref(''), creating = ref(false), error = ref(''), notice = ref(''), busy = ref(false)
+const quota = ref(null), members = ref([]), users = ref([]), nodes = ref([]), policy = ref({mode:'all',node_ids:[]})
+const networkPolicy = ref({nat_allowed:false,external_ports:[],ingress_domains:[]}), ports = ref(''), domains = ref('')
+const principal = ref(''), memberRole = ref('member'), search = ref(''), eligible = ref([])
+const resources=ref([]), transferSelected=ref([]), transferGroup=ref(''), transferOwner=ref(''), transferMembers=ref([])
+const limits = ref({cpus:null,memory_mib:null,disk_bytes:null,vms:null})
+const fields = [['cpus','vCPU',1],['memory_mib','메모리 (GiB)',1024],['disk_bytes','디스크 (GiB)',2**30],['vms','VM 대수',1]]
+const admin = computed(() => auth.user?.role === 'admin')
+const group = computed(() => groupAccess.groups.find(g => g.id === selected.value))
+const manages = computed(() => admin.value || group.value?.role === 'group_admin')
+const base = () => `/groups/${encodeURIComponent(selected.value)}`
+const readable = (key, value) => value==null ? '무제한' : `${Number((value / fields.find(f=>f[0]===key)[2]).toFixed(3))}`
+function editValue(key, value) { limits.value[key] = value === '' ? null : Number(value)*fields.find(f=>f[0]===key)[2] }
+function setLimit(key,event) { limits.value[key]=event.target.checked?null:0 }
+async function run(task,message) {busy.value=true;error.value='';notice.value='';try{await task();notice.value=message||''}catch(e){error.value=e.message}finally{busy.value=false}}
+async function select(id) {
+  selected.value=id;creating.value=false;quota.value=null;members.value=[];resources.value=[];transferSelected.value=[];eligible.value=[];principal.value='';memberRole.value='member'
+  if (!id) return
+  await run(async()=>{
+    const [details,q,n,network]=await Promise.all([request(base()),request(base()+'/quota'),request(base()+'/nodes'),request(base()+'/network-policy')])
+    name.value=details.name;quota.value=q;policy.value=n
+    networkPolicy.value=network;ports.value=network.external_ports.join(', ');domains.value=network.ingress_domains.join(', ')
+    limits.value=Object.fromEntries(fields.map(([key])=>[key,q[key].limit]))
+    if (manages.value) [members.value,resources.value]=await Promise.all([request(base()+'/members'),request(base()+'/resources')])
+  })
+}
+async function refresh(){await loadGroups();if(admin.value){users.value=await request('/users');nodes.value=await request('/remu/nodes')};await select(selected.value||groupAccess.groups[0]?.id||'')}
+onMounted(()=>run(refresh))
+function begin(){creating.value=true;selected.value='';name.value='';quota.value=null;limits.value={cpus:null,memory_mib:null,disk_bytes:null,vms:null}}
+async function saveGroup(){await run(async()=>{
+  if (creating.value) {const g=await request('/groups',{method:'POST',body:{name:name.value,limits:limits.value}});await loadGroups();await select(g.id)}
+  else {await request(base(),{method:'PATCH',body:{name:name.value}});await request(base()+'/quota',{method:'PUT',body:limits.value});await request(base()+'/nodes',{method:'PUT',body:policy.value.mode==='all'?{mode:'all',node_ids:[]}:policy.value});await request(base()+'/network-policy',{method:'PUT',body:{nat_allowed:networkPolicy.value.nat_allowed,external_ports:ports.value.split(/[,\s]+/).filter(Boolean).map(Number),ingress_domains:domains.value.split(/[,\s]+/).filter(Boolean)}});await loadGroups();await select(selected.value)}
+},'그룹 설정을 저장했습니다.')}
+async function removeGroup(){if(!confirm(`${name.value} 그룹을 삭제할까요?`))return;await run(async()=>{await request(base(),{method:'DELETE'});selected.value='';await refresh()},'그룹을 삭제했습니다.')}
+async function searchUsers(){await run(async()=>{eligible.value=await request(`${base()}/eligible-users?username=${encodeURIComponent(search.value)}`)})}
+async function addMember(){await run(async()=>{await request(`${base()}/members/${encodeURIComponent(principal.value)}`,{method:'PUT',body:{role:memberRole.value}});members.value=await request(base()+'/members');principal.value=''},'멤버를 저장했습니다.')}
+async function removeMember(member){await run(async()=>{await request(`${base()}/members/${encodeURIComponent(member.user_id)}`,{method:'DELETE'});members.value=await request(base()+'/members')},'멤버를 제거했습니다.')}
+function userName(id){return users.value.find(u=>u.principal===id)?.display_name||eligible.value.find(u=>u.principal===id)?.display_name||id}
+const resourcePaths={vm:'vms',snapshot:'snapshots',raw:'storage/raw',rbd:'storage/rbd',cephfs:'storage/cephfs',iso:'storage/iso',network:'networks',router:'routers',forward:'network-forwards',ingress:'ingresses',certificate:'ingress-certificates',service_group:'service-groups'}
+const resourcePath=item=>`/remu/${resourcePaths[item.kind]}/${item.kind==='raw'?item.id.split(':').map(encodeURIComponent).join('/'):encodeURIComponent(item.id)}`
+const resourceKey=item=>`${item.kind}/${item.id}`
+async function stopVM(item){await run(async()=>{await request(resourcePath(item)+'/stop',{method:'POST',body:{}});resources.value=await request(base()+'/resources')},'VM을 중지했습니다.')}
+async function deleteItem(item){if(!confirm(`${item.name||item.id} 리소스를 삭제할까요?`))return;await run(async()=>{await request(resourcePath(item),{method:'DELETE'});resources.value=await request(base()+'/resources');quota.value=await request(base()+'/quota')},'리소스를 삭제했습니다.')}
+async function loadTransferMembers(){transferOwner.value='';transferMembers.value=transferGroup.value?await request(`/groups/${transferGroup.value}/members`):[]}
+async function transfer(){await run(async()=>{const resource_ids=resources.value.filter(item=>transferSelected.value.includes(resourceKey(item))).map(item=>({kind:item.kind,id:item.id}));await request('/resources/transfer',{method:'POST',body:{resource_ids,target_group_id:transferGroup.value,target_owner_id:transferOwner.value}});await select(selected.value)},'소유권을 이전했습니다.')}
+</script>
+
+<template>
+  <div class="page-head"><div><h1>그룹 관리</h1><p>그룹별 리소스 쿼터, 허용 노드와 멤버십을 관리합니다.</p></div><button v-if="admin" class="primary" @click="begin">+ 그룹 생성</button></div>
+  <p v-if="error" class="error-banner">{{error}}</p><p v-if="notice" class="success-banner">{{notice}}</p>
+  <section class="panel padded"><label>관리 그룹<select :value="selected" @change="select($event.target.value)"><option value="">그룹 선택</option><option v-for="g in groupAccess.groups" :key="g.id" :value="g.id">{{g.name}}</option></select></label></section>
+  <form v-if="creating||group" class="panel padded" @submit.prevent="saveGroup">
+    <h2>{{creating?'새 그룹':'그룹 설정'}}</h2><label>그룹 이름<input v-model="name" :disabled="!admin" required maxlength="100"></label>
+    <h3>리소스 쿼터</h3><div class="table-scroll"><table><thead><tr><th>항목</th><th>제한</th><th>할당</th><th>예약</th><th>잔여</th></tr></thead><tbody><tr v-for="[key,label,scale] in fields" :key="key"><td>{{label}}</td><td><div class="actions"><label class="inline-check"><input type="checkbox" :checked="limits[key]===null" :disabled="!admin" @change="setLimit(key,$event)">무제한</label><input v-if="limits[key]!==null" type="number" min="0" :step="scale===1?1:0.001" :value="limits[key]/scale" :disabled="!admin" @input="editValue(key,$event.target.value)" required></div></td><td>{{quota?readable(key,quota[key].allocated):'—'}}</td><td>{{quota?readable(key,quota[key].reserved):'—'}}</td><td>{{quota?readable(key,quota[key].available):'—'}}</td></tr></tbody></table></div>
+    <template v-if="!creating"><h3>허용 노드</h3><label>배치 모드<select v-model="policy.mode" :disabled="!admin"><option value="all">전체 노드</option><option value="selected">지정 노드</option></select></label><div v-if="policy.mode==='selected'" class="checks"><template v-if="admin"><label v-for="n in nodes" :key="n.name"><input type="checkbox" v-model="policy.node_ids" :value="n.name">{{n.name}}</label></template><span v-else>{{policy.node_ids.join(', ')}}</span></div></template>
+    <template v-if="!creating"><h3>외부 네트워크 정책</h3><label class="inline-check"><input type="checkbox" v-model="networkPolicy.nat_allowed" :disabled="!admin">NAT 허용</label><div class="field-grid"><label>허용 외부 포트<input v-model="ports" :disabled="!admin" placeholder="80, 443, 8080"></label><label>허용 인그레스 도메인<input v-model="domains" :disabled="!admin" placeholder="example.com, *.example.com"></label></div></template>
+    <div v-if="admin" class="actions end"><button v-if="!creating" type="button" class="danger" :disabled="busy" @click="removeGroup">그룹 삭제</button><button class="primary" :disabled="busy">저장</button></div>
+  </form>
+  <section v-if="group&&manages" class="panel padded"><h2>멤버십</h2><div class="table-scroll"><table><thead><tr><th>사용자</th><th>역할</th><th>작업</th></tr></thead><tbody><tr v-for="member in members" :key="member.user_id"><td>{{userName(member.user_id)}}</td><td>{{member.role==='group_admin'?'그룹 관리자':'일반 사용자'}}</td><td><button v-if="admin||member.role==='member'" class="danger small" :disabled="busy" @click="removeMember(member)">제거</button></td></tr></tbody></table></div><form class="field-grid" @submit.prevent="addMember"><label v-if="admin">사용자<select v-model="principal" required><option value="">사용자 선택</option><option v-for="u in users.filter(u=>u.active)" :key="u.id" :value="u.principal">{{u.display_name}} ({{u.username}})</option></select></label><template v-else><label>사용자 계정<div class="actions"><input v-model="search" placeholder="사용자 이름"><button class="button" type="button" @click="searchUsers">검색</button></div></label><label>사용자<select v-model="principal" required><option value="">사용자 선택</option><option v-for="u in eligible" :key="u.principal" :value="u.principal">{{u.display_name}} ({{u.username}})</option></select></label></template><label>역할<select v-model="memberRole"><option value="member">일반 사용자</option><option v-if="admin" value="group_admin">그룹 관리자</option></select></label><button class="primary" :disabled="busy||!principal">멤버 추가 / 변경</button></form></section>
+  <section v-if="group&&manages" class="panel padded"><h2>그룹 소유 리소스</h2><div class="table-scroll"><table><thead><tr><th v-if="admin">이전</th><th>종류</th><th>이름 · 식별자</th><th>상태</th><th>작업</th></tr></thead><tbody><tr v-for="item in resources" :key="resourceKey(item)"><td v-if="admin"><input v-model="transferSelected" :value="resourceKey(item)" type="checkbox" :disabled="item.kind==='snapshot'||item.state==='pending'"></td><td>{{item.kind}}</td><td>{{item.name||item.id}}<small v-if="item.name">{{item.id}}</small></td><td>{{item.state}}</td><td><div class="actions"><button v-if="item.kind==='vm'&&item.permissions.stop&&['running','paused'].includes(item.state)" class="button small" @click="stopVM(item)">중지</button><button v-if="item.permissions.delete&&resourcePaths[item.kind]&&item.state!=='retained'" class="danger small" :disabled="busy||item.dependent||item.state==='pending'||(item.kind==='vm'&&!['stopped','failed'].includes(item.state))" @click="deleteItem(item)">삭제</button></div></td></tr></tbody></table></div><form v-if="admin&&transferSelected.length" class="field-grid" @submit.prevent="transfer"><label>이전할 그룹<select v-model="transferGroup" required @change="loadTransferMembers"><option value="">그룹 선택</option><option v-for="g in groupAccess.groups" :key="g.id" :value="g.id">{{g.name}}</option></select></label><label>새 소유자<select v-model="transferOwner" required><option value="">소유자 선택</option><option v-for="m in transferMembers" :key="m.user_id" :value="m.user_id">{{userName(m.user_id)}}</option></select></label><button class="primary" :disabled="busy||!transferOwner">선택한 {{transferSelected.length}}개 이전</button></form></section>
+</template>

@@ -55,6 +55,7 @@ func (a *App) vmWebSocket(w http.ResponseWriter, r *http.Request, session *Sessi
 	up.RawQuery = r.URL.RawQuery
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+token)
+	actorHeaders(headers, session)
 	backend, response, err := (&websocket.Dialer{HandshakeTimeout: 5 * time.Second}).DialContext(r.Context(), up.String(), headers)
 	if err != nil {
 		status := http.StatusServiceUnavailable
@@ -72,6 +73,7 @@ func (a *App) vmWebSocket(w http.ResponseWriter, r *http.Request, session *Sessi
 	}
 	backend.SetReadLimit(frameLimit)
 	wheelSupported := response.Header.Get(screenWheelHeader) == "1"
+	groupUseGranted := response.Header.Get("X-Remu-Use-Granted") == "true"
 	browser, err := (&websocket.Upgrader{
 		ReadBufferSize: 1024, WriteBufferSize: 16 << 10, CheckOrigin: a.originOK,
 	}).Upgrade(w, r, nil)
@@ -122,7 +124,7 @@ func (a *App) vmWebSocket(w http.ResponseWriter, r *http.Request, session *Sessi
 				closeVMWebSocket(browser, websocket.ClosePolicyViolation, "serial log is read-only")
 				return
 			}
-			if session.User.Role == "viewer" || session.ExpiresAt <= time.Now().Unix() {
+			if (session.User.Role == "viewer" && !groupUseGranted) || session.ExpiresAt <= time.Now().Unix() {
 				closeVMWebSocket(browser, websocket.ClosePolicyViolation, "input permission denied")
 				return
 			}

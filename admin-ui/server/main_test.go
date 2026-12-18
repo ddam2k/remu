@@ -154,6 +154,52 @@ func TestAccessControlAndProxy(t *testing.T) {
 	}
 }
 
+func TestUserAPITokenRevocation(t *testing.T) {
+	a, _ := testApp(t)
+	cookie, csrf := loginTest(t, a, "viewer", "viewer-password-123")
+	create := httptest.NewRequest("POST", "/api/auth/tokens", strings.NewReader(`{"name":"cli","days":1}`))
+	create.AddCookie(cookie)
+	create.Header.Set("X-CSRF-Token", csrf)
+	create.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	a.api(w, create)
+	if w.Code != 201 {
+		t.Fatalf("create token: %d %s", w.Code, w.Body.String())
+	}
+	var token struct {
+		ID    string `json:"id"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &token); err != nil || len(token.Token) != 43 {
+		t.Fatalf("invalid token response: %v", err)
+	}
+	var stored string
+	if err := a.db.QueryRow("SELECT token_hash FROM api_tokens WHERE id=$1", token.ID).Scan(&stored); err != nil || stored == token.Token || stored != hashToken(token.Token) {
+		t.Fatalf("token storage mismatch: %v", err)
+	}
+	call := func() int {
+		r := httptest.NewRequest("GET", "/api/remu/cluster/status", nil)
+		r.Header.Set("Authorization", "Bearer "+token.Token)
+		response := httptest.NewRecorder()
+		a.api(response, r)
+		return response.Code
+	}
+	if got := call(); got != 200 {
+		t.Fatalf("token rejected: %d", got)
+	}
+	revoke := httptest.NewRequest("DELETE", "/api/auth/tokens/"+token.ID, nil)
+	revoke.AddCookie(cookie)
+	revoke.Header.Set("X-CSRF-Token", csrf)
+	w = httptest.NewRecorder()
+	a.api(w, revoke)
+	if w.Code != 204 {
+		t.Fatalf("revoke token: %d %s", w.Code, w.Body.String())
+	}
+	if got := call(); got != 401 {
+		t.Fatalf("revoked token accepted: %d", got)
+	}
+}
+
 func TestSnapshotAllowlist(t *testing.T) {
 	id := "snap-0123456789abcdef0123456789abcdef"
 	for _, tc := range []struct {

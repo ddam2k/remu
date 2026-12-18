@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { auth, request } from './api'
+import { auth, request, groupAccess, loadGroups, finishGroupChoice } from './api'
 import AccountMenu from './components/AccountMenu.vue'
 import { cancelIsoUpload, dismissIsoUpload, isoUpload, isoUploadBusy } from './isoUpload'
 import { dismissQCOW2Import, qcow2Import, qcow2ImportBusy } from './qcow2Import'
@@ -69,11 +69,11 @@ onUnmounted(() => narrowScreen.removeEventListener('change', updateLayout))
 
 async function login() {
   busy.value = true; error.value = ''
-  try { const result = await request('/auth/login', { method: 'POST', body: { username: username.value, password: password.value } }); auth.user = result.user; auth.csrf = result.csrf; password.value = ''; router.push('/') }
+  try { const result = await request('/auth/login', { method: 'POST', body: { username: username.value, password: password.value } }); auth.user = result.user; auth.csrf = result.csrf; groupAccess.selected = ''; await loadGroups(); password.value = ''; router.push('/') }
   catch (e) { error.value = e.message }
   finally { busy.value = false }
 }
-async function logout() { try { await request('/auth/logout', { method: 'POST' }) } finally { auth.user = null; auth.csrf = ''; router.push('/login') } }
+async function logout() { try { await request('/auth/logout', { method: 'POST' }) } finally { auth.user = null; auth.csrf = ''; groupAccess.groups=[];groupAccess.selected='';groupAccess.enabled=false;router.push('/login') } }
 </script>
 
 <template>
@@ -104,10 +104,13 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
         <div class="nav-label">SETTINGS</div>
         <nav>
           <RouterLink to="/settings/ssh-keys" @click="closeMenu">SSH 키</RouterLink>
+          <RouterLink to="/settings/tokens" @click="closeMenu">API 토큰</RouterLink>
+          <RouterLink v-if="groupAccess.enabled || auth.user.role === 'admin'" to="/settings/groups" @click="closeMenu">그룹 관리</RouterLink>
+          <RouterLink v-if="groupAccess.enabled" to="/catalog" @click="closeMenu">공개 리소스</RouterLink>
           <template v-if="auth.user.role === 'admin'">
             <RouterLink to="/settings/users" @click="closeMenu">사용자 관리</RouterLink>
-            <RouterLink to="/settings/audit" @click="closeMenu">감사 기록</RouterLink>
           </template>
+          <RouterLink to="/settings/audit" @click="closeMenu">감사 기록</RouterLink>
         </nav>
       </div>
     </component>
@@ -119,6 +122,7 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
         </button>
         <div class="breadcrumb">REMU <span>/</span> {{ route.path === '/' ? '대시보드' : route.path.split('/').filter(Boolean).join(' / ') }}</div>
         <div class="top-right">
+          <label v-if="groupAccess.enabled" class="group-selector" aria-label="그룹 선택"><select v-model="groupAccess.selected" aria-label="그룹 선택"><option value="">전체 그룹</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label>
           <span class="cluster-indicator"><span class="live-dot"></span> 클러스터 관리 API</span>
           <AccountMenu @logout="logout" @password-changed="accountNotice = '비밀번호를 변경했습니다.'" />
         </div>
@@ -162,10 +166,11 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
               </div>
             </section>
           </div>
-          <RouterView :key="route.path" />
+          <RouterView :key="route.path + '|' + groupAccess.selected" />
         </div>
       </div>
     </main>
+    <div v-if="groupAccess.pending" class="modal-backdrop" @click.self="finishGroupChoice(false)"><form class="modal" @submit.prevent="finishGroupChoice(true)"><div class="panel-head"><h2>리소스 소유 그룹</h2></div><label>그룹 선택<select v-model="groupAccess.pending.group" required><option value="" disabled>그룹을 선택하세요</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label><div class="actions end"><button class="button" type="button" @click="finishGroupChoice(false)">취소</button><button class="primary" :disabled="!groupAccess.pending.group">선택</button></div></form></div>
   </div>
 </template>
 
