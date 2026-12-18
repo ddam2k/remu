@@ -1,8 +1,8 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { remu } from '../api'
+import { remu,groupAccess,ownershipHeaders } from '../api'
 
-const props = defineProps({ catalogs: { type: Object, required: true } })
+const props = defineProps({ catalogs: { type: Object, required: true }, ownerGroup:String })
 const lan = ref(''), guestPort = ref('')
 const sourceChoice = ref(''), snapshotId = ref(''), sourceNode = ref('')
 const rawImages = ref([]), disk = ref(''), rawLoading = ref(false), rawError = ref('')
@@ -38,8 +38,8 @@ watch([source, sourceNode], async ([type, node], [, previousNode]) => {
   rawLoading.value = type === 'disk' && Boolean(node)
   if (!rawLoading.value) return
   try {
-    const images = await remu(`storage/raw/${encodeURIComponent(node)}`)
-    if (request === rawRequest) rawImages.value = images.filter(image => !image.overlay_base)
+    const images = await remu(`storage/raw/${encodeURIComponent(node)}`,{headers:ownershipHeaders(props.ownerGroup)})
+    if (request === rawRequest) rawImages.value = images.filter(image => !image.overlay_base&&(!groupAccess.enabled||image.group_use===true))
   } catch (e) {
     if (request === rawRequest) rawError.value = e.message
   } finally {

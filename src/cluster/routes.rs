@@ -120,7 +120,9 @@ pub(super) fn router(controller: Controller) -> Router {
         )
         .route(
             "/v1/ingress-certificates/{name}",
-            axum::routing::put(ingress::replace_certificate).delete(ingress::delete_certificate),
+            get(ingress::certificate_show)
+                .put(ingress::replace_certificate)
+                .delete(ingress::delete_certificate),
         )
         .route(
             "/v1/service-groups",
@@ -2637,16 +2639,24 @@ async fn node_delete(
     if node.seen.is_some() && !node.fresh {
         return Err(conflict("cannot remove an unreachable node"));
     }
-    if node.status(&tracked).active_vms > 0 {
-        return Err(conflict("stop the node's active VMs before removing it"));
+    let mut vm_ids: std::collections::HashSet<_> = tracked
+        .iter()
+        .filter(|vm| vm.node == name)
+        .map(|vm| vm.guest.id.clone())
+        .collect();
+    if let Some(sample) = &node.sample {
+        vm_ids.extend(sample.guests.iter().map(|guest| guest.id.clone()));
     }
-    if tracked.iter().any(|vm| vm.node == name)
-        || node
-            .sample
-            .as_ref()
-            .is_some_and(|sample| !sample.guests.is_empty())
-    {
-        return Err(conflict("node_has_resources"));
+    if !vm_ids.is_empty() {
+        let mut ids: Vec<_> = vm_ids.into_iter().collect();
+        ids.sort();
+        return Err(Error(
+            StatusCode::CONFLICT,
+            "node_has_resources".into(),
+            Some(
+                json!({"node":name,"resources":ids.into_iter().map(|id|json!({"kind":"vm","id":id})).collect::<Vec<_>>()}),
+            ),
+        ));
     }
     let owned=tx.query("SELECT kind,resource_key FROM remu_access_resource WHERE cluster=$1 AND node=$2 ORDER BY kind,resource_key", &[&controller.0.name,&name]).await.map_err(internal)?;
     if !owned.is_empty() {
@@ -2657,17 +2667,21 @@ async fn node_delete(
             Some(serde_json::json!({"node":name,"resources":resources})),
         ));
     }
-    if tx
-        .query_opt(
-            "SELECT 1 FROM remu_access_node WHERE cluster=$1 AND node=$2 LIMIT 1",
+    let groups: Vec<_> = tx
+        .query(
+            "SELECT group_id FROM remu_access_node WHERE cluster=$1 AND node=$2 ORDER BY group_id",
             &[&controller.0.name, &name],
         )
         .await
         .map_err(internal)?
-        .is_some()
-    {
-        return Err(conflict(
-            "remove group node assignments before unregistering the node",
+        .into_iter()
+        .map(|row| json!({"kind":"group","id":row.get::<_,String>(0)}))
+        .collect();
+    if !groups.is_empty() {
+        return Err(Error(
+            StatusCode::CONFLICT,
+            "node_has_resources".into(),
+            Some(json!({"node":name,"resources":groups})),
         ));
     }
     let owns_gateway = tx
@@ -3199,6 +3213,50 @@ async fn vm_delete(
             .await
             .map_err(internal)?
     };
+    if options.delete_root_volume && guest.state.finished() {
+        let root = {
+            let slot = controller.db().await.map_err(internal)?;
+            slot.as_ref().unwrap().query_opt("SELECT v.node,v.request->'boot'->>'disk' FROM remu_cluster_vm v
+                WHERE v.cluster=$1 AND v.id=$2 AND NOT EXISTS(SELECT 1 FROM remu_access_operation o WHERE o.cluster=v.cluster AND o.kind='vm' AND o.resource_key=v.id AND o.detail->>'approved'='true')",
+                &[&controller.0.name,&guest.id]).await.map_err(internal)?
+        };
+        if let Some(row) = root
+            && let Some(disk) = row
+                .get::<_, Option<String>>(1)
+                .filter(|disk| !disk.is_empty())
+        {
+            if crate::rbd::is_uri(&disk) {
+                let (pool, _) =
+                    crate::rbd::parse(&disk).map_err(|error| conflict(error.to_string()))?;
+                if pool != "remu-vm" {
+                    return Err(conflict("only managed RBD root volumes can be deleted"));
+                }
+            } else {
+                let endpoint = raw_node(&controller, &row.get::<_, String>(0)).await?;
+                let reply = controller
+                    .node_request(
+                        endpoint,
+                        Method::POST,
+                        "/v1/node/storage/vm-root/check".into(),
+                        Bytes::from(serde_json::to_vec(&json!({"path":disk})).map_err(internal)?),
+                        None,
+                    )
+                    .await
+                    .map_err(|_| unavailable("VM root volume preflight failed"))?;
+                if reply.status != StatusCode::NO_CONTENT {
+                    let message = serde_json::from_slice::<serde_json::Value>(&reply.body)
+                        .ok()
+                        .and_then(|body| body["error"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "VM root volume preflight failed".into());
+                    return Err(if reply.status == StatusCode::CONFLICT {
+                        conflict(message)
+                    } else {
+                        unavailable(message)
+                    });
+                }
+            }
+        }
+    }
     let snapshots = if options.delete_snapshots || owned_vm.is_some() {
         (if let Some(node) = guest.node.as_deref() {
             snapshots_on_node(&controller, node).await?
@@ -3272,17 +3330,39 @@ async fn vm_delete(
     {
         return Err(conflict("remove fixed-IP forwards before deleting the VM"));
     }
+    // Persist the complete deletion plan before the first destructive node call.
+    // Retrying the same plan uses idempotent backend deletes, including after a
+    // controller restart or a lost response.
+    let previous_plan = tx.query_opt(
+        "SELECT detail FROM remu_access_operation WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND operation='delete'",
+        &[&controller.0.name, &guest.id],
+    ).await.map_err(internal)?.map(|row| row.get::<_, serde_json::Value>(0));
+    let approved = previous_plan
+        .as_ref()
+        .is_some_and(|plan| plan["approved"] == true);
     let root: Option<String> = row.get(3);
     let root = root
         .as_deref()
         .filter(|disk| options.delete_root_volume && !disk.is_empty());
     let rbd = root.is_some_and(crate::rbd::is_uri);
-    let root_record = if let Some(disk) = root {
-        access::check_root_delete(&tx, &controller.0.name, &node_name, disk).await?
+    let root_record = if approved {
+        previous_plan
+            .as_ref()
+            .and_then(|plan| plan["root"].as_array())
+            .and_then(|root| {
+                Some((
+                    root.first()?.as_str()?.to_owned(),
+                    root.get(1)?.as_str()?.to_owned(),
+                ))
+            })
+    } else if let Some(disk) = root {
+        access::check_root_delete(&tx, &controller.0.name, &node_name, disk, &guest.id)
+            .await?
+            .map(|record| (record.kind, record.key))
     } else {
         None
     };
-    if let Some(disk) = root {
+    if !approved && let Some(disk) = root {
         let in_use = tx
             .query_opt(
                 "SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND id<>$2 AND ($3 OR node=$4)
@@ -3295,16 +3375,21 @@ async fn vm_delete(
             return Err(conflict("root volume is assigned to another VM"));
         }
     }
-    if snapshots
-        .iter()
-        .any(|snapshot| snapshot.state == api::SnapshotState::Saving)
+    if !approved
+        && snapshots
+            .iter()
+            .any(|snapshot| snapshot.state == api::SnapshotState::Saving)
     {
         return Err(conflict("snapshot_in_progress"));
     }
-    if tx.query_opt("SELECT 1 FROM remu_access_resource WHERE cluster=$1 AND kind='snapshot' AND reference=$2 AND pending LIMIT 1", &[&controller.0.name,&guest.id]).await.map_err(internal)?.is_some() {
+    if !approved && tx.query_opt("SELECT 1 FROM remu_access_resource WHERE cluster=$1 AND kind='snapshot' AND reference=$2 AND pending LIMIT 1", &[&controller.0.name,&guest.id]).await.map_err(internal)?.is_some() {
         return Err(conflict("snapshot_in_progress"));
     }
-    if options.delete_snapshots {
+    let mut snapshot_ids = Vec::new();
+    if approved {
+        snapshot_ids = serde_json::from_value(previous_plan.as_ref().unwrap()["snapshots"].clone())
+            .map_err(internal)?;
+    } else if options.delete_snapshots {
         for snapshot in &snapshots {
             if let Some(record) =
                 access::resource(&tx, &controller.0.name, "snapshot", &snapshot.id)
@@ -3328,49 +3413,94 @@ async fn vm_delete(
                 return Err(conflict("snapshot dependency cycle"));
             };
             let snapshot = remaining.remove(index);
-            let reply = controller
-                .node_request(
-                    node.endpoint.clone(),
-                    Method::DELETE,
-                    format!("/v1/node/snapshots/{}", snapshot.id),
-                    Bytes::new(),
-                    None,
-                )
-                .await
-                .map_err(|_| unavailable("snapshot deletion failed"))?;
-            if !matches!(reply.status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND) {
-                return Err(Error(reply.status, "snapshot deletion failed".into(), None));
-            }
-            access::release_resource(&tx, &controller.0.name, "snapshot", &snapshot.id)
-                .await
-                .map_err(internal)?;
+            snapshot_ids.push(snapshot.id);
         }
     }
-    let reply = controller
-        .node_request(
-            node.endpoint.clone(),
-            Method::DELETE,
-            format!("/v1/vms/{}", guest.id),
-            Bytes::new(),
-            None,
-        )
-        .await
-        .map_err(|_| unavailable("VM node request failed"))?;
-    if !matches!(reply.status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND) {
-        return Err(if reply.status == StatusCode::CONFLICT {
-            conflict("stop the VM before deleting it")
-        } else {
-            unavailable(format!("VM node rejected deletion ({})", reply.status))
-        });
+    if !approved && owned_vm.is_some() {
+        if let Some((kind, key)) = &root_record {
+            tx.execute("UPDATE remu_access_resource SET pending=true,deleting=true WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&controller.0.name,kind,key]).await.map_err(internal)?;
+        }
+        tx.execute("UPDATE remu_access_resource SET pending=true,deleting=true WHERE cluster=$1 AND kind='snapshot' AND resource_key=ANY($2)", &[&controller.0.name,&snapshot_ids]).await.map_err(internal)?;
+        let plan = json!({"approved":true, "root":root_record, "snapshots":snapshot_ids});
+        tx.execute("UPDATE remu_access_operation SET detail=detail || $3 WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND operation='delete'", &[&controller.0.name,&guest.id,&plan]).await.map_err(internal)?;
     }
-    tx.execute("DELETE FROM remu_access_dependency WHERE cluster=$1 AND consumer_kind='vm' AND consumer_key=$2", &[&controller.0.name,&guest.id]).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    drop(slot);
+    let vm_removed = previous_plan
+        .as_ref()
+        .is_some_and(|plan| plan["node_vm_removed"] == true);
+    for snapshot in snapshot_ids.iter().filter(|_| !vm_removed) {
+        let reply = controller
+            .node_request(
+                node.endpoint.clone(),
+                Method::DELETE,
+                format!("/v1/node/snapshots/{snapshot}"),
+                Bytes::new(),
+                None,
+            )
+            .await
+            .map_err(|_| unavailable("snapshot deletion failed"))?;
+        if !matches!(reply.status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND) {
+            return Err(unavailable(format!(
+                "snapshot deletion failed ({})",
+                reply.status
+            )));
+        }
+        access::remove_snapshot_record(&controller, snapshot, &guest.id).await?;
+    }
+    if !vm_removed {
+        let reply = controller
+            .node_request(
+                node.endpoint.clone(),
+                Method::DELETE,
+                format!("/v1/vms/{}", guest.id),
+                Bytes::new(),
+                None,
+            )
+            .await
+            .map_err(|_| unavailable("VM node request failed"))?;
+        if !matches!(reply.status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND) {
+            return Err(unavailable(format!(
+                "VM node rejected deletion ({})",
+                reply.status
+            )));
+        }
+
+        if owned_vm.is_some() {
+            // Compute is no longer allocated when the node has confirmed
+            // removal. Keep the root reservation and deletion journal until
+            // the separate storage operation is confirmed.
+            let mut slot = controller.db().await.map_err(internal)?;
+            let tx = slot
+                .as_mut()
+                .unwrap()
+                .transaction()
+                .await
+                .map_err(internal)?;
+            controller.lock(&tx).await.map_err(internal)?;
+            tx.execute("UPDATE remu_access_resource SET cpus=0,memory_mib=0,vms=0 WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&controller.0.name,&guest.id]).await.map_err(internal)?;
+            tx.execute("UPDATE remu_access_operation SET detail=detail || $3 WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND operation='delete'", &[&controller.0.name,&guest.id,&json!({"node_vm_removed":true})]).await.map_err(internal)?;
+            tx.commit().await.map_err(internal)?;
+        }
+    }
     if let Some(disk) = root {
-        remove_vm_root(&controller, node.endpoint, disk).await?;
-        if let Some(record) = root_record {
-            access::release_resource(&tx, &controller.0.name, &record.kind, &record.key)
-                .await
-                .map_err(internal)?;
-        }
+        remove_vm_root(&controller, node.endpoint, disk)
+            .await
+            .map_err(|error| unavailable(error.1))?;
+    }
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    tx.execute("DELETE FROM remu_access_dependency WHERE cluster=$1 AND consumer_kind='vm' AND consumer_key=$2", &[&controller.0.name,&guest.id]).await.map_err(internal)?;
+    if let Some((kind, key)) = root_record {
+        access::release_resource(&tx, &controller.0.name, &kind, &key)
+            .await
+            .map_err(internal)?;
     }
     tx.execute(
         "DELETE FROM remu_cluster_disk_lease WHERE cluster=$1 AND vm_id=$2",
@@ -3391,7 +3521,11 @@ async fn vm_delete(
     .await
     .map_err(internal)?;
     if owned_vm.is_some() {
-        if snapshots.is_empty() || options.delete_snapshots {
+        let retained = !options.delete_snapshots && (!snapshots.is_empty() || tx.query_opt(
+            "SELECT 1 FROM remu_access_resource WHERE cluster=$1 AND kind='snapshot' AND reference=$2 LIMIT 1",
+            &[&controller.0.name,&guest.id],
+        ).await.map_err(internal)?.is_some());
+        if !retained {
             access::release_resource(&tx, &controller.0.name, "vm", &guest.id)
                 .await
                 .map_err(internal)?;
@@ -3520,9 +3654,11 @@ async fn vm_start(
             return Ok((StatusCode::ACCEPTED,Json(guest)));
         }
     }
-    let managed_target = access::prepare_inline_volume(&controller, &mut request, target).await?;
-    let target = managed_target.as_deref().or(target);
     let allowed_nodes = access::validate_vm_request(&controller, &mut request, target).await?;
+    let managed_target =
+        access::prepare_inline_volume(&controller, &mut request, target, allowed_nodes.as_ref())
+            .await?;
+    let target = managed_target.as_deref().or(target);
     if template {
         access::preflight_snapshot_capacity(&controller, &request).await?;
     }
@@ -3749,9 +3885,17 @@ async fn proxy_action(
         (
             &Method::POST,
             "pause" | "resume" | "stop" | "reboot" | "snapshots" | "console" | "input"
-        ) | (&Method::GET, "console" | "screen")
+        ) | (&Method::GET, "console" | "screen" | "snapshots")
     ) {
         return Err(missing("unknown VM action"));
+    }
+    if action == "snapshots" && method == Method::GET {
+        let snapshots: Vec<_> = all_snapshots(&controller)
+            .await?
+            .into_iter()
+            .filter(|snapshot| snapshot.vm_id == vm)
+            .collect();
+        return Ok(Json(snapshots).into_response());
     }
     let (action, log) = if action == "console" && uri.query().is_some() {
         if method != Method::GET {

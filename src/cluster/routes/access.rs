@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use tokio_postgres::GenericClient;
 
 mod idempotency;
-mod operations;
+pub(in crate::cluster) mod operations;
 
 pub(in crate::cluster) async fn reconcile_operations(
     controller: &Controller,
@@ -415,6 +415,10 @@ pub(super) fn routes(router: Router<Controller>) -> Router<Controller> {
         )
         .route("/v1/groups/{group}/resources", get(group_resources))
         .route(
+            "/v1/groups/{group}/deletion-blockers",
+            get(group_deletion_blockers),
+        )
+        .route(
             "/v1/resources/{kind}/{id}/visibility",
             patch(visibility_update),
         )
@@ -432,7 +436,7 @@ pub(super) fn routes(router: Router<Controller>) -> Router<Controller> {
         )
         .route(
             "/v1/resources/artifacts/{id}",
-            axum::routing::delete(artifact_unregister),
+            get(artifact_show).delete(artifact_unregister),
         )
         .route("/v1/resources/{kind}/{id}/shares", get(shares))
         .route(
@@ -456,8 +460,16 @@ pub(super) fn routes(router: Router<Controller>) -> Router<Controller> {
 async fn pending_operations(State(controller): State<Controller>) -> Http<Json<Value>> {
     ctx()?.require_admin()?;
     let slot = controller.db().await.map_err(internal)?;
-    let rows = slot.as_ref().unwrap().query("SELECT r.kind,r.resource_key,r.group_id,r.display_name,r.node,r.deleting,o.operation,o.started_at::text,o.next_attempt::text,o.attempts,o.last_error FROM remu_access_resource r LEFT JOIN remu_access_operation o USING(cluster,kind,resource_key) WHERE r.cluster=$1 AND r.pending ORDER BY o.started_at NULLS LAST,r.kind,r.resource_key", &[&controller.0.name]).await.map_err(internal)?;
-    Ok(Json(json!(rows.into_iter().map(|row| json!({"kind":row.get::<_,String>(0),"id":row.get::<_,String>(1),"group_id":row.get::<_,String>(2),"name":row.get::<_,String>(3),"node":row.get::<_,Option<String>>(4),"deleting":row.get::<_,bool>(5),"operation":row.get::<_,Option<String>>(6),"started_at":row.get::<_,Option<String>>(7),"next_attempt":row.get::<_,Option<String>>(8),"attempts":row.get::<_,Option<i32>>(9),"last_error":row.get::<_,Option<String>>(10)})).collect::<Vec<_>>())))
+    let rows = slot.as_ref().unwrap().query("SELECT r.kind,r.resource_key,r.group_id,r.display_name,r.node,r.deleting,o.operation,o.started_at::text,o.next_attempt::text,o.attempts,o.last_error,o.kind,o.resource_key
+        FROM remu_access_resource r LEFT JOIN LATERAL (
+            SELECT o.* FROM remu_access_operation o WHERE o.cluster=r.cluster AND
+            ((o.kind=r.kind AND o.resource_key=r.resource_key) OR
+               (o.kind='vm' AND o.operation='delete' AND o.detail->>'approved'='true' AND
+                ((o.detail->'root'->>0=r.kind AND o.detail->'root'->>1=r.resource_key) OR
+                 (r.kind='snapshot' AND (o.detail->'snapshots') ? r.resource_key))))
+            ORDER BY (o.kind=r.kind AND o.resource_key=r.resource_key) DESC LIMIT 1
+        ) o ON true WHERE r.cluster=$1 AND r.pending ORDER BY o.started_at NULLS LAST,r.kind,r.resource_key", &[&controller.0.name]).await.map_err(internal)?;
+    Ok(Json(json!(rows.into_iter().map(|row| json!({"kind":row.get::<_,String>(0),"id":row.get::<_,String>(1),"group_id":row.get::<_,String>(2),"name":row.get::<_,String>(3),"node":row.get::<_,Option<String>>(4),"deleting":row.get::<_,bool>(5),"operation":row.get::<_,Option<String>>(6),"started_at":row.get::<_,Option<String>>(7),"next_attempt":row.get::<_,Option<String>>(8),"attempts":row.get::<_,Option<i32>>(9),"last_error":row.get::<_,Option<String>>(10),"operation_kind":row.get::<_,Option<String>>(11),"operation_id":row.get::<_,Option<String>>(12)})).collect::<Vec<_>>())))
 }
 
 #[derive(Deserialize)]
@@ -472,9 +484,19 @@ async fn retry_operation(
     Json(body): Json<RetryOperation>,
 ) -> Http<StatusCode> {
     ctx()?.require_admin()?;
-    let _guard = operations::lock(&controller, &body.kind, &body.id).await?;
+    let (kind, id) = {
+        let slot = controller.db().await.map_err(internal)?;
+        let row = slot.as_ref().unwrap().query_opt(
+            "SELECT kind,resource_key FROM remu_access_operation WHERE cluster=$1 AND ((kind=$2 AND resource_key=$3) OR
+             (kind='vm' AND operation='delete' AND detail->>'approved'='true' AND ((detail->'root'->>0=$2 AND detail->'root'->>1=$3) OR ($2='snapshot' AND (detail->'snapshots') ? $3))))
+             ORDER BY (kind=$2 AND resource_key=$3) DESC LIMIT 1",
+            &[&controller.0.name,&body.kind,&body.id],
+        ).await.map_err(internal)?.ok_or_else(|| conflict("operation intent unavailable; inspect the original resource"))?;
+        (row.get::<_, String>(0), row.get::<_, String>(1))
+    };
+    let _guard = operations::lock(&controller, &kind, &id).await?;
     let slot = controller.db().await.map_err(internal)?;
-    let changed = slot.as_ref().unwrap().execute("UPDATE remu_access_operation SET next_attempt=clock_timestamp(),started_at=LEAST(started_at,clock_timestamp()-interval '11 seconds') WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&controller.0.name,&body.kind,&body.id]).await.map_err(internal)?;
+    let changed = slot.as_ref().unwrap().execute("UPDATE remu_access_operation SET next_attempt=clock_timestamp(),started_at=LEAST(started_at,clock_timestamp()-interval '11 seconds') WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&controller.0.name,&kind,&id]).await.map_err(internal)?;
     if changed == 0 {
         return Err(conflict(
             "operation intent unavailable; inspect the original resource",
@@ -492,6 +514,8 @@ struct RegisterArtifact {
     size_bytes: i64,
     group_id: String,
     owner_id: String,
+    #[serde(default)]
+    visibility: Option<String>,
 }
 
 async fn artifact_register(
@@ -500,6 +524,10 @@ async fn artifact_register(
 ) -> Http<(StatusCode, Json<Value>)> {
     ctx()?.require_admin()?;
     group_name(&body.name)?;
+    let visibility = body.visibility.unwrap_or_else(|| "private".into());
+    if !matches!(visibility.as_str(), "private" | "group" | "public") {
+        return Err(bad("invalid visibility"));
+    }
     if !valid_name(&body.node)
         || !std::path::Path::new(&body.path).is_absolute()
         || body.size_bytes <= 0
@@ -523,7 +551,7 @@ async fn artifact_register(
         key,
         group: body.group_id,
         owner: body.owner_id,
-        visibility: "private".into(),
+        visibility,
         description: String::new(),
         name: body.name,
         node: Some(body.node),
@@ -642,6 +670,27 @@ async fn artifact_list(State(controller): State<Controller>) -> Http<Json<Value>
         }
     }
     Ok(Json(json!(items)))
+}
+
+async fn artifact_show(
+    State(controller): State<Controller>,
+    Path(id): Path<String>,
+) -> Http<Json<Value>> {
+    let context = ctx()?;
+    let slot = controller.db().await.map_err(internal)?;
+    let client = slot.as_ref().unwrap();
+    let item = resource(client, &controller.0.name, "artifact", &id)
+        .await
+        .map_err(internal)?
+        .filter(|item| !item.pending)
+        .ok_or_else(|| missing("boot artifact not found"))?;
+    let permission = rights(client, &controller.0.name, &context, &item)
+        .await
+        .map_err(internal)?;
+    require(permission, Action::View)?;
+    let mut value = json!({"id":item.key,"name":item.key,"path":item.reference,"node":item.node,"size_bytes":item.amount.disk_bytes});
+    decorate(&mut value, &item, permission, !context.actor.admin);
+    Ok(Json(value))
 }
 
 async fn artifact_unregister(
@@ -958,12 +1007,35 @@ async fn group_resources(
         .map_err(internal)?;
     let mut result = vec![];
     for row in rows {
-        let item = Resource::from_row(row);
-        let permission = rights(client, &controller.0.name, &context, &item)
+        let mut item = Resource::from_row(row);
+        let parent = if item.kind == "snapshot" {
+            resource(
+                client,
+                &controller.0.name,
+                "vm",
+                item.reference.as_deref().unwrap_or_default(),
+            )
             .await
-            .map_err(internal)?;
+            .map_err(internal)?
+        } else {
+            None
+        };
+        if let Some(parent) = &parent {
+            item.visibility = parent.visibility.clone();
+            item.description = parent.description.clone();
+        } else if item.kind == "snapshot" && !context.actor.admin {
+            continue;
+        }
+        let permission = rights(
+            client,
+            &controller.0.name,
+            &context,
+            parent.as_ref().unwrap_or(&item),
+        )
+        .await
+        .map_err(internal)?;
         let deleting = client.query_one("SELECT deleting FROM remu_access_resource WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&controller.0.name,&item.kind,&item.key]).await.map_err(internal)?.get::<_,bool>(0);
-        let state = if deleting && item.kind != "vm" {
+        let state = if deleting {
             "deleting".into()
         } else if item.kind == "vm" {
             client
@@ -986,6 +1058,18 @@ async fn group_resources(
             item.key.clone()
         };
         let dependent = has_dependents(client, &controller.0.name, &item).await?;
+        let dependencies: Vec<_> = if context.actor.admin {
+            client.query("SELECT consumer_kind,consumer_key,target_kind,target_key FROM remu_access_dependency WHERE cluster=$1 AND ((consumer_kind=$2 AND consumer_key=$3) OR (target_kind=$2 AND target_key=$3))", &[&controller.0.name,&item.kind,&item.key]).await.map_err(internal)?.into_iter().map(|row| {
+                let consumer_kind:String = row.get(0);
+                let consumer_key:String = row.get(1);
+                let target_kind:String = row.get(2);
+                let target_key:String = row.get(3);
+                let id = |kind: &str, key: String| if kind == "raw" { key.replace('/',":") } else { key };
+                json!({"consumer_kind":consumer_kind,"consumer_id":id(&consumer_kind,consumer_key),"target_kind":target_kind,"target_id":id(&target_kind,target_key)})
+            }).collect()
+        } else {
+            vec![]
+        };
         let snapshot_count = if item.kind == "vm" {
             Some(client.query_one("SELECT count(*) FROM remu_access_resource WHERE cluster=$1 AND kind='snapshot' AND reference=$2", &[&controller.0.name,&item.key]).await.map_err(internal)?.get::<_,i64>(0))
         } else {
@@ -1007,7 +1091,7 @@ async fn group_resources(
         } else {
             None
         };
-        result.push(json!({"id":id,"kind":item.kind,"name":if permission.view{Some(item.name)}else{None},"group_id":item.group,"state":state,"permissions":permission,"dependent":dependent,"snapshot_count":snapshot_count,"placement_allowed":placement_allowed,"node":if permission.view{item.node}else{None},"visibility":if permission.view{Some(item.visibility)}else{None},"description":if permission.view{Some(item.description)}else{None},"parent_vm":parent_vm,"service_group":service_group,"amount":item.amount}));
+        result.push(json!({"id":id,"kind":item.kind,"name":if permission.view{Some(item.name)}else{None},"group_id":item.group,"owner_id":if permission.view{Some(item.owner)}else{None},"state":state,"permissions":permission,"dependent":dependent,"dependencies":dependencies,"snapshot_count":snapshot_count,"placement_allowed":placement_allowed,"node":if permission.view{item.node}else{None},"visibility":if permission.view{Some(item.visibility)}else{None},"description":if permission.view{Some(item.description)}else{None},"parent_vm":parent_vm,"service_group":service_group,"amount":item.amount}));
     }
     Ok(Json(json!(result)))
 }
@@ -1045,6 +1129,46 @@ async fn group_update(
     }))
 }
 
+async fn deletion_blockers(client: &impl GenericClient, cluster: &str, group: &str) -> Http<Value> {
+    let resources: Vec<_> = client.query("SELECT kind,resource_key,display_name,pending FROM remu_access_resource WHERE cluster=$1 AND group_id=$2 ORDER BY kind,resource_key", &[&cluster,&group]).await.map_err(internal)?.into_iter().map(|row| {
+        let kind:String=row.get(0);
+        let key:String=row.get(1);
+        json!({"kind":kind,"id":if kind=="raw"{key.replace('/',":")}else{key},"name":row.get::<_,String>(2),"pending":row.get::<_,bool>(3)})
+    }).collect();
+    let members: Vec<String> = client.query("SELECT user_id FROM remu_access_member WHERE cluster=$1 AND group_id=$2 ORDER BY user_id", &[&cluster,&group]).await.map_err(internal)?.into_iter().map(|row|row.get(0)).collect();
+    let shares: Vec<_> = client.query("SELECT s.kind,s.resource_key,r.display_name,s.permission,r.group_id FROM remu_access_share s JOIN remu_access_resource r ON r.cluster=s.cluster AND r.kind=s.kind AND r.resource_key=s.resource_key WHERE s.cluster=$1 AND s.recipient_group_id=$2 ORDER BY s.kind,s.resource_key", &[&cluster,&group]).await.map_err(internal)?.into_iter().map(|row| {
+        let kind:String=row.get(0);
+        let key:String=row.get(1);
+        json!({"kind":kind,"id":if kind=="raw"{key.replace('/',":")}else{key},"name":row.get::<_,String>(2),"permission":row.get::<_,String>(3),"group_id":row.get::<_,String>(4)})
+    }).collect();
+    Ok(
+        json!({"can_delete":resources.is_empty()&&members.is_empty()&&shares.is_empty(),"resources":resources,"members":members,"incoming_shares":shares}),
+    )
+}
+
+async fn group_deletion_blockers(
+    State(controller): State<Controller>,
+    Path(group): Path<String>,
+) -> Http<Json<Value>> {
+    ctx()?.require_admin()?;
+    let slot = controller.db().await.map_err(internal)?;
+    let client = slot.as_ref().unwrap();
+    if client
+        .query_opt(
+            "SELECT 1 FROM remu_access_group WHERE cluster=$1 AND id=$2",
+            &[&controller.0.name, &group],
+        )
+        .await
+        .map_err(internal)?
+        .is_none()
+    {
+        return Err(missing("group not found"));
+    }
+    Ok(Json(
+        deletion_blockers(client, &controller.0.name, &group).await?,
+    ))
+}
+
 async fn group_delete(
     State(controller): State<Controller>,
     Path(group): Path<String>,
@@ -1058,16 +1182,13 @@ async fn group_delete(
         .await
         .map_err(internal)?;
     controller.lock(&tx).await.map_err(internal)?;
-    if tx
-        .query_opt(
-            "SELECT 1 FROM remu_access_resource WHERE cluster=$1 AND group_id=$2 LIMIT 1",
-            &[&controller.0.name, &group],
-        )
-        .await
-        .map_err(internal)?
-        .is_some()
-    {
-        return Err(conflict("group owns resources"));
+    let blockers = deletion_blockers(&tx, &controller.0.name, &group).await?;
+    if blockers["can_delete"] != true {
+        return Err(Error(
+            StatusCode::CONFLICT,
+            "group_has_dependencies".into(),
+            Some(blockers),
+        ));
     }
     let n = tx
         .execute(
@@ -1464,7 +1585,9 @@ async fn rights(
     }
     let members = memberships(client, cluster, &context.actor).await?;
     let member = members.contains_key(&item.group);
-    let owner = context.actor.id == item.owner && member;
+    let owner = context.actor.id == item.owner
+        && member
+        && !(item.kind == "network" && item.key == "default");
     let group_admin = members
         .get(&item.group)
         .is_some_and(|role| role == "group_admin");
@@ -1480,6 +1603,17 @@ async fn rights(
                 use_resource |= row.get::<_, String>(1) == "use";
             }
         }
+    }
+    if item.kind == "network" && item.key == "default" {
+        return Ok(Rights {
+            view,
+            use_resource: use_resource && shared,
+            manage: false,
+            delete: false,
+            control: false,
+            stop: false,
+            share: false,
+        });
     }
     Ok(Rights {
         view,
@@ -1792,6 +1926,9 @@ async fn visibility_update(
         .map_err(internal)?;
     }
     tx.execute("UPDATE remu_access_resource SET visibility=$4,description=$5 WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&controller.0.name,&kind,&key,&body.visibility,&body.description]).await.map_err(internal)?;
+    if kind == "vm" {
+        tx.execute("UPDATE remu_access_resource SET visibility=$3,description=$4 WHERE cluster=$1 AND kind='snapshot' AND reference=$2", &[&controller.0.name,&key,&body.visibility,&body.description]).await.map_err(internal)?;
+    }
     tx.commit().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1981,13 +2118,37 @@ async fn catalog(State(controller): State<Controller>) -> Http<Json<Value>> {
     for row in rows {
         let item = Resource::from_row(row);
         let mut value = json!({"kind":item.kind,"name":item.name,"description":item.description});
-        if item.kind == "vm"
-            && rights(client, &controller.0.name, &context, &item)
-                .await
-                .map_err(internal)?
-                .view
+        if rights(client, &controller.0.name, &context, &item)
+            .await
+            .map_err(internal)?
+            .view
         {
-            value["detail_url"] = json!(format!("/vms/{}", item.key));
+            let page = match item.kind.as_str() {
+                "vm" => Some("vms"),
+                "network" => Some("networks"),
+                "router" => Some("routers"),
+                "forward" => Some("network-forwards"),
+                "service_group" => Some("service-groups"),
+                _ => None,
+            };
+            if let Some(page) = page {
+                value["detail_url"] = json!(format!("/{page}/{}", item.key));
+            } else if matches!(
+                item.kind.as_str(),
+                "raw" | "rbd" | "cephfs" | "iso" | "artifact"
+            ) {
+                value["detail_url"] = json!(format!(
+                    "/storage?kind={}&resource={}&node={}",
+                    item.kind,
+                    item.key,
+                    item.node.as_deref().unwrap_or_default()
+                ));
+            } else if matches!(item.kind.as_str(), "ingress" | "certificate") {
+                value["detail_url"] = json!(format!(
+                    "/ingresses?kind={}&resource={}",
+                    item.kind, item.key
+                ));
+            }
         }
         records.push(value);
     }
@@ -2033,8 +2194,9 @@ async fn adopt_resource(
     ctx()?.require_admin()?;
     let key = route_key(&kind, &id)?;
     if kind == "snapshot" {
-        return Err(bad("adopt the originating VM instead"));
+        return adopt_legacy_snapshots(&controller, &id, body).await;
     }
+    let _operation = operations::lock(&controller, &kind, &key).await?;
     let mut item = Resource {
         kind: kind.clone(),
         key: key.clone(),
@@ -2050,6 +2212,8 @@ async fn adopt_resource(
     };
     let mut snapshots = Vec::new();
     let mut vm_request = None;
+    let mut raw_base = None;
+    let mut service_snapshot = None;
     match kind.as_str() {
         "vm" => {
             let slot = controller.db().await.map_err(internal)?;
@@ -2110,6 +2274,16 @@ async fn adopt_resource(
                 .as_i64()
                 .ok_or_else(|| internal("missing disk size"))?;
             item.reference = value["path"].as_str().map(str::to_owned);
+            if let Some(base) = value["overlay_base"]
+                .as_str()
+                .filter(|base| !base.is_empty())
+            {
+                raw_base = Some(if value["snapshot_base"] == true {
+                    ("snapshot".to_owned(), base.to_owned())
+                } else {
+                    ("raw".to_owned(), format!("{node}/{base}"))
+                });
+            }
         }
         "rbd" => {
             let name = id.clone();
@@ -2161,7 +2335,25 @@ async fn adopt_resource(
                 _ => "remu_cluster_service_group",
             };
             let slot = controller.db().await.map_err(internal)?;
-            if slot
+            if kind == "service_group" {
+                let row = slot.as_ref().unwrap().query_opt("SELECT config FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2", &[&controller.0.name,&id]).await.map_err(internal)?.ok_or_else(|| missing("resource not found"))?;
+                let config: Value = row.get(0);
+                let service: ServiceGroupConfig =
+                    serde_json::from_value(config.clone()).map_err(internal)?;
+                drop(slot);
+                let demand = if service.snapshot_id.is_empty() {
+                    None
+                } else {
+                    let source = raw_node(&controller, &service.source_node).await?;
+                    Some(
+                        controller
+                            .snapshot_demand(&source, &service.snapshot_id)
+                            .await
+                            .map_err(internal)?,
+                    )
+                };
+                service_snapshot = Some((config, demand));
+            } else if slot
                 .as_ref()
                 .unwrap()
                 .query_opt(
@@ -2186,7 +2378,11 @@ async fn adopt_resource(
         .await
         .map_err(internal)?;
     controller.lock(&tx).await.map_err(internal)?;
-    ensure_owner(&tx, &controller.0.name, &item.group, &item.owner).await?;
+    if item.kind == "network" && item.key == "default" {
+        item.owner = "system".into();
+    } else {
+        ensure_owner(&tx, &controller.0.name, &item.group, &item.owner).await?;
+    }
     if let Some(node) = &item.node {
         if allowed_nodes(&tx, &controller.0.name, &item.group)
             .await?
@@ -2233,24 +2429,13 @@ async fn adopt_resource(
             }
             // Existing members already carry compute and disk allocations.
             // New members will pass the normal service admission check.
-            config["autoscale"]["min"] = json!(0);
-            let service: ServiceGroupConfig =
-                serde_json::from_value(config.clone()).map_err(internal)?;
-            if !service.snapshot_id.is_empty() {
-                let source = controller
-                    .nodes(&tx)
-                    .await
-                    .map_err(internal)?
-                    .into_iter()
-                    .find(|node| node.endpoint.name == service.source_node)
-                    .ok_or_else(|| unavailable("snapshot source node unavailable"))?;
-                demand = Some(
-                    controller
-                        .snapshot_demand(&source.endpoint, &service.snapshot_id)
-                        .await
-                        .map_err(internal)?,
-                );
+            let (inspected, inspected_demand) = service_snapshot
+                .ok_or_else(|| unavailable("service template inspection unavailable"))?;
+            if config != inspected {
+                return Err(conflict("service group changed during adoption"));
             }
+            config["autoscale"]["min"] = json!(0);
+            demand = inspected_demand;
         }
         validate_named_references(
             &tx,
@@ -2262,35 +2447,53 @@ async fn adopt_resource(
             demand,
         )
         .await?
+    } else if let Some((kind, key)) = raw_base {
+        let target = resource(&tx, &controller.0.name, &kind, &key)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| conflict("adopt RAW overlay base first"))?;
+        if target.pending || target.node != item.node {
+            return Err(conflict("RAW overlay base is unavailable on this node"));
+        }
+        let permission_target = if kind == "snapshot" {
+            resource(
+                &tx,
+                &controller.0.name,
+                "vm",
+                target.reference.as_deref().unwrap_or_default(),
+            )
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| conflict("snapshot owner is unknown"))?
+        } else {
+            target
+        };
+        group_can_use(
+            &tx,
+            &controller.0.name,
+            &permission_target,
+            &item.group,
+            &context,
+        )
+        .await?;
+        vec![(kind, key)]
     } else {
         vec![]
     };
+    if kind == "cephfs" {
+        item.pending = true;
+    }
     reserve_resource(&tx, &controller.0.name, &item).await?;
     set_dependencies(&tx, &controller.0.name, &item.kind, &item.key, &references).await?;
     if kind == "cephfs" {
-        let node = controller
-            .nodes(&tx)
-            .await
-            .map_err(internal)?
-            .into_iter()
-            .find(StoredNode::ready_for_vms)
-            .ok_or_else(|| unavailable("no ready node"))?;
-        let reply = controller
-            .node_request(
-                node.endpoint,
-                Method::PUT,
-                format!("/v1/node/storage/cephfs/{id}"),
-                Bytes::from(
-                    serde_json::to_vec(&json!({"quota_bytes":item.amount.disk_bytes}))
-                        .map_err(internal)?,
-                ),
-                None,
-            )
-            .await
-            .map_err(internal)?;
-        if !reply.status.is_success() {
-            return Err(conflict("CephFS quota could not be configured"));
-        }
+        operations::begin(
+            &tx,
+            &controller.0.name,
+            &item,
+            "update",
+            &json!({"cephfs_adopt":true}),
+        )
+        .await?;
     }
     for snapshot in snapshots {
         reserve_resource(
@@ -2306,6 +2509,143 @@ async fn adopt_resource(
                 name: snapshot.id,
                 node: Some(snapshot.node),
                 reference: Some(id.clone()),
+                amount: Amount {
+                    disk_bytes: i64::try_from(snapshot.stored_bytes).map_err(internal)?,
+                    ..Amount::default()
+                },
+                pending: false,
+            },
+        )
+        .await?;
+    }
+    tx.commit().await.map_err(internal)?;
+    drop(slot);
+    if kind == "cephfs" {
+        operations::adopt_cephfs_quota(&controller, &item).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn adopt_legacy_snapshots(
+    controller: &Controller,
+    id: &str,
+    body: Adoption,
+) -> Http<StatusCode> {
+    let snapshots = all_snapshots(controller).await?;
+    let selected = snapshots
+        .iter()
+        .find(|snapshot| snapshot.id == id)
+        .ok_or_else(|| missing("snapshot not found"))?;
+    if selected.vm_id.is_empty() || !valid_name(&selected.vm_id) {
+        return Err(conflict(
+            "snapshot has no verifiable originating VM identity",
+        ));
+    }
+    let vm = &selected.vm_id;
+    let _vm_operation = operations::lock(controller, "vm", vm).await?;
+    let mut snapshot_locks = Vec::new();
+    let mut ids: Vec<_> = snapshots
+        .iter()
+        .filter(|snapshot| &snapshot.vm_id == vm)
+        .map(|snapshot| snapshot.id.as_str())
+        .collect();
+    ids.sort_unstable();
+    for id in ids {
+        snapshot_locks.push(operations::lock(controller, "snapshot", id).await?);
+    }
+    // Read the authoritative catalog again after locking the ownership units.
+    let confirmed = all_snapshots(controller).await?;
+    if !confirmed
+        .iter()
+        .any(|snapshot| snapshot.id == selected.id && &snapshot.vm_id == vm)
+    {
+        return Err(conflict("snapshot changed during adoption"));
+    }
+    let cluster = &controller.0.name;
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    ensure_owner(&tx, cluster, &body.group_id, &body.owner_id).await?;
+    let parent = if let Some(parent) = resource(&tx, cluster, "vm", vm).await.map_err(internal)? {
+        if parent.pending || parent.group != body.group_id || parent.owner != body.owner_id {
+            return Err(conflict("snapshot must inherit the existing VM ownership"));
+        }
+        parent
+    } else {
+        if tx
+            .query_opt(
+                "SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND id=$2",
+                &[cluster, vm],
+            )
+            .await
+            .map_err(internal)?
+            .is_some()
+        {
+            return Err(conflict("adopt the originating VM first"));
+        }
+        let name = body.display_name.unwrap_or_else(|| {
+            if selected.vm_name.is_empty() {
+                vm.clone()
+            } else {
+                selected.vm_name.clone()
+            }
+        });
+        group_name(&name)?;
+        let parent = Resource {
+            kind: "vm".into(),
+            key: vm.clone(),
+            group: body.group_id,
+            owner: body.owner_id,
+            visibility: "private".into(),
+            description: String::new(),
+            name,
+            node: Some(selected.node.clone()),
+            reference: None,
+            amount: Amount::default(),
+            pending: false,
+        };
+        reserve_resource(&tx, cluster, &parent).await?;
+        parent
+    };
+    let allowed = allowed_nodes(&tx, cluster, &parent.group).await?;
+    for snapshot in confirmed.iter().filter(|snapshot| &snapshot.vm_id == vm) {
+        if snapshot.state == api::SnapshotState::Saving
+            || allowed
+                .as_ref()
+                .is_some_and(|nodes| !nodes.contains(&snapshot.node))
+        {
+            return Err(conflict("snapshot is pending or outside the group's nodes"));
+        }
+        if let Some(existing) = resource(&tx, cluster, "snapshot", &snapshot.id)
+            .await
+            .map_err(internal)?
+        {
+            if existing.reference.as_deref() != Some(vm)
+                || existing.group != parent.group
+                || existing.owner != parent.owner
+            {
+                return Err(conflict("existing snapshot ownership differs from its VM"));
+            }
+            continue;
+        }
+        reserve_resource(
+            &tx,
+            cluster,
+            &Resource {
+                kind: "snapshot".into(),
+                key: snapshot.id.clone(),
+                group: parent.group.clone(),
+                owner: parent.owner.clone(),
+                visibility: parent.visibility.clone(),
+                description: parent.description.clone(),
+                name: snapshot.id.clone(),
+                node: Some(snapshot.node.clone()),
+                reference: Some(vm.clone()),
                 amount: Amount {
                     disk_bytes: i64::try_from(snapshot.stored_bytes).map_err(internal)?,
                     ..Amount::default()
@@ -2408,6 +2748,9 @@ async fn transfer_resources(
         {
             return Err(forbidden("node_not_allowed"));
         }
+        if item.kind == "network" && item.key == "default" {
+            continue; // Infrastructure grants remain explicit and unchanged.
+        }
         // Validate the permissions of every attachment after the proposed transfer.
         if item.group != body.target_group_id || item.owner != body.target_owner_id {
             let rows=tx.query("SELECT consumer_kind,consumer_key,target_kind,target_key FROM remu_access_dependency WHERE cluster=$1 AND ((consumer_kind=$2 AND consumer_key=$3) OR (target_kind=$2 AND target_key=$3))",&[cluster,&item.kind,&item.key]).await.map_err(internal)?;
@@ -2477,6 +2820,10 @@ async fn transfer_resources(
         .ok_or_else(|| conflict("quota_exceeded"))?;
     limits.check(allocated, reserved, total)?;
     for item in items.values() {
+        if item.kind == "network" && item.key == "default" {
+            tx.execute("UPDATE remu_access_resource SET group_id=$3,owner_id='system' WHERE cluster=$1 AND kind='network' AND resource_key=$2", &[cluster,&item.key,&body.target_group_id]).await.map_err(internal)?;
+            continue;
+        }
         if item.group != body.target_group_id {
             if let Some(row)=tx.query_opt("SELECT permission FROM remu_access_share WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND recipient_group_id=$4",&[cluster,&item.kind,&item.key,&item.group]).await.map_err(internal)? {
                 let permission:String=row.get(0);
@@ -2517,6 +2864,26 @@ fn decorate(value: &mut Value, item: &Resource, rights: Rights, restricted: bool
         object.insert("visibility".into(), json!(item.visibility));
         object.insert("description".into(), json!(item.description));
         object.insert("permissions".into(), json!(rights));
+    }
+}
+
+fn decorate_snapshot(value: &mut Value, parent: &Resource, permission: Rights, restricted: bool) {
+    if restricted && !permission.use_resource && !permission.manage {
+        if let Some(fields) = value.as_object_mut() {
+            fields.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "id" | "vm_id" | "state" | "type" | "stored_bytes" | "created_at_unix_ms"
+                )
+            });
+        }
+    }
+    if let Some(fields) = value.as_object_mut() {
+        fields.insert("vm_name".into(), json!(parent.name));
+        fields.insert("group_id".into(), json!(parent.group));
+        fields.insert("owner_id".into(), json!(parent.owner));
+        fields.insert("visibility".into(), json!(parent.visibility));
+        fields.insert("permissions".into(), json!(permission));
     }
 }
 
@@ -2604,7 +2971,11 @@ async fn filter_list(
                     .await
                     .map_err(internal)?
             {
-                decorate(&mut entry, &item, rights, !context.actor.admin);
+                if kind == "snapshot" {
+                    decorate_snapshot(&mut entry, &item, rights, !context.actor.admin);
+                } else {
+                    decorate(&mut entry, &item, rights, !context.actor.admin);
+                }
                 if let Some(group) = &context.view_group {
                     entry["group_use"] = json!(
                         group_can_use(client, &controller.0.name, &item, group, context)
@@ -2919,7 +3290,7 @@ async fn guard(
                         .await
                         .map_err(internal)?;
                     require(permission, Action::View)?;
-                    decorate(value, &item, permission, !context.actor.admin);
+                    decorate_snapshot(value, &item, permission, !context.actor.admin);
                 } else if !context.actor.admin {
                     return Err(missing("snapshot not found"));
                 }
@@ -2958,6 +3329,9 @@ async fn guard(
                                 .map_err(internal)?,
                             Action::Delete,
                         )?;
+                        if parent.pending {
+                            return Err(conflict("parent VM operation pending"));
+                        }
                         if has_dependents(&tx, &controller.0.name, item).await? {
                             return Err(conflict("snapshot_in_use"));
                         }
@@ -3145,22 +3519,59 @@ async fn guard(
                 .map_err(internal)?,
             Action::Delete,
         )?;
-        if has_dependents(&tx, &controller.0.name, &current).await? {
-            return Err(conflict("resource_in_use"));
+        let dependents = tx.query(&format!("{RECORD} WHERE cluster=$1 AND (kind,resource_key) IN (SELECT consumer_kind,consumer_key FROM remu_access_dependency WHERE cluster=$1 AND target_kind=$2 AND target_key=$3)"), &[&controller.0.name,&current.kind,&current.key]).await.map_err(internal)?;
+        if !dependents.is_empty() {
+            let count = dependents.len();
+            let mut visible = Vec::new();
+            for row in dependents {
+                let dependent = Resource::from_row(row);
+                if rights(&tx, &controller.0.name, context, &dependent)
+                    .await
+                    .map_err(internal)?
+                    .view
+                {
+                    let id = if dependent.kind == "raw" {
+                        dependent.key.replace('/', ":")
+                    } else {
+                        dependent.key
+                    };
+                    visible.push(json!({"kind":dependent.kind,"id":id,"name":dependent.name}));
+                }
+            }
+            return Err(Error(
+                StatusCode::CONFLICT,
+                "resource_in_use".into(),
+                Some(json!({"count":count,"resources":visible})),
+            ));
         }
         let mut detail = json!({"actor":context.actor.id,"admin":context.actor.admin});
         if kind == "vm" {
             let options = Query::<VmDelete>::try_from_uri(request.uri())
                 .map_err(|_| bad("invalid VM delete options"))?
                 .0;
-            if options.delete_root_volume {
+            if let Some(row) = tx.query_opt("SELECT detail FROM remu_access_operation WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND operation='delete'", &[&controller.0.name,&key]).await.map_err(internal)? {
+                let saved: Value = row.get(0);
+                if saved["approved"] == true {
+                    if saved["delete_root_volume"] != options.delete_root_volume || saved["delete_snapshots"] != options.delete_snapshots {
+                        return Err(conflict("VM deletion is already in progress with different options"));
+                    }
+                    detail = saved;
+                }
+            }
+            if detail["approved"] != true && options.delete_root_volume {
                 let row=tx.query_opt("SELECT node,request->'boot'->>'disk' FROM remu_cluster_vm WHERE cluster=$1 AND id=$2",&[&controller.0.name,&key]).await.map_err(internal)?.ok_or_else(||missing("VM not found"))?;
                 if let Some(disk) = row
                     .get::<_, Option<String>>(1)
                     .filter(|disk| !disk.is_empty())
                 {
-                    check_root_delete(&tx, &controller.0.name, &row.get::<_, String>(0), &disk)
-                        .await?;
+                    check_root_delete(
+                        &tx,
+                        &controller.0.name,
+                        &row.get::<_, String>(0),
+                        &disk,
+                        &key,
+                    )
+                    .await?;
                 }
             }
             detail["delete_root_volume"] = json!(options.delete_root_volume);
@@ -3170,7 +3581,9 @@ async fn guard(
         if changed == 0 {
             return Err(conflict("resource operation pending"));
         }
-        operations::begin(&tx, &controller.0.name, &item, "delete", &detail).await?;
+        if detail["approved"] != true {
+            operations::begin(&tx, &controller.0.name, &item, "delete", &detail).await?;
+        }
         tx.commit().await.map_err(internal)?;
         Some(operation)
     } else {
@@ -3203,6 +3616,9 @@ async fn guard(
             .await
             .map_err(internal)?;
         controller.lock(&tx).await.map_err(internal)?;
+        if kind == "vm" && tx.query_opt("SELECT 1 FROM remu_access_operation WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND detail->>'approved'='true'", &[&controller.0.name,&key]).await.map_err(internal)?.is_some() {
+            return Err(unavailable("VM deletion is awaiting recovery"));
+        }
         tx.execute("UPDATE remu_access_resource SET pending=false,deleting=false WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND deleting",&[&controller.0.name,&kind,&key]).await.map_err(internal)?;
         operations::finish(&tx, &controller.0.name, kind, &key)
             .await
@@ -3240,6 +3656,22 @@ async fn guard(
     if method == Method::GET && !nested {
         return rewrite_response(response, async |v| {
             decorate(v, &item, permission, !context.actor.admin);
+            Ok(())
+        })
+        .await;
+    }
+    if kind == "vm" && nested && method == Method::GET && parts.get(2) == Some(&"snapshots") {
+        return rewrite_response(response, async |value| {
+            if let Some(items) = value.as_array_mut() {
+                for snapshot in items {
+                    decorate_snapshot(snapshot, &item, permission, !context.actor.admin);
+                }
+            } else {
+                if value["vm_id"].as_str() != Some(item.key.as_str()) {
+                    return Err(missing("snapshot not found"));
+                }
+                decorate_snapshot(value, &item, permission, !context.actor.admin);
+            }
             Ok(())
         })
         .await;
@@ -3489,7 +3921,21 @@ async fn create_raw_variant(
                 .map_err(internal)?
                 .ok_or_else(|| forbidden("snapshot owner is unknown"))?;
                 group_can_use(client, &controller.0.name, &parent, group, context).await?;
+                if snapshot.pending || snapshot.node.as_deref() != Some(node.as_str()) {
+                    return Err(conflict(
+                        "snapshot must be available on the RAW target node",
+                    ));
+                }
                 dependencies.push((snapshot.kind, snapshot.key));
+                drop(slot);
+                if size.is_none() {
+                    let endpoint = raw_node(controller, &node).await?;
+                    let demand = controller
+                        .snapshot_demand(&endpoint, id)
+                        .await
+                        .map_err(|error| unavailable(error.to_string()))?;
+                    size = Some(i64::try_from(demand.disk_bytes).map_err(internal)?);
+                }
             }
         }
         (
@@ -4266,9 +4712,27 @@ pub(in crate::cluster) struct VmAdmission {
     pub owner: String,
     pub display_name: String,
     pub visibility: String,
-    pub nodes: Option<HashSet<String>>,
     pub dependencies: Vec<(String, String)>,
     pub disk_name: Option<String>,
+}
+
+pub(in crate::cluster) async fn vm_placement_nodes(
+    client: &impl GenericClient,
+    cluster: &str,
+    service: Option<&str>,
+) -> Http<Option<HashSet<String>>> {
+    let group = if let Some(service) = service {
+        resource(client, cluster, "service_group", service)
+            .await
+            .map_err(internal)?
+            .map(|item| item.group)
+    } else {
+        current().and_then(|context| context.group)
+    };
+    match group {
+        Some(group) => allowed_nodes(client, cluster, &group).await,
+        None => Ok(None),
+    }
 }
 
 pub(in crate::cluster) async fn vm_admission(
@@ -4277,6 +4741,7 @@ pub(in crate::cluster) async fn vm_admission(
     service: Option<&str>,
     request: &crate::api::Request,
     original: Option<&crate::api::Request>,
+    target: &str,
 ) -> Http<Option<VmAdmission>> {
     let (group, owner, display_name, visibility, dependencies, disk_name) = if let Some(service) =
         service
@@ -4332,7 +4797,12 @@ pub(in crate::cluster) async fn vm_admission(
             }
             refs
         } else {
-            vm_references(client, cluster, &context, &group, source, None).await?
+            let source_node = if source.source_node.is_empty() {
+                target
+            } else {
+                source.source_node.as_str()
+            };
+            vm_references(client, cluster, &context, &group, source, Some(source_node)).await?
         };
         dependencies.dedup();
         let disk_name = if !source.snapshot_template_id.is_empty()
@@ -4355,13 +4825,11 @@ pub(in crate::cluster) async fn vm_admission(
     } else {
         return Ok(None);
     };
-    let nodes = allowed_nodes(client, cluster, &group).await?;
     Ok(Some(VmAdmission {
         group,
         owner,
         display_name,
         visibility,
-        nodes,
         dependencies,
         disk_name,
     }))
@@ -4424,8 +4892,8 @@ async fn vm_references(
         {
             continue;
         }
-        let item = reference_resource(client, cluster, kinds, value, node).await?;
-        group_can_use(client, cluster, &item, group, context).await?;
+        let item =
+            authorized_reference(client, cluster, kinds, value, node, group, context).await?;
         references.push((item.kind, item.key));
     }
     for disk in &boot.data_disks {
@@ -4471,7 +4939,8 @@ async fn group_can_use(
     let actor_rights = rights(client, cluster, context, item)
         .await
         .map_err(internal)?;
-    if item.group == group
+    if !(item.kind == "network" && item.key == "default")
+        && item.group == group
         && actor_rights.use_resource
         && (context.actor.admin || context.actor.id == item.owner)
     {
@@ -4480,6 +4949,33 @@ async fn group_can_use(
     if item.visibility!="private" && client.query_opt("SELECT 1 FROM remu_access_share WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND recipient_group_id=$4 AND permission='use'", &[&cluster,&item.kind,&item.key,&group]).await.map_err(internal)?.is_some() && actor_rights.use_resource {return Ok(());}
     Err(forbidden(
         "resource use permission is required for the selected group",
+    ))
+}
+
+async fn authorized_reference(
+    client: &impl GenericClient,
+    cluster: &str,
+    kinds: &[&str],
+    reference: &str,
+    node: Option<&str>,
+    group: &str,
+    context: &Context,
+) -> Http<Resource> {
+    // Several independent artifact registrations may point at the same
+    // content-addressed node file. Prefer the selected group's authorized
+    // registration and record its identity instead of rejecting the path.
+    let rows = client.query(&format!("{RECORD} WHERE cluster=$1 AND kind=ANY($2) AND reference=$3 AND NOT pending AND (node IS NULL OR $4::text IS NULL OR node=$4) ORDER BY (group_id=$5) DESC,(owner_id=$6) DESC,resource_key"),
+        &[&cluster,&kinds,&reference,&node,&group,&context.actor.id]).await.map_err(internal)?;
+    for row in rows {
+        let item = Resource::from_row(row);
+        match group_can_use(client, cluster, &item, group, context).await {
+            Ok(()) => return Ok(item),
+            Err(error) if error.0 == StatusCode::FORBIDDEN => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(forbidden(
+        "a registered resource with group use permission is required",
     ))
 }
 
@@ -4527,15 +5023,6 @@ pub(super) async fn validate_vm_request(
             return Err(forbidden("node_not_allowed"));
         }
     }
-    let mut require_node = |node: &str| -> Http<()> {
-        if target.is_some_and(|target| target != node)
-            || allowed.as_ref().is_some_and(|nodes| !nodes.contains(node))
-        {
-            return Err(forbidden("node_not_allowed"));
-        }
-        allowed = Some(HashSet::from([node.to_owned()]));
-        Ok(())
-    };
     if !request.snapshot_template_id.is_empty() {
         snapshot_use(
             client,
@@ -4548,6 +5035,56 @@ pub(super) async fn validate_vm_request(
         .await?;
         return Ok(allowed);
     }
+    if request.source_node.is_empty() && target.is_none() {
+        if request
+            .boot
+            .as_ref()
+            .is_some_and(|boot| !boot.overlay_base.is_empty())
+        {
+            return Err(bad("overlay creation requires a node"));
+        }
+        let mut candidates = HashSet::new();
+        let mut rejected = None;
+        for node in controller.nodes(client).await.map_err(internal)? {
+            let name = &node.endpoint.name;
+            if allowed
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(name))
+            {
+                continue;
+            }
+            match vm_references(
+                client,
+                &controller.0.name,
+                &context,
+                group,
+                request,
+                Some(name),
+            )
+            .await
+            {
+                Ok(_) => {
+                    candidates.insert(name.clone());
+                }
+                Err(error) => {
+                    rejected = Some(error);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Err(rejected.unwrap_or_else(|| conflict("no_eligible_node")));
+        }
+        return Ok(Some(candidates));
+    }
+    let mut require_node = |node: &str| -> Http<()> {
+        if target.is_some_and(|target| target != node)
+            || allowed.as_ref().is_some_and(|nodes| !nodes.contains(node))
+        {
+            return Err(forbidden("node_not_allowed"));
+        }
+        allowed = Some(HashSet::from([node.to_owned()]));
+        Ok(())
+    };
     let boot = request
         .boot
         .as_mut()
@@ -4577,9 +5114,16 @@ pub(super) async fn validate_vm_request(
         } else {
             Some(request.source_node.as_str())
         };
-        let resource =
-            reference_resource(client, &controller.0.name, kinds, reference, source).await?;
-        group_can_use(client, &controller.0.name, &resource, group, &context).await?;
+        let resource = authorized_reference(
+            client,
+            &controller.0.name,
+            kinds,
+            reference,
+            source,
+            group,
+            &context,
+        )
+        .await?;
         if let Some(node) = resource.node.as_deref() {
             if request.source_node.is_empty() {
                 require_node(node)?;
@@ -4652,12 +5196,18 @@ pub(super) async fn prepare_inline_volume(
     controller: &Controller,
     request: &mut crate::api::Request,
     target: Option<&str>,
+    eligible: Option<&HashSet<String>>,
 ) -> Http<Option<String>> {
     let Some(context) = current() else {
         return Ok(None);
     };
     let Some(group) = context.group.as_deref() else {
         return Ok(None);
+    };
+    let requested_lans = if request.boot.as_ref().is_some_and(|boot| !boot.no_network) {
+        crate::net::lan_requests(request).map_err(|error| bad(error.to_string()))?
+    } else {
+        vec![]
     };
     let Some(boot) = request.boot.as_mut() else {
         return Ok(None);
@@ -4690,12 +5240,25 @@ pub(super) async fn prepare_inline_volume(
     if !boot.overlay_base.is_empty() && target.is_none() {
         return Err(bad("overlay creation requires the base node"));
     }
+    let ready_networks: HashSet<(String, String)> = {
+        let slot = controller.db().await.map_err(internal)?;
+        slot.as_ref().unwrap().query(
+            "SELECT nn.node,nn.network FROM remu_cluster_node_network nn
+             JOIN remu_cluster_network net ON net.cluster=nn.cluster AND net.name=nn.network
+             WHERE nn.cluster=$1 AND nn.ready AND nn.applied_generation=net.generation AND NOT net.deleting",
+            &[&controller.0.name],
+        ).await.map_err(internal)?.into_iter().map(|row| (row.get(0),row.get(1))).collect()
+    };
     let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
     let candidate = nodes
         .into_iter()
         .filter(|node| {
             node.ready_for_vms()
                 && target.is_none_or(|target| node.endpoint.name == target)
+                && eligible.is_none_or(|nodes| nodes.contains(&node.endpoint.name))
+                && requested_lans.iter().all(|lan| {
+                    ready_networks.contains(&(node.endpoint.name.clone(), lan.name.clone()))
+                })
                 && allowed
                     .as_ref()
                     .is_none_or(|nodes| nodes.contains(&node.endpoint.name))
@@ -4807,6 +5370,10 @@ pub(in crate::cluster) async fn reserve_vm(
             },
         )
         .await?;
+        client.execute(
+            "INSERT INTO remu_access_operation(cluster,kind,resource_key,operation,detail) VALUES($1,'raw',$2,'create',$3)",
+            &[&cluster,&key,&json!({"inline_vm":guest.id})],
+        ).await.map_err(internal)?;
         dependencies.push(("raw".into(), key));
     }
     set_dependencies(client, cluster, "vm", &guest.id, &dependencies).await?;
@@ -4986,7 +5553,7 @@ pub(super) async fn validate_vm_settings(
     client: &impl GenericClient,
     cluster: &str,
     vm: &str,
-    original_name: &str,
+    original: &crate::api::Request,
     request: &mut crate::api::Request,
     guest: &mut Guest,
 ) -> Http<()> {
@@ -5007,17 +5574,127 @@ pub(super) async fn validate_vm_settings(
         return Ok(());
     };
     let context = ctx()?;
-    let references = vm_references(
+    // Cached paths copied during placement are not resource identifiers. Keep
+    // the approved dependencies for unchanged settings; authorize only new
+    // attachments in the current group.
+    let mut changed = request.clone();
+    let old = original
+        .boot
+        .as_ref()
+        .ok_or_else(|| bad("boot settings required"))?;
+    let boot = changed
+        .boot
+        .as_mut()
+        .ok_or_else(|| bad("boot settings required"))?;
+    let mut unchanged_artifacts = Vec::new();
+    for (old_path, new_path) in [
+        (&old.kernel, &mut boot.kernel),
+        (&old.initrd, &mut boot.initrd),
+        (&old.seed, &mut boot.seed),
+        (&old.bios, &mut boot.bios),
+    ] {
+        if old_path == new_path {
+            if !old_path.is_empty() {
+                unchanged_artifacts.push(old_path.clone());
+            }
+            new_path.clear();
+        }
+    }
+    let same_share = boot.shared_folder == old.shared_folder;
+    if same_share {
+        boot.shared_folder.clear();
+    }
+    boot.disk.clear();
+    boot.overlay_base.clear();
+    boot.cdrom.clear();
+    let retained_data: Vec<_> = boot
+        .data_disks
+        .iter()
+        .filter(|disk| old.data_disks.contains(disk))
+        .cloned()
+        .collect();
+    boot.data_disks
+        .retain(|disk| !old.data_disks.contains(disk));
+    let old_lans = if old.no_network {
+        vec![]
+    } else {
+        crate::net::lan_requests(original)
+            .map_err(|error| bad(error.to_string()))?
+            .into_iter()
+            .map(|lan| lan.name)
+            .collect::<Vec<_>>()
+    };
+    let new_lans = if boot.no_network {
+        vec![]
+    } else {
+        crate::net::lan_requests(request)
+            .map_err(|error| bad(error.to_string()))?
+            .into_iter()
+            .map(|lan| lan.name)
+            .collect::<Vec<_>>()
+    };
+    let same_lans = old_lans == new_lans;
+    if same_lans {
+        boot.no_network = true;
+    }
+    let mut references = vm_references(
         client,
         cluster,
         &context,
         &item.group,
-        request,
+        &changed,
         item.node.as_deref(),
     )
     .await?;
+    let rows = client.query(
+        "SELECT r.kind,r.resource_key,r.reference FROM remu_access_dependency d JOIN remu_access_resource r ON r.cluster=d.cluster AND r.kind=d.target_kind AND r.resource_key=d.target_key WHERE d.cluster=$1 AND d.consumer_kind='vm' AND d.consumer_key=$2",
+        &[&cluster,&vm],
+    ).await.map_err(internal)?;
+    let source: Option<crate::api::Request> = client
+        .query_one(
+            "SELECT source_request FROM remu_cluster_vm WHERE cluster=$1 AND id=$2",
+            &[&cluster, &vm],
+        )
+        .await
+        .map_err(internal)?
+        .get::<_, Option<Value>>(0)
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(internal)?;
+    if let Some(source_boot) = source.as_ref().and_then(|source| source.boot.as_ref()) {
+        for (old_path, source_path) in [
+            (&old.kernel, &source_boot.kernel),
+            (&old.initrd, &source_boot.initrd),
+            (&old.seed, &source_boot.seed),
+            (&old.bios, &source_boot.bios),
+        ] {
+            if unchanged_artifacts.contains(old_path) && !source_path.is_empty() {
+                unchanged_artifacts.push(source_path.clone());
+            }
+        }
+    }
+    for row in rows {
+        let kind: String = row.get(0);
+        let key: String = row.get(1);
+        let reference: Option<String> = row.get(2);
+        let keep = match kind.as_str() {
+            "snapshot" | "raw" | "iso" => true,
+            "rbd" => reference
+                .as_ref()
+                .is_some_and(|path| path == &old.disk || retained_data.contains(path)),
+            "artifact" => reference
+                .as_ref()
+                .is_some_and(|path| unchanged_artifacts.contains(path)),
+            "network" => same_lans,
+            "cephfs" => same_share,
+            _ => false,
+        };
+        if keep {
+            references.push((kind, key));
+        }
+    }
     set_dependencies(client, cluster, "vm", vm, &references).await?;
-    if request.name != original_name {
+    if request.name != original.name {
         group_name(&request.name)?;
         client.execute("UPDATE remu_access_resource SET display_name=$3 WHERE cluster=$1 AND kind='vm' AND resource_key=$2",&[&cluster,&vm,&request.name]).await.map_err(|_|conflict("resource name already exists"))?;
         request.name = internal_name(&item.group, "vm", &request.name);
@@ -5031,6 +5708,7 @@ pub(super) async fn check_root_delete(
     cluster: &str,
     node: &str,
     path: &str,
+    vm: &str,
 ) -> Http<Option<Resource>> {
     let context = ctx()?;
     let rows=client.query(&format!("{RECORD} WHERE cluster=$1 AND kind IN ('raw','rbd') AND reference=$2 AND (node IS NULL OR node=$3)"),&[&cluster,&path,&node]).await.map_err(internal)?;
@@ -5042,6 +5720,13 @@ pub(super) async fn check_root_delete(
                 .map_err(internal)?,
             Action::Delete,
         )?;
+        if item.pending {
+            return Err(conflict("root volume operation pending"));
+        }
+        if client.query_opt("SELECT 1 FROM remu_access_dependency WHERE cluster=$1 AND target_kind=$2 AND target_key=$3 AND NOT (consumer_kind='vm' AND consumer_key=$4) LIMIT 1",
+            &[&cluster, &item.kind, &item.key, &vm]).await.map_err(internal)?.is_some() {
+            return Err(conflict("root volume is in use"));
+        }
         Ok(Some(item))
     } else if context.enabled && !context.actor.admin {
         Err(forbidden("root volume ownership is unknown"))
@@ -5303,7 +5988,7 @@ pub(super) async fn remove_snapshot_record(
     release_resource(&tx, &controller.0.name, "snapshot", id)
         .await
         .map_err(internal)?;
-    tx.execute("DELETE FROM remu_access_resource r WHERE r.cluster=$1 AND r.kind='vm' AND r.resource_key=$2 AND r.vms=0 AND NOT EXISTS(SELECT 1 FROM remu_access_resource s WHERE s.cluster=r.cluster AND s.kind='snapshot' AND s.reference=r.resource_key)",&[&controller.0.name,&vm]).await.map_err(internal)?;
+    tx.execute("DELETE FROM remu_access_resource r WHERE r.cluster=$1 AND r.kind='vm' AND r.resource_key=$2 AND r.vms=0 AND NOT r.pending AND NOT EXISTS(SELECT 1 FROM remu_access_resource s WHERE s.cluster=r.cluster AND s.kind='snapshot' AND s.reference=r.resource_key)",&[&controller.0.name,&vm]).await.map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     Ok(())
 }

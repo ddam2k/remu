@@ -805,6 +805,12 @@ fn ensure_unused_link(volumes: &Path, file: &Metadata, name: &str, error: &str) 
     Ok(())
 }
 
+pub(crate) fn check_removable(volumes: &Path, path: &Path) -> Result<()> {
+    let (_data, _) = lock_data(volumes, path, true)?;
+    info(path)?;
+    Ok(())
+}
+
 pub(crate) fn remove(volumes: &Path, path: &Path) -> Result<()> {
     let (_data, _) = lock_data(volumes, path, true)?;
     info(path)?;

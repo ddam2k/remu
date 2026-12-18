@@ -16,13 +16,22 @@ impl Controller {
         }
     }
 
-    async fn claim_group(&self) -> Result<Option<(ServiceGroupConfig, i64, bool)>> {
+    async fn claim_group(
+        &self,
+    ) -> Result<
+        Option<(
+            ServiceGroupConfig,
+            i64,
+            bool,
+            routes::access::operations::OperationLock,
+        )>,
+    > {
         let mut slot = self.db().await?;
         let tx = slot.as_mut().unwrap().transaction().await?;
         let row = tx
             .query_opt(
                 "SELECT name,config,next_index,deleting FROM remu_cluster_service_group
-            WHERE cluster=$1 AND next_attempt<=clock_timestamp()
+            WHERE cluster=$1 AND (next_attempt<=clock_timestamp() OR next_attempt>clock_timestamp()+interval '1 minute')
             ORDER BY next_attempt,name LIMIT 1 FOR UPDATE SKIP LOCKED",
                 &[&self.0.name],
             )
@@ -31,13 +40,20 @@ impl Controller {
             return Ok(None);
         };
         let name: String = row.get(0);
+        let Some(guard) =
+            routes::access::operations::try_lock(self, "service_reconcile", &name).await?
+        else {
+            tx.execute("UPDATE remu_cluster_service_group SET next_attempt=clock_timestamp()+interval '5 seconds' WHERE cluster=$1 AND name=$2", &[&self.0.name,&name]).await?;
+            tx.commit().await?;
+            return Ok(None);
+        };
         let config: ServiceGroupConfig = serde_json::from_value(row.get::<_, Value>(1))?;
         let index: i64 = row.get(2);
         let deleting: bool = row.get(3);
-        tx.execute("UPDATE remu_cluster_service_group SET next_attempt=clock_timestamp()+interval '30 minutes'
+        tx.execute("UPDATE remu_cluster_service_group SET next_attempt=clock_timestamp()+interval '10 seconds'
             WHERE cluster=$1 AND name=$2", &[&self.0.name,&name]).await?;
         tx.commit().await?;
-        Ok(Some((config, index + 1, deleting)))
+        Ok(Some((config, index + 1, deleting, guard)))
     }
 
     async fn finish_group(
@@ -63,7 +79,7 @@ impl Controller {
     }
 
     async fn reconcile_group_once(&self) -> Result<()> {
-        let Some((config, index, deleting)) = self.claim_group().await? else {
+        let Some((config, index, deleting, _guard)) = self.claim_group().await? else {
             return Ok(());
         };
         let name = config.name.clone();
@@ -158,18 +174,19 @@ impl Controller {
         let _operation = access::lock_vm_operation(self, id)
             .await
             .map_err(|error| anyhow::anyhow!(error.1))?;
+        self.cleanup_group_member_locked(name, id).await
+    }
+
+    pub(super) async fn cleanup_group_member_locked(&self, name: &str, id: &str) -> Result<()> {
+        use super::routes::access;
         let mut slot = self.db().await?;
         let tx = slot.as_mut().unwrap().transaction().await?;
         self.lock(&tx).await?;
         tx.query_one("SELECT set_config('remu.service_id',$1,true)", &[&name])
             .await?;
-        if access::resource(&tx, &self.0.name, "service_group", name)
-            .await?
-            .is_none()
-        {
+        let Some(row) = tx.query_opt("SELECT v.node,v.observed,v.guest->>'state' FROM remu_cluster_vm v JOIN remu_cluster_service_member m ON m.cluster=v.cluster AND m.vm_id=v.id WHERE v.cluster=$1 AND v.id=$2 AND m.group_name=$3 FOR UPDATE OF v", &[&self.0.name,&id,&name]).await? else {
             return Ok(());
-        }
-        let row = tx.query_one("SELECT node, observed, guest->>'state' FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 FOR UPDATE", &[&self.0.name,&id]).await?;
+        };
         let node: String = row.get(0);
         let observed: bool = row.get(1);
         let state: String = row.get(2);
@@ -180,7 +197,22 @@ impl Controller {
         ensure!(tx.query_opt("SELECT 1 FROM remu_access_dependency WHERE cluster=$1 AND target_kind='vm' AND target_key=$2 LIMIT 1", &[&self.0.name,&id]).await?.is_none(), "service member is in use");
         ensure!(tx.query_opt("SELECT 1 FROM remu_access_resource WHERE cluster=$1 AND kind='snapshot' AND reference=$2 AND pending LIMIT 1", &[&self.0.name,&id]).await?.is_none(), "snapshot operation pending");
         let marked=tx.execute("UPDATE remu_access_resource SET pending=true,deleting=true WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND (NOT pending OR deleting)", &[&self.0.name,&id]).await?;
-        ensure!(marked == 1, "service member operation pending");
+        let owned = access::resource(&tx, &self.0.name, "vm", id)
+            .await?
+            .is_some();
+        ensure!(!owned || marked == 1, "service member operation pending");
+        if owned {
+            tx.execute(
+                "INSERT INTO remu_access_operation(cluster,kind,resource_key,operation,detail)
+                VALUES($1,'vm',$2,'delete',$3) ON CONFLICT DO NOTHING",
+                &[
+                    &self.0.name,
+                    &id,
+                    &serde_json::json!({"service_group":name,"actor":"system","admin":true}),
+                ],
+            )
+            .await?;
+        }
         let endpoint = self
             .nodes(&tx)
             .await?
@@ -250,6 +282,7 @@ impl Controller {
         .await?;
         if retained {
             tx.execute("UPDATE remu_access_resource SET cpus=0,memory_mib=0,disk_bytes=0,vms=0,pending=false,deleting=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&self.0.name,&id]).await?;
+            tx.execute("DELETE FROM remu_access_operation WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&self.0.name,&id]).await?;
         } else {
             access::release_resource(&tx, &self.0.name, "vm", id).await?;
         }

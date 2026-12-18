@@ -37,6 +37,7 @@ def main():
     parser.add_argument("--remud", default="target/debug/remud")
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--service-initrd", type=Path, help="initramfs running a DHCP-configured HTTP service on port 8080 that returns group-service-ready")
+    parser.add_argument("--share-initrd", type=Path, help="initramfs that mounts remu-share and writes guest-marker after isolation checks")
     parser.add_argument("--ceph", action="store_true", help="use a disposable Ceph cluster")
     parser.add_argument("--iso-root", type=Path, help="the same shared CephFS ISO mount on both nodes")
     parser.add_argument("--vxlan", action="store_true", help="run in an isolated root network and mount namespace")
@@ -102,6 +103,18 @@ def main():
                                 destination = self.connection if source is upstream else upstream
                                 destination.sendall(block)
                 content = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                with failure_lock:
+                    reject = failure.get("before") and failure["method"] == self.command and failure["path"] == self.path
+                    if reject:
+                        failure.update(method=None,path=None,before=False)
+                if reject:
+                    body = b'{"error":"injected start rejection"}'
+                    self.send_response(400)
+                    self.send_header("Content-Type","application/json")
+                    self.send_header("Content-Length",str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 outgoing = request.Request("http://" + second_node + self.path, method=self.command,
                                            data=content if content else None,
                                            headers={key: value for key, value in self.headers.items()
@@ -184,6 +197,22 @@ def main():
             assert call("POST", "groups", {"name": "test", "limits": limit}, actor="admin", key="first-group", addr=second, status=201)[1]["id"]==group["id"]
             group = group["id"]
             call("PUT", f"groups/{group}/members/alice", {"role": "group_admin"}, actor="admin", status=204)
+            reader=call("POST","groups",{"name":"reader","limits":limit},actor="admin",status=201)[1]["id"]
+            call("PUT",f"groups/{reader}/members/reader",{"role":"member"},actor="admin",status=204)
+
+            def verify_share(kind, key, path):
+                share_path=f"resources/{kind}/{key}"
+                call("PATCH",share_path+"/visibility",{"visibility":"group"},status=204)
+                call("GET",path,actor="reader",status=404)
+                call("PUT",share_path+f"/shares/{reader}",{"permission":"view"},status=204)
+                visible=call("GET",path,actor="reader")[1]
+                assert visible["permissions"]["view"] and not visible["permissions"]["use_resource"]
+                call("DELETE",path,actor="reader",status=403)
+                call("PUT",share_path+f"/shares/{reader}",{"permission":"use"},status=204)
+                assert call("GET",path,actor="reader")[1]["permissions"]["use_resource"]
+                call("DELETE",share_path+f"/shares/{reader}",status=204)
+                call("GET",path,actor="reader",status=404)
+
             call("PUT", f"groups/{group}/nodes", {"mode": "selected", "node_ids": ["node-b"]}, actor="admin")
             call("POST", "storage/raw/node-a", {"name": "disallowed", "size_gib": 1}, group=group, status=403)
             call("PUT", f"groups/{group}/nodes", {"mode": "all", "node_ids": []}, actor="admin")
@@ -197,8 +226,17 @@ def main():
             assert sorted(reply[0] for _, reply in results) == [201, 409], results
             node, (_, raw) = next((node, reply) for node, reply in results if reply[0] == 201)
             assert call("GET", f"groups/{group}/quota", addr=second)[1]["disk_bytes"]["allocated"] == 1 << 30
+            verify_share("raw",f"{node}:{raw['name']}",f"storage/raw/{node}/{raw['name']}")
             call("DELETE", f"storage/raw/{node}/{raw['name']}", group=group, addr=second, status=204)
             print("PASS cross-controller quota admission and node selection")
+            with failure_lock:
+                failure.update(method="POST",path="/v1/vms",before=True)
+            rejected = call("POST","vms",{"name":"rejected-vm","boot":{"disk":str(root/"rejected.raw"),"create_disk_gib":1,"firmware":"uefi","memory_mib":256,"cpus":1,"no_network":True}},group=group,target="node-b",status=202)[1]["id"]
+            wait(lambda:call("GET",f"vms/{rejected}")[1]["state"]=="failed","VM failure was not observed")
+            wait(lambda:call("GET",f"groups/{group}/quota")[1]["disk_bytes"]["reserved"]==0,"absent inline RAW reservation remained",seconds=45)
+            assert call("GET",f"groups/{group}/quota")[1]["disk_bytes"]["allocated"]==0
+            call("DELETE",f"vms/{rejected}",status=204)
+            print("PASS failed inline RAW reservation recovery")
 
             with failure_lock:
                 failure.update(method="POST", path="/v1/node/storage/raw")
@@ -249,6 +287,11 @@ def main():
                     device=next(entry["ifname"] for entry in links if entry.get("ifalias")==if_alias)
                     entries=json.loads(subprocess.check_output([*prefix,"bridge","-j","fdb","show","dev",device],text=True))
                     assert any(entry.get("dst")==peer for entry in entries),entries
+                router=call("POST","routers",{"name":"test-router","owner_node":"node-a","interfaces":[{"lan":lan_id}],"rules":[]},group=group,status=201)[1]["name"]
+                verify_share("router",router,f"routers/{router}")
+                call("DELETE",f"networks/{lan_id}",status=409)
+                call("DELETE",f"routers/{router}",status=202)
+                wait(lambda:not any(item["id"]==router for item in call("GET",f"groups/{group}/resources")[1]),"router cleanup did not settle")
                 if args.kernel:
                     call("PUT", f"groups/{group}/quota", {**limit,"disk_bytes":4<<30},actor="admin")
                     kernel=call("POST","resources/artifacts",{"name":"service-kernel","node":"node-a","path":str(args.kernel.resolve()),"size_bytes":args.kernel.stat().st_size,"group_id":group,"owner_id":"alice"},actor="admin",status=201)[1]
@@ -258,6 +301,7 @@ def main():
                     call("POST","service-groups",{**service,"name":"too-many","autoscale":{"min":2,"max":2}},group=group,status=409)
                     svc=call("POST","service-groups",service,group=group,status=201)[1]
                     svc_id=svc["name"]
+                    verify_share("service_group",svc_id,f"service-groups/{svc_id}")
                     def member_started():
                         members=call("GET",f"service-groups/{svc_id}",addr=second)[1]["members"]
                         return members and members[0]["state"]=="running" and members[0]["node"]=="node-b"
@@ -274,6 +318,14 @@ def main():
                         call("PUT",f"groups/{group}/network-policy",{"nat_allowed":False,"external_ports":[port],"ingress_domains":["scale.test"]},actor="admin")
                         rule=call("POST","ingresses",{"name":"elastic-ingress","domain":"scale.test","external_port":port,"path":"/","backend_protocol":"http","target":{"type":"service_group","name":elastic_id}},group=group,status=201)[1]
                         rule_id=rule["name"]
+                        verify_share("ingress",rule_id,f"ingresses/{rule_id}")
+                        if subprocess.run(["sh","-c","command -v openssl"],stdout=subprocess.DEVNULL,check=False).returncode==0:
+                            certificate=root/"test-cert.pem"
+                            private_key=root/"test-key.pem"
+                            subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-subj","/CN=scale.test","-days","1","-keyout",str(private_key),"-out",str(certificate)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                            cert=call("POST","ingress-certificates",{"name":"test-cert","certificate_pem":certificate.read_text(),"private_key_pem":private_key.read_text()},group=group,status=201)[1]["name"]
+                            verify_share("certificate",cert,f"ingress-certificates/{cert}")
+                            call("DELETE",f"ingress-certificates/{cert}",status=204)
                         wait(lambda:any(call("GET",f"ingresses/{rule_id}",addr=controller)[1]["bound"] for controller in (first,second)),"ingress listener did not bind")
                         req=request.Request(f"http://127.0.0.1:{port}/",headers={"Host":"scale.test"})
                         try:
@@ -294,6 +346,21 @@ def main():
                         wait(lambda:call("GET",f"service-groups/{elastic_id}",status=404)[0]==404,"elastic service still exists")
                         call("DELETE","resources/artifacts/"+initrd["id"],status=204)
                         print("PASS demand-driven service scale-out, idle scale-in and quota recovery")
+                    nat_port=int(address().rsplit(":",1)[1])
+                    call("PUT",f"groups/{group}/network-policy",{"nat_allowed":True,"external_ports":[nat_port],"ingress_domains":[]},actor="admin")
+                    nat=call("POST","networks",{"name":"forward-lan","cidr":"10.46.0.0/24","nat":{"enabled":True,"owner_node":"node-a"}},group=group,status=201)[1]["name"]
+                    wait(lambda:call("GET",f"networks/{nat}")[1]["gateway_ready"],"NAT gateway not ready")
+                    forward_service={**service,"name":"forward-service","lan":nat,"autoscale":{"min":0,"max":1}}
+                    target_service=call("POST","service-groups",forward_service,group=group,status=201)[1]["name"]
+                    forward=call("POST","network-forwards",{"name":"test-forward","protocol":"tcp","external_port":nat_port,"target":{"type":"service_group","name":target_service}},group=group,status=201)[1]["name"]
+                    verify_share("forward",forward,f"network-forwards/{forward}")
+                    call("DELETE",f"service-groups/{target_service}",status=409)
+                    call("DELETE",f"network-forwards/{forward}",status=202)
+                    wait(lambda:not any(item["id"]==forward for item in call("GET",f"groups/{group}/resources")[1]),"forward cleanup did not settle")
+                    call("DELETE",f"service-groups/{target_service}",status=(202,204))
+                    wait(lambda:not any(item["id"]==target_service for item in call("GET",f"groups/{group}/resources")[1]),"forward service cleanup did not settle")
+                    call("DELETE",f"networks/{nat}",status=204)
+                    print("PASS router, service, forwarding and ingress share permissions")
                     call("DELETE","storage/raw/node-a/"+disk["name"],status=204)
                     call("DELETE","resources/artifacts/"+kernel["id"],status=204)
                     print("PASS service-group quota, assigned placement and automatic member cleanup")
@@ -307,13 +374,55 @@ def main():
                 call("PUT", f"groups/{group}/quota", {**limit, "disk_bytes": 3 << 30}, actor="admin")
                 rbd = call("POST", "storage/rbd", {"name": "shared-rbd", "size_gib": 1}, group=group, key="rbd-create", status=201)[1]
                 assert call("GET", "storage/rbd/" + rbd["name"], addr=second)[1]["size_bytes"] == 1 << 30
+                verify_share("rbd",rbd["name"],"storage/rbd/"+rbd["name"])
                 call("PUT", "storage/rbd/" + rbd["name"], {"size_gib": 2}, group=group, key="rbd-resize", addr=second)
                 share = call("POST", "storage/cephfs", {"name": "shared-fs", "quota_bytes": 1 << 30}, group=group, status=201)[1]
                 assert call("GET", "storage/cephfs/" + share["name"], addr=second)[1]["quota_bytes"] == 1 << 30
                 call("POST", "storage/rbd", {"name": "excess", "size_gib": 1}, group=group, status=409)
                 assert call("GET", f"groups/{group}/quota")[1]["disk_bytes"]["allocated"] == 3 << 30
-                call("DELETE", "storage/cephfs/" + share["name"], addr=second, status=204)
                 call("DELETE", "storage/rbd/" + rbd["name"], addr=second, status=204)
+                if args.share_initrd and args.kernel and args.iso_root:
+                    recipient=call("POST","groups",{"name":"recipient","limits":{**limit,"disk_bytes":4<<30}},actor="admin",status=201)[1]["id"]
+                    call("PUT",f"groups/{recipient}/members/bob",{"role":"member"},actor="admin",status=204)
+                    sibling=call("POST","storage/cephfs",{"name":"private-sibling","quota_bytes":1<<30},group=group,status=201)[1]
+                    share_root=args.iso_root.parent/"vm-shared"
+                    sibling_file=share_root/sibling["name"]/"sibling-secret"
+                    sibling_file.write_text("private")
+                    kernel=call("POST","resources/artifacts",{"name":"shared-guest-kernel","node":"node-a","path":str(args.kernel.resolve()),"size_bytes":args.kernel.stat().st_size,"group_id":recipient,"owner_id":"bob"},actor="admin",status=201)[1]
+                    initrd=call("POST","resources/artifacts",{"name":"shared-guest-initrd","node":"node-a","path":str(args.share_initrd.resolve()),"size_bytes":args.share_initrd.stat().st_size,"group_id":recipient,"owner_id":"bob"},actor="admin",status=201)[1]
+                    share_path=f"resources/cephfs/{share['name']}"
+                    call("PATCH",share_path+"/visibility",{"visibility":"group"},status=204)
+                    call("PUT",share_path+f"/shares/{recipient}",{"permission":"view"},status=204)
+                    visible=call("GET","storage/cephfs/"+share["name"],actor="bob")[1]
+                    assert not visible["permissions"]["use_resource"] and "export" not in visible
+                    payload={"name":"share-guest","boot":{"disk":str(root/"share-guest.raw"),"create_disk_gib":1,"firmware":"uefi","kernel":kernel["path"],"initrd":initrd["path"],"append":"rdinit=/init console=ttyS0 panic=0","disk_controller":"virtio-blk","memory_mib":384,"cpus":1,"no_network":True,"shared_folder":share["export"]}}
+                    call("POST","vms",payload,actor="bob",group=recipient,status=403)
+                    call("PUT",share_path+f"/shares/{recipient}",{"permission":"use"},status=204)
+                    vm=call("POST","vms",payload,actor="bob",group=recipient,status=202)[1]["id"]
+                    marker=share_root/share["name"]/"guest-marker"
+                    try:
+                        wait(lambda:marker.is_file() and marker.read_text().strip()=="group-share-isolated","guest did not mount its authorized CephFS folder",seconds=90)
+                    except AssertionError:
+                        print("CephFS guest:",call("GET",f"vms/{vm}",actor="admin")[1])
+                        console=request.Request(f"http://{first}/v1/vms/{vm}/console",headers={"Authorization":"Bearer "+secret,"X-Remu-Actor":"admin","X-Remu-Role":"admin"})
+                        with request.urlopen(console,timeout=10) as reply:
+                            print(reply.read()[-5000:].decode(errors="replace"))
+                        raise
+                    call("DELETE",share_path+f"/shares/{recipient}",status=409)
+                    call("DELETE","storage/cephfs/"+share["name"],actor="bob",status=403)
+                    call("POST",f"vms/{vm}/stop",actor="bob",status=(200,202))
+                    wait(lambda:call("GET",f"vms/{vm}",actor="bob")[1]["state"]=="stopped","share guest did not stop")
+                    call("DELETE",f"vms/{vm}?delete_root_volume=true",actor="bob",status=204)
+                    call("DELETE",share_path+f"/shares/{recipient}",status=204)
+                    marker.unlink()
+                    sibling_file.unlink()
+                    call("DELETE","storage/cephfs/"+sibling["name"],status=204)
+                    for artifact in (kernel,initrd):
+                        call("DELETE","resources/artifacts/"+artifact["id"],actor="bob",status=204)
+                    call("DELETE",f"groups/{recipient}/members/bob",actor="admin",status=204)
+                    call("DELETE",f"groups/{recipient}",actor="admin",status=204)
+                    print("PASS actual guest CephFS isolation, group view/use and revocation")
+                call("DELETE", "storage/cephfs/" + share["name"], addr=second, status=204)
                 assert call("GET", f"groups/{group}/quota")[1]["disk_bytes"]["allocated"] == 0
                 print("PASS real CephFS/RBD allocations, resize, quota and cross-controller deletion")
 
@@ -332,6 +441,7 @@ def main():
                     assert call("PUT",f"storage/iso/{iso_id}/chunks/{offset}",chunk,group=group,addr=second)[1]["offset"]==offset+len(chunk)
                 iso=call("POST",f"storage/iso/{iso_id}/complete",{"size_bytes":len(content)},group=group,key="iso-finish",status=(200,201))[1]
                 assert call("GET",f"storage/iso/{iso_id}",addr=second)[1]["size_bytes"]==len(content)
+                verify_share("iso",iso_id,f"storage/iso/{iso_id}")
                 assert call("GET",f"groups/{group}/quota")[1]["disk_bytes"]["allocated"]==len(content)
                 call("DELETE",f"storage/iso/{iso_id}",addr=second,status=204)
                 print("PASS shared CephFS ISO upload, repeated chunks and quota")
@@ -353,6 +463,7 @@ def main():
                 call("DELETE","resources/artifacts/"+recovered["id"],key="artifact-delete",addr=second,status=204)
                 print("PASS interrupted boot artifact registration and idempotent deletion")
                 kernel=call("POST","resources/artifacts",{"name":"clone-kernel","node":"node-a","path":str(args.kernel.resolve()),"size_bytes":args.kernel.stat().st_size,"group_id":group,"owner_id":"alice"},actor="admin",status=201)[1]
+                verify_share("artifact",kernel["id"],"resources/artifacts/"+kernel["id"])
                 def create_vm(entry):
                     name, controller = entry
                     payload={"name":name,"boot":{"disk":str(root/(name+".raw")),"create_disk_gib":1,"kernel":kernel["path"],"disk_controller":"virtio-blk","firmware":"uefi","memory_mib":256,"cpus":1,"no_network":True,"append":"panic=0 console=ttyS0"}}
@@ -366,8 +477,9 @@ def main():
                 wait(lambda:call("GET",f"vms/{admitted}")[1]["state"]=="stopped","admitted VM did not stop")
                 call("DELETE",f"vms/{admitted}?delete_root_volume=true",status=204)
                 print("PASS cross-controller concurrent VM quota admission")
-                vm=call("POST","vms",{"name":"snapshot-source","boot":{"disk":str(root/"source.raw"),"create_disk_gib":1,"kernel":kernel["path"],"disk_controller":"virtio-blk","firmware":"uefi","memory_mib":256,"cpus":1,"no_network":True,"append":"panic=0 console=ttyS0"}},group=group,target="node-a",key="source-vm",status=202)[1]
+                vm=call("POST","vms",{"name":"snapshot-source","boot":{"disk":str(root/"source.raw"),"create_disk_gib":1,"kernel":kernel["path"],"disk_controller":"virtio-blk","firmware":"uefi","memory_mib":256,"cpus":1,"no_network":True,"append":"panic=0 console=ttyS0"}},group=group,key="source-vm",status=202)[1]
                 vm_id=vm["id"]
+                assert vm["node"]=="node-a"
                 wait(lambda: call("GET",f"vms/{vm_id}")[1]["state"]=="running","source VM failed to start")
                 snapshot=call("POST",f"vms/{vm_id}/snapshots",{"type":"full"},group=group,key="capture-once",status=202)[1]
                 snap=snapshot["id"]
@@ -391,11 +503,26 @@ def main():
                 call("DELETE",f"snapshots/{snap}",status=409)
                 call("POST",f"vms/{clone_id}/stop",status=(200,202))
                 wait(lambda:call("GET",f"vms/{clone_id}")[1]["state"]=="stopped","clone VM not stopped")
+                settings=call("GET",f"vms/{clone_id}/settings")[1]["settings"]
+                settings["hardware"]["cpus"]=2
+                call("PUT",f"vms/{clone_id}/settings",settings)
+                assert call("GET",f"vms/{clone_id}/settings")[1]["settings"]["hardware"]["cpus"]==2
+                call("DELETE",f"snapshots/{snap}",status=409)
+                print("PASS cross-node clone settings preserve source dependencies")
                 with failure_lock:
                     failure.update(method="DELETE", path=f"/v1/vms/{clone_id}")
                 call("DELETE",f"vms/{clone_id}?delete_root_volume=true",addr=second,key="clone-delete",status=503)
-                wait(lambda:call("GET",f"groups/{group}/quota")[1]["vms"]["allocated"]==0,"interrupted VM deletion did not return quota",seconds=60)
+                with failure_lock:
+                    failure.update(method="POST",path="/v1/node/storage/vm-root")
+                call("DELETE",f"vms/{clone_id}?delete_root_volume=true",addr=second,key="clone-delete",status=503)
+                quota=call("GET",f"groups/{group}/quota")[1]
+                assert quota["vms"]["allocated"]==0 and quota["vms"]["reserved"]==0
+                pending=next(item for item in call("GET","operations",actor="admin")[1] if item["kind"]=="raw" and item["operation_id"]==clone_id)
+                assert pending["operation_kind"]=="vm"
+                call("POST","operations/retry",{"kind":pending["kind"],"id":pending["id"]},actor="admin",status=202)
+                wait(lambda:not any(item["id"]==clone_id for item in call("GET","vms")[1]),"interrupted VM and root deletion did not settle",seconds=60)
                 call("DELETE",f"vms/{clone_id}?delete_root_volume=true",addr=first,key="clone-delete",status=204)
+                print("PASS separate compute quota settlement and root deletion recovery")
                 call("DELETE",f"snapshots/{snap}",status=204)
                 call("DELETE","resources/artifacts/"+kernel["id"],status=204)
                 assert call("GET",f"groups/{group}/quota")[1]["disk_bytes"]["allocated"]==0
@@ -405,6 +532,10 @@ def main():
             assert any(event.get("before") and event.get("after") and event.get("request_id") for event in audit)
             assert any(event.get("before", {}).get("disk_bytes") == 1 << 30 for event in audit if event.get("before"))
             print("PASS transactional audit change history")
+            call("DELETE",f"groups/{reader}/members/reader",actor="admin",status=204)
+            call("DELETE",f"groups/{reader}",actor="admin",status=204)
+            call("DELETE",f"groups/{group}",actor="admin",status=409)
+            call("DELETE",f"groups/{group}/members/alice",actor="admin",status=204)
             call("DELETE",f"groups/{group}",actor="admin",key="delete-group",status=204)
             call("DELETE",f"groups/{group}",actor="admin",key="delete-group",addr=second,status=204)
         finally:

@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { remu } from '../api'
+import { remu,groupAccess,ownershipHeaders } from '../api'
+import CreationOwnership from './CreationOwnership.vue'
 
 const props = defineProps({
   kind: { type: String, required: true },
@@ -26,7 +27,10 @@ const backendTls = computed(() => ['https', 'websocket_tls', 'grpcs'].includes(p
 const targetKind = ref(previous?.target.type ?? 'vm')
 const vm = ref(previous?.target.id ?? ''), guestPort = ref(previous?.target.port ?? '')
 const group = ref(previous?.target.type === 'service_group' ? previous.target.name : '')
-const vms = ref([]), groups = ref([])
+const vms = ref([]), groups = ref([]), allowedCertificates = ref(props.certificates)
+const ownerGroup = ref(previous?.group_id || groupAccess.selected), visibility = ref('private')
+const headers=()=>ownershipHeaders(ownerGroup.value,visibility.value)
+watch(ownerGroup,()=>{vm.value='';group.value='';certificate.value='';loadTargets()})
 const certPem = ref(''), keyPem = ref('')
 
 watch(tls, value => {
@@ -36,10 +40,13 @@ watch(tls, value => {
 async function loadTargets() {
   loading.value = true
   targetError.value = ''
-  const [vmResult, groupResult] = await Promise.allSettled([remu('vms'), remu('service-groups')])
-  if (vmResult.status === 'fulfilled') vms.value = vmResult.value.filter(item => item.lan)
-  if (groupResult.status === 'fulfilled') groups.value = groupResult.value.filter(item => !item.deleting)
-  if (vmResult.status === 'rejected' || groupResult.status === 'rejected') {
+  if(groupAccess.enabled&&!ownerGroup.value){vms.value=[];groups.value=[];allowedCertificates.value=[];loading.value=false;return}
+  const [vmResult, groupResult, certResult] = await Promise.allSettled([remu('vms',{headers:headers()}), remu('service-groups',{headers:headers()}),remu('ingress-certificates',{headers:headers()})])
+  const usable=item=>!groupAccess.enabled||previous||item.group_use===true
+  if (vmResult.status === 'fulfilled') vms.value = vmResult.value.filter(item => item.lan&&usable(item))
+  if (groupResult.status === 'fulfilled') groups.value = groupResult.value.filter(item => !item.deleting&&usable(item))
+  if (certResult.status === 'fulfilled') allowedCertificates.value = certResult.value.filter(usable)
+  if (vmResult.status === 'rejected' || groupResult.status === 'rejected' || certResult.status === 'rejected') {
     targetError.value = '일부 대상 목록을 불러오지 못했습니다.'
   }
   loading.value = false
@@ -86,7 +93,7 @@ async function save() {
     backend_ca_pem: backendTls.value && ca.value ? ca.value : null,
   } : { name: name.value, certificate_pem: certPem.value, private_key_pem: keyPem.value }
   try {
-    await remu(endpoint, { method: previous ? 'PUT' : 'POST', body })
+    await remu(endpoint, { method: previous ? 'PUT' : 'POST', headers:headers(), body })
     emit('saved')
   } catch (cause) {
     error.value = cause.message
@@ -104,6 +111,7 @@ async function save() {
         <button type="button" class="icon-button" aria-label="닫기" :disabled="busy" @click="close">×</button>
       </div>
       <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
+      <CreationOwnership v-if="!previous" v-model:group="ownerGroup" v-model:visibility="visibility" :requested="{cpus:0,memory_mib:0,disk_bytes:0,vms:0}"/>
       <fieldset :disabled="busy">
         <legend>{{ isRule ? '수신 설정' : '인증서 정보' }}</legend>
         <div class="field-grid">
@@ -126,9 +134,9 @@ async function save() {
             <label v-if="tls" class="wide">TLS 인증서
               <select v-model="certificate" required>
                 <option value="" disabled>인증서 선택</option>
-                <option v-for="cert in certificates" :key="cert.name" :value="cert.name">{{ cert.name }}</option>
+                <option v-for="cert in allowedCertificates" :key="cert.name" :value="cert.name">{{ cert.name }}</option>
               </select>
-              <small v-if="!certificates.length">TLS 인증서 탭에서 인증서를 먼저 등록하세요.</small>
+              <small v-if="!allowedCertificates.length">TLS 인증서 탭에서 인증서를 먼저 등록하세요.</small>
             </label>
           </template>
           <template v-else>

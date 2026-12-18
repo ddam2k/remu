@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { remu, canCreate, canResource } from '../api'
+import { remu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
 import ResourceShare from '../components/ResourceShare.vue'
 import PortForwardForm from '../components/PortForwardForm.vue'
 
@@ -25,8 +25,8 @@ const targetAddress = rule => rule.target?.type === 'service_group'
 const readyNodes = rule => (rule.nodes||[]).filter(node => node.ready).length
 const filtered = computed(() => {
   const query = search.value.trim().toLowerCase()
-  return items.value.filter(rule =>
-    [rule.name, external(rule), targetAddress(rule), rule.target?.lan, targetType(rule), ruleState(rule).label]
+  return items.value.filter(rule => matchesOwnership(rule) &&
+    [rule.display_name||rule.name, external(rule), targetAddress(rule), rule.target?.lan, targetType(rule), ruleState(rule).label]
       .some(value => value?.toLowerCase().includes(query)),
   )
 })
@@ -179,7 +179,7 @@ onUnmounted(() => clearInterval(timer))
         <thead><tr><th scope="col">규칙 이름</th><th scope="col">수신 포트</th><th scope="col">전달 대상</th><th scope="col">상태</th></tr></thead>
         <tbody>
           <tr v-for="rule in filtered" :key="rule.name">
-            <td><RouterLink class="forward-link" :to="itemPath(rule.name)">{{ rule.display_name||rule.name }}</RouterLink></td>
+            <td><RouterLink class="forward-link" :to="itemPath(rule.name)">{{ rule.display_name||rule.name }}</RouterLink><small v-if="groupAccess.enabled">{{resourceLabel(rule)}}</small></td>
             <td class="mono">{{ external(rule) }}</td>
             <td><strong>{{ targetAddress(rule) }}</strong><small>{{ rule.target?.lan || targetType(rule) }}</small></td>
             <td><span :class="['badge', ruleState(rule).tone]">{{ ruleState(rule).label }}</span><small>{{ readyNodes(rule) }}/{{ (rule.nodes||[]).length }}개 노드 적용</small></td>

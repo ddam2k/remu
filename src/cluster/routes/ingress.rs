@@ -254,6 +254,20 @@ pub(super) async fn certificates(
     ))
 }
 
+pub(super) async fn certificate_show(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<Json<CertificateInfo>> {
+    auth(&controller, &headers)?;
+    let slot = controller.db().await.map_err(internal)?;
+    let row = slot.as_ref().unwrap().query_opt("SELECT name,fingerprint FROM remu_cluster_ingress_certificate WHERE cluster=$1 AND name=$2",&[&controller.0.name,&name]).await.map_err(internal)?.ok_or_else(|| missing("ingress certificate not found"))?;
+    Ok(Json(CertificateInfo {
+        name: row.get(0),
+        fingerprint: row.get(1),
+    }))
+}
+
 pub(super) async fn register_certificate(
     State(controller): State<Controller>,
     headers: HeaderMap,

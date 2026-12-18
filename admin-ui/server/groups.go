@@ -125,7 +125,7 @@ func accessPathAllowed(method string, parts []string) bool {
 		}
 		if len(parts) == 3 {
 			switch parts[2] {
-			case "members", "resources":
+			case "members", "resources", "deletion-blockers":
 				return method == "GET"
 			case "nodes", "quota", "network-policy":
 				return method == "GET" || method == "PUT"
@@ -138,7 +138,7 @@ func accessPathAllowed(method string, parts []string) bool {
 			return method == "GET" || method == "POST"
 		}
 		if len(parts) == 3 && parts[1] == "artifacts" && validName(parts[2]) {
-			return method == "DELETE"
+			return method == "GET" || method == "DELETE"
 		}
 		if len(parts) == 2 && parts[1] == "transfer" {
 			return method == "POST"
@@ -280,6 +280,29 @@ func (a *App) eligibleGroupUsers(w http.ResponseWriter, r *http.Request, s *Sess
 		return
 	}
 	writeJSON(w, 200, result)
+}
+
+type sessionGroupAccess struct {
+	Enabled bool             `json:"enabled"`
+	Groups  []map[string]any `json:"groups"`
+}
+
+func (a *App) sessionGroups(ctx context.Context, s *Session) *sessionGroupAccess {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	response, err := a.accessRequest(ctx, s, http.MethodGet, "/v1/groups", nil)
+	if err != nil {
+		return nil
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil
+	}
+	var groups sessionGroupAccess
+	if json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&groups) != nil {
+		return nil
+	}
+	return &groups
 }
 
 func (a *App) accessRequest(ctx context.Context, s *Session, method, path string, body io.Reader, headers ...http.Header) (*http.Response, error) {

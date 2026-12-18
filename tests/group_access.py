@@ -26,6 +26,7 @@ def main():
     parser.add_argument("--remud", default="target/debug/remud")
     parser.add_argument("--controller-only", action="store_true")
     parser.add_argument("--kernel", type=pathlib.Path, help="Linux bzImage for VM snapshot checks")
+    parser.add_argument("--iso-root", type=pathlib.Path, help="shared disposable CephFS ISO mount")
     parser.add_argument("--psql", help="psql executable for simulating an interrupted durable response")
     args = parser.parse_args()
     if not os.environ.get("REMU_DATABASE_URL"):
@@ -43,7 +44,7 @@ def main():
                    "--role", "controller" if args.controller_only else "combined",
                    "--node-listen", node_listen, "--node-name", "group-node",
                    "--cluster", cluster,
-                   "--token-file", str(token), "--ingress-bind", "127.0.0.1"]
+                   "--token-file", str(token), "--ingress-bind", "127.0.0.1"] + (["--iso-root", str(args.iso_root)] if args.iso_root else [])
         daemon = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
         def call(method, path, body=None, actor=None, group=None, view=None, visibility=None, status=200, key=None):
@@ -115,6 +116,24 @@ def main():
             assert any(row["description"] == "retained" for row in call("GET", "catalog/resources", actor="bob"))
             call("DELETE", f"networks/{key}", actor="alice", status=204)
             print("PASS group roles, naming, sharing, public retention and LAN deletion")
+            orphan_group = call("POST", "groups", {"name":"delete-blockers","limits":limits}, actor="admin", status=201)["id"]
+            call("PUT", f"groups/{orphan_group}/members/bob", {"role":"member"}, actor="admin", status=204)
+            call("DELETE", f"groups/{orphan_group}", actor="admin", status=409)
+            assert call("GET", f"groups/{orphan_group}/deletion-blockers",actor="admin")["members"]==["bob"]
+            call("DELETE", f"groups/{orphan_group}/members/bob", actor="admin", status=204)
+            call("PUT", f"resources/network/{two['name']}/shares/{orphan_group}", {"permission":"view"}, actor="bob", status=204)
+            call("DELETE", f"groups/{orphan_group}", actor="admin", status=409)
+            assert call("GET", f"groups/{orphan_group}/deletion-blockers",actor="admin")["incoming_shares"][0]["id"]==two["name"]
+            call("DELETE", f"resources/network/{two['name']}/shares/{orphan_group}", actor="bob", status=204)
+            call("DELETE", f"groups/{orphan_group}", actor="admin", status=204)
+            call("POST", "resources/network/default/adopt", {"group_id":a,"owner_id":"alice"}, actor="admin", status=204)
+            call("PATCH", "resources/network/default/visibility", {"visibility":"group"}, actor="alice", status=(403,404))
+            call("PATCH", "resources/network/default/visibility", {"visibility":"group"}, actor="admin", status=204)
+            call("PUT", f"resources/network/default/shares/{b}", {"permission":"use"}, actor="admin", status=204)
+            default = call("GET","networks/default",actor="bob")
+            assert default["permissions"]["use_resource"] and not default["permissions"]["manage"] and not default["permissions"]["share"]
+            call("PUT", f"resources/network/default/shares/{b}", {"permission":"view"}, actor="alice", status=403)
+            print("PASS group removal blockers and administrator-managed default LAN")
 
             if not args.controller_only:
                 for _ in range(60):
@@ -189,7 +208,7 @@ def main():
                     call("PATCH", f"resources/artifact/{kernel['id']}/visibility", {"visibility": "private"}, actor="alice", status=204)
                 print("PASS private ownership transfer, retry authorization and shared dependency transfer")
                 iso_id = None
-                if shutil.which("mkisofs"):
+                if args.iso_root and shutil.which("mkisofs"):
                     content_dir = root / "iso-content"
                     content_dir.mkdir()
                     (content_dir / "test.txt").write_text("test ISO media")
@@ -215,6 +234,15 @@ def main():
                         time.sleep(0.5)
                     else:
                         raise RuntimeError("test snapshot did not finish")
+                    call("PATCH", f"resources/vm/{vm_id}/visibility", {"visibility":"group"}, actor="alice", status=204)
+                    call("PUT", f"resources/vm/{vm_id}/shares/{b}", {"permission":"view"}, actor="alice", status=204)
+                    safe = call("GET", f"vms/{vm_id}/snapshots/{snap_id}", actor="bob")
+                    assert safe == call("GET", f"snapshots/{snap_id}", actor="bob")
+                    assert safe["stored_bytes"] > 0 and safe["type"]=="full" and "error" not in safe and "node" not in safe
+                    assert call("GET", f"vms/{vm_id}/snapshots", actor="bob")[0]["id"] == snap_id
+                    call("PATCH", f"resources/vm/{vm_id}/visibility", {"visibility":"private"}, actor="alice", status=204)
+                    call("GET", f"vms/{vm_id}/snapshots/{snap_id}", actor="bob", status=404)
+                    print("PASS inherited snapshot visibility and detail redaction")
                     if args.psql and saved["stored_bytes"] > 1:
                         # Reproduce an older reservation below the actual stored
                         # size. Completed snapshots must remain removable.
@@ -227,6 +255,9 @@ def main():
                         call("PUT", f"groups/{a}/quota", {**limits, "disk_bytes":4<<30}, actor="admin")
                         print("PASS authoritative snapshot size reconciliation after reservation mismatch")
                 transfer(private_bundle, a, "new-owner")
+                if args.kernel:
+                    inherited=next(item for item in call("GET",f"groups/{a}/resources",actor="alice") if item["id"]==snap_id)
+                    assert not inherited["permissions"]["view"] and inherited["node"] is None and inherited["visibility"] is None
                 stopped = call("POST", f"vms/{vm_id}/stop", actor="alice", status=(200, 202), key="private-stop")
                 assert not (set(stopped or {}) - {"id", "state"}), stopped
                 assert call("POST", f"vms/{vm_id}/stop", actor="alice", status=(200, 202), key="private-stop") == stopped
@@ -244,12 +275,49 @@ def main():
                     call("DELETE", f"vms/{vm_id}/cdrom", actor="alice")
                     call("DELETE", f"storage/iso/{iso_id}", actor="alice", status=204)
                     print("PASS running and stopped VM ISO dependency tracking")
+                call("PUT", f"groups/{a}/quota", {**limits, "disk_bytes":8<<30}, actor="admin")
+                raw_name = raw_id.split(":", 1)[1]
+                child = call("POST","storage/raw/group-node/child/overlay",{"source":{"type":"raw","name":raw_name}},actor="alice",group=a,status=201)
+                call("DELETE", "vms/" + vm_id + "?delete_root_volume=true&delete_snapshots=false", actor="alice", status=409)
+                node_token = (root/"node-api.token").read_text().strip()
+                req=urllib.request.Request(f"http://{node_listen}/v1/vms/{vm_id}",headers={"Authorization":"Bearer "+node_token})
+                with urllib.request.urlopen(req) as result:
+                    assert result.status == 200
+                call("DELETE", "storage/raw/group-node/"+child["name"],actor="alice",status=204)
+                # A legacy overlay created directly on a trusted node has no
+                # ownership dependency yet. The physical preflight must still
+                # reject root deletion before removing the VM.
+                request_body=json.dumps({"source":{"type":"raw","name":raw_name}}).encode()
+                req=urllib.request.Request(f"http://{node_listen}/v1/node/storage/raw/legacy-child/overlay",method="POST",data=request_body,headers={"Authorization":"Bearer "+node_token,"Content-Type":"application/json"})
+                with urllib.request.urlopen(req) as result:
+                    assert result.status==201
+                call("DELETE",f"vms/{vm_id}?delete_root_volume=true",actor="alice",status=409)
+                req=urllib.request.Request(f"http://{node_listen}/v1/vms/{vm_id}",headers={"Authorization":"Bearer "+node_token})
+                with urllib.request.urlopen(req) as result:
+                    assert result.status==200
+                call("POST","resources/raw/group-node:legacy-child/adopt",{"group_id":a,"owner_id":"alice"},actor="admin",status=204)
+                call("DELETE",f"storage/raw/group-node/{raw_name}",actor="alice",status=409)
+                call("DELETE","storage/raw/group-node/legacy-child",actor="alice",status=204)
+                if args.kernel:
+                    child = call("POST","storage/raw/group-node/snapshot-child/overlay",{"source":{"type":"snapshot","id":snap_id,"node":"group-node"}},actor="alice",group=a,status=201)
+                    assert child["size_bytes"] == 1<<30
+                    call("DELETE", f"snapshots/{snap_id}",actor="alice",status=409)
+                    call("DELETE","storage/raw/group-node/"+child["name"],actor="alice",status=204)
+                print("PASS VM root deletion preflight and snapshot overlay size inheritance")
                 call("DELETE", "vms/" + vm_id + "?delete_root_volume=true&delete_snapshots=false", actor="alice", status=204)
                 quota = call("GET", f"groups/{a}/quota", actor="alice")
                 assert quota["vms"]["allocated"] == 0
                 if args.kernel:
                     assert call("GET", "snapshots/" + snap_id, actor="alice")["id"] == snap_id
                     assert quota["disk_bytes"]["allocated"] > args.kernel.stat().st_size
+                    if args.psql:
+                        subprocess.run([args.psql, os.environ["REMU_DATABASE_URL"],"-X","-v","ON_ERROR_STOP=1"],check=True,text=True,input=f"DELETE FROM remu_access_resource WHERE cluster='{cluster}' AND ((kind='snapshot' AND resource_key='{snap_id}') OR (kind='vm' AND resource_key='{vm_id}'));")
+                        call("GET",f"snapshots/{snap_id}",actor="alice",status=404)
+                        call("POST",f"resources/snapshot/{snap_id}/adopt",{"group_id":a,"owner_id":"alice","display_name":"retained-legacy"},actor="admin",status=204)
+                        adopted = call("GET",f"snapshots/{snap_id}",actor="alice")
+                        assert adopted["vm_name"]=="retained-legacy"
+                        assert call("GET",f"groups/{a}/quota",actor="alice")["disk_bytes"]["allocated"]==adopted["stored_bytes"]+args.kernel.stat().st_size
+                        print("PASS verified legacy retained snapshot adoption")
                     call("DELETE", "snapshots/" + snap_id, actor="alice", status=204)
                     vm = call("POST", "vms", {**request, "name": "cascade", "boot": {**request["boot"], "disk": str(root / "cascade.raw")}}, actor="alice", group=a, status=202)
                     vm_id = vm["id"]

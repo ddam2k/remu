@@ -1,7 +1,7 @@
 import { reactive } from 'vue'
 
 export const auth = reactive({ user: null, csrf: '', ready: false })
-export const groupAccess = reactive({ enabled: false, groups: [], selected: '', pending: null })
+export const groupAccess = reactive({ enabled: false, groups: [], selected: '', ownership:'all', pending: null })
 const retryKeys = new Map()
 
 export async function loadGroups() {
@@ -19,18 +19,43 @@ export async function loadGroups() {
   }
 }
 
-export function chooseGroup() {
-  if (groupAccess.selected) return Promise.resolve(groupAccess.selected)
+export function chooseCreation() {
   if (!groupAccess.groups.length) return Promise.reject(new Error('리소스를 생성할 그룹이 없습니다.'))
   if (groupAccess.pending) return Promise.reject(new Error('이미 그룹 선택이 진행 중입니다.'))
-  return new Promise((resolve, reject) => { groupAccess.pending = { resolve, reject, group: '', visibility: 'private' } })
+  return new Promise((resolve, reject) => {
+    groupAccess.pending = { resolve, reject, group: groupAccess.selected, visibility: 'private' }
+  })
+}
+
+export async function chooseGroup() {
+  return groupAccess.selected || (await chooseCreation()).group
+}
+
+export function groupName(id) {
+  return groupAccess.groups.find(group => group.id === id)?.name || id || '미등록'
+}
+
+export function matchesOwnership(item) {
+  if (!groupAccess.enabled || groupAccess.ownership === 'all') return true
+  const own = item?.owner_id === auth.user?.principal
+  return groupAccess.ownership === 'mine' ? own : Boolean(item?.group_id) && !own
+}
+
+export function ownershipHeaders(group, visibility) {
+  return group ? {'X-Remu-Group':group,'X-Remu-View-Group':group,'X-Remu-Visibility':visibility||'private'} : {}
+}
+
+export function resourceLabel(item) {
+  if (!item?.group_id) return '미등록'
+  const visibility = { private:'개인 전용', group:'그룹 공유', public:'공개' }[item.visibility]
+  return [groupName(item.group_id), item.owner_id === auth.user?.principal ? '내 리소스' : '그룹 리소스', visibility].filter(Boolean).join(' · ')
 }
 
 export function finishGroupChoice(confirmed) {
   const pending = groupAccess.pending
   groupAccess.pending = null
   if (!pending) return
-  if (confirmed && pending.group) pending.resolve(pending.group)
+  if (confirmed && pending.group) pending.resolve({group:pending.group,visibility:pending.visibility})
   else pending.reject(new Error('그룹 선택이 취소되었습니다.'))
 }
 
@@ -82,6 +107,13 @@ export async function request(path, { responseType, ...options } = {}) {
       })
       if(deficits.length)message=`그룹 쿼터를 초과했습니다. ${deficits.join(' · ')}`
     }
+    if(message==='group_has_dependencies'&&data.details){
+      message=`그룹 삭제 전에 리소스 ${data.details.resources?.length||0}개, 멤버 ${data.details.members?.length||0}명, 수신 공유 ${data.details.incoming_shares?.length||0}개를 정리하세요.`
+    }
+    if(message==='resource_in_use'&&data.details){
+      const names=(data.details.resources||[]).map(item=>item.name||`${item.kind}/${item.id}`)
+      message=`참조 중인 리소스 ${data.details.count}개가 있습니다.${names.length?' '+names.join(', '):''}`
+    }
     if(message==='node_has_resources'&&data.details?.resources?.length){
       const ids=data.details.resources.map(item=>typeof item==='string'?item:`${item.kind}/${item.id}`)
       message=`노드에 리소스가 남아 있습니다. ${ids.join(', ')}`
@@ -98,7 +130,12 @@ export async function checkSession() {
   try {
     const data = await request('/auth/me')
     auth.user = data.user; auth.csrf = data.csrf
-    await loadGroups()
+    if (Array.isArray(data.groups)) {
+      groupAccess.enabled = data.group_access_enabled === true
+      groupAccess.groups = data.groups
+    } else {
+      await loadGroups()
+    }
   } catch { auth.user = null; auth.csrf = '' }
   auth.ready = true
 }
@@ -112,8 +149,12 @@ export async function remu(path, options = {}) {
   const headers = { ...options.headers }
   if (groupAccess.enabled) {
     headers['X-Remu-Group-Mode'] = 'true'
-    if (groupAccess.selected) headers['X-Remu-View-Group'] = groupAccess.selected
-    if (createsResource(path, options.method) && !headers['X-Remu-Group']) headers['X-Remu-Group'] = await chooseGroup()
+    if (groupAccess.selected && !headers['X-Remu-View-Group']) headers['X-Remu-View-Group'] = groupAccess.selected
+    if (createsResource(path, options.method) && !headers['X-Remu-Group']) {
+      const selection = await chooseCreation()
+      headers['X-Remu-Group'] = selection.group
+      headers['X-Remu-Visibility'] = selection.visibility
+    }
   }
   return request('/remu/' + path, { ...options, headers })
 }

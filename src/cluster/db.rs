@@ -246,6 +246,14 @@ impl Controller {
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(21)", &[])
                 .await?;
         }
+        if version < 22 {
+            tx.batch_execute("UPDATE remu_access_resource SET owner_id='system' WHERE kind='network' AND resource_key='default' AND owner_id<>'system';
+                UPDATE remu_access_resource s SET visibility=v.visibility,description=v.description
+                FROM remu_access_resource v WHERE s.cluster=v.cluster AND s.kind='snapshot' AND v.kind='vm' AND s.reference=v.resource_key
+                AND (s.visibility IS DISTINCT FROM v.visibility OR s.description IS DISTINCT FROM v.description)").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(22)", &[])
+                .await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],
@@ -567,8 +575,15 @@ impl Controller {
                 ).await?;
                 if updated_vm != 0 {
                     tx.execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND NOT deleting AND NOT EXISTS(SELECT 1 FROM remu_access_operation o WHERE o.cluster=$1 AND o.kind='vm' AND o.resource_key=$2)", &[&self.0.name,&guest.id]).await?;
-                    if !guest.state.finished() {
-                        tx.execute("UPDATE remu_access_resource r SET pending=false FROM remu_access_dependency d WHERE d.cluster=$1 AND d.consumer_kind='vm' AND d.consumer_key=$2 AND d.target_kind='raw' AND r.cluster=d.cluster AND r.kind=d.target_kind AND r.resource_key=d.target_key",&[&self.0.name,&guest.id]).await?;
+                    if matches!(guest.state, State::Running | State::Paused) {
+                        // A running guest proves its managed inline root was
+                        // created. Settle only that create intent.
+                        tx.execute("UPDATE remu_access_resource r SET pending=false FROM remu_access_operation o
+                            WHERE r.cluster=$1 AND r.kind='raw' AND r.pending AND NOT r.deleting AND r.reference IS NOT NULL
+                            AND o.cluster=r.cluster AND o.kind=r.kind AND o.resource_key=r.resource_key AND o.operation='create' AND o.detail->>'inline_vm'=$2", &[&self.0.name,&guest.id]).await?;
+                        tx.execute("DELETE FROM remu_access_operation o USING remu_access_resource r
+                            WHERE o.cluster=$1 AND o.kind='raw' AND o.operation='create' AND o.detail->>'inline_vm'=$2
+                            AND r.cluster=o.cluster AND r.kind=o.kind AND r.resource_key=o.resource_key AND NOT r.pending", &[&self.0.name,&guest.id]).await?;
                     }
                 }
                 if updated_vm != 0 && guest.state.finished() {
@@ -666,17 +681,11 @@ impl Controller {
             tx.query_one("SELECT set_config('remu.service_id',$1,true)", &[&service])
                 .await?;
         }
-        let access = if restart_id.is_none() {
-            match routes::access::vm_admission(
-                &tx,
-                &self.0.name,
-                group.map(|(name, _)| name),
-                &request,
-                original,
-            )
-            .await
+        let placement_nodes = if restart_id.is_none() {
+            match routes::access::vm_placement_nodes(&tx, &self.0.name, group.map(|(name, _)| name))
+                .await
             {
-                Ok(access) => access,
+                Ok(nodes) => nodes,
                 Err(error) => return Ok(Reservation::AccessDenied(error)),
             }
         } else {
@@ -799,9 +808,8 @@ impl Controller {
                 })?;
                 let available = node.status(&tracked).available;
                 if !node.ready_for_vms()
-                    || access
+                    || placement_nodes
                         .as_ref()
-                        .and_then(|access| access.nodes.as_ref())
                         .is_some_and(|nodes| !nodes.contains(&node.endpoint.name))
                     || restart_node
                         .as_ref()
@@ -833,6 +841,23 @@ impl Controller {
             });
         let Some((node, sample, disk, _)) = selected else {
             return Ok(Reservation::Unavailable);
+        };
+        let access = if restart_id.is_none() {
+            match routes::access::vm_admission(
+                &tx,
+                &self.0.name,
+                group.map(|(name, _)| name),
+                &request,
+                original,
+                &node.endpoint.name,
+            )
+            .await
+            {
+                Ok(access) => access,
+                Err(error) => return Ok(Reservation::AccessDenied(error)),
+            }
+        } else {
+            None
         };
         let mut guest = Guest {
             id: match restart_id {
@@ -1108,6 +1133,7 @@ impl Controller {
                     let new_key=format!("{}/{filename}",endpoint.name);
                     let path=disk.path.to_str().context("invalid writable volume path")?;
                     tx.execute("DELETE FROM remu_access_dependency WHERE cluster=$1 AND consumer_kind='vm' AND consumer_key=$2 AND target_kind='raw' AND target_key=$3",&[&self.0.name,&id,&old_key]).await?;
+                    tx.execute("DELETE FROM remu_access_operation WHERE cluster=$1 AND kind='raw' AND resource_key=$2",&[&self.0.name,&old_key]).await?;
                     tx.execute("UPDATE remu_access_resource SET resource_key=$3,reference=$4,pending=false WHERE cluster=$1 AND kind='raw' AND resource_key=$2",&[&self.0.name,&old_key,&new_key,&path]).await?;
                     tx.execute("INSERT INTO remu_access_dependency(cluster,consumer_kind,consumer_key,target_kind,target_key) VALUES($1,'vm',$2,'raw',$3) ON CONFLICT DO NOTHING",&[&self.0.name,&id,&new_key]).await?;
                 }

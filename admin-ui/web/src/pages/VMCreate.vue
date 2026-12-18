@@ -14,7 +14,7 @@ const linkedSnapshot = route.query.snapshot
 const source=ref(linkedSnapshot ? 'snapshot' : 'disk'),targetNode=ref(''),sourceNode=ref(''),name=ref(''),disk=ref(''),newDiskPath=ref(''),lan=ref('default'),cpus=ref(1),memory=ref(2048),firmware=ref('uefi'),cdrom=ref(''),seed=ref(''),kernel=ref(''),initrd=ref(''),append=ref(''),graphics=ref(true),serialLog=ref(false),vram=ref(16),maxResolution=ref('1920x1080'),shared=ref(false),shareExport=ref('remu-share'),dataDisks=ref(''),noNetwork=ref(false),fastBoot=ref(false),freePages=ref(false),memoryStats=ref(true),debugFirmware=ref(false),diskController=ref('virtio-blk'),nic=ref('virtio-net'),order=ref('disk'),createDisk=ref(0)
 const snapshots = ref([]), snapshotChoice = ref('')
 const ownerGroup = ref(groupAccess.selected), visibility = ref('private')
-const groupQuota=ref(null), targetNodes=computed(()=>nodes.value.filter(node=>node.placement_allowed!==false))
+const groupQuota=ref(null), targetNodes=computed(()=>nodes.value.filter(node=>node.placement_allowed!==false&&node.state==='ready'&&!node.network_only))
 const groupHeaders=()=>ownerGroup.value?{'X-Remu-View-Group':ownerGroup.value}:{}
 const availableToGroup=item=>!groupAccess.enabled||(ownerGroup.value?item.group_use===true:item.permissions?.use_resource===true)
 const artifacts = ref([])

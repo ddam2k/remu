@@ -2,7 +2,7 @@
 use super::*;
 use tokio_postgres::{NoTls, Transaction};
 
-pub(super) struct OperationLock {
+pub(in crate::cluster) struct OperationLock {
     _client: tokio_postgres::Client,
     connection: tokio::task::JoinHandle<()>,
 }
@@ -13,7 +13,7 @@ impl Drop for OperationLock {
     }
 }
 
-pub(super) async fn try_lock(
+pub(in crate::cluster) async fn try_lock(
     controller: &Controller,
     kind: &str,
     key: &str,
@@ -297,7 +297,7 @@ async fn settle_absent(controller: &Controller, item: &Resource) -> Http<()> {
         .await
         .map_err(internal)?;
     if item.kind == "snapshot" {
-        tx.execute("DELETE FROM remu_access_resource r WHERE r.cluster=$1 AND r.kind='vm' AND r.resource_key=$2 AND r.vms=0 AND NOT EXISTS(SELECT 1 FROM remu_access_resource s WHERE s.cluster=r.cluster AND s.kind='snapshot' AND s.reference=r.resource_key)",&[&controller.0.name,&item.reference]).await.map_err(internal)?;
+        tx.execute("DELETE FROM remu_access_resource r WHERE r.cluster=$1 AND r.kind='vm' AND r.resource_key=$2 AND r.vms=0 AND NOT r.pending AND NOT EXISTS(SELECT 1 FROM remu_access_resource s WHERE s.cluster=r.cluster AND s.kind='snapshot' AND s.reference=r.resource_key)",&[&controller.0.name,&item.reference]).await.map_err(internal)?;
     }
     tx.commit().await.map_err(internal)?;
     Ok(())
@@ -306,7 +306,15 @@ async fn settle_absent(controller: &Controller, item: &Resource) -> Http<()> {
 pub(super) async fn reconcile(controller: &Controller) -> anyhow::Result<()> {
     let operations = {
         let slot = controller.db().await?;
-        slot.as_ref().unwrap().query("SELECT kind,resource_key,operation,detail FROM remu_access_operation WHERE cluster=$1 AND started_at<clock_timestamp()-interval '10 seconds' AND next_attempt<=clock_timestamp() ORDER BY next_attempt LIMIT 100",&[&controller.0.name]).await?
+        let client = slot.as_ref().unwrap();
+        // Old inline volumes predate the journal. Their VM dependency supplies
+        // the original reservation's durable identity.
+        client.execute("INSERT INTO remu_access_operation(cluster,kind,resource_key,operation,detail)
+          SELECT r.cluster,r.kind,r.resource_key,'create',jsonb_build_object('inline_vm',d.consumer_key)
+          FROM remu_access_resource r JOIN remu_access_dependency d ON d.cluster=r.cluster AND d.target_kind=r.kind AND d.target_key=r.resource_key
+          WHERE r.cluster=$1 AND r.kind='raw' AND r.pending AND NOT r.deleting AND d.consumer_kind='vm'
+          ON CONFLICT DO NOTHING", &[&controller.0.name]).await?;
+        client.query("SELECT kind,resource_key,operation,detail FROM remu_access_operation WHERE cluster=$1 AND started_at<clock_timestamp()-interval '10 seconds' AND next_attempt<=clock_timestamp() ORDER BY next_attempt LIMIT 100",&[&controller.0.name]).await?
     };
     for row in operations {
         let kind: String = row.get(0);
@@ -345,13 +353,59 @@ async fn reconcile_one(
             .map_err(internal)?
     };
     let Some(mut item) = item else { return Ok(()) };
+    if operation == "create"
+        && kind == "raw"
+        && let Some(vm) = detail["inline_vm"].as_str()
+    {
+        let terminal = {
+            let slot = controller.db().await.map_err(internal)?;
+            let row = slot.as_ref().unwrap().query_opt(
+                "SELECT observed,guest->>'state' FROM remu_cluster_vm WHERE cluster=$1 AND id=$2",
+                &[&controller.0.name,&vm],
+            ).await.map_err(internal)?;
+            row.is_none_or(|row| {
+                row.get::<_, bool>(0)
+                    && matches!(row.get::<_, String>(1).as_str(), "stopped" | "failed")
+            })
+        };
+        match probe(controller, &item).await? {
+            Backend::Present(value) => settle_created(controller, &item, &value).await?,
+            Backend::Absent if terminal => {
+                let mut slot = controller.db().await.map_err(internal)?;
+                let tx = slot
+                    .as_mut()
+                    .unwrap()
+                    .transaction()
+                    .await
+                    .map_err(internal)?;
+                controller.lock(&tx).await.map_err(internal)?;
+                tx.execute("DELETE FROM remu_access_dependency WHERE cluster=$1 AND consumer_kind='vm' AND consumer_key=$2 AND target_kind='raw' AND target_key=$3",
+                    &[&controller.0.name,&vm,&item.key]).await.map_err(internal)?;
+                release_resource(&tx, &controller.0.name, "raw", &item.key)
+                    .await
+                    .map_err(internal)?;
+                tx.commit().await.map_err(internal)?;
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
     if operation == "create" && kind == "artifact" && item.reference.is_none() {
         let path = detail["path"]
             .as_str()
             .ok_or_else(|| bad("artifact source missing"))?;
         return import_artifact(controller, &mut item, path).await;
     }
-    if operation == "delete" && kind == "vm" && item.amount.vms == 0 {
+    if operation == "delete"
+        && kind == "vm"
+        && let Some(service) = detail["service_group"].as_str()
+    {
+        return controller
+            .cleanup_group_member_locked(service, key)
+            .await
+            .map_err(internal);
+    }
+    if operation == "delete" && kind == "vm" && item.amount.vms == 0 && !item.pending {
         let slot = controller.db().await.map_err(internal)?;
         finish(slot.as_ref().unwrap(), &controller.0.name, kind, key)
             .await
@@ -359,6 +413,9 @@ async fn reconcile_one(
         return Ok(());
     }
     if operation == "update" {
+        if kind == "cephfs" && detail["cephfs_adopt"] == true {
+            return adopt_cephfs_quota(controller, &item).await;
+        }
         if kind == "vm" && detail["cdrom"] == true {
             let node = item
                 .node
@@ -420,8 +477,28 @@ async fn reconcile_one(
         return Ok(());
     }
     if operation == "delete" {
-        resume_delete(controller, &item, detail).await?;
-        return Ok(());
+        let result = resume_delete(controller, &item, detail).await;
+        if kind == "vm"
+            && detail["approved"] != true
+            && result
+                .as_ref()
+                .is_err_and(|error| error.0.is_client_error())
+        {
+            let mut slot = controller.db().await.map_err(internal)?;
+            let tx = slot
+                .as_mut()
+                .unwrap()
+                .transaction()
+                .await
+                .map_err(internal)?;
+            controller.lock(&tx).await.map_err(internal)?;
+            if tx.query_opt("SELECT 1 FROM remu_access_operation WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND detail->>'approved'='true'", &[&controller.0.name,&key]).await.map_err(internal)?.is_none() {
+                tx.execute("UPDATE remu_access_resource SET pending=false,deleting=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&controller.0.name,&key]).await.map_err(internal)?;
+                finish(&tx,&controller.0.name,kind,key).await.map_err(internal)?;
+                tx.commit().await.map_err(internal)?;
+            }
+        }
+        return result;
     }
     match (operation, probe(controller, &item).await?) {
         ("create", Backend::Present(value)) => settle_created(controller, &item, &value).await?,
@@ -458,6 +535,32 @@ fn trusted_headers(controller: &Controller) -> Http<HeaderMap> {
             .map_err(internal)?,
     );
     Ok(headers)
+}
+
+pub(super) async fn adopt_cephfs_quota(controller: &Controller, item: &Resource) -> Http<()> {
+    if let Backend::Present(value) = probe(controller, item).await?
+        && value["quota_bytes"].as_i64() == Some(item.amount.disk_bytes)
+    {
+        return settle_created(controller, item, &value).await;
+    }
+    let response = cephfs_proxy(
+        controller,
+        Some(&item.key),
+        Method::PUT,
+        Bytes::from(
+            serde_json::to_vec(&json!({"quota_bytes":item.amount.disk_bytes})).map_err(internal)?,
+        ),
+    )
+    .await?;
+    if !response.status().is_success() {
+        return Err(unavailable("CephFS quota adoption awaits recovery"));
+    }
+    if let Backend::Present(value) = probe(controller, item).await? {
+        if value["quota_bytes"].as_i64() == Some(item.amount.disk_bytes) {
+            return settle_created(controller, item, &value).await;
+        }
+    }
+    Err(unavailable("CephFS quota adoption awaits verification"))
 }
 
 async fn retry_storage_create(
@@ -565,7 +668,7 @@ async fn resume_delete(controller: &Controller, item: &Resource, detail: &Value)
     }
     let actor = Actor {
         id: detail["actor"].as_str().unwrap_or("system").into(),
-        admin: detail["admin"].as_bool().unwrap_or(true),
+        admin: detail["approved"] == true || detail["admin"].as_bool().unwrap_or(true),
         viewer: false,
     };
     let members = {

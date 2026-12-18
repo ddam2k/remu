@@ -52,6 +52,7 @@ pub(super) fn routes() -> Router<App> {
         .route("/v1/node/storage/raw", get(list).post(create))
         .route("/v1/node/storage/raw-root", get(raw_root))
         .route("/v1/node/storage/vm-root", post(remove_vm_root))
+        .route("/v1/node/storage/vm-root/check", post(check_vm_root))
         .route("/v1/node/storage/container-env", post(container_env))
         .route(
             "/v1/node/storage/raw/{name}",
@@ -482,7 +483,20 @@ async fn remove_vm_root(
     Json(body): Json<VmRoot>,
 ) -> Http<StatusCode> {
     app.auth(&headers)?;
-    let directory = root(&app)?;
+    vm_root_action(&app, body, true)
+}
+
+async fn check_vm_root(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<VmRoot>,
+) -> Http<StatusCode> {
+    app.auth(&headers)?;
+    vm_root_action(&app, body, false)
+}
+
+fn vm_root_action(app: &App, body: VmRoot, delete: bool) -> Http<StatusCode> {
+    let directory = root(app)?;
     let name = body
         .path
         .file_name()
@@ -498,7 +512,19 @@ async fn remove_vm_root(
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(StatusCode::NO_CONTENT),
         Err(error) => Err(internal(error)),
-        Ok(_) => remove_image(&directory, &path, name.to_owned()),
+        Ok(_) if delete => remove_image(&directory, &path, name.to_owned()),
+        Ok(_) => {
+            if disk::overlay::is_overlay(&directory, &path) {
+                disk::overlay::check_removable(&directory, &path)
+                    .map_err(|error| conflict(&format!("{error:#}")))?;
+            } else {
+                let file = locked(&path)?;
+                disk::overlay::ensure_unreferenced(&directory, &file)
+                    .map_err(|error| conflict(&format!("{error:#}")))?;
+                describe(&path, name.to_owned())?;
+            }
+            Ok(StatusCode::NO_CONTENT)
+        }
     }
 }
 

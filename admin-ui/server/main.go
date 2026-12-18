@@ -352,7 +352,14 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case r.URL.Path == "/api/auth/me" && r.Method == "GET":
-		writeJSON(w, 200, map[string]any{"user": s.User, "csrf": s.CSRF})
+		result := map[string]any{"user": s.User, "csrf": s.CSRF, "global_admin": s.User.Role == "admin"}
+		// Session verification remains available while the cluster controller
+		// is offline. Group roles are authoritative when returned by it.
+		if groups := a.sessionGroups(r.Context(), s); groups != nil {
+			result["group_access_enabled"] = groups.Enabled
+			result["groups"] = groups.Groups
+		}
+		writeJSON(w, 200, result)
 		return
 	case r.URL.Path == "/api/auth/tokens" || strings.HasPrefix(r.URL.Path, "/api/auth/tokens/"):
 		a.apiTokens(w, r, s)
@@ -869,7 +876,7 @@ func allowedRemu(method string, p []string) bool {
 				return method == "POST"
 			}
 			if p[2] == "snapshots" {
-				return method == "POST"
+				return method == "GET" || method == "POST"
 			}
 			return (p[2] == "pause" || p[2] == "resume" || p[2] == "stop") && method == "POST"
 		}
@@ -928,8 +935,11 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	qcow2 := rawQCOW2Path(parts)
 	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && parts[2] == "container-env"
 	if (r.Method != "GET" || qcow2 || vmEnvironment) && s.User.Role == "viewer" && r.Header.Get("X-Remu-Group-Mode") != "true" && !s.APIToken {
-		fail(w, 403, "operator required")
-		return
+		groups := a.sessionGroups(r.Context(), s)
+		if groups == nil || !groups.Enabled {
+			fail(w, 403, "operator required")
+			return
+		}
 	}
 	readConsole := len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" && r.Method == "GET"
 	deleteOptions := len(parts) == 2 && parts[0] == "vms" && r.Method == "DELETE"

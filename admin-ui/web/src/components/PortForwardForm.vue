@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { remu } from '../api'
+import { remu,groupAccess,ownershipHeaders } from '../api'
+import CreationOwnership from './CreationOwnership.vue'
 
 const props = defineProps({ rule: { type: Object, default: null } })
 const emit = defineEmits(['close', 'saved'])
@@ -19,6 +20,10 @@ const vmInputChoice = ref('')
 const networks = ref([]), vms = ref([]), groups = ref([])
 const loading = ref(true), saving = ref(false)
 const failed = ref([]), error = ref('')
+const ownerGroup = ref(props.rule?.group_id || groupAccess.selected), visibility = ref('private')
+const headers=()=>ownershipHeaders(ownerGroup.value,visibility.value)
+watch(ownerGroup,()=>{lan.value='';vmAddress.value='';vmInput.value='';groupName.value='';loadTargets()})
+
 
 const currentLan = computed(() => {
   const target = props.rule?.target
@@ -75,15 +80,16 @@ watch(vmInput, () => { vmInputChoice.value = '' })
 async function loadTargets() {
   loading.value = true
   failed.value = []
+  if(groupAccess.enabled&&!ownerGroup.value){networks.value=[];vms.value=[];groups.value=[];loading.value=false;return}
   const sources = [
     { path: 'networks', label: 'LAN', store: networks },
     { path: 'vms', label: '가상 머신', store: vms },
     { path: 'service-groups', label: '서비스 그룹', store: groups },
   ]
-  const results = await Promise.allSettled(sources.map(source => remu(source.path)))
+  const results = await Promise.allSettled(sources.map(source => remu(source.path,{headers:headers()})))
   results.forEach((result, index) => {
     const { label, store } = sources[index]
-    if (result.status === 'fulfilled') store.value = result.value
+    if (result.status === 'fulfilled') store.value = groupAccess.enabled&&!props.rule?result.value.filter(item=>item.group_use===true):result.value
     else {
       store.value = []
       failed.value.push(label)
@@ -159,7 +165,7 @@ async function save() {
   try {
     const path = props.rule ? `network-forwards/${encodeURIComponent(props.rule.name)}` : 'network-forwards'
     const rule = await remu(path, {
-      method: props.rule ? 'PUT' : 'POST',
+      method: props.rule ? 'PUT' : 'POST', headers:headers(),
       body: { name: name.value, protocol: protocol.value, external_port: externalPort.value, target },
     })
     dialog.value?.close()
@@ -180,6 +186,7 @@ async function save() {
         <button type="button" class="icon-button" aria-label="닫기" :disabled="saving" @click="close">×</button>
       </div>
 
+      <CreationOwnership v-if="!rule" v-model:group="ownerGroup" v-model:visibility="visibility" :requested="{cpus:0,memory_mib:0,disk_bytes:0,vms:0}"/>
       <fieldset :disabled="saving">
         <legend>수신 설정</legend>
         <div class="field-grid">

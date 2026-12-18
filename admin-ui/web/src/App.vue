@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { auth, request, groupAccess, loadGroups, finishGroupChoice } from './api'
 import AccountMenu from './components/AccountMenu.vue'
+import QuotaTable from './components/QuotaTable.vue'
 import { cancelIsoUpload, dismissIsoUpload, isoUpload, isoUploadBusy } from './isoUpload'
 import { dismissQCOW2Import, qcow2Import, qcow2ImportBusy } from './qcow2Import'
 
@@ -14,6 +15,19 @@ const narrowScreen = window.matchMedia('(max-width: 700px)')
 const compactLayout = ref(narrowScreen.matches)
 const sidebar = ref(null)
 const menuOpen = ref(false)
+const groupChoice = ref(null), choiceQuota = ref(null)
+watch(() => groupAccess.pending, pending => {
+  if (pending) groupChoice.value?.showModal()
+  else groupChoice.value?.close()
+}, {flush:'post'})
+watch(() => groupAccess.pending?.group, async (id, _, onCleanup) => {
+  choiceQuota.value = null
+  if (!id) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  try { choiceQuota.value = await request(`/groups/${encodeURIComponent(id)}/quota`, {signal:controller.signal}) }
+  catch { if (!controller.signal.aborted) choiceQuota.value = null }
+})
 const uploadMessage = computed(() => {
   const upload = isoUpload.value
   if (!upload) return ''
@@ -73,11 +87,11 @@ onUnmounted(() => {narrowScreen.removeEventListener('change', updateLayout);clea
 
 async function login() {
   busy.value = true; error.value = ''
-  try { const result = await request('/auth/login', { method: 'POST', body: { username: username.value, password: password.value } }); auth.user = result.user; auth.csrf = result.csrf; groupAccess.selected = ''; await loadGroups(); password.value = ''; router.push('/') }
+  try { const result = await request('/auth/login', { method: 'POST', body: { username: username.value, password: password.value } }); auth.user = result.user; auth.csrf = result.csrf; groupAccess.selected = ''; groupAccess.ownership='all'; await loadGroups(); password.value = ''; router.push('/') }
   catch (e) { error.value = e.message }
   finally { busy.value = false }
 }
-async function logout() { try { await request('/auth/logout', { method: 'POST' }) } finally { auth.user = null; auth.csrf = ''; groupAccess.groups=[];groupAccess.selected='';groupAccess.enabled=false;router.push('/login') } }
+async function logout() { try { await request('/auth/logout', { method: 'POST' }) } finally { auth.user = null; auth.csrf = ''; groupAccess.groups=[];groupAccess.selected='';groupAccess.ownership='all';groupAccess.enabled=false;router.push('/login') } }
 </script>
 
 <template>
@@ -127,6 +141,7 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
         <div class="breadcrumb">REMU <span>/</span> {{ route.path === '/' ? '대시보드' : route.path.split('/').filter(Boolean).join(' / ') }}</div>
         <div class="top-right">
           <label v-if="groupAccess.enabled" class="group-selector" aria-label="그룹 선택"><select v-model="groupAccess.selected" aria-label="그룹 선택"><option value="">전체 그룹</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label>
+          <label v-if="groupAccess.enabled && /^\/(vms|storage|snapshots|networks|routers|network-forwards|ingresses|service-groups)$/.test(route.path)" class="group-selector"><select v-model="groupAccess.ownership" aria-label="리소스 소유 범위"><option value="all">모든 리소스</option><option value="mine">내 리소스</option><option value="group">그룹 리소스</option></select></label>
           <span class="cluster-indicator"><span class="live-dot"></span> 클러스터 관리 API</span>
           <AccountMenu @logout="logout" @password-changed="accountNotice = '비밀번호를 변경했습니다.'" />
         </div>
@@ -174,7 +189,13 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
         </div>
       </div>
     </main>
-    <div v-if="groupAccess.pending" class="modal-backdrop" @click.self="finishGroupChoice(false)"><form class="modal" @submit.prevent="finishGroupChoice(true)"><div class="panel-head"><h2>리소스 소유 그룹</h2></div><label>그룹 선택<select v-model="groupAccess.pending.group" required><option value="" disabled>그룹을 선택하세요</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label><div class="actions end"><button class="button" type="button" @click="finishGroupChoice(false)">취소</button><button class="primary" :disabled="!groupAccess.pending.group">선택</button></div></form></div>
+    <dialog ref="groupChoice" class="modal" @cancel.prevent="finishGroupChoice(false)"><form v-if="groupAccess.pending" @submit.prevent="finishGroupChoice(true)">
+      <h2>리소스 소유권</h2>
+      <label>그룹 선택<select v-model="groupAccess.pending.group" required :disabled="!!groupAccess.selected"><option value="" disabled>그룹을 선택하세요</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label>
+      <label>공개 범위<select v-model="groupAccess.pending.visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label>
+      <QuotaTable :quota="choiceQuota"/>
+      <div class="actions end"><button class="button" type="button" @click="finishGroupChoice(false)">취소</button><button class="primary" :disabled="!groupAccess.pending.group">생성</button></div>
+    </form></dialog>
   </div>
 </template>
 

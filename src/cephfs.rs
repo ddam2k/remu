@@ -534,17 +534,115 @@ impl CephFs {
         }
         anyhow::bail!("CephFS client keyring is missing")
     }
+    fn auth_command() -> anyhow::Result<std::process::Command> {
+        let identity =
+            std::env::var("REMU_CEPHFS_AUTH_ID").unwrap_or_else(|_| "remu_virtiofs_auth".into());
+        let keyring = std::env::var("REMU_CEPHFS_AUTH_KEYRING")
+            .unwrap_or_else(|_| format!("/etc/ceph/ceph.client.{identity}.keyring"));
+        std::fs::File::open(&keyring).context("CephFS provisioning keyring unavailable")?;
+        let mut command = std::process::Command::new("ceph");
+        command.args([
+            "--conf",
+            "/etc/ceph/ceph.conf",
+            "--name",
+            &format!("client.{identity}"),
+            "--keyring",
+            &keyring,
+            "--connect-timeout",
+            "10",
+        ]);
+        Ok(command)
+    }
+
+    fn folder_identity(name: &str) -> String {
+        format!("remu_folder_{name}")
+    }
+
+    fn folder_key(name: &str) -> anyhow::Result<(String, String)> {
+        anyhow::ensure!(Self::valid_share(name), "invalid CephFS shared folder");
+        let id = Self::folder_identity(name);
+        let mut command = Self::auth_command()?;
+        command.args(["auth", "get-or-create"]);
+        if let Ok(key_type) = std::env::var("REMU_CEPHFS_AUTH_KEY_TYPE") {
+            anyhow::ensure!(
+                key_type == "aes",
+                "unsupported CephFS provisioning key type"
+            );
+            command.arg("--key-type=aes");
+        }
+        let output = command
+            .args([
+                &format!("client.{id}"),
+                "mon",
+                "allow r fsname=remu-share",
+                "mds",
+                &format!("allow rw fsname=remu-share path=/vm-shared/{name}"),
+                "osd",
+                "allow rw tag cephfs data=remu-share",
+                "--format",
+                "json",
+            ])
+            .output()
+            .context("provision CephFS folder identity")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "CephFS folder credential provisioning failed ({})",
+            output.status
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|_| anyhow::anyhow!("invalid CephFS credential response"))?;
+        let key = value
+            .get(0)
+            .and_then(|entry| entry["key"].as_str())
+            .filter(|key| !key.is_empty())
+            .context("CephFS folder credential missing")?;
+        Ok((id, key.to_owned()))
+    }
+
+    fn revoke_folder(name: &str) -> anyhow::Result<()> {
+        let entity = format!("client.{}", Self::folder_identity(name));
+        let output = Self::auth_command()?
+            .args(["auth", "del", &entity])
+            .output()
+            .context("revoke CephFS folder identity")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "CephFS folder credential revocation failed ({})",
+            output.status
+        );
+        Ok(())
+    }
+
     pub fn connect() -> anyhow::Result<Self> {
-        Self::connect_share("remu-share")
+        Self::connect_management("remu-share")
+    }
+
+    fn connect_management(export: &str) -> anyhow::Result<Self> {
+        let (id, keyring) = Self::identity()?;
+        Self::mount_export(export, id, "keyring", keyring)
     }
 
     pub fn connect_share(export: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(Self::valid_export(export), "invalid CephFS shared folder");
+        if let Some(name) = export.strip_prefix("remu-share/") {
+            let (id, key) = Self::folder_key(name)?;
+            Self::mount_export(export, &id, "key", &key)
+        } else {
+            Self::connect_management(export)
+        }
+    }
+
+    fn mount_export(
+        export: &str,
+        id: &str,
+        credential_option: &str,
+        credential: &str,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(Self::valid_export(export), "invalid CephFS shared folder");
         let root_path = match export.strip_prefix("remu-share/") {
             Some(name) => CString::new(format!("/vm-shared/{name}"))?,
             None => CString::new("/vm-shared")?,
         };
-        let (id, key) = Self::identity()?;
         let mut mount = ptr::null_mut();
         ok(unsafe { ceph_create(&mut mount, CString::new(id)?.as_ptr()) })
             .context("ceph_create")?;
@@ -554,11 +652,11 @@ impl CephFs {
             ok(unsafe {
                 ceph_conf_set(
                     mount,
-                    c"keyring".as_ptr(),
-                    CString::new(key).unwrap().as_ptr(),
+                    CString::new(credential_option)?.as_ptr(),
+                    CString::new(credential)?.as_ptr(),
                 )
             })
-            .context("ceph_conf_set keyring")?;
+            .context("configure CephFS credential")?;
             ok(unsafe { ceph_select_filesystem(mount, c"remu-share".as_ptr()) })
                 .context("ceph_select_filesystem")?;
             ok(unsafe { ceph_mount(mount, root_path.as_ptr()) })
@@ -621,7 +719,7 @@ impl CephFs {
             "invalid CephFS share quota"
         );
         let _mutation = SHARE_MUTATIONS.lock().unwrap();
-        let fs = Self::connect_share(&format!("remu-share/{name}"))?;
+        let fs = Self::connect_management(&format!("remu-share/{name}"))?;
         let state = fs.state.lock().unwrap();
         let inode = state.inode(1)?;
         let admin = Perm::new(0, 0)?;
@@ -659,7 +757,7 @@ impl CephFs {
     pub(crate) fn share_quota(name: &str) -> anyhow::Result<Option<u64>> {
         anyhow::ensure!(Self::valid_share(name), "invalid CephFS share name");
         let _mutation = SHARE_MUTATIONS.lock().unwrap();
-        let fs = Self::connect_share(&format!("remu-share/{name}"))?;
+        let fs = Self::connect_management(&format!("remu-share/{name}"))?;
         let state = fs.state.lock().unwrap();
         let admin = Perm::new(0, 0)?;
         let mut actual = [0u8; 32];
@@ -704,6 +802,7 @@ impl CephFs {
             "invalid CephFS quota"
         );
         let _mutation = SHARE_MUTATIONS.lock().unwrap();
+        let _ = Self::folder_key(name)?;
         let fs = Self::connect()?;
         let state = fs.state.lock().unwrap();
         let parent = state.inode(1)?;
@@ -830,6 +929,7 @@ impl CephFs {
         let fs = Self::connect()?;
         let state = fs.state.lock().unwrap();
         let perm = Perm::service()?;
+        Self::revoke_folder(name)?;
         let name = CString::new(name)?;
         ok(unsafe { ceph_ll_rmdir(state.mount, state.inode(1)?, name.as_ptr(), perm.0) })?;
         Ok(())
@@ -1507,6 +1607,45 @@ mod storage_tests {
             cleanup?;
             result?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn folder_credentials_are_isolated_when_requested() -> anyhow::Result<()> {
+        if std::env::var_os("REMU_CEPHFS_STORAGE_TEST").is_none() {
+            return Ok(());
+        }
+        let first = format!("isolated_a_{}", crate::api::random_id()?);
+        let second = format!("isolated_b_{}", crate::api::random_id()?);
+        CephFs::create_share(&first)?;
+        CephFs::create_share(&second)?;
+        let result = (|| -> anyhow::Result<()> {
+            let (id, key) = CephFs::folder_key(&first)?;
+            let (other_id, other_key) = CephFs::folder_key(&second)?;
+            assert!(id != other_id && key != other_key);
+            drop(CephFs::mount_export(
+                &format!("remu-share/{first}"),
+                &id,
+                "key",
+                &key,
+            )?);
+            assert!(CephFs::mount_export("remu-share", &id, "key", &key).is_err());
+            assert!(
+                CephFs::mount_export(&format!("remu-share/{second}"), &id, "key", &key).is_err()
+            );
+            drop(CephFs::mount_export(
+                &format!("remu-share/{second}"),
+                &other_id,
+                "key",
+                &other_key,
+            )?);
+            Ok(())
+        })();
+        let first_cleanup = CephFs::delete_share(&first);
+        let second_cleanup = CephFs::delete_share(&second);
+        result?;
+        first_cleanup?;
+        second_cleanup?;
         Ok(())
     }
 

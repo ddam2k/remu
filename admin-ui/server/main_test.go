@@ -35,11 +35,15 @@ func testApp(t *testing.T) (*App, *int) {
 	}
 	calls := 0
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
 		if r.Header.Get("Authorization") != "Bearer test-token" {
 			t.Error("missing upstream token")
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/groups" {
+			_, _ = w.Write([]byte(`{"enabled":false,"groups":[]}`))
+			return
+		}
+		calls++
 		_, _ = w.Write([]byte(`{"name":"test","nodes":1}`))
 	}))
 	t.Cleanup(up.Close)
@@ -438,6 +442,10 @@ func TestQCOW2Transfers(t *testing.T) {
 	const attachment = `attachment; filename="root.qcow2"`
 	data := bytes.Repeat([]byte{0xa5}, 3<<20)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/groups" {
+			writeJSON(w, http.StatusOK, map[string]bool{"enabled": false})
+			return
+		}
 		if r.URL.Path == "/v1"+capabilities && r.Method == http.MethodGet {
 			writeJSON(w, http.StatusOK, map[string]bool{"supported": false})
 			return
@@ -505,6 +513,10 @@ func TestISOUploadCancellationProxy(t *testing.T) {
 	admin, adminCSRF := loginTest(t, a, "admin", "admin-password-123")
 	viewer, viewerCSRF := loginTest(t, a, "viewer", "viewer-password-123")
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/groups" {
+			writeJSON(w, http.StatusOK, map[string]bool{"enabled": false})
+			return
+		}
 		if r.Method != http.MethodDelete || r.URL.Path != "/v1/storage/iso/install/upload" {
 			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
 		}

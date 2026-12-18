@@ -1,11 +1,15 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { remu, canCreate, canResource } from '../api'
+import { remu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
 import ResourceShare from '../components/ResourceShare.vue'
 import IngressForm from '../components/IngressForm.vue'
+import { useRoute } from 'vue-router'
 
 const rules = ref([]), certificates = ref([])
-const tab = ref('rules'), editor = ref(null)
+const route = useRoute()
+const tab = ref(route.query.kind==='certificate'?'certificates':'rules'), editor = ref(null)
+const visibleRules=computed(()=>rules.value.filter(item=>matchesOwnership(item)&&(!route.query.resource||item.name===route.query.resource)))
+const visibleCertificates=computed(()=>certificates.value.filter(item=>matchesOwnership(item)&&(!route.query.resource||item.name===route.query.resource)))
 const loading = ref(true), refreshing = ref(false), removing = ref(false)
 const loadError = ref(''), actionError = ref('')
 const canEdit = computed(() => canCreate())
@@ -83,6 +87,7 @@ onUnmounted(() => clearInterval(timer))
 </script>
 
 <template>
+  <RouterLink v-if="route.query.resource" class="button small" to="/ingresses">전체 인그레스 보기</RouterLink>
   <div class="page-head">
     <div>
       <h1>인그레스</h1>
@@ -104,15 +109,15 @@ onUnmounted(() => clearInterval(timer))
   <p v-if="actionError || loadError" class="error-banner" role="alert">{{ actionError || loadError }}</p>
   <div v-if="loading" class="empty" role="status">인그레스를 불러오는 중…</div>
   <section v-else-if="tab === 'rules'" class="panel" aria-label="인그레스 규칙">
-    <div v-if="!rules.length && !loadError" class="empty">등록된 규칙이 없습니다.</div>
-    <div v-if="rules.length" class="table-scroll">
+    <div v-if="!visibleRules.length && !loadError" class="empty">등록된 규칙이 없습니다.</div>
+    <div v-if="visibleRules.length" class="table-scroll">
       <table>
         <thead>
           <tr><th scope="col">규칙과 주소</th><th scope="col">백엔드</th><th scope="col">상태</th><th scope="col">관리</th></tr>
         </thead>
         <tbody>
-          <tr v-for="rule in rules" :key="rule.name">
-            <td><strong>{{ rule.display_name||rule.name }}</strong><small class="mono">{{ endpoint(rule) }}</small></td>
+          <tr v-for="rule in visibleRules" :key="rule.name">
+            <td><strong>{{ rule.display_name||rule.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(rule)}}</small><small class="mono">{{ endpoint(rule) }}</small></td>
             <td>
               <RouterLink v-if="rule.target?.type === 'vm'" class="resource-link" :to="'/vms/' + rule.target.id">
                 VM {{ rule.target.id }}<span class="mono">:{{ rule.target.port }}</span>
@@ -138,15 +143,15 @@ onUnmounted(() => clearInterval(timer))
     </div>
   </section>
   <section v-else class="panel" aria-label="TLS 인증서">
-    <div v-if="!certificates.length && !loadError" class="empty">등록된 인증서가 없습니다.</div>
-    <div v-if="certificates.length" class="table-scroll">
+    <div v-if="!visibleCertificates.length && !loadError" class="empty">등록된 인증서가 없습니다.</div>
+    <div v-if="visibleCertificates.length" class="table-scroll">
       <table>
         <thead>
           <tr><th scope="col">인증서 이름</th><th scope="col">SHA-256 지문</th><th scope="col">사용 중인 규칙</th><th scope="col">관리</th></tr>
         </thead>
         <tbody>
-          <tr v-for="cert in certificates" :key="cert.name">
-            <td><strong>{{ cert.display_name||cert.name }}</strong></td>
+          <tr v-for="cert in visibleCertificates" :key="cert.name">
+            <td><strong>{{ cert.display_name||cert.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(cert)}}</small></td>
             <td class="mono fingerprint">{{ cert.fingerprint }}</td>
             <td>{{ used(cert.name).map(rule => rule.name).join(', ') || '—' }}</td>
             <td>

@@ -10,7 +10,7 @@ VM의 `boot.shared_folder: "remu-share"`를 선택하면 `remud`가 `libcephfs`�
 
 ## 서버 및 클라이언트 준비
 
-CephFS `remu-share`와 `/vm-shared` 디렉터리가 이미 있어야 한다. `/vm-shared`는 UID/GID 1000, 모드 `0700`으로 설정되어 있다. `remud`는 모든 게스트 파일 요청을 CephFS에서 UID/GID 1000으로 실행한다. VM별 권한 분리는 제공하지 않는다. 게스트 UID를 호스트 UID로 변환하지 않는다.
+CephFS `remu-share`와 `/vm-shared` 디렉터리가 이미 있어야 한다. `/vm-shared`는 UID/GID 1000, 모드 `0700`으로 설정되어 있다. `remud`는 모든 게스트 파일 요청을 CephFS에서 UID/GID 1000으로 실행한다. 게스트 UID를 호스트 UID로 변환하지 않는다. 그룹 모드에서는 VM별로 승인된 관리 폴더를 선택하고 폴더별 CephX 자격 증명으로 접속한다.
 
 node-a에서 전용 CephX 클라이언트 두 개를 만든다. MDS 권한은 `/vm-shared` 경로로 제한한다. 아래 `--key-type=aes`는 이 환경의 Ceph 19.2.7 서버와 Ubuntu 19.2.3 `libcephfs` 조합에 맞춘 키 형식이다. 기존 키를 바꾸거나 OSD를 다시 만들지 않는다. 키 내용은 출력하거나 저장소에 커밋하지 않는다.
 
@@ -33,6 +33,24 @@ chmod 0600 /etc/ceph/ceph.client.remu_virtiofs_a.keyring
 ```
 
 node-b에는 `client.remu_virtiofs_b` 키만 안전하게 전송해 `/etc/ceph/ceph.client.remu_virtiofs_b.keyring`에 `mkkim:mkkim`, `0600`으로 설치한다. 양쪽 노드에 `/etc/ceph/ceph.conf`와 `libcephfs.so.2`가 필요하다. 그룹별 폴더 쿼터를 설정하려면 전용 클라이언트의 MDS 권한에 쿼터 변경을 위한 `p`가 포함되어야 한다. `remud` 서비스 계정이 자기 노드의 전용 키링을 읽을 수 있어야 한다. 관리자 키와 기존 호스트 마운트용 키는 서비스 계정에 공개하지 않는다.
+
+### 폴더별 CephX 자격 증명
+
+모든 관리형 하위 폴더는 `client.remu_folder_NAME`를 사용한다. 폴더 생성과 VM 접속 시 관리 노드에서 `ceph auth get-or-create`로 해당 자격 증명을 확인하며, 폴더 삭제 시 자격 증명도 폐기한다. 각 노드의 관리 키는 디렉터리 생성 및 용량 제한에 사용한다. 게스트 백엔드는 폴더 자체에 한정된 MDS 권한 `allow rw fsname=remu-share path=/vm-shared/NAME`을 사용하고 쿼터 변경 권한을 갖지 않는다.
+
+Ceph 관리자가 다음 발급용 클라이언트를 만들고 각 remud 서비스 노드에 전송한다.
+
+```sh
+umask 077
+cephadm shell -- ceph auth get-or-create client.remu_virtiofs_auth \
+  mon 'allow command "auth get-or-create" with entity prefix client.remu_folder_, allow command "auth del" with entity prefix client.remu_folder_' \
+  > /etc/ceph/ceph.client.remu_virtiofs_auth.keyring
+chmod 0600 /etc/ceph/ceph.client.remu_virtiofs_auth.keyring
+```
+
+서비스 계정이 이 키링을 읽을 수 있도록 소유자를 설정한다. 발급용 키는 신뢰된 remud 노드에만 배치하고 게스트에는 전달하지 않는다. 각 노드에서 `ceph` CLI(ceph-common)를 설치해야 한다. 다른 발급용 계정 또는 키링을 사용할 때는 `REMU_CEPHFS_AUTH_ID`와 `REMU_CEPHFS_AUTH_KEYRING`을 서비스 환경에 설정한다. 서버에서 새로운 키 형식을 사용하는 경우 클라이언트 라이브러리를 해당 Ceph 버전에 맞춘다. 기존 AES 호환 키 정책을 사용하는 서버에서는 `REMU_CEPHFS_AUTH_KEY_TYPE=aes`를 설정할 수 있다. 서버의 키 생성 정책도 해당 형식을 허용해야 한다.
+
+기존 관리형 폴더는 처음 다시 연결하는 시점에 새 자격 증명을 발급받는다. 기존 VM을 종료한 후 모든 노드의 서비스와 발급용 키링을 갱신하고 다시 시작하면 된다. 그룹 모드에서는 `remu-share` 공용 루트 연결을 사용할 수 없다.
 
 소스 빌드에는 Rust와 `libseccomp-dev`, `libcap-ng-dev`가 필요하다. 실행 시에는 `libcephfs2`, `libseccomp2`, `libcap-ng0`이 필요하다. 게스트 공유 폴더에는 외부 `virtiofsd` 실행 파일이나 호스트 마운트를 사용하지 않는다. ISO 전용 CephFS 볼륨은 호스트에 별도로 마운트한다.
 
@@ -81,7 +99,7 @@ mkdir -p /mnt/remu-share
 mount -t virtiofs remu-share /mnt/remu-share
 ```
 
-같은 공유 폴더를 선택한 VM은 파일을 함께 읽고 쓸 수 있다. 서로 다른 관리형 하위 폴더는 VM의 VirtIO-fs 루트에서 분리되지만 CephX 클라이언트 자격 증명은 공통이다. 별도 VM별 ACL이나 용량 제한은 없다. 게스트 파일 접근은 제한된 CephX 키를 가진 `remud`를 통과한다. 이 구조에서는 백엔드 프로세스 격리가 없으므로 `remud`와 게스트가 공유 폴더를 신뢰 경계에 맞게 사용해야 한다. CephFS 연결이 끊기면 게스트 파일 작업은 실패할 수 있다. VM 스냅샷에 외부 CephFS 상태가 포함되지 않으므로 공유 폴더가 달린 VM의 remu 스냅샷은 비활성화되어 있다.
+같은 공유 폴더를 선택한 VM은 파일을 함께 읽고 쓸 수 있다. 서로 다른 관리형 하위 폴더는 각자의 CephX 클라이언트와 VirtIO-fs 루트로 분리된다. 그룹별 폴더에는 CephFS 백엔드 쿼터를 적용한다. 게스트 파일 접근은 제한된 CephX 키를 가진 `remud`를 통과한다. 이 구조에서는 백엔드 프로세스 격리가 없으므로 `remud`와 게스트가 공유 폴더를 신뢰 경계에 맞게 사용해야 한다. CephFS 연결이 끊기면 게스트 파일 작업은 실패할 수 있다. VM 스냅샷에 외부 CephFS 상태가 포함되지 않으므로 공유 폴더가 달린 VM의 remu 스냅샷은 비활성화되어 있다.
 
 연결 점검: `cargo test --test cephfs_live -- --ignored`, 실제 게스트 점검: `python3 tests/cephfs_guest.py --bin target/debug --iso <Alpine ISO> --node <노드명> --api-url <컨트롤러 URL> --token-file <토큰 파일>`. 그룹 모드에서는 `--group <그룹 ID> --share <허용된 공유 export>`를 지정한다.
 

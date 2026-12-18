@@ -764,15 +764,15 @@ impl Client {
                         scale_in_delay_secs,
                     },
                 };
-                let group: cluster::ServiceGroupStatus = self.post(PATH, &config)?;
+                let group: serde_json::Value = self.post(PATH, &config)?;
                 println!("{}", serde_json::to_string_pretty(&group)?);
             }
             ServiceGroupCommand::List => {
-                let groups: Vec<cluster::ServiceGroupStatus> = self.get(PATH)?;
+                let groups: serde_json::Value = self.get(PATH)?;
                 println!("{}", serde_json::to_string_pretty(&groups)?);
             }
             ServiceGroupCommand::Show { name } => {
-                let group: cluster::ServiceGroupStatus = self.get(&named_resource(PATH, &name)?)?;
+                let group: serde_json::Value = self.get(&named_resource(PATH, &name)?)?;
                 println!("{}", serde_json::to_string_pretty(&group)?);
             }
             ServiceGroupCommand::Delete { name } => {
@@ -805,7 +805,7 @@ impl Client {
                     gateway_ip: None,
                     owner_node: Some(owner_node),
                 });
-                let network: cluster::NetworkStatus = self.post(
+                let network: serde_json::Value = self.post(
                     "/v1/networks",
                     &cluster::CreateNetwork {
                         name,
@@ -818,11 +818,11 @@ impl Client {
                 println!("{}", serde_json::to_string_pretty(&network)?);
             }
             NetworkCommand::List => {
-                let networks: Vec<cluster::NetworkStatus> = self.get("/v1/networks")?;
+                let networks: serde_json::Value = self.get("/v1/networks")?;
                 println!("{}", serde_json::to_string_pretty(&networks)?);
             }
             NetworkCommand::Show { name } => {
-                let network: cluster::NetworkStatus =
+                let network: serde_json::Value =
                     self.get(&named_resource("/v1/networks", &name)?)?;
                 println!("{}", serde_json::to_string_pretty(&network)?);
             }
@@ -893,12 +893,11 @@ impl Client {
                 println!("{}", serde_json::to_string_pretty(&forward)?);
             }
             NetworkForwardCommand::List => {
-                let forwards: Vec<cluster::NetworkForwardStatus> =
-                    self.get("/v1/network-forwards")?;
+                let forwards: serde_json::Value = self.get("/v1/network-forwards")?;
                 println!("{}", serde_json::to_string_pretty(&forwards)?);
             }
             NetworkForwardCommand::Show { name } => {
-                let forward: cluster::NetworkForwardStatus =
+                let forward: serde_json::Value =
                     self.get(&named_resource("/v1/network-forwards", &name)?)?;
                 println!("{}", serde_json::to_string_pretty(&forward)?);
             }
@@ -1184,12 +1183,15 @@ impl Client {
                 Ok(())
             }
             VmCommand::SnapshotStatus { vm, id } => {
-                let snapshot = self.snapshot_status(&self.find(&vm)?.id, &id)?;
+                ensure!(api::valid_snapshot_id(&id), "invalid snapshot ID");
+                let vm = self.find(&vm)?.id;
+                let snapshot: serde_json::Value =
+                    self.get(&format!("/v1/vms/{vm}/snapshots/{id}"))?;
                 println!("{}", serde_json::to_string_pretty(&snapshot)?);
                 ensure!(
-                    snapshot.state != SnapshotState::Failed,
+                    snapshot["state"] != "failed",
                     "{}",
-                    snapshot.error
+                    snapshot["error"].as_str().unwrap_or("snapshot failed")
                 );
                 Ok(())
             }
@@ -1216,15 +1218,15 @@ impl Client {
                 let response = request
                     .header("Authorization", format!("Bearer {}", self.token))
                     .send_json(&config)?;
-                let config: RouterConfig = checked(response)?.body_mut().read_json()?;
+                let config: serde_json::Value = checked(response)?.body_mut().read_json()?;
                 println!("{}", serde_json::to_string_pretty(&config)?);
             }
             RouterCommand::List => {
-                let routers: Vec<RouterConfig> = self.get(collection)?;
+                let routers: serde_json::Value = self.get(collection)?;
                 println!("{}", serde_json::to_string_pretty(&routers)?);
             }
             RouterCommand::Status { name } => {
-                let config: RouterConfig = self.get(&named_resource(collection, &name)?)?;
+                let config: serde_json::Value = self.get(&named_resource(collection, &name)?)?;
                 println!("{}", serde_json::to_string_pretty(&config)?);
             }
             RouterCommand::Nodes { name } => {
@@ -1331,9 +1333,25 @@ impl Client {
         Ok(())
     }
     fn change(&self, vm: &str, action: &str, target: State) -> Result<()> {
-        let id = self.find(vm)?.id;
-        let guest: Guest = self.post(&format!("/v1/vms/{id}/{action}"), &serde_json::json!({}))?;
-        if !(target == State::Stopped && guest.state.finished()) {
+        // A group administrator may stop a private VM by ID without
+        // receiving its name or being allowed to poll its private details.
+        let id = if action == "stop"
+            && vm
+                .strip_prefix("vm-")
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            vm.to_owned()
+        } else {
+            self.find(vm)?.id
+        };
+        let response: serde_json::Value =
+            self.post(&format!("/v1/vms/{id}/{action}"), &serde_json::json!({}))?;
+        let state: State = serde_json::from_value(response["state"].clone())?;
+        if response.get("name").is_none() {
+            println!("{id} {}", state_name(state));
+            return Ok(());
+        }
+        if !(target == State::Stopped && state.finished()) {
             self.wait_vm(&id, target)?;
         }
         println!("{id} {}", state_name(target));

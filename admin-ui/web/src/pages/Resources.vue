@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { auth, remu, canCreate, canResource } from '../api'
+import { auth, remu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
 import ResourceShare from '../components/ResourceShare.vue'
 import ResourceRegistration from '../components/ResourceRegistration.vue'
 
@@ -16,7 +16,7 @@ const c=computed(()=>config[route.params.resource]);const resource=computed(()=>
 const kinds={networks:'network',routers:'router','service-groups':'service_group'}
 const items=ref([]),detail=ref(null),nodes=ref(null),nodeVms=ref([]),error=ref(''),notice=ref(''),loading=ref(true),dialog=ref(''),draft=ref(''),busy=ref(false),search=ref('')
 let timer
-const filtered=computed(()=>items.value.filter(x=>JSON.stringify(x).toLowerCase().includes(search.value.toLowerCase())))
+const filtered=computed(()=>items.value.filter(x=>(resource.value==='nodes'||matchesOwnership(x))&&JSON.stringify(x).toLowerCase().includes(search.value.toLowerCase())))
 const vmCounts=computed(()=>{
   const counts=new Map()
   for(const vm of nodeVms.value){
@@ -36,7 +36,7 @@ const resourceValue=(value,key)=>{
 }
 const used=(node,key)=>Math.max(0,(node.total?.[key]||0)-(node.available?.[key]||0))
 async function load(){
-  try{const [list,vms]=await Promise.all([remu(resource.value),resource.value==='nodes'&&!id.value?remu('vms'):Promise.resolve([])]);items.value=list;nodeVms.value=vms;detail.value=id.value?await remu(resource.value+'/'+encodeURIComponent(id.value)):null;nodes.value=resource.value==='routers'&&id.value&&canResource(detail.value,'use_resource')?await remu('routers/'+encodeURIComponent(id.value)+'/nodes'):null;error.value=''}
+  try{const [list,vms]=await Promise.all([remu(resource.value),resource.value==='nodes'&&!id.value?remu('vms'):Promise.resolve([])]);items.value=list;nodeVms.value=vms;detail.value=id.value?await remu(resource.value+'/'+encodeURIComponent(id.value)):null;nodes.value=resource.value==='routers'&&id.value&&canResource(detail.value,'manage')?await remu('routers/'+encodeURIComponent(id.value)+'/nodes'):null;error.value=''}
   catch(e){error.value=e.message}
   finally{loading.value=false}
 }
@@ -90,7 +90,7 @@ onUnmounted(()=>clearInterval(timer))
   </template>
   <section v-else class="panel"><div class="toolbar"><input v-model="search" placeholder="이름 또는 상태 검색"><span class="muted">{{filtered.length}}개 항목</span></div><div v-if="!filtered.length" class="empty">표시할 항목이 없습니다.</div>
     <div v-else-if="resource==='nodes'" class="table-scroll"><table class="node-list-table"><thead><tr><th>노드</th><th>상태</th><th>CPU</th><th>메모리</th><th>호스트 디스크</th><th>VM</th><th>비정상 VM</th></tr></thead><tbody><tr v-for="item in filtered" :key="item.name" @click="$router.push('/nodes/'+encodeURIComponent(item.name))"><td><strong>{{item.name}}</strong><small>{{item.url}}</small></td><td><span :class="['badge',item.state==='ready'?'good':item.state==='unreachable'?'bad':'warn']">{{item.state}}</span></td><td v-for="key in ['cpus','memory_mib','disk_bytes']" :key="key"><div v-if="item.state==='ready'" class="node-resource"><span>사용·예약 {{resourceValue(used(item,key),key)}}</span><strong>가용 {{resourceValue(item.available?.[key],key)}}</strong><small>전체 {{resourceValue(item.total?.[key],key)}}</small></div><span v-else class="muted">상태 확인 불가</span></td><td><strong>{{vmCounts.get(item.name)?.total||0}}</strong><small>실행 중 {{item.active_vms}}</small></td><td><span :class="['badge',(vmCounts.get(item.name)?.abnormal||0)>0?'bad':'good']">{{vmCounts.get(item.name)?.abnormal||0}}</span></td></tr></tbody></table><p class="node-list-note">사용·예약 = 전체 − VM 배치 가능량입니다. VM 수에는 중지된 VM 기록도 포함합니다. 비정상 VM은 실패 상태 또는 실행 중 노드 연결이 끊긴 VM입니다.</p></div>
-    <RouterLink v-else v-for="item in filtered" :key="item[c.id]" class="list-row" :to="'/'+resource+'/'+item[c.id]"><span class="row-title">{{item.display_name||item[c.id]}}<small>{{item.url||item.cidr||item.protocol||item.lan||item.owner_node||''}}</small></span><span :class="['badge',item.state==='ready'||item.gateway_ready?'good':item.error?'bad':'neutral']">{{item.state|| (item.deleting?'deleting':item.error?'error':'상세 보기')}}</span></RouterLink></section>
+    <RouterLink v-else v-for="item in filtered" :key="item[c.id]" class="list-row" :to="'/'+resource+'/'+item[c.id]"><span class="row-title">{{item.display_name||item[c.id]}}<small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small><small>{{item.url||item.cidr||item.protocol||item.lan||item.owner_node||''}}</small></span><span :class="['badge',item.state==='ready'||item.gateway_ready?'good':item.error?'bad':'neutral']">{{item.state|| (item.deleting?'deleting':item.error?'error':'상세 보기')}}</span></RouterLink></section>
   <ResourceRegistration v-if="dialog && resource !== 'nodes'" :resource="resource" :title="c.title"
     :initial="dialog === 'edit' ? detail : null" @close="dialog = ''" @saved="saved" />
   <div v-else-if="dialog" class="modal-backdrop" @click.self="dialog=''" @keydown.esc="dialog=''" tabindex="-1"><section class="modal"><div class="panel-head"><div><div class="eyebrow">{{dialog==='create'?'CREATE':'UPDATE'}}</div><h2>{{c.title}} {{dialog==='create'?'생성':'수정'}}</h2></div><button class="icon-button" @click="dialog=''">×</button></div><p class="muted">{{c.hint}}</p><p v-if="error" class="error-banner">{{error}}</p><label>설정 JSON<textarea v-model="draft" class="code-input" spellcheck="false" rows="16"></textarea></label><div class="actions end"><button class="button" @click="dialog=''">취소</button><button class="primary" :disabled="busy" @click="saveNode">{{busy?'처리 중…':'요청 보내기'}}</button></div></section></div>
