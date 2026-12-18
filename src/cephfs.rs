@@ -803,6 +803,7 @@ impl CephFs {
         );
         let _mutation = SHARE_MUTATIONS.lock().unwrap();
         let _ = Self::folder_key(name)?;
+        let share_name = name.to_owned();
         let fs = Self::connect()?;
         let state = fs.state.lock().unwrap();
         let parent = state.inode(1)?;
@@ -859,32 +860,33 @@ impl CephFs {
                     "CephFS did not apply the requested quota"
                 );
             }
-            if permissions.matches(st) {
-                return Ok(());
+            if !permissions.matches(st) {
+                // Only managed share creation can submit ownership changes as UID 0.
+                let admin = Perm::new(0, 0)?;
+                let mut attr = Statx {
+                    uid: permissions.uid,
+                    gid: permissions.gid,
+                    mode: permissions.mode,
+                    ..Statx::default()
+                };
+                ok(unsafe {
+                    ceph_ll_setattr(
+                        state.mount,
+                        inode,
+                        &mut attr,
+                        SETATTR_MODE | SETATTR_UID | SETATTR_GID,
+                        admin.0,
+                    )
+                })
+                .context("set CephFS share owner and mode")?;
+                ok(unsafe { ceph_ll_getattr(state.mount, inode, &mut attr, STATS, 0, admin.0) })?;
+                anyhow::ensure!(
+                    permissions.matches(attr),
+                    "CephFS did not apply the requested share permissions"
+                );
             }
-            // Only managed share creation can submit ownership changes as UID 0.
-            let admin = Perm::new(0, 0)?;
-            let mut attr = Statx {
-                uid: permissions.uid,
-                gid: permissions.gid,
-                mode: permissions.mode,
-                ..Statx::default()
-            };
-            ok(unsafe {
-                ceph_ll_setattr(
-                    state.mount,
-                    inode,
-                    &mut attr,
-                    SETATTR_MODE | SETATTR_UID | SETATTR_GID,
-                    admin.0,
-                )
-            })
-            .context("set CephFS share owner and mode")?;
-            ok(unsafe { ceph_ll_getattr(state.mount, inode, &mut attr, STATS, 0, admin.0) })?;
-            anyhow::ensure!(
-                permissions.matches(attr),
-                "CephFS did not apply the requested share permissions"
-            );
+            let _verified = Self::connect_share(&format!("remu-share/{share_name}"))
+                .context("verify CephFS share credential and mount")?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -915,6 +917,11 @@ impl CephFs {
             {
                 return Err(error.context(format!(
                     "could not remove incomplete CephFS share: {cleanup}"
+                )));
+            }
+            if let Err(revoke) = Self::revoke_folder(&share_name) {
+                return Err(error.context(format!(
+                    "could not revoke incomplete CephFS share credential: {revoke:#}"
                 )));
             }
             return Err(error);

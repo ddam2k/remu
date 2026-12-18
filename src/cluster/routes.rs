@@ -3140,6 +3140,11 @@ async fn vm_restart(
         .await
         .map_err(|_| unavailable("VM boot files could not be inspected"))?;
     if !inspected.status.is_success() {
+        if let Ok(error) = serde_json::from_slice::<serde_json::Value>(&inspected.body)
+            && let Some(reason) = error.get("error").and_then(serde_json::Value::as_str)
+        {
+            return Err(conflict(reason));
+        }
         return Err(conflict("VM boot disk or ISO is unavailable on its node"));
     }
     let mut demand: DiskDemand = serde_json::from_slice(&inspected.body).map_err(internal)?;

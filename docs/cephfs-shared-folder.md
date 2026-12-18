@@ -12,27 +12,40 @@ VM의 `boot.shared_folder: "remu-share"`를 선택하면 `remud`가 `libcephfs`�
 
 CephFS `remu-share`와 `/vm-shared` 디렉터리가 이미 있어야 한다. `/vm-shared`는 UID/GID 1000, 모드 `0700`으로 설정되어 있다. `remud`는 모든 게스트 파일 요청을 CephFS에서 UID/GID 1000으로 실행한다. 게스트 UID를 호스트 UID로 변환하지 않는다. 그룹 모드에서는 VM별로 승인된 관리 폴더를 선택하고 폴더별 CephX 자격 증명으로 접속한다.
 
-node-a에서 전용 CephX 클라이언트 두 개를 만든다. MDS 권한은 `/vm-shared` 경로로 제한한다. 아래 `--key-type=aes`는 이 환경의 Ceph 19.2.7 서버와 Ubuntu 19.2.3 `libcephfs` 조합에 맞춘 키 형식이다. 기존 키를 바꾸거나 OSD를 다시 만들지 않는다. 키 내용은 출력하거나 저장소에 커밋하지 않는다.
+node-a에서 전용 CephX 클라이언트 두 개를 만든다. MDS 권한은 `/vm-shared` 경로로 제한한다. 현재 운영 서버는 Ceph 19.2.7이고 Ubuntu 24.04의 기본 `ceph-common`·`libcephfs2` 19.2.3은 서버가 발급하는 `aes256k` 키를 읽지 못한다. 두 노드에는 Ubuntu 24.04용 공식 Ceph 20.2.5 클라이언트 패키지를 설치해 서버 접속과 폴더 마운트를 검증했다. Ceph 19.2.7 저장소에는 Ubuntu 24.04용 패키지가 없다. 새 키는 `aes256k`를 사용하고 `mon auth allow insecure key`는 `false`로 유지한다. 키 내용은 출력하거나 저장소에 커밋하지 않는다.
+
+두 노드의 클라이언트 설치 절차는 다음과 같다. Ceph 19.2.7 데몬은 그대로 두고 클라이언트 패키지만 교체한다. node-a의 `cephadm`은 기존 버전으로 고정해 패키지 갱신 시 데몬 관리 도구가 함께 바뀌지 않게 한다.
 
 ```sh
-cephadm shell -- ceph config set mon 'mon auth allow insecure key' true
+curl -fsSL https://download.ceph.com/keys/release.asc | sudo tee /usr/share/keyrings/remu-ceph-release.asc >/dev/null
+gpg --show-keys --with-fingerprint /usr/share/keyrings/remu-ceph-release.asc
+# Ceph 릴리스 키 지문: 08B7 3419 AC32 B4E9 66C1 A330 E84A C2C0 460F 3994
+echo 'deb [signed-by=/usr/share/keyrings/remu-ceph-release.asc] https://download.ceph.com/debian-20.2.5/ noble main' | sudo tee /etc/apt/sources.list.d/remu-ceph-tentacle.list
+sudo apt update
+sudo apt install ceph-common libcephfs2 librados2 librbd1
+# node-a에서만 실행
+sudo apt-mark hold cephadm
+```
+
+```sh
 umask 077
-cephadm shell -- ceph auth get-or-create --key-type=aes client.remu_virtiofs_a \
+cephadm shell -- ceph auth get-or-create --key-type=aes256k client.remu_virtiofs_a \
   mon 'allow r fsname=remu-share' \
   mds 'allow rwp fsname=remu-share path=/vm-shared' \
   osd 'allow rw tag cephfs data=remu-share' \
   > /etc/ceph/ceph.client.remu_virtiofs_a.keyring
-cephadm shell -- ceph auth get-or-create --key-type=aes client.remu_virtiofs_b \
+cephadm shell -- ceph auth get-or-create --key-type=aes256k client.remu_virtiofs_b \
   mon 'allow r fsname=remu-share' \
   mds 'allow rwp fsname=remu-share path=/vm-shared' \
   osd 'allow rw tag cephfs data=remu-share' \
   > /etc/ceph/ceph.client.remu_virtiofs_b.keyring
-cephadm shell -- ceph config set mon 'mon auth allow insecure key' false
 chown mgkim:mgkim /etc/ceph/ceph.client.remu_virtiofs_a.keyring
 chmod 0600 /etc/ceph/ceph.client.remu_virtiofs_a.keyring
 ```
 
 node-b에는 `client.remu_virtiofs_b` 키만 안전하게 전송해 `/etc/ceph/ceph.client.remu_virtiofs_b.keyring`에 `mkkim:mkkim`, `0600`으로 설치한다. 양쪽 노드에 `/etc/ceph/ceph.conf`와 `libcephfs.so.2`가 필요하다. 그룹별 폴더 쿼터를 설정하려면 전용 클라이언트의 MDS 권한에 쿼터 변경을 위한 `p`가 포함되어야 한다. `remud` 서비스 계정이 자기 노드의 전용 키링을 읽을 수 있어야 한다. 관리자 키와 기존 호스트 마운트용 키는 서비스 계정에 공개하지 않는다.
+
+이미 존재하는 클라이언트는 `get-or-create`로 키 형식이 바뀌지 않는다. VM을 중지하고 `ceph auth rotate --key-type=aes256k client.NAME`으로 발급용·노드별 관리 키와 폴더별 키를 순서대로 교체한다. 발급용·관리 키는 해당 노드의 키링도 함께 갱신한 뒤 다음 키를 교체한다. ISO 전용 호스트 마운트 키는 별도 커널 클라이언트 호환성을 확인하기 전까지 이 절차에 포함하지 않는다.
 
 ### 폴더별 CephX 자격 증명
 
@@ -42,15 +55,17 @@ Ceph 관리자가 다음 발급용 클라이언트를 만들고 각 remud 서비
 
 ```sh
 umask 077
-cephadm shell -- ceph auth get-or-create client.remu_virtiofs_auth \
+cephadm shell -- ceph auth get-or-create --key-type=aes256k client.remu_virtiofs_auth \
   mon 'allow command "auth get-or-create" with entity prefix client.remu_folder_, allow command "auth del" with entity prefix client.remu_folder_' \
   > /etc/ceph/ceph.client.remu_virtiofs_auth.keyring
 chmod 0600 /etc/ceph/ceph.client.remu_virtiofs_auth.keyring
 ```
 
-서비스 계정이 이 키링을 읽을 수 있도록 소유자를 설정한다. 발급용 키는 신뢰된 remud 노드에만 배치하고 게스트에는 전달하지 않는다. 각 노드에서 `ceph` CLI(ceph-common)를 설치해야 한다. 다른 발급용 계정 또는 키링을 사용할 때는 `REMU_CEPHFS_AUTH_ID`와 `REMU_CEPHFS_AUTH_KEYRING`을 서비스 환경에 설정한다. 서버에서 새로운 키 형식을 사용하는 경우 클라이언트 라이브러리를 해당 Ceph 버전에 맞춘다. 기존 AES 호환 키 정책을 사용하는 서버에서는 `REMU_CEPHFS_AUTH_KEY_TYPE=aes`를 설정할 수 있다. 서버의 키 생성 정책도 해당 형식을 허용해야 한다.
+서비스 계정이 이 키링을 읽을 수 있도록 소유자를 설정한다. 발급용 키는 신뢰된 remud 노드에만 배치하고 게스트에는 전달하지 않는다. 각 노드에서 새 키 형식을 지원하는 `ceph` CLI와 `libcephfs2`가 필요하다. 다른 발급용 계정 또는 키링을 사용할 때는 `REMU_CEPHFS_AUTH_ID`와 `REMU_CEPHFS_AUTH_KEYRING`을 서비스 환경에 설정한다. `REMU_CEPHFS_AUTH_KEY_TYPE=aes`는 구형 클라이언트용 임시 호환 설정이며 현재 운영 노드에는 사용하지 않는다.
 
 기존 관리형 폴더는 처음 다시 연결하는 시점에 새 자격 증명을 발급받는다. 기존 VM을 종료한 후 모든 노드의 서비스와 발급용 키링을 갱신하고 다시 시작하면 된다. 그룹 모드에서는 `remu-share` 공용 루트 연결을 사용할 수 없다.
+
+공유 폴더 생성 API는 새 폴더를 실제 폴더별 키로 마운트해 확인한 후 성공을 반환한다. 검사가 실패하면 생성한 디렉터리와 키를 정리하고 오류를 반환한다. VM 재시작 전 검사도 노드의 CephFS 오류를 그대로 전달하므로 관리 UI에서 원인을 확인할 수 있다.
 
 소스 빌드에는 Rust와 `libseccomp-dev`, `libcap-ng-dev`가 필요하다. 실행 시에는 `libcephfs2`, `libseccomp2`, `libcap-ng0`이 필요하다. 게스트 공유 폴더에는 외부 `virtiofsd` 실행 파일이나 호스트 마운트를 사용하지 않는다. ISO 전용 CephFS 볼륨은 호스트에 별도로 마운트한다.
 
