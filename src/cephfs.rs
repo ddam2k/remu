@@ -656,6 +656,31 @@ impl CephFs {
         Ok(())
     }
 
+    pub(crate) fn share_quota(name: &str) -> anyhow::Result<Option<u64>> {
+        anyhow::ensure!(Self::valid_share(name), "invalid CephFS share name");
+        let _mutation = SHARE_MUTATIONS.lock().unwrap();
+        let fs = Self::connect_share(&format!("remu-share/{name}"))?;
+        let state = fs.state.lock().unwrap();
+        let admin = Perm::new(0, 0)?;
+        let mut actual = [0u8; 32];
+        let len = unsafe {
+            ceph_ll_getxattr(
+                state.mount,
+                state.inode(1)?,
+                c"ceph.quota.max_bytes".as_ptr(),
+                actual.as_mut_ptr().cast(),
+                actual.len(),
+                admin.0,
+            )
+        };
+        if len == -libc::ENODATA {
+            return Ok(None);
+        }
+        let len = result(len)?;
+        let size = std::str::from_utf8(&actual[..len])?.trim().parse::<u64>()?;
+        Ok((size > 0).then_some(size))
+    }
+
     pub fn create_share(name: &str) -> anyhow::Result<()> {
         Self::create_share_with_permissions(name, SharePermissions::default())
     }
@@ -1483,5 +1508,62 @@ mod storage_tests {
             result?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn managed_share_quota_when_requested() -> anyhow::Result<()> {
+        if std::env::var_os("REMU_CEPHFS_STORAGE_TEST").is_none() {
+            return Ok(());
+        }
+        let name = format!("quota_{}", crate::api::random_id()?);
+        CephFs::create_share_with_quota(&name, SharePermissions::default(), Some(1 << 20))?;
+        let result = (|| -> anyhow::Result<()> {
+            assert_eq!(CephFs::share_quota(&name)?, Some(1 << 20));
+            let fs = CephFs::connect_share(&format!("remu-share/{name}"))?;
+            let context = Context {
+                uid: 1000,
+                gid: 1000,
+                pid: std::process::id() as _,
+            };
+            let file = c"quota-test";
+            let (entry, handle, _) = fs.create(
+                context,
+                1,
+                file,
+                0o100600,
+                false,
+                (libc::O_CREAT | libc::O_RDWR) as _,
+                0,
+                Extensions::default(),
+            )?;
+            let handle = handle.unwrap();
+            let data = vec![0x5a; 2 << 20];
+            let outcome = {
+                let state = fs.state.lock().unwrap();
+                result(unsafe {
+                    ceph_ll_write(
+                        state.mount,
+                        state.handle(handle, entry.inode, false)?,
+                        0,
+                        data.len() as _,
+                        data.as_ptr().cast(),
+                    )
+                })
+            };
+            fs.release(context, entry.inode, 0, handle, false, false, None)?;
+            fs.unlink(context, 1, file)?;
+            fs.forget(context, entry.inode, 1);
+            anyhow::ensure!(
+                outcome
+                    .as_ref()
+                    .is_err_and(|error| error.raw_os_error() == Some(libc::EDQUOT))
+                    || outcome.is_ok_and(|written| written <= 1 << 20),
+                "CephFS accepted data beyond the group folder quota"
+            );
+            Ok(())
+        })();
+        let cleanup = CephFs::delete_share(&name);
+        result?;
+        cleanup
     }
 }

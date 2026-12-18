@@ -19,12 +19,12 @@ cephadm shell -- ceph config set mon 'mon auth allow insecure key' true
 umask 077
 cephadm shell -- ceph auth get-or-create --key-type=aes client.remu_virtiofs_a \
   mon 'allow r fsname=remu-share' \
-  mds 'allow rw fsname=remu-share path=/vm-shared' \
+  mds 'allow rwp fsname=remu-share path=/vm-shared' \
   osd 'allow rw tag cephfs data=remu-share' \
   > /etc/ceph/ceph.client.remu_virtiofs_a.keyring
 cephadm shell -- ceph auth get-or-create --key-type=aes client.remu_virtiofs_b \
   mon 'allow r fsname=remu-share' \
-  mds 'allow rw fsname=remu-share path=/vm-shared' \
+  mds 'allow rwp fsname=remu-share path=/vm-shared' \
   osd 'allow rw tag cephfs data=remu-share' \
   > /etc/ceph/ceph.client.remu_virtiofs_b.keyring
 cephadm shell -- ceph config set mon 'mon auth allow insecure key' false
@@ -32,7 +32,7 @@ chown mgkim:mgkim /etc/ceph/ceph.client.remu_virtiofs_a.keyring
 chmod 0600 /etc/ceph/ceph.client.remu_virtiofs_a.keyring
 ```
 
-node-b에는 `client.remu_virtiofs_b` 키만 안전하게 전송해 `/etc/ceph/ceph.client.remu_virtiofs_b.keyring`에 `mkkim:mkkim`, `0600`으로 설치한다. 양쪽 노드에 `/etc/ceph/ceph.conf`와 `libcephfs.so.2`가 필요하다. `remud` 서비스 계정이 자기 노드의 전용 키링을 읽을 수 있어야 한다. 관리자 키와 기존 호스트 마운트용 키는 서비스 계정에 공개하지 않는다.
+node-b에는 `client.remu_virtiofs_b` 키만 안전하게 전송해 `/etc/ceph/ceph.client.remu_virtiofs_b.keyring`에 `mkkim:mkkim`, `0600`으로 설치한다. 양쪽 노드에 `/etc/ceph/ceph.conf`와 `libcephfs.so.2`가 필요하다. 그룹별 폴더 쿼터를 설정하려면 전용 클라이언트의 MDS 권한에 쿼터 변경을 위한 `p`가 포함되어야 한다. `remud` 서비스 계정이 자기 노드의 전용 키링을 읽을 수 있어야 한다. 관리자 키와 기존 호스트 마운트용 키는 서비스 계정에 공개하지 않는다.
 
 소스 빌드에는 Rust와 `libseccomp-dev`, `libcap-ng-dev`가 필요하다. 실행 시에는 `libcephfs2`, `libseccomp2`, `libcap-ng0`이 필요하다. 게스트 공유 폴더에는 외부 `virtiofsd` 실행 파일이나 호스트 마운트를 사용하지 않는다. ISO 전용 CephFS 볼륨은 호스트에 별도로 마운트한다.
 

@@ -1,4 +1,6 @@
-use super::{App, Http, bad, conflict, describe, disk, image_path, internal, locked, root};
+use super::{
+    App, Http, bad, conflict, describe, disk, image_path, internal, locked, operation_lock, root,
+};
 use crate::server::ApiError;
 use axum::{
     Json,
@@ -8,6 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
 use std::io;
 use tokio::{
     fs::File,
@@ -45,11 +48,23 @@ pub(super) async fn import(
 ) -> Http<Response> {
     app.auth(&headers)?;
     let directory = root(&app)?;
+    let operation = operation_lock(&directory, &name)?;
+    let expected = headers
+        .get("x-remu-content-sha256")
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .filter(|v| v.len() == 64 && v.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| bad("invalid upload digest"))
+        })
+        .transpose()?;
     let path = image_path(&directory, &name)?;
     match std::fs::symlink_metadata(&path) {
         Ok(_) => {
             // Finish receiving the body so the upload proxies can relay the conflict.
-            receive(body, None).await?;
+            receive(body, None, expected.as_deref()).await?;
             return Err(conflict("RAW image already exists"));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -58,15 +73,15 @@ pub(super) async fn import(
 
     let staged = tempfile::NamedTempFile::new_in(&directory).map_err(internal)?;
     let mut upload = File::from_std(staged.reopen().map_err(internal)?);
-    receive(body, Some(&mut upload)).await?;
+    receive(body, Some(&mut upload), expected.as_deref()).await?;
     drop(upload);
 
-    let raw = tokio::task::spawn_blocking(move || -> Http<_> {
+    let (raw, _operation) = tokio::task::spawn_blocking(move || -> Http<_> {
         let raw = tempfile::NamedTempFile::new_in(directory).map_err(internal)?;
         format::import(staged.as_file(), raw.as_file()).map_err(import_error)?;
         drop(staged);
         raw.as_file().sync_all().map_err(internal)?;
-        Ok(raw)
+        Ok((raw, operation))
     })
     .await
     .map_err(internal)??;
@@ -80,14 +95,22 @@ pub(super) async fn import(
     Ok((StatusCode::CREATED, Json(describe(&path, name)?)).into_response())
 }
 
-async fn receive(body: Body, mut destination: Option<&mut File>) -> Http<()> {
+async fn receive(
+    body: Body,
+    mut destination: Option<&mut File>,
+    expected: Option<&str>,
+) -> Http<()> {
     let mut stream = body.into_data_stream();
     let mut received = 0;
     let mut offset = 0;
     let mut position = 0;
     let mut batch = Vec::new();
+    let mut digest = expected.map(|_| Sha256::new());
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(bad)?;
+        if let Some(digest) = digest.as_mut() {
+            digest.update(&chunk);
+        }
         received += chunk.len() as u64;
         if received > MAX_UPLOAD {
             return Err(ApiError(
@@ -108,6 +131,16 @@ async fn receive(body: Body, mut destination: Option<&mut File>) -> Http<()> {
                     batch.clear();
                 }
             }
+        }
+    }
+    if let (Some(expected), Some(digest)) = (expected, digest) {
+        let actual: String = digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if actual != expected {
+            return Err(bad("QCOW2 upload digest mismatch"));
         }
     }
     if let Some(file) = destination {
@@ -197,6 +230,7 @@ mod tests {
         receive(
             Body::from_stream(futures_util::stream::iter(chunks)),
             Some(&mut upload),
+            None,
         )
         .await
         .map_err(|error| error.1)

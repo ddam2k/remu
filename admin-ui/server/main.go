@@ -691,12 +691,19 @@ func (a *App) auditList(w http.ResponseWriter, s *Session) {
 	}
 	defer rows.Close()
 	type event struct {
-		ID       int64  `json:"id"`
-		At       string `json:"at"`
-		Username string `json:"username"`
-		Action   string `json:"action"`
-		Resource string `json:"resource"`
-		Result   string `json:"result"`
+		ID              int64           `json:"id"`
+		At              string          `json:"at"`
+		Username        string          `json:"username"`
+		Action          string          `json:"action"`
+		Resource        string          `json:"resource"`
+		Result          string          `json:"result"`
+		RequestID       string          `json:"request_id,omitempty"`
+		GroupID         string          `json:"group_id,omitempty"`
+		TargetGroupID   string          `json:"target_group_id,omitempty"`
+		PreviousGroupID string          `json:"previous_group_id,omitempty"`
+		ServiceID       string          `json:"service_id,omitempty"`
+		Before          json.RawMessage `json:"before,omitempty"`
+		After           json.RawMessage `json:"after,omitempty"`
 	}
 	out := []event{}
 	for rows.Next() {
@@ -1036,9 +1043,23 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	if qcow2 && r.Method == "POST" {
 		req.ContentLength = r.ContentLength
+		if digest := r.Header.Get("X-Remu-Content-SHA256"); digest != "" {
+			if decoded, err := hex.DecodeString(digest); err != nil || len(decoded) != 32 {
+				fail(w, 400, "invalid QCOW2 upload digest")
+				return
+			}
+			req.Header.Set("X-Remu-Content-SHA256", digest)
+		}
+	}
+	if v := r.Header.Get("Idempotency-Key"); v != "" {
+		if !validName(v) {
+			fail(w, 400, "invalid idempotency key")
+			return
+		}
+		req.Header.Set("Idempotency-Key", v)
 	}
 	if parts[0] == "vms" && len(parts) == 1 && r.Method == "POST" {
-		for _, h := range []string{"Idempotency-Key", "X-Remu-Target-Node"} {
+		for _, h := range []string{"X-Remu-Target-Node"} {
 			if v := r.Header.Get(h); v != "" {
 				if !validName(v) {
 					fail(w, 400, "invalid request header")

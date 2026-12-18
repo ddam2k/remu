@@ -89,6 +89,8 @@ impl Controller {
         let mut slot = self.db().await?;
         let tx = slot.as_mut().unwrap().transaction().await?;
         self.lock(&tx).await?;
+        tx.query_one("SELECT set_config('remu.service_id',$1,true)", &[&name])
+            .await?;
         let rows = tx
             .query(
                 "SELECT m.vm_id,vm.guest->>'state' FROM remu_cluster_service_member m
@@ -148,6 +150,8 @@ impl Controller {
         id: &str,
     ) -> Result<()> {
         use super::routes::access;
+        tx.query_one("SELECT set_config('remu.service_id',$1,true)", &[&name])
+            .await?;
         if access::resource(tx, &self.0.name, "service_group", name)
             .await?
             .is_none()
@@ -475,9 +479,30 @@ impl Controller {
             .iter()
             .find(|node| node.endpoint.name == config.source_node && node.ready_for_vms())
             .context("service group source node is unavailable")?;
+        let allowed_nodes = {
+            let slot = self.db().await?;
+            let client = slot.as_ref().unwrap();
+            if let Some(parent) =
+                super::routes::access::resource(client, &self.0.name, "service_group", &config.name)
+                    .await?
+            {
+                ensure!(!parent.pending, "service group operation pending");
+                super::routes::access::allowed_nodes(client, &self.0.name, &parent.group)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.1))?
+            } else {
+                None
+            }
+        };
         let mut targets: Vec<_> = nodes
             .iter()
-            .filter(|node| node.ready_for_vms() && ready_nodes.contains(&node.endpoint.name))
+            .filter(|node| {
+                node.ready_for_vms()
+                    && ready_nodes.contains(&node.endpoint.name)
+                    && allowed_nodes
+                        .as_ref()
+                        .is_none_or(|nodes| nodes.contains(&node.endpoint.name))
+            })
             .collect();
         targets.sort_by_key(|node| {
             let available = node.status(&tracked).available;

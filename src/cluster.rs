@@ -547,6 +547,17 @@ pub async fn serve(
     let groups = tokio::spawn(controller.clone().reconcile_groups_loop());
     let forwards = tokio::spawn(controller.clone().reconcile_forwards_loop());
     let ingress = tokio::spawn(controller.clone().reconcile_ingress_loop());
+    let access_controller = controller.clone();
+    let access_operations = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if let Err(error) = routes::access::reconcile_operations(&access_controller).await {
+                eprintln!("cluster resource reconciliation: {error:#}");
+            }
+        }
+    });
     eprintln!(
         "remud cluster listening at http://{}",
         listener.local_addr()?
@@ -564,6 +575,7 @@ pub async fn serve(
     groups.abort();
     forwards.abort();
     ingress.abort();
+    access_operations.abort();
     result?;
     Ok(())
 }

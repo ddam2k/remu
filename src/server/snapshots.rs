@@ -308,6 +308,21 @@ impl Store {
         Ok(image)
     }
 
+    pub fn template_disk_size(&self, id: &str, last: &Manifest) -> Result<u64> {
+        let mut current = id.to_owned();
+        let mut parent = last.parent.clone();
+        let mut visited = HashSet::new();
+        while !parent.is_empty() {
+            ensure!(
+                visited.insert(current) && visited.len() < 1024,
+                "invalid snapshot chain"
+            );
+            current = parent;
+            parent = self.manifest(&current)?.parent;
+        }
+        Ok(fs::metadata(self.root.join(current).join("disk.raw"))?.len())
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub fn save(
         &self,

@@ -224,6 +224,23 @@ impl Controller {
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(17)", &[])
                 .await?;
         }
+        if version < 18 {
+            tx.batch_execute(include_str!("access_recovery.sql"))
+                .await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(18)", &[])
+                .await?;
+        }
+        if version < 19 {
+            tx.batch_execute("ALTER TABLE remu_access_idempotency ADD COLUMN linked boolean NOT NULL DEFAULT false; ALTER TABLE remu_access_operation ADD COLUMN next_attempt timestamptz NOT NULL DEFAULT clock_timestamp()").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(19)", &[])
+                .await?;
+        }
+        if version < 20 {
+            tx.batch_execute(include_str!("access_recovery_upgrade.sql"))
+                .await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(20)", &[])
+                .await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],
@@ -261,6 +278,7 @@ impl Controller {
             &[&self.0.name],
         )
         .await?;
+        routes::access::set_audit_context(tx).await?;
         Ok(())
     }
 
@@ -543,7 +561,7 @@ impl Controller {
                     &[&self.0.name, &endpoint.name, &guest.id, &serde_json::to_value(guest)?, &sample.instance],
                 ).await?;
                 if updated_vm != 0 {
-                    tx.execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&self.0.name,&guest.id]).await?;
+                    tx.execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND NOT deleting", &[&self.0.name,&guest.id]).await?;
                     if !guest.state.finished() {
                         tx.execute("UPDATE remu_access_resource r SET pending=false FROM remu_access_dependency d WHERE d.cluster=$1 AND d.consumer_kind='vm' AND d.consumer_key=$2 AND d.target_kind='raw' AND r.cluster=d.cluster AND r.kind=d.target_kind AND r.resource_key=d.target_key",&[&self.0.name,&guest.id]).await?;
                     }
@@ -572,7 +590,7 @@ impl Controller {
                     &[&self.0.name, &id, &serde_json::to_value(guest)?],
                 )
                 .await?;
-                tx.execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&self.0.name,&id]).await?;
+                tx.execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND NOT deleting", &[&self.0.name,&id]).await?;
                 self.release_leases(&tx, &id).await?;
             }
         }
@@ -639,6 +657,10 @@ impl Controller {
         let tx = slot.as_mut().unwrap().transaction().await?;
         self.lock(&tx).await?;
         let restart_id = restart.map(|(id, _)| id);
+        if let Some((service, _)) = group {
+            tx.query_one("SELECT set_config('remu.service_id',$1,true)", &[&service])
+                .await?;
+        }
         let access = if restart_id.is_none() {
             match routes::access::vm_admission(
                 &tx,
@@ -1133,7 +1155,7 @@ impl Controller {
             )
             .await?;
         if updated != 0 {
-            slot.as_ref().unwrap().execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&self.0.name,&id]).await?;
+            slot.as_ref().unwrap().execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND NOT deleting", &[&self.0.name,&id]).await?;
         }
         if updated != 0 && guest.state.finished() {
             self.release_leases(slot.as_ref().unwrap(), &id).await?;

@@ -267,5 +267,8 @@ func (a *App) accessRequest(ctx context.Context, s *Session, method, path string
 	if len(headers) > 0 && headers[0].Get("X-Remu-View-Group") != "" {
 		req.Header.Set("X-Remu-View-Group", headers[0].Get("X-Remu-View-Group"))
 	}
+	if len(headers) > 0 && validName(headers[0].Get("Idempotency-Key")) {
+		req.Header.Set("Idempotency-Key", headers[0].Get("Idempotency-Key"))
+	}
 	return a.client.Do(req)
 }

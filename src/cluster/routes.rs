@@ -272,8 +272,53 @@ async fn all_snapshots(controller: &Controller) -> Http<Vec<api::Snapshot>> {
             .cmp(&a.created_at_unix_ms)
             .then_with(|| b.id.cmp(&a.id))
     });
-    access::reconcile_snapshots(controller, &snapshots).await?;
+    access::reconcile_snapshots(controller, &snapshots, None).await?;
     Ok(snapshots)
+}
+
+async fn snapshots_on_node(controller: &Controller, node: &str) -> Http<Vec<api::Snapshot>> {
+    let endpoint = raw_node(controller, node).await?;
+    let reply = controller
+        .node_request(
+            endpoint,
+            Method::GET,
+            "/v1/node/snapshots".into(),
+            Bytes::new(),
+            None,
+        )
+        .await
+        .map_err(internal)?;
+    if !reply.status.is_success() {
+        return Err(unavailable("snapshot node could not list snapshots"));
+    }
+    let mut items: Vec<api::Snapshot> = serde_json::from_slice(&reply.body).map_err(internal)?;
+    for item in &mut items {
+        item.node = node.to_owned();
+    }
+    access::reconcile_snapshots(controller, &items, Some(node)).await?;
+    Ok(items)
+}
+
+async fn find_snapshot(controller: &Controller, id: &str) -> Http<api::Snapshot> {
+    let record = {
+        let slot = controller.db().await.map_err(internal)?;
+        access::resource(slot.as_ref().unwrap(), &controller.0.name, "snapshot", id)
+            .await
+            .map_err(internal)?
+    };
+    let snapshots = if let Some(node) = record.as_ref().and_then(|item| item.node.as_deref()) {
+        snapshots_on_node(controller, node).await?
+    } else {
+        all_snapshots(controller).await?
+    };
+    let snapshot = snapshots
+        .into_iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| missing("snapshot not found"))?;
+    if record.is_some_and(|item| item.reference.as_deref() != Some(snapshot.vm_id.as_str())) {
+        return Err(conflict("snapshot ownership does not match node catalog"));
+    }
+    Ok(snapshot)
 }
 
 async fn snapshot_list(
@@ -293,11 +338,7 @@ async fn snapshot_show(
     if !api::valid_snapshot_id(&id) {
         return Err(bad("invalid snapshot ID"));
     }
-    let item = all_snapshots(&controller)
-        .await?
-        .into_iter()
-        .find(|item| item.id == id)
-        .ok_or_else(|| missing("snapshot not found"))?;
+    let item = find_snapshot(&controller, &id).await?;
     access::check_resource(&controller, "vm", &item.vm_id, "view").await?;
     Ok(Json(item))
 }
@@ -311,11 +352,7 @@ async fn snapshot_delete(
     if !api::valid_snapshot_id(&id) {
         return Err(bad("invalid snapshot ID"));
     }
-    let item = all_snapshots(&controller)
-        .await?
-        .into_iter()
-        .find(|item| item.id == id)
-        .ok_or_else(|| missing("snapshot not found"))?;
+    let item = find_snapshot(&controller, &id).await?;
     access::check_resource(&controller, "vm", &item.vm_id, "delete").await?;
     let slot = controller.db().await.map_err(internal)?;
     if let Some(record) =
@@ -2007,6 +2044,9 @@ async fn service_group_delete(
         )
         .await
         .map_err(internal)?;
+        access::release_resource(&tx, &controller.0.name, "service_group", &name)
+            .await
+            .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -3077,11 +3117,14 @@ async fn vm_delete(
             .map_err(internal)?
     };
     let snapshots = if options.delete_snapshots || owned_vm.is_some() {
-        all_snapshots(&controller)
-            .await?
-            .into_iter()
-            .filter(|snapshot| snapshot.vm_id == guest.id)
-            .collect::<Vec<_>>()
+        (if let Some(node) = guest.node.as_deref() {
+            snapshots_on_node(&controller, node).await?
+        } else {
+            all_snapshots(&controller).await?
+        })
+        .into_iter()
+        .filter(|snapshot| snapshot.vm_id == guest.id)
+        .collect::<Vec<_>>()
     } else {
         Vec::new()
     };
@@ -3397,6 +3440,9 @@ async fn vm_start(
     let managed_target = access::prepare_inline_volume(&controller, &mut request, target).await?;
     let target = managed_target.as_deref().or(target);
     let allowed_nodes = access::validate_vm_request(&controller, &mut request, target).await?;
+    if template {
+        access::preflight_snapshot_capacity(&controller, &request).await?;
+    }
     if request
         .boot
         .as_ref()
@@ -3639,12 +3685,31 @@ async fn proxy_action(
         (action, false)
     };
     if action == "snapshots" && method == Method::POST {
-        let reservation = access::reserve_snapshot(&controller, &vm).await?;
-        let response = proxy(&controller, &vm, method, &action, body, log).await?;
-        if let Some(key) = reservation {
-            return access::finish_snapshot(&controller, key, response).await;
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct Capture {
+            #[serde(rename = "type")]
+            kind: api::SnapshotKind,
         }
-        return Ok(response);
+        let capture: Capture = if body.is_empty() {
+            Capture::default()
+        } else {
+            serde_json::from_slice(&body).map_err(|error| bad(error.to_string()))?
+        };
+        let key = headers
+            .get("idempotency-key")
+            .map(|value| value.to_str().map_err(|error| bad(error.to_string())))
+            .transpose()?;
+        let reservation = access::reserve_snapshot(&controller, &vm, capture.kind, key).await?;
+        if let Some(reservation) = reservation {
+            let body = Bytes::from(
+                serde_json::to_vec(&json!({"type":capture.kind,"id":reservation.id}))
+                    .map_err(internal)?,
+            );
+            let response = proxy(&controller, &vm, method, &action, body, log).await?;
+            return access::finish_snapshot(&controller, reservation, response).await;
+        }
+        return proxy(&controller, &vm, method, &action, body, log).await;
     }
     proxy(&controller, &vm, method, &action, body, log).await
 }

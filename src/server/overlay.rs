@@ -428,8 +428,16 @@ mod tests {
     #[test]
     fn kernel_vxlan_join_and_peer_update() {
         if std::env::var_os("REMU_OVERLAY_TEST_CHILD").is_none() {
+            // Root already has the capabilities needed for the separate
+            // network namespace. Some kernels restrict VXLAN FDB deletion
+            // from a nested unprivileged user namespace.
+            let namespace = if unsafe { libc::geteuid() } == 0 {
+                "-n"
+            } else {
+                "-Urn"
+            };
             let result = Command::new("unshare")
-                .args(["-Urn"])
+                .arg(namespace)
                 .env("REMU_OVERLAY_TEST_CHILD", "1")
                 .arg(std::env::current_exe().unwrap())
                 .args([

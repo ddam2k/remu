@@ -15,6 +15,24 @@ fn accepted(reply: &NodeReply, operation: &str) -> Result<()> {
 }
 
 impl Controller {
+    pub(super) async fn snapshot_demand(
+        &self,
+        source: &Endpoint,
+        id: &str,
+    ) -> Result<crate::server::artifacts::SnapshotDemand> {
+        ensure!(crate::api::valid_snapshot_id(id), "invalid snapshot ID");
+        let reply = self
+            .node_request(
+                source.clone(),
+                Method::GET,
+                format!("/v1/node/artifacts/snapshot-template/{id}/info"),
+                Bytes::new(),
+                None,
+            )
+            .await?;
+        accepted(&reply, "snapshot template information")?;
+        Ok(serde_json::from_slice(&reply.body)?)
+    }
     pub(super) async fn copy_boot(
         &self,
         source: &Endpoint,

@@ -1151,6 +1151,7 @@ async fn graphic_input(
 struct SnapshotRequest {
     #[serde(rename = "type")]
     kind: SnapshotKind,
+    id: Option<String>,
 }
 async fn snapshot(
     AxState(app): AxState<App>,
@@ -1164,7 +1165,7 @@ async fn snapshot(
     } else {
         serde_json::from_slice(&body).map_err(bad)?
     };
-    let job = queue_snapshot(&app.0.store, &entry, request.kind)?;
+    let job = queue_snapshot_with_id(&app.0.store, &entry, request.kind, request.id)?;
     let id = &entry.state.lock().unwrap().info.id;
     Ok((
         StatusCode::ACCEPTED,
@@ -1178,8 +1179,32 @@ async fn snapshot(
 }
 
 fn queue_snapshot(store: &Store, entry: &Entry, kind: SnapshotKind) -> Http<Snapshot> {
+    queue_snapshot_with_id(store, entry, kind, None)
+}
+
+fn queue_snapshot_with_id(
+    store: &Store,
+    entry: &Entry,
+    kind: SnapshotKind,
+    id: Option<String>,
+) -> Http<Snapshot> {
     let _management = store.management.lock().unwrap();
     let mut state = entry.state.lock().unwrap();
+    let id = id.unwrap_or(format!("snap-{}", api::random_id().map_err(internal)?));
+    if !api::valid_snapshot_id(&id) {
+        return Err(bad("invalid snapshot ID"));
+    }
+    if let Some(existing) = state
+        .snapshots
+        .get(&id)
+        .cloned()
+        .or_else(|| store.saved(&id).ok())
+    {
+        if existing.vm_id != state.info.id || existing.kind != kind {
+            return Err(conflict("snapshot request key conflicts"));
+        }
+        return Ok(existing);
+    }
     if !state.info.can_snapshot
         || state.pending.is_some()
         || state.media_change.is_some()
@@ -1196,7 +1221,7 @@ fn queue_snapshot(store: &Store, entry: &Entry, kind: SnapshotKind) -> Http<Snap
         String::new()
     };
     let job = Snapshot {
-        id: format!("snap-{}", api::random_id().map_err(internal)?),
+        id,
         state: SnapshotState::Saving,
         parent,
         kind,

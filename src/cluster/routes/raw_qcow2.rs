@@ -84,13 +84,26 @@ pub(super) async fn import(
     let url = node_url(&node, &name)?;
     check_qcow2(&controller, &node).await?;
     let agent = controller.0.artifact_agent.clone();
+    let digest = headers
+        .get("x-remu-content-sha256")
+        .map(|value| {
+            value
+                .to_str()
+                .map(str::to_owned)
+                .map_err(|_| bad("invalid upload digest"))
+        })
+        .transpose()?;
     let stream = body.into_data_stream().map_err(io::Error::other);
     let mut upload = SyncIoBridge::new(StreamReader::new(stream));
     let reply = tokio::task::spawn_blocking(move || {
-        agent
+        let mut request = agent
             .post(url)
             .header(header::AUTHORIZATION, format!("Bearer {}", node.token))
-            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_TYPE, "application/octet-stream");
+        if let Some(digest) = digest {
+            request = request.header("X-Remu-Content-SHA256", digest);
+        }
+        request
             .config()
             .timeout_connect(Some(Duration::from_secs(3)))
             .timeout_global(Some(TRANSFER_TIMEOUT))

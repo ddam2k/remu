@@ -2,6 +2,7 @@ import { reactive } from 'vue'
 
 export const auth = reactive({ user: null, csrf: '', ready: false })
 export const groupAccess = reactive({ enabled: false, groups: [], selected: '', pending: null })
+const retryKeys = new Map()
 
 export async function loadGroups() {
   try {
@@ -47,7 +48,22 @@ export async function request(path, { responseType, ...options } = {}) {
     headers['Content-Type'] = 'application/json'
   }
   if (options.method && options.method !== 'GET' && auth.csrf) headers['X-CSRF-Token'] = auth.csrf
+  let fingerprint
+  if (groupAccess.enabled && options.method && options.method !== 'GET' && !headers['Idempotency-Key'] &&
+      /^(\/remu\/|\/groups(?:\/|$)|\/resources\/)/.test(path) &&
+      !/\/(?:console|input|screen|container-env|chunks|qcow2)(?:\/|$)/.test(path) &&
+      (options.body === undefined || typeof options.body === 'string') && globalThis.crypto?.subtle) {
+    const scope = JSON.stringify([auth.user?.principal, options.method, path, headers['X-Remu-Group'] || '',
+      headers['X-Remu-Visibility'] || '', headers['X-Remu-Target-Node'] || '', options.body || ''])
+    fingerprint = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(scope))),byte=>byte.toString(16).padStart(2,'0')).join('')
+    if (!retryKeys.has(fingerprint)) {
+      if (retryKeys.size >= 200) retryKeys.delete(retryKeys.keys().next().value)
+      retryKeys.set(fingerprint,crypto.randomUUID().replaceAll('-',''))
+    }
+    headers['Idempotency-Key'] = retryKeys.get(fingerprint)
+  }
   const response = await fetch('/api' + path, { ...options, headers, credentials: 'same-origin' })
+  if (response.ok && fingerprint) retryKeys.delete(fingerprint)
   if (response.status === 204) return null
   if (response.ok && responseType === 'blob') return response.blob()
   const type = response.headers.get('content-type') || ''

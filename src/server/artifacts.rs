@@ -38,6 +38,13 @@ pub(crate) struct SnapshotTemplate {
     pub disk: Artifact,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(crate) struct SnapshotDemand {
+    pub cpus: u8,
+    pub memory_mib: u32,
+    pub disk_bytes: u64,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SnapshotSource {
@@ -88,6 +95,10 @@ pub(super) fn routes() -> Router<App> {
         .route(
             "/v1/node/artifacts/snapshot-template",
             post(snapshot_template),
+        )
+        .route(
+            "/v1/node/artifacts/snapshot-template/{id}/info",
+            get(snapshot_info),
         )
         .route("/v1/node/artifacts/{hash}/status", get(status))
         .route("/v1/node/artifacts/{hash}/ranges", get(ranges))
@@ -365,6 +376,27 @@ async fn snapshot_template(
     .map_err(internal)?
     .map_err(|error| conflict(&format!("{error:#}")))?;
     Ok(Json(result))
+}
+
+async fn snapshot_info(
+    State(app): State<App>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Http<Json<SnapshotDemand>> {
+    app.auth(&headers)?;
+    let demand = tokio::task::spawn_blocking(move || -> Result<SnapshotDemand> {
+        let manifest = app.0.store.manifest(&id)?;
+        let disk_bytes = app.0.store.template_disk_size(&id, &manifest)?;
+        Ok(SnapshotDemand {
+            cpus: manifest.boot.cpus,
+            memory_mib: manifest.boot.memory_mib,
+            disk_bytes,
+        })
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| conflict(&error.to_string()))?;
+    Ok(Json(demand))
 }
 
 fn snapshot_disk(root: &Path, id: &str, image: impl FnOnce() -> Result<File>) -> Result<Artifact> {

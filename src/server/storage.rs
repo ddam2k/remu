@@ -64,6 +64,10 @@ pub(super) fn routes() -> Router<App> {
         .route("/v1/node/storage/raw/{name}/overlay", post(create_overlay))
         .route("/v1/node/storage/raw/{name}/docker", post(create_docker))
         .route(
+            "/v1/node/storage/raw/{name}/operation",
+            get(operation_status),
+        )
+        .route(
             "/v1/node/storage/cephfs",
             get(share_list).post(share_create),
         )
@@ -102,12 +106,15 @@ async fn container_env(
 struct Share {
     name: String,
     export: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quota_bytes: Option<u64>,
 }
 
 fn share(name: String) -> Share {
     Share {
         export: format!("remu-share/{name}"),
         name,
+        quota_bytes: None,
     }
 }
 
@@ -136,7 +143,14 @@ async fn share_show(
     if !names.contains(&name) {
         return Err(missing("CephFS share not found"));
     }
-    Ok(Json(share(name)))
+    let quota_name = name.clone();
+    let quota = tokio::task::spawn_blocking(move || CephFs::share_quota(&quota_name))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    let mut item = share(name);
+    item.quota_bytes = quota;
+    Ok(Json(item))
 }
 
 async fn share_create(
@@ -155,7 +169,9 @@ async fn share_create(
     .await
     .map_err(internal)?
     .map_err(|error| conflict(&format!("{error:#}")))?;
-    Ok((StatusCode::CREATED, Json(share(name))))
+    let mut item = share(name);
+    item.quota_bytes = quota;
+    Ok((StatusCode::CREATED, Json(item)))
 }
 
 async fn share_remove(
@@ -220,7 +236,13 @@ fn image_path(root: &FsPath, name: &str) -> Http<PathBuf> {
 }
 
 fn describe(path: &FsPath, name: String) -> Http<RawImage> {
-    let meta = fs::symlink_metadata(path).map_err(|_| missing("RAW image not found"))?;
+    let meta = fs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            missing("RAW image not found")
+        } else {
+            internal(error)
+        }
+    })?;
     if meta.is_dir() {
         let overlay = disk::overlay::info(path).map_err(|error| conflict(&format!("{error:#}")))?;
         return Ok(RawImage {
@@ -247,6 +269,44 @@ fn describe(path: &FsPath, name: String) -> Http<RawImage> {
         overlay_base: String::new(),
         snapshot_base: false,
     })
+}
+
+// Use a separate lock from the disk's data lock because creations may not
+// yet have published a final file. It also covers cancellation of a handler
+// while its blocking worker is still completing the operation.
+fn operation_lock(directory: &FsPath, name: &str) -> Http<File> {
+    if !valid_name(name) {
+        return Err(bad("invalid RAW image name"));
+    }
+    let locks = directory.join(".operations");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&locks)
+        .map_err(internal)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(locks.join(name))
+        .map_err(internal)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(conflict("RAW operation in progress"));
+    }
+    Ok(file)
+}
+
+async fn operation_status(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Http<Json<RawImage>> {
+    app.auth(&headers)?;
+    let directory = root(&app)?;
+    let _operation = operation_lock(&directory, &name)?;
+    Ok(Json(describe(&image_path(&directory, &name)?, name)?))
 }
 
 fn locked(path: &FsPath) -> Http<File> {
@@ -294,7 +354,9 @@ async fn create(
     Json(body): Json<CreateImage>,
 ) -> Http<(StatusCode, Json<RawImage>)> {
     app.auth(&headers)?;
-    let path = image_path(&root(&app)?, &body.name)?;
+    let directory = root(&app)?;
+    let _operation = operation_lock(&directory, &body.name)?;
+    let path = image_path(&directory, &body.name)?;
     disk::create(&path, body.size_gib)
         .map_err(|error| conflict(&format!("create RAW image: {error:#}")))?;
     Ok((StatusCode::CREATED, Json(describe(&path, body.name)?)))
@@ -308,8 +370,10 @@ async fn create_overlay(
 ) -> Http<(StatusCode, Json<RawImage>)> {
     app.auth(&headers)?;
     let directory = root(&app)?;
+    let operation = operation_lock(&directory, &name)?;
     let path = image_path(&directory, &name)?;
     tokio::task::spawn_blocking(move || {
+        let _operation = operation;
         let result = match body.source {
             NodeOverlaySource::Raw { name } => {
                 disk::overlay::create_from_raw(&directory, &path, &name, body.size_bytes)
@@ -346,8 +410,10 @@ async fn create_docker(
         ));
     }
     let directory = root(&app)?;
+    let operation = operation_lock(&directory, &name)?;
     let path = image_path(&directory, &name)?;
     tokio::task::spawn_blocking(move || {
+        let _operation = operation;
         disk::container::import(&directory, &path, body)
             .map_err(|error| conflict(&format!("create Docker RAW image: {error:#}")))?;
         Ok((StatusCode::CREATED, Json(describe(&path, name)?)))
@@ -367,10 +433,12 @@ async fn resize(
         return Err(bad("size_gib must be 1–128"));
     }
     let directory = root(&app)?;
+    let operation = operation_lock(&directory, &name)?;
     let path = image_path(&directory, &name)?;
     let next = u64::from(body.size_gib) << 30;
     if disk::overlay::is_overlay(&directory, &path) {
         return tokio::task::spawn_blocking(move || {
+            let _operation = operation;
             disk::overlay::resize(&directory, &path, next)
                 .map_err(|error| conflict(&format!("{error:#}")))?;
             Ok(Json(describe(&path, name)?))
@@ -398,6 +466,7 @@ async fn remove(
 ) -> Http<StatusCode> {
     app.auth(&headers)?;
     let directory = root(&app)?;
+    let _operation = operation_lock(&directory, &name)?;
     let path = image_path(&directory, &name)?;
     remove_image(&directory, &path, name)
 }
@@ -422,6 +491,7 @@ async fn remove_vm_root(
         .filter(|name| valid_name(name))
         .ok_or_else(|| conflict("only managed RAW root volumes can be deleted"))?;
     let path = image_path(&directory, name)?;
+    let _operation = operation_lock(&directory, name)?;
     if path != body.path {
         return Err(conflict("only managed RAW root volumes can be deleted"));
     }
