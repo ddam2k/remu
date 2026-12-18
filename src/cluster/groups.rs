@@ -83,6 +83,20 @@ impl Controller {
             return Ok(());
         };
         let name = config.name.clone();
+        let ownership_matches = {
+            let slot = self.db().await?;
+            routes::access::service_members_match(slot.as_ref().unwrap(), &self.0.name, &name)
+                .await?
+        };
+        if !ownership_matches {
+            self.finish_group(
+                &name,
+                None,
+                Some("service member ownership must match the service group"),
+            )
+            .await?;
+            return Ok(());
+        }
         let work = if deleting {
             self.reconcile_deleting_group(&name).await.map(|()| false)
         } else {
@@ -144,6 +158,10 @@ impl Controller {
         let mut slot = self.db().await?;
         let tx = slot.as_mut().unwrap().transaction().await?;
         self.lock(&tx).await?;
+        ensure!(
+            routes::access::service_members_match(&tx, &self.0.name, name).await?,
+            "service member ownership must match the service group"
+        );
         tx.query_one("SELECT set_config('remu.service_id',$1,true)", &[&name])
             .await?;
         let remaining: i64 = tx
@@ -182,6 +200,10 @@ impl Controller {
         let mut slot = self.db().await?;
         let tx = slot.as_mut().unwrap().transaction().await?;
         self.lock(&tx).await?;
+        ensure!(
+            access::service_members_match(&tx, &self.0.name, name).await?,
+            "service member ownership must match the service group"
+        );
         tx.query_one("SELECT set_config('remu.service_id',$1,true)", &[&name])
             .await?;
         let Some(row) = tx.query_opt("SELECT v.node,v.observed,v.guest->>'state' FROM remu_cluster_vm v JOIN remu_cluster_service_member m ON m.cluster=v.cluster AND m.vm_id=v.id WHERE v.cluster=$1 AND v.id=$2 AND m.group_name=$3 FOR UPDATE OF v", &[&self.0.name,&id,&name]).await? else {
@@ -325,14 +347,17 @@ impl Controller {
                     &[&self.0.name, &config.name],
                 )
                 .await?;
-            let timers = client
-                .query_one(
+            let Some(timers) = client
+                .query_opt(
                     "SELECT COALESCE(extract(epoch FROM clock_timestamp()-low_since),0)::bigint,
                         COALESCE(extract(epoch FROM clock_timestamp()-last_scale_at),999999)::bigint
-                 FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2",
+                 FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2 AND NOT deleting",
                     &[&self.0.name, &config.name],
                 )
-                .await?;
+                .await?
+            else {
+                return Ok(false);
+            };
             let ingress_load = client
                 .query(
                     "SELECT groups->$2::text FROM remu_cluster_ingress_load WHERE cluster=$1

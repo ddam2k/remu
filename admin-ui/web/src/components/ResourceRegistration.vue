@@ -28,12 +28,7 @@ const editing = computed(() => Boolean(props.initial))
 const ownerGroup = ref(props.initial?.group_id || groupAccess.selected), visibility = ref('private')
 const requested = computed(()=> {
   if (props.resource!=='service-groups') return {cpus:0,memory_mib:0,disk_bytes:0,vms:0}
-  try {
-    const config=fields.value?.payload()
-    const minimum=config?.autoscale?.min
-    const boot=config?.boot
-    return {cpus:boot&&minimum!=null?boot.cpus*minimum:null,memory_mib:boot&&minimum!=null?boot.memory_mib*minimum:null,disk_bytes:null,vms:minimum}
-  } catch { return {cpus:null,memory_mib:null,disk_bytes:null,vms:null} }
+  return fields.value?.requested || {cpus:null,memory_mib:null,disk_bytes:null,vms:null}
 })
 const headers=()=>ownershipHeaders(ownerGroup.value,visibility.value)
 watch(ownerGroup,loadCatalogs)
@@ -106,7 +101,7 @@ onMounted(() => {
         <h2 id="resource-form-title">{{ title }} {{ editing ? '수정' : '등록' }}</h2>
         <button type="button" class="icon-button" aria-label="닫기" :disabled="saving" @click="close">×</button>
       </div>
-      <CreationOwnership v-if="!editing" v-model:group="ownerGroup" v-model:visibility="visibility" :requested="requested"/>
+      <CreationOwnership v-if="!editing" v-model:group="ownerGroup" v-model:visibility="visibility" :requested="requested" :name="name"/>
       <label>이름
         <input v-model.trim="name" :readonly="editing" :autofocus="!editing" :disabled="saving" required
           maxlength="48" pattern="[A-Za-z0-9_\-]{1,48}" placeholder="영문, 숫자, 하이픈(-), 밑줄(_)">

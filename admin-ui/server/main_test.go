@@ -293,6 +293,8 @@ func TestSnapshotAllowlist(t *testing.T) {
 		{"GET", []string{"snapshots"}, true},
 		{"POST", []string{"snapshots"}, false},
 		{"GET", []string{"snapshots", id}, true},
+		{"GET", []string{"snapshots", id, "template-demand"}, true},
+		{"POST", []string{"snapshots", id, "template-demand"}, false},
 		{"DELETE", []string{"snapshots", id}, true},
 		{"PUT", []string{"snapshots", id}, false},
 		{"DELETE", []string{"snapshots", "snap-bad"}, false},

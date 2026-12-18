@@ -75,6 +75,10 @@ fn internal_name(group: &str, kind: &str, name: &str) -> String {
     format!("g-{hash}")
 }
 
+fn new_backend_name() -> Http<String> {
+    Ok(format!("g-{}", api::random_id().map_err(internal)?))
+}
+
 fn forbidden(message: impl Into<String>) -> Error {
     Error(StatusCode::FORBIDDEN, message.into(), None)
 }
@@ -535,7 +539,7 @@ async fn artifact_register(
         return Err(bad("invalid boot artifact registration"));
     }
     raw_node(&controller, &body.node).await?;
-    let key = internal_name(&body.group_id, "artifact", &body.name);
+    let key = new_backend_name()?;
     let _operation = operations::lock(&controller, "artifact", &key).await?;
     let mut slot = controller.db().await.map_err(internal)?;
     let tx = slot
@@ -753,7 +757,16 @@ async fn begin_iso_upload(
         .group
         .as_deref()
         .ok_or_else(|| bad("group_id required"))?;
-    let name = internal_name(group, "iso", &body.name);
+    // Serialize resumable uploads by their current group's display name.
+    let logical_name = internal_name(group, "iso", &body.name);
+    let _upload = operations::lock(&controller, "iso-name", &logical_name).await?;
+    let name = {
+        let slot = controller.db().await.map_err(internal)?;
+        slot.as_ref().unwrap().query_opt(
+            "SELECT resource_key FROM remu_access_resource WHERE cluster=$1 AND kind='iso' AND group_id=$2 AND display_name=$3",
+            &[&controller.0.name, &group, &body.name],
+        ).await.map_err(internal)?.map(|row| row.get::<_, String>(0))
+    }.unwrap_or(new_backend_name()?);
     let _operation = operations::lock(&controller, "iso", &name).await?;
     let item = resource_from(
         &context,
@@ -782,6 +795,7 @@ async fn begin_iso_upload(
             .map_err(internal)?
         {
             if !existing.pending
+                || existing.group != group
                 || existing.owner != context.actor.id
                 || existing.amount.disk_bytes != body.size_bytes
             {
@@ -1034,7 +1048,8 @@ async fn group_resources(
         )
         .await
         .map_err(internal)?;
-        let deleting = client.query_one("SELECT deleting FROM remu_access_resource WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&controller.0.name,&item.kind,&item.key]).await.map_err(internal)?.get::<_,bool>(0);
+        let Some(row) = client.query_opt("SELECT deleting FROM remu_access_resource WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&controller.0.name,&item.kind,&item.key]).await.map_err(internal)? else { continue };
+        let deleting: bool = row.get(0);
         let state = if deleting {
             "deleting".into()
         } else if item.kind == "vm" {
@@ -2485,6 +2500,13 @@ async fn adopt_resource(
     }
     reserve_resource(&tx, &controller.0.name, &item).await?;
     set_dependencies(&tx, &controller.0.name, &item.kind, &item.key, &references).await?;
+    if kind == "vm"
+        && let Some(row) = tx.query_opt("SELECT m.group_name FROM remu_cluster_service_member m
+            JOIN remu_access_resource s ON s.cluster=m.cluster AND s.kind='service_group' AND s.resource_key=m.group_name
+            WHERE m.cluster=$1 AND m.vm_id=$2", &[&controller.0.name, &item.key]).await.map_err(internal)?
+        && !service_members_match(&tx, &controller.0.name, &row.get::<_, String>(0)).await.map_err(internal)? {
+        return Err(conflict("service member ownership must match the service group"));
+    }
     if kind == "cephfs" {
         operations::begin(
             &tx,
@@ -2691,7 +2713,6 @@ async fn transfer_resources(
         .map_err(internal)?;
     controller.lock(&tx).await.map_err(internal)?;
     let cluster = &controller.0.name;
-    ensure_owner(&tx, cluster, &body.target_group_id, &body.target_owner_id).await?;
     let allowed = allowed_nodes(&tx, cluster, &body.target_group_id).await?;
     let mut items = HashMap::new();
     for selected in body.resource_ids {
@@ -2704,6 +2725,19 @@ async fn transfer_resources(
             .map_err(internal)?
             .ok_or_else(|| missing("resource not found"))?;
         if item.kind == "service_group" {
+            if tx
+                .query_opt(
+                    "SELECT 1 FROM remu_cluster_service_member m LEFT JOIN remu_access_resource r
+                ON r.cluster=m.cluster AND r.kind='vm' AND r.resource_key=m.vm_id
+                WHERE m.cluster=$1 AND m.group_name=$2 AND r.resource_key IS NULL LIMIT 1",
+                    &[cluster, &key],
+                )
+                .await
+                .map_err(internal)?
+                .is_some()
+            {
+                return Err(conflict("register all service members before transfer"));
+            }
             let members = tx.query(&format!("{RECORD} WHERE cluster=$1 AND kind='vm' AND resource_key IN (SELECT vm_id FROM remu_cluster_service_member WHERE cluster=$1 AND group_name=$2)"),&[cluster,&key]).await.map_err(internal)?;
             for row in members {
                 let member = Resource::from_row(row);
@@ -2736,6 +2770,12 @@ async fn transfer_resources(
         }
         items.insert((item.kind.clone(), item.key.clone()), item);
     }
+    if items
+        .values()
+        .any(|item| item.kind != "network" || item.key != "default")
+    {
+        ensure_owner(&tx, cluster, &body.target_group_id, &body.target_owner_id).await?;
+    }
     for item in items.values() {
         if item.pending {
             return Err(conflict("resource operation pending"));
@@ -2750,6 +2790,17 @@ async fn transfer_resources(
         }
         if item.kind == "network" && item.key == "default" {
             continue; // Infrastructure grants remain explicit and unchanged.
+        }
+        if item.kind == "vm" {
+            if let Some(row) = tx.query_opt(
+                "SELECT group_name FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2",
+                &[cluster, &item.key],
+            ).await.map_err(internal)? {
+                let service: String = row.get(0);
+                if !items.contains_key(&("service_group".into(), service)) {
+                    return Err(conflict("transfer the owning service group instead"));
+                }
+            }
         }
         // Validate the permissions of every attachment after the proposed transfer.
         if item.group != body.target_group_id || item.owner != body.target_owner_id {
@@ -2793,10 +2844,7 @@ async fn transfer_resources(
                     continue;
                 }
                 let shared = current_target.visibility != "private"
-                    && !(target_moved
-                        && current_target.group != *target_group
-                        && current_target.group == *consumer_group);
-                let shared = shared && (tx.query_opt("SELECT 1 FROM remu_access_share WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND recipient_group_id=$4 AND permission='use'",&[cluster,&current_target.kind,&current_target.key,consumer_group]).await.map_err(internal)?.is_some() || (target_moved && consumer_group == target_group && tx.query_opt("SELECT 1 FROM remu_access_share WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND recipient_group_id=$4 AND permission='use'",&[cluster,&current_target.kind,&current_target.key,&current_target.group]).await.map_err(internal)?.is_some()));
+                    && tx.query_opt("SELECT 1 FROM remu_access_share WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND recipient_group_id=$4 AND permission='use'",&[cluster,&current_target.kind,&current_target.key,consumer_group]).await.map_err(internal)?.is_some();
                 if !shared || current_consumer.pending || current_target.pending {
                     return Err(conflict(
                         "transfer connected resources together or grant the destination group use permission",
@@ -2824,17 +2872,23 @@ async fn transfer_resources(
             tx.execute("UPDATE remu_access_resource SET group_id=$3,owner_id='system' WHERE cluster=$1 AND kind='network' AND resource_key=$2", &[cluster,&item.key,&body.target_group_id]).await.map_err(internal)?;
             continue;
         }
-        if item.group != body.target_group_id {
-            if let Some(row)=tx.query_opt("SELECT permission FROM remu_access_share WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND recipient_group_id=$4",&[cluster,&item.kind,&item.key,&item.group]).await.map_err(internal)? {
-                let permission:String=row.get(0);
-                if permission=="use" {tx.execute("INSERT INTO remu_access_share(cluster,kind,resource_key,recipient_group_id,permission) VALUES($1,$2,$3,$4,'use') ON CONFLICT(cluster,kind,resource_key,recipient_group_id) DO UPDATE SET permission='use'",&[cluster,&item.kind,&item.key,&body.target_group_id]).await.map_err(internal)?;}
-                tx.execute("DELETE FROM remu_access_share WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND recipient_group_id=$4",&[cluster,&item.kind,&item.key,&item.group]).await.map_err(internal)?;
-            }
-        }
         tx.execute("UPDATE remu_access_resource SET group_id=$4,owner_id=$5 WHERE cluster=$1 AND kind=$2 AND resource_key=$3",&[cluster,&item.kind,&item.key,&body.target_group_id,&body.target_owner_id]).await.map_err(|_|conflict("resource name already exists in target group"))?;
     }
     tx.commit().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(in crate::cluster) async fn service_members_match(
+    client: &impl GenericClient,
+    cluster: &str,
+    service: &str,
+) -> anyhow::Result<bool> {
+    Ok(client.query_opt("SELECT 1 FROM remu_cluster_service_member m
+        LEFT JOIN remu_access_resource v ON v.cluster=m.cluster AND v.kind='vm' AND v.resource_key=m.vm_id
+        LEFT JOIN remu_access_resource s ON s.cluster=m.cluster AND s.kind='service_group' AND s.resource_key=m.group_name
+        WHERE m.cluster=$1 AND m.group_name=$2
+          AND (v.group_id IS DISTINCT FROM s.group_id OR v.owner_id IS DISTINCT FROM s.owner_id) LIMIT 1",
+        &[&cluster, &service]).await?.is_none())
 }
 
 fn decorate(value: &mut Value, item: &Resource, rights: Rights, restricted: bool) {
@@ -3090,11 +3144,18 @@ async fn guard(
                 if rights(client, &controller.0.name, context, &item)
                     .await
                     .map_err(internal)?
-                    .view
+                    .use_resource
                     && visible_in_group(client, &controller.0.name, context, &item)
                         .await
                         .map_err(internal)?
                 {
+                    if let Some(group) = &context.view_group
+                        && group_can_use(client, &controller.0.name, &item, group, context)
+                            .await
+                            .is_err()
+                    {
+                        continue;
+                    }
                     if let Some(node) = item.node {
                         visible.insert(node);
                     }
@@ -3118,6 +3179,12 @@ async fn guard(
                     for n in items {
                         if !context.actor.admin {
                             redact_node(n);
+                            if !n["name"]
+                                .as_str()
+                                .is_some_and(|name| allowed.contains(name))
+                            {
+                                redact_unassigned_node(n);
+                            }
                         }
                         n["placement_allowed"] = json!(
                             n["name"]
@@ -3128,6 +3195,12 @@ async fn guard(
                 } else {
                     if !context.actor.admin {
                         redact_node(v);
+                        if !v["name"]
+                            .as_str()
+                            .is_some_and(|name| allowed.contains(name))
+                        {
+                            redact_unassigned_node(v);
+                        }
                     }
                     v["placement_allowed"] = json!(
                         v["name"]
@@ -3154,7 +3227,10 @@ async fn guard(
         }
         return Ok(response);
     }
-    if path == "cluster/status" && method == Method::GET && !context.actor.admin {
+    if path == "cluster/status"
+        && method == Method::GET
+        && (!context.actor.admin || context.view_group.is_some())
+    {
         let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
         let eligible = eligible_for_context(controller, context).await?;
         let nodes = nodes
@@ -3174,7 +3250,10 @@ async fn guard(
         });
         return Ok(Json(json!({"name":controller.0.name,"nodes":nodes.len(),"ready_nodes":nodes.iter().filter(|node|node.fresh).count(),"vms":vms.len(),"active_vms":vms.iter().filter(|vm|!matches!(vm["state"].as_str(),Some("stopped"|"failed"))).count(),"available":available})).into_response());
     }
-    if path == "storage/attachments" && method == Method::GET && !context.actor.admin {
+    if path == "storage/attachments"
+        && method == Method::GET
+        && (!context.actor.admin || context.view_group.is_some())
+    {
         return rewrite_response(next.run(request).await, async |value| {
             let slot = controller.db().await.map_err(internal)?;
             let client = slot.as_ref().unwrap();
@@ -3278,6 +3357,9 @@ async fn guard(
     }
     if kind == "snapshot" {
         if method == Method::GET {
+            if parts.get(2) == Some(&"template-demand") {
+                return Ok(next.run(request).await);
+            }
             return rewrite_response(next.run(request).await, async |value| {
                 let vm = value["vm_id"].as_str().unwrap_or_default();
                 let slot = controller.db().await.map_err(internal)?;
@@ -3389,9 +3471,11 @@ async fn guard(
     if kind == "raw"
         && method == Method::POST
         && nested
-        && context.group.is_some()
         && matches!(parts.last(), Some(&"overlay" | &"docker" | &"qcow2"))
     {
+        if context.group.is_none() && context.actor.id == "system" {
+            return Ok(next.run(request).await);
+        }
         return create_raw_variant(controller, context, &parts, request).await;
     }
     if method == Method::POST && key.is_none() {
@@ -3414,19 +3498,26 @@ async fn guard(
                 .to_owned();
             group_name(&name)?;
             let group = context.group.as_deref().unwrap();
-            payload["name"] = json!(internal_name(group, "vm", &name));
+            let mut backend = new_backend_name()?;
             if let Some(key) = parts.headers.get("idempotency-key") {
                 let key = key.to_str().map_err(|_| bad("invalid request key"))?;
                 if !valid_name(key) {
                     return Err(bad("invalid request key"));
                 }
-                parts.headers.insert(
-                    "idempotency-key",
-                    internal_name(group, &context.actor.id, key)
-                        .parse()
-                        .map_err(internal)?,
-                );
+                let key = internal_name(group, &context.actor.id, key);
+                // Preserve the original backend name for retries of existing VMs.
+                let slot = controller.db().await.map_err(internal)?;
+                if let Some(row) = slot.as_ref().unwrap().query_opt(
+                    "SELECT COALESCE(source_request,request)->>'name' FROM remu_cluster_vm WHERE cluster=$1 AND request_key=$2",
+                    &[&controller.0.name, &key],
+                ).await.map_err(internal)? {
+                    backend = row.get(0);
+                }
+                parts
+                    .headers
+                    .insert("idempotency-key", key.parse().map_err(internal)?);
             }
+            payload["name"] = json!(backend);
             let mut creation = context.clone();
             creation.display_name = Some(name);
             if payload["boot"]["create_disk_gib"].as_u64().unwrap_or(0) > 0
@@ -3519,6 +3610,15 @@ async fn guard(
                 .map_err(internal)?,
             Action::Delete,
         )?;
+        if kind == "service_group"
+            && !service_members_match(&tx, &controller.0.name, &key)
+                .await
+                .map_err(internal)?
+        {
+            return Err(conflict(
+                "service member ownership must match the service group",
+            ));
+        }
         let dependents = tx.query(&format!("{RECORD} WHERE cluster=$1 AND (kind,resource_key) IN (SELECT consumer_kind,consumer_key FROM remu_access_dependency WHERE cluster=$1 AND target_kind=$2 AND target_key=$3)"), &[&controller.0.name,&current.kind,&current.key]).await.map_err(internal)?;
         if !dependents.is_empty() {
             let count = dependents.len();
@@ -3540,7 +3640,12 @@ async fn guard(
             }
             return Err(Error(
                 StatusCode::CONFLICT,
-                "resource_in_use".into(),
+                if kind == "network" {
+                    "network_in_use"
+                } else {
+                    "resource_in_use"
+                }
+                .into(),
                 Some(json!({"count":count,"resources":visible})),
             ));
         }
@@ -3841,7 +3946,7 @@ async fn create_raw_variant(
         .group
         .as_deref()
         .ok_or_else(|| bad("group_id required"))?;
-    let backend = internal_name(group, "raw", &name);
+    let backend = new_backend_name()?;
     let key = format!("{node}/{backend}");
     let (request_parts, body) = request.into_parts();
     let action = parts[4];
@@ -4150,6 +4255,12 @@ async fn resize_volume(
     Ok(response)
 }
 
+fn redact_unassigned_node(value: &mut Value) {
+    if let Some(fields) = value.as_object_mut() {
+        fields.retain(|key, _| matches!(key.as_str(), "name" | "state"));
+    }
+}
+
 fn redact_node(value: &mut Value) {
     if let Some(object) = value.as_object_mut() {
         object.retain(|key, _| {
@@ -4221,7 +4332,7 @@ async fn create_named(
         return Err(bad("invalid resource name"));
     }
     let group = context.group.as_deref().unwrap();
-    let real_name = internal_name(group, kind, &name);
+    let real_name = new_backend_name()?;
     let node = if kind == "raw" {
         parts.get(2).map(|n| (*n).to_owned())
     } else {
@@ -4835,6 +4946,38 @@ pub(in crate::cluster) async fn vm_admission(
     }))
 }
 
+pub(super) async fn snapshot_template_demand(
+    State(controller): State<Controller>,
+    Path(id): Path<String>,
+) -> Http<Json<crate::server::artifacts::SnapshotDemand>> {
+    let context = ctx()?;
+    let group = context
+        .group
+        .as_ref()
+        .or(context.view_group.as_ref())
+        .ok_or_else(|| bad("group_id required"))?;
+    let source = {
+        let slot = controller.db().await.map_err(internal)?;
+        let client = slot.as_ref().unwrap();
+        validate_create(client, &controller.0.name, &context, group).await?;
+        let item = resource(client, &controller.0.name, "snapshot", &id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| missing("snapshot not found"))?;
+        let node = item
+            .node
+            .ok_or_else(|| missing("snapshot node not found"))?;
+        snapshot_use(client, &controller.0.name, &context, group, &id, &node).await?;
+        node
+    };
+    let endpoint = raw_node(&controller, &source).await?;
+    let demand = controller
+        .snapshot_demand(&endpoint, &id)
+        .await
+        .map_err(|error| conflict(error.to_string()))?;
+    Ok(Json(demand))
+}
+
 async fn snapshot_use(
     client: &impl GenericClient,
     cluster: &str,
@@ -5220,7 +5363,7 @@ pub(super) async fn prepare_inline_volume(
             "inline managed volume cannot use a separate source node",
         ));
     }
-    let display = context
+    context
         .disk_name
         .as_deref()
         .filter(|name| valid_name(name))
@@ -5293,7 +5436,7 @@ pub(super) async fn prepare_inline_volume(
         .as_str()
         .filter(|path| path.starts_with('/'))
         .ok_or_else(|| unavailable("invalid node RAW directory"))?;
-    boot.disk = format!("{directory}/{}.raw", internal_name(group, "raw", display));
+    boot.disk = format!("{directory}/{}.raw", new_backend_name()?);
     Ok(Some(node))
 }
 
@@ -5694,12 +5837,12 @@ pub(super) async fn validate_vm_settings(
         }
     }
     set_dependencies(client, cluster, "vm", vm, &references).await?;
-    if request.name != original.name {
+    if request.name != item.name {
         group_name(&request.name)?;
         client.execute("UPDATE remu_access_resource SET display_name=$3 WHERE cluster=$1 AND kind='vm' AND resource_key=$2",&[&cluster,&vm,&request.name]).await.map_err(|_|conflict("resource name already exists"))?;
-        request.name = internal_name(&item.group, "vm", &request.name);
-        guest.name = request.name.clone();
     }
+    request.name = original.name.clone();
+    guest.name = request.name.clone();
     Ok(())
 }
 
@@ -6131,7 +6274,44 @@ mod tests {
                 && !use_rights.delete
                 && !use_rights.manage
         );
-        tx.rollback().await?;
+        // An old reconciler must never act on a replacement intent with the
+        // same resource ID and operation type.
+        let artifact = Resource {
+            kind: "artifact".into(),
+            key: "generation-test".into(),
+            name: "generation-test".into(),
+            amount: Amount::default(),
+            pending: true,
+            ..item
+        };
+        reserve_resource(&tx, &cluster, &artifact)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.1))?;
+        operations::begin(&tx, &cluster, &artifact, "create", &json!({}))
+            .await
+            .map_err(|error| anyhow::anyhow!(error.1))?;
+        let generation: String = tx.query_one("SELECT started_at::text FROM remu_access_operation WHERE cluster=$1 AND kind='artifact' AND resource_key=$2", &[&cluster,&artifact.key]).await?.get(0);
+        tx.execute("UPDATE remu_access_operation SET started_at=started_at+interval '1 microsecond',detail='{\"replacement\":true}'::jsonb WHERE cluster=$1 AND kind='artifact' AND resource_key=$2", &[&cluster,&artifact.key]).await?;
+        tx.commit().await?;
+        drop(slot);
+        let _operation = operations::lock(&controller, "artifact", &artifact.key)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.1))?;
+        assert!(
+            operations::reconcile_one(
+                &controller,
+                "artifact",
+                &artifact.key,
+                "create",
+                &json!({}),
+                &generation
+            )
+            .await
+            .is_ok()
+        );
+        let slot = controller.db().await?;
+        let row = slot.as_ref().unwrap().query_one("SELECT detail FROM remu_access_operation WHERE cluster=$1 AND kind='artifact' AND resource_key=$2", &[&cluster,&artifact.key]).await?;
+        assert_eq!(row.get::<_, Value>(0), json!({"replacement":true}));
         Ok(())
     }
 }

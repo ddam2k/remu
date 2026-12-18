@@ -787,6 +787,9 @@ func allowedRemu(method string, p []string) bool {
 		if len(p) == 1 {
 			return method == "GET"
 		}
+		if len(p) == 3 {
+			return method == "GET" && validSnapshotID(p[1]) && p[2] == "template-demand"
+		}
 		return len(p) == 2 && validSnapshotID(p[1]) && (method == "GET" || method == "DELETE")
 	case "storage":
 		if len(p) < 2 {

@@ -152,7 +152,13 @@ pub(super) async fn get(
         .await
         .map_err(internal)?
         .ok_or_else(|| missing("VM not found"))?;
-    let (request, guest, editable) = read_row(row)?;
+    let (mut request, guest, editable) = read_row(row)?;
+    if let Some(item) = access::resource(slot.as_ref().unwrap(), &controller.0.name, "vm", &vm)
+        .await
+        .map_err(internal)?
+    {
+        request.name = item.name;
+    }
     Ok(Json(settings(request, &guest, editable)))
 }
 
@@ -163,6 +169,7 @@ pub(super) async fn update(
     Json(update): Json<Update>,
 ) -> Http<Json<Settings>> {
     auth(&controller, &headers)?;
+    let _operation = access::lock_vm_operation(&controller, &vm).await?;
     if update.name.len() > 128 || update.name.chars().any(char::is_control) {
         return Err(bad("invalid VM name"));
     }
@@ -175,7 +182,7 @@ pub(super) async fn update(
         .await
         .map_err(internal)?;
     controller.lock(&tx).await.map_err(internal)?;
-    access::require_vm_manage(&tx, cluster, &vm).await?;
+    let managed = access::require_vm_manage(&tx, cluster, &vm).await?;
     let row = tx
         .query_opt(&format!("{SELECT} FOR UPDATE OF v"), &[cluster, &vm])
         .await
@@ -194,7 +201,14 @@ pub(super) async fn update(
         .boot
         .as_mut()
         .ok_or_else(|| conflict("VM has no editable boot settings"))?;
-    request.name = update.name;
+    // Older clients may submit the unchanged backend name they read before
+    // settings responses exposed grouped display names.
+    let display_name = managed
+        .as_ref()
+        .filter(|_| update.name == original_request.name)
+        .map(|item| item.name.clone())
+        .unwrap_or(update.name);
+    request.name = display_name.clone();
     apply(
         boot,
         update.hardware,
@@ -279,6 +293,9 @@ pub(super) async fn update(
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
+    if managed.is_some() {
+        request.name = display_name;
+    }
     Ok(Json(settings(request, &guest, true)))
 }
 

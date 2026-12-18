@@ -2,8 +2,9 @@
 import { ref, watch } from 'vue'
 import { groupAccess, request } from '../api'
 import QuotaTable from './QuotaTable.vue'
+import PublicationPreview from './PublicationPreview.vue'
 
-const props = defineProps({ requested:Object })
+const props = defineProps({ requested:Object, name:String })
 const group = defineModel('group', {type:String, required:true})
 const visibility = defineModel('visibility', {type:String, required:true})
 const quota = ref(null), error = ref('')
@@ -27,6 +28,7 @@ watch(group, async (id, _, onCleanup) => {
       <label>공개 범위<select v-model="visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label>
     </div>
     <QuotaTable :quota="quota" :requested="props.requested"/>
+    <PublicationPreview :name="props.name" :visibility="visibility"/>
     <p v-if="error" class="error-banner">{{ error }}</p>
   </section>
 </template>

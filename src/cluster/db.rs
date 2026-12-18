@@ -254,6 +254,12 @@ impl Controller {
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(22)", &[])
                 .await?;
         }
+        if version < 23 {
+            tx.batch_execute("ALTER TABLE remu_cluster_vm ADD COLUMN restart_cleanup boolean NOT NULL DEFAULT false;
+                ALTER TABLE remu_cluster_vm ADD COLUMN sample_after timestamptz NOT NULL DEFAULT '-infinity'").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(23)", &[])
+                .await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],
@@ -287,7 +293,7 @@ impl Controller {
 
     pub(super) async fn lock(&self, tx: &Transaction<'_>) -> Result<()> {
         tx.query_one(
-            "SELECT name FROM remu_cluster WHERE name=$1 FOR UPDATE",
+            "SELECT name FROM remu_cluster WHERE name=$1 FOR NO KEY UPDATE",
             &[&self.0.name],
         )
         .await?;
@@ -569,21 +575,18 @@ impl Controller {
             for guest in &sample.guests {
                 let updated_vm = tx.execute(
                     "UPDATE remu_cluster_vm SET guest=$4,observed=true WHERE cluster=$1 AND node=$2 AND id=$3 AND instance=$5
+                     AND NOT restart_cleanup
+                     AND sample_after <= to_timestamp($6::bigint / 1000.0)
                      AND NOT (desired='stopped' AND guest->>'state' IN ('stopped','failed'))
                      AND (observed OR $4::jsonb->>'state' NOT IN ('stopped','failed'))",
-                    &[&self.0.name, &endpoint.name, &guest.id, &serde_json::to_value(guest)?, &sample.instance],
+                    &[&self.0.name, &endpoint.name, &guest.id, &serde_json::to_value(guest)?, &sample.instance, &started],
                 ).await?;
                 if updated_vm != 0 {
                     tx.execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND NOT deleting AND NOT EXISTS(SELECT 1 FROM remu_access_operation o WHERE o.cluster=$1 AND o.kind='vm' AND o.resource_key=$2)", &[&self.0.name,&guest.id]).await?;
-                    if matches!(guest.state, State::Running | State::Paused) {
-                        // A running guest proves its managed inline root was
-                        // created. Settle only that create intent.
-                        tx.execute("UPDATE remu_access_resource r SET pending=false FROM remu_access_operation o
-                            WHERE r.cluster=$1 AND r.kind='raw' AND r.pending AND NOT r.deleting AND r.reference IS NOT NULL
-                            AND o.cluster=r.cluster AND o.kind=r.kind AND o.resource_key=r.resource_key AND o.operation='create' AND o.detail->>'inline_vm'=$2", &[&self.0.name,&guest.id]).await?;
-                        tx.execute("DELETE FROM remu_access_operation o USING remu_access_resource r
-                            WHERE o.cluster=$1 AND o.kind='raw' AND o.operation='create' AND o.detail->>'inline_vm'=$2
-                            AND r.cluster=o.cluster AND r.kind=o.kind AND r.resource_key=o.resource_key AND NOT r.pending", &[&self.0.name,&guest.id]).await?;
+                    if guest.disk_bytes.is_some() {
+                        // The node reports disk size only after opening the
+                        // guest's disk. The VM can finish between two polls.
+                        self.settle_inline_root(&tx, &guest.id).await?;
                     }
                 }
                 if updated_vm != 0 && guest.state.finished() {
@@ -592,8 +595,9 @@ impl Controller {
             }
             let old = tx.query(
                 "SELECT id,guest,observed FROM remu_cluster_vm WHERE cluster=$1 AND node=$2 AND instance<>$3
-                 AND guest->>'state' NOT IN ('stopped','failed')",
-                &[&self.0.name, &endpoint.name, &sample.instance],
+                 AND guest->>'state' NOT IN ('stopped','failed')
+                 AND sample_after <= to_timestamp($4::bigint / 1000.0)",
+                &[&self.0.name, &endpoint.name, &sample.instance, &started],
             ).await?;
             for row in old {
                 let id: String = row.get(0);
@@ -606,7 +610,7 @@ impl Controller {
                 guest.error = "node daemon restarted".into();
                 guest.can_snapshot = false;
                 tx.execute(
-                    "UPDATE remu_cluster_vm SET guest=$3,observed=true WHERE cluster=$1 AND id=$2",
+                    "UPDATE remu_cluster_vm SET guest=$3,observed=true,restart_cleanup=false WHERE cluster=$1 AND id=$2",
                     &[&self.0.name, &id, &serde_json::to_value(guest)?],
                 )
                 .await?;
@@ -653,6 +657,16 @@ impl Controller {
                 &[&self.0.name, &id],
             )
             .await?;
+        Ok(())
+    }
+
+    async fn settle_inline_root(&self, tx: &Transaction<'_>, vm: &str) -> Result<()> {
+        tx.execute("UPDATE remu_access_resource r SET pending=false FROM remu_access_operation o
+            WHERE r.cluster=$1 AND r.kind='raw' AND r.pending AND NOT r.deleting AND r.reference IS NOT NULL
+            AND o.cluster=r.cluster AND o.kind=r.kind AND o.resource_key=r.resource_key AND o.operation='create' AND o.detail->>'inline_vm'=$2", &[&self.0.name,&vm]).await?;
+        tx.execute("DELETE FROM remu_access_operation o USING remu_access_resource r
+            WHERE o.cluster=$1 AND o.kind='raw' AND o.operation='create' AND o.detail->>'inline_vm'=$2
+            AND r.cluster=o.cluster AND r.kind=o.kind AND r.resource_key=o.resource_key AND NOT r.pending", &[&self.0.name,&vm]).await?;
         Ok(())
     }
 
@@ -998,10 +1012,11 @@ impl Controller {
         guest.lans = dispatch_request.cluster_leases.clone();
         if restart_id.is_some() {
             tx.execute(
-                "UPDATE remu_cluster_vm SET request=$3,guest=$4,reserve_bytes=$5,instance=$6,desired='running',observed=false,next_attempt=clock_timestamp(),request_key=NULL,source_request=$7 WHERE cluster=$1 AND id=$2",
+                "UPDATE remu_cluster_vm SET request=$3,guest=$4,reserve_bytes=$5,instance=$6,desired='running',observed=false,restart_cleanup=true,sample_after=clock_timestamp(),next_attempt=clock_timestamp(),request_key=NULL,source_request=$7 WHERE cluster=$1 AND id=$2",
                 &[&self.0.name, &guest.id, &serde_json::to_value(&dispatch_request)?,
                   &serde_json::to_value(&guest)?, &(disk.reserve_bytes as i64), &sample.instance, &payload],
             ).await?;
+            tx.execute("UPDATE remu_access_resource SET pending=true WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&self.0.name, &guest.id]).await?;
         } else {
             tx.execute(
             "INSERT INTO remu_cluster_vm(cluster,id,node,name,request,guest,reserve_bytes,instance,request_key,requested_node,source_request)
@@ -1061,7 +1076,7 @@ impl Controller {
                    FROM job,remu_cluster_node n
                    WHERE vm.cluster=$1 AND vm.id=job.id AND n.cluster=vm.cluster AND n.name=vm.node
                    RETURNING vm.id,vm.request,vm.guest,vm.instance,n.name,n.url,n.token,vm.desired,
-                             vm.source_request->>'snapshot_template_id'",
+                             vm.source_request->>'snapshot_template_id',vm.restart_cleanup",
                 &[&self.0.name],
             ).await?
         };
@@ -1073,7 +1088,24 @@ impl Controller {
             underlay_ip: None,
         };
         let id: String = row.get(0);
-        if row.get::<_, String>(7) == "stopped" {
+        let Some(_operation) = routes::access::operations::try_lock(self, "vm", &id).await? else {
+            return Ok(());
+        };
+        // Another controller can have settled this job while this one was
+        // waiting for the resource lock. Re-read the current dispatch state.
+        let (observed, desired, restart_cleanup) = {
+            let slot = self.db().await?;
+            let Some(current) = slot.as_ref().unwrap().query_opt(
+                "SELECT observed,desired,restart_cleanup FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 AND request=$3 AND instance=$4",
+                &[&self.0.name, &id, &row.get::<_, Value>(1), &row.get::<_, String>(3)],
+            ).await? else { return Ok(()) };
+            (
+                current.get::<_, bool>(0),
+                current.get::<_, String>(1),
+                current.get::<_, bool>(2),
+            )
+        };
+        if desired == "stopped" {
             self.node_request(
                 endpoint,
                 Method::POST,
@@ -1085,8 +1117,33 @@ impl Controller {
             .ok();
             return Ok(());
         }
+        if observed {
+            return Ok(());
+        }
         let stored_request: Value = row.get(1);
         let instance: String = row.get(3);
+        if restart_cleanup {
+            let reply = self
+                .node_request(
+                    endpoint.clone(),
+                    Method::DELETE,
+                    format!("/v1/vms/{id}"),
+                    Bytes::new(),
+                    Some((id.clone(), instance.clone())),
+                )
+                .await?;
+            if !matches!(reply.status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND) {
+                return Ok(());
+            }
+            let slot = self.db().await?;
+            let updated = slot.as_ref().unwrap().execute(
+                "UPDATE remu_cluster_vm SET restart_cleanup=false,sample_after=clock_timestamp() WHERE cluster=$1 AND id=$2 AND request=$3 AND instance=$4 AND NOT observed AND restart_cleanup",
+                &[&self.0.name, &id, &stored_request, &instance],
+            ).await?;
+            if updated == 0 {
+                return Ok(());
+            }
+        }
         let mut request = stored_request.clone();
         let source = request["boot"]["disk"]
             .as_str()
@@ -1175,13 +1232,14 @@ impl Controller {
         } else {
             return Ok(());
         };
+        let disk_observed = reply.status.is_success() && guest.disk_bytes.is_some();
         let expected: Guest = serde_json::from_value(row.get(2))?;
         guest.node = expected.node;
         guest.disk_bytes = guest.disk_bytes.or(expected.disk_bytes);
-        let slot = self.db().await?;
-        let updated = slot
-            .as_ref()
-            .unwrap()
+        let mut slot = self.db().await?;
+        let tx = slot.as_mut().unwrap().transaction().await?;
+        self.lock(&tx).await?;
+        let updated = tx
             .execute(
                 "UPDATE remu_cluster_vm SET observed=true,guest=$3
              WHERE cluster=$1 AND id=$2 AND NOT observed AND request=$4",
@@ -1189,11 +1247,15 @@ impl Controller {
             )
             .await?;
         if updated != 0 {
-            slot.as_ref().unwrap().execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND NOT deleting AND NOT EXISTS(SELECT 1 FROM remu_access_operation o WHERE o.cluster=$1 AND o.kind='vm' AND o.resource_key=$2)", &[&self.0.name,&id]).await?;
+            tx.execute("UPDATE remu_access_resource SET pending=false WHERE cluster=$1 AND kind='vm' AND resource_key=$2 AND NOT deleting AND NOT EXISTS(SELECT 1 FROM remu_access_operation o WHERE o.cluster=$1 AND o.kind='vm' AND o.resource_key=$2)", &[&self.0.name,&id]).await?;
+            if disk_observed {
+                self.settle_inline_root(&tx, &id).await?;
+            }
         }
         if updated != 0 && guest.state.finished() {
-            self.release_leases(slot.as_ref().unwrap(), &id).await?;
+            self.release_leases(&tx, &id).await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 }

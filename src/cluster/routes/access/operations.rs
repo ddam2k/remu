@@ -314,14 +314,18 @@ pub(super) async fn reconcile(controller: &Controller) -> anyhow::Result<()> {
           FROM remu_access_resource r JOIN remu_access_dependency d ON d.cluster=r.cluster AND d.target_kind=r.kind AND d.target_key=r.resource_key
           WHERE r.cluster=$1 AND r.kind='raw' AND r.pending AND NOT r.deleting AND d.consumer_kind='vm'
           ON CONFLICT DO NOTHING", &[&controller.0.name]).await?;
-        client.query("SELECT kind,resource_key,operation,detail FROM remu_access_operation WHERE cluster=$1 AND started_at<clock_timestamp()-interval '10 seconds' AND next_attempt<=clock_timestamp() ORDER BY next_attempt LIMIT 100",&[&controller.0.name]).await?
+        client.query("SELECT kind,resource_key,operation,detail,started_at::text FROM remu_access_operation WHERE cluster=$1 AND started_at<clock_timestamp()-interval '10 seconds' AND next_attempt<=clock_timestamp() ORDER BY next_attempt LIMIT 100",&[&controller.0.name]).await?
     };
     for row in operations {
         let kind: String = row.get(0);
         let key: String = row.get(1);
         let operation: String = row.get(2);
         let detail: Value = row.get(3);
-        let last_error = reconcile_one(controller, &kind, &key, &operation, &detail)
+        let generation: String = row.get(4);
+        let Some(_lock) = try_lock(controller, &kind, &key).await? else {
+            continue;
+        };
+        let last_error = reconcile_one(controller, &kind, &key, &operation, &detail, &generation)
             .await
             .err()
             .map(|error| error.1);
@@ -329,25 +333,23 @@ pub(super) async fn reconcile(controller: &Controller) -> anyhow::Result<()> {
             eprintln!("resource operation {kind}/{key}: {error}");
         }
         let slot = controller.db().await?;
-        slot.as_ref().unwrap().execute("UPDATE remu_access_operation SET attempts=attempts+1,last_error=$5,next_attempt=clock_timestamp()+CASE WHEN attempts<6 THEN interval '10 seconds' ELSE interval '5 minutes' END WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND operation=$4",&[&controller.0.name,&kind,&key,&operation,&last_error]).await?;
+        slot.as_ref().unwrap().execute("UPDATE remu_access_operation SET attempts=attempts+1,last_error=$5,next_attempt=clock_timestamp()+CASE WHEN attempts<6 THEN interval '10 seconds' ELSE interval '5 minutes' END WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND operation=$4 AND started_at::text=$6 AND next_attempt<=clock_timestamp()",&[&controller.0.name,&kind,&key,&operation,&last_error,&generation]).await?;
     }
     Ok(())
 }
 
-async fn reconcile_one(
+pub(super) async fn reconcile_one(
     controller: &Controller,
     kind: &str,
     key: &str,
     operation: &str,
     detail: &Value,
+    generation: &str,
 ) -> Http<()> {
-    let Some(_lock) = try_lock(controller, kind, key).await.map_err(internal)? else {
-        return Ok(());
-    };
     let item = {
         let slot = controller.db().await.map_err(internal)?;
         let client = slot.as_ref().unwrap();
-        if client.query_opt("SELECT 1 FROM remu_access_operation WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND operation=$4", &[&controller.0.name,&kind,&key,&operation]).await.map_err(internal)?.is_none(){return Ok(())}
+        if client.query_opt("SELECT 1 FROM remu_access_operation WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND operation=$4 AND started_at::text=$5 AND next_attempt<=clock_timestamp()", &[&controller.0.name,&kind,&key,&operation,&generation]).await.map_err(internal)?.is_none(){return Ok(())}
         resource(client, &controller.0.name, kind, key)
             .await
             .map_err(internal)?

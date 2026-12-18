@@ -315,6 +315,33 @@ pub(super) async fn invoke(
                 )
                 .await?;
             }
+            if kind == "vm" && path == "vms" {
+                // The VM request key can be cleared by a settings change or
+                // restart. The durable link still identifies the original VM.
+                let item = item.ok_or_else(|| missing("VM not found"))?;
+                let value = {
+                    let slot = controller.db().await.map_err(internal)?;
+                    let client = slot.as_ref().unwrap();
+                    let row = client
+                        .query_opt(
+                            "SELECT guest,node FROM remu_cluster_vm WHERE cluster=$1 AND id=$2",
+                            &[&controller.0.name, &key],
+                        )
+                        .await
+                        .map_err(internal)?
+                        .ok_or_else(|| missing("VM not found"))?;
+                    let mut value: Value = row.get(0);
+                    value["node"] = json!(row.get::<_, String>(1));
+                    let permission = rights(client, &controller.0.name, context, &item)
+                        .await
+                        .map_err(internal)?;
+                    require(permission, Action::Manage)?;
+                    decorate(&mut value, &item, permission, !context.actor.admin);
+                    value
+                };
+                save(controller, &identity, StatusCode::ACCEPTED, &value).await?;
+                return Ok(response(StatusCode::ACCEPTED, value));
+            }
             if let Some(item) = item
                 && !item.pending
                 && !matches!(kind.as_str(), "vm" | "snapshot")

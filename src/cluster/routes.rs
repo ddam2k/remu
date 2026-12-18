@@ -189,6 +189,10 @@ pub(super) fn router(controller: Controller) -> Router {
             "/v1/snapshots/{id}",
             get(snapshot_show).delete(snapshot_delete),
         )
+        .route(
+            "/v1/snapshots/{id}/template-demand",
+            get(access::snapshot_template_demand),
+        )
         .route("/v1/vms", get(vm_list).post(vm_start))
         .route("/v1/storage/attachments", get(storage_attachments::list))
         .route(
@@ -3069,6 +3073,7 @@ async fn vm_restart(
     auth(&controller, &headers)?;
     let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
     let guest = lookup(guests(&nodes, &tracked), &vm)?;
+    let _operation = access::lock_vm_operation(&controller, &guest.id).await?;
     if !guest.state.finished() {
         return Err(conflict("stop the VM before starting it again"));
     }
@@ -3140,22 +3145,6 @@ async fn vm_restart(
     let mut demand: DiskDemand = serde_json::from_slice(&inspected.body).map_err(internal)?;
     if crate::server::artifacts::disk_artifact(&boot.disk).is_some() {
         demand.reserve_bytes = demand.bytes;
-    }
-    let removed = controller
-        .node_request(
-            node.endpoint.clone(),
-            Method::DELETE,
-            format!("/v1/vms/{}", guest.id),
-            Bytes::new(),
-            None,
-        )
-        .await
-        .map_err(|_| unavailable("old VM process could not be cleared"))?;
-    if !matches!(
-        removed.status,
-        StatusCode::NO_CONTENT | StatusCode::NOT_FOUND
-    ) {
-        return Err(conflict("old VM process is still active"));
     }
     let instance = node
         .sample

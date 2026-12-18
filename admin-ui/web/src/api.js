@@ -19,11 +19,11 @@ export async function loadGroups() {
   }
 }
 
-export function chooseCreation() {
+export function chooseCreation(name='') {
   if (!groupAccess.groups.length) return Promise.reject(new Error('리소스를 생성할 그룹이 없습니다.'))
   if (groupAccess.pending) return Promise.reject(new Error('이미 그룹 선택이 진행 중입니다.'))
   return new Promise((resolve, reject) => {
-    groupAccess.pending = { resolve, reject, group: groupAccess.selected, visibility: 'private' }
+    groupAccess.pending = { resolve, reject, group: groupAccess.selected, visibility: 'private', name }
   })
 }
 
@@ -110,7 +110,7 @@ export async function request(path, { responseType, ...options } = {}) {
     if(message==='group_has_dependencies'&&data.details){
       message=`그룹 삭제 전에 리소스 ${data.details.resources?.length||0}개, 멤버 ${data.details.members?.length||0}명, 수신 공유 ${data.details.incoming_shares?.length||0}개를 정리하세요.`
     }
-    if(message==='resource_in_use'&&data.details){
+    if(['resource_in_use','network_in_use'].includes(message)&&data.details){
       const names=(data.details.resources||[]).map(item=>item.name||`${item.kind}/${item.id}`)
       message=`참조 중인 리소스 ${data.details.count}개가 있습니다.${names.length?' '+names.join(', '):''}`
     }
@@ -151,7 +151,7 @@ export async function remu(path, options = {}) {
     headers['X-Remu-Group-Mode'] = 'true'
     if (groupAccess.selected && !headers['X-Remu-View-Group']) headers['X-Remu-View-Group'] = groupAccess.selected
     if (createsResource(path, options.method) && !headers['X-Remu-Group']) {
-      const selection = await chooseCreation()
+      const selection = await chooseCreation(options.body?.name || '')
       headers['X-Remu-Group'] = selection.group
       headers['X-Remu-Visibility'] = selection.visibility
     }

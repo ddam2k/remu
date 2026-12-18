@@ -205,10 +205,21 @@ func (a *App) accessProxy(w http.ResponseWriter, r *http.Request, s *Session) {
 		var principal string
 		if len(parts) == 2 && parts[1] == "transfer" {
 			var payload struct {
-				Owner string `json:"target_owner_id"`
+				Owner     string `json:"target_owner_id"`
+				Resources []struct {
+					Kind string `json:"kind"`
+					ID   string `json:"id"`
+				} `json:"resource_ids"`
 			}
 			if json.Unmarshal(body, &payload) == nil {
 				principal = payload.Owner
+				defaultOnly := len(payload.Resources) > 0
+				for _, resource := range payload.Resources {
+					defaultOnly = defaultOnly && resource.Kind == "network" && resource.ID == "default"
+				}
+				if defaultOnly {
+					principal = ""
+				}
 			}
 		} else if (len(parts) == 2 && parts[1] == "artifacts") || (len(parts) == 4 && parts[3] == "adopt") {
 			var payload struct {

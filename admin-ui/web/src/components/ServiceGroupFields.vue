@@ -1,6 +1,7 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { remu,groupAccess,ownershipHeaders } from '../api'
+import { useSnapshotDemand } from '../snapshotDemand'
 
 const props = defineProps({ catalogs: { type: Object, required: true }, ownerGroup:String })
 const lan = ref(''), guestPort = ref('')
@@ -21,6 +22,21 @@ const source = computed({
   set: value => { sourceChoice.value = value },
 })
 const selectedSnapshot = computed(() => snapshots.value.find(snapshot => snapshot.id === snapshotId.value))
+const snapshotDemand = useSnapshotDemand(selectedSnapshot, computed(() => props.ownerGroup))
+const requested = computed(() => {
+  const count = Number(min.value)
+  if (count === 0) return { cpus:0, memory_mib:0, disk_bytes:0, vms:0 }
+  let demand = snapshotDemand.value
+  if (source.value !== 'snapshot') {
+    try {
+      const boot = bootSettings()
+      demand = { cpus:boot.cpus??1, memory_mib:boot.memory_mib??2048,
+        disk_bytes:boot.disk?rawImages.value.find(image => image.path === boot.disk)?.size_bytes:0 }
+    } catch { demand = null }
+  }
+  const estimate = key => demand?.[key] == null ? null : demand[key] * count
+  return { cpus:estimate('cpus'), memory_mib:estimate('memory_mib'), disk_bytes:estimate('disk_bytes'), vms:count }
+})
 
 watch(overlayLans, networks => {
   if (!lan.value && networks.length === 1) lan.value = networks[0].name
@@ -35,7 +51,7 @@ watch([source, sourceNode], async ([type, node], [, previousNode]) => {
   if (node !== previousNode) disk.value = ''
   rawImages.value = []
   rawError.value = ''
-  rawLoading.value = type === 'disk' && Boolean(node)
+  rawLoading.value = type !== 'snapshot' && Boolean(node)
   if (!rawLoading.value) return
   try {
     const images = await remu(`storage/raw/${encodeURIComponent(node)}`,{headers:ownershipHeaders(props.ownerGroup)})
@@ -89,7 +105,7 @@ function payload() {
   }
 }
 
-defineExpose({ payload })
+defineExpose({ payload, requested })
 </script>
 
 <template>

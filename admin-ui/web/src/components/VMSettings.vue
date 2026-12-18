@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, watch, onMounted } from 'vue'
-import { auth, remu } from '../api'
+import { auth, groupAccess, remu } from '../api'
 
 const props = defineProps({ id: String, stopped: Boolean, unreachable: Boolean, busy: Boolean })
 const emit = defineEmits(['busy', 'saved'])
@@ -14,8 +14,9 @@ const networks = ref([])
 const diskUris = ref('')
 const shareGroupUsers = ref('')
 const resolution = ref('')
+const canEdit = computed(() => groupAccess.enabled || auth.user.role !== 'viewer')
 const disabled = computed(() => !props.stopped || !response.value?.editable ||
-  props.unreachable || props.busy || auth.user.role === 'viewer')
+  props.unreachable || props.busy || !canEdit.value)
 const resolutions = [['1024x768',16],['1280x720',16],['1600x900',16],['1920x1080',16],['1920x1200',16],['2560x1440',32],['2560x1600',32],['3840x2160',64]]
 const availableResolutions = computed(() => resolutions.filter(([, minimum]) => minimum <= form.value?.hardware.vram_mib))
 let requestNumber = 0
@@ -184,7 +185,7 @@ onMounted(async () => {
       <p v-if="error" class="error-banner" role="alert">{{error}}</p>
       <p v-if="!stopped" class="muted">VM을 중지하면 설정을 변경할 수 있습니다.</p>
       <p v-else-if="!response.editable" class="muted">이 VM의 설정은 개별 변경할 수 없습니다.</p>
-      <div v-if="auth.user.role !== 'viewer'" class="actions">
+      <div v-if="canEdit" class="actions">
         <button class="primary" :disabled="disabled">설정 저장</button>
         <span class="muted">저장한 설정은 다음 시작에 적용됩니다.</span>
       </div>

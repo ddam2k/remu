@@ -111,7 +111,7 @@ async function save() {
         <button type="button" class="icon-button" aria-label="닫기" :disabled="busy" @click="close">×</button>
       </div>
       <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
-      <CreationOwnership v-if="!previous" v-model:group="ownerGroup" v-model:visibility="visibility" :requested="{cpus:0,memory_mib:0,disk_bytes:0,vms:0}"/>
+      <CreationOwnership v-if="!previous" v-model:group="ownerGroup" v-model:visibility="visibility" :requested="{cpus:0,memory_mib:0,disk_bytes:0,vms:0}" :name="name"/>
       <fieldset :disabled="busy">
         <legend>{{ isRule ? '수신 설정' : '인증서 정보' }}</legend>
         <div class="field-grid">

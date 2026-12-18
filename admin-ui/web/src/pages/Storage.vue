@@ -2,11 +2,13 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { auth, remu, request, groupAccess, canCreate, canResource, resourceLabel, matchesOwnership } from '../api'
 import { isoUpload, isoUploadBusy, uploadIso } from '../isoUpload'
-import { qcow2Import, qcow2ImportBusy, startQCOW2Import } from '../qcow2Import'
+import { qcow2Import, qcow2ImportBusy, startQCOW2Import, qcow2ImportBytes } from '../qcow2Import'
 import { bytes } from '../vmMetrics'
 import StorageVMs from '../components/StorageVMs.vue'
 import ResourceShare from '../components/ResourceShare.vue'
 import QuotaTable from '../components/QuotaTable.vue'
+import PublicationPreview from '../components/PublicationPreview.vue'
+import { useSnapshotDemand } from '../snapshotDemand'
 import { useRoute } from 'vue-router'
 
 const route = useRoute()
@@ -40,7 +42,18 @@ let nodeOptionsVersion=0, rawOptionsVersion=0
 const localCreation=computed(()=>['raw','overlay','docker','qcow2'].includes(creation.value))
 const createHeaders=()=>createGroup.value?{'X-Remu-Group':createGroup.value,'X-Remu-View-Group':createGroup.value,'X-Remu-Visibility':createVisibility.value}:{}
 const creationPath=name=>`storage/raw/${encodeURIComponent(createNode.value)}/${encodeURIComponent(name)}`
-const creationRequest=computed(()=>({cpus:0,memory_mib:0,vms:0,disk_bytes:creation.value==='iso'?createFile.value?.size:creation.value==='qcow2'?null:(createSize.value===''?selectedRawBase.value?.size_bytes:Math.ceil(Number(createSize.value)*bytesPerGiB))}))
+const qcow2Bytes=ref(null)
+watch(createFile, async (file, _, onCleanup) => {
+  qcow2Bytes.value = null
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  if (creation.value !== 'qcow2') return
+  try {
+    const size = await qcow2ImportBytes(file)
+    if (!cancelled) qcow2Bytes.value = size
+  } catch { /* Invalid files will be rejected by the controller. */ }
+})
+const creationRequest=computed(()=>({cpus:0,memory_mib:0,vms:0,disk_bytes:creation.value==='iso'?createFile.value?.size:creation.value==='qcow2'?qcow2Bytes.value:(createSize.value===''?(overlayType.value==='snapshot'?snapshotDemand.value?.disk_bytes:selectedRawBase.value?.size_bytes):Math.ceil(Number(createSize.value)*bytesPerGiB))}))
 async function loadCreationNodes(){
   const version=++nodeOptionsVersion
   ++rawOptionsVersion
@@ -87,6 +100,7 @@ const containerBase = computed(() => ['container-base', 'ubuntu-24.04-uki-base',
 const selectedRawBase = computed(() => rawBases.value.find(item => item.name === rawBase.value))
 const snapshotKey = item => `${item.node}/${item.id}`
 const selectedSnapshot = computed(() => snapshots.value.find(item => snapshotKey(item) === snapshotChoice.value))
+const snapshotDemand = useSnapshotDemand(selectedSnapshot, createGroup)
 let snapshotOptionsVersion=0
 const uploadCreation = computed(() => creation.value === 'iso' || creation.value === 'qcow2')
 const vmLink = query => ({ path: '/vms/new', query })
@@ -365,7 +379,7 @@ function removeIso(item) {
       <p class="storage-description"><code>remu-share</code> 파일시스템에 VM용 하위 폴더를 만듭니다. VM 내부의 VirtIO-fs 태그는 <code>remu-share</code>입니다.</p>
       <div v-if="!visibleItems(shares).length" class="empty">관리형 공유 폴더가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>VM 할당 값</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(shares)" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td class="mono">{{ item.export }}</td><td><StorageVMs :items="attachedVMs('cephfs', item.export)" /></td><td><div class="actions"><ResourceShare kind="cephfs" :item="item" @changed="load" /><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'cephfs',share:item.export})">VM에 연결</RouterLink><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('cephfs',item)">삭제</button></div></td></tr></tbody></table></div>
     </section>
-    <section v-if="groupAccess.enabled" v-show="tab==='artifact'" class="panel padded"><h2>부팅 아티팩트</h2><form v-if="auth.user?.role==='admin'" class="field-grid" @submit.prevent="registerArtifact"><label>이름<input v-model="artifactDraft.name" required></label><label>노드<select v-model="artifactDraft.node" required><option value="">노드 선택</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label>원본 파일 경로<input v-model="artifactDraft.path" required placeholder="/srv/remu/vmlinuz"></label><label>용량 (바이트)<input v-model.number="artifactDraft.size_bytes" type="number" min="1" required></label><label>소유 그룹<select v-model="artifactDraft.group_id" :disabled="!!groupAccess.selected" required @change="loadArtifactMembers"><option value="">그룹 선택</option><option v-for="g in groupAccess.groups" :key="g.id" :value="g.id">{{g.name}}</option></select></label><label>공개 범위<select v-model="artifactDraft.visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label><label>소유자<select v-model="artifactDraft.owner_id" required><option value="">멤버 선택</option><option v-for="m in artifactMembers" :key="m.user_id" :value="m.user_id">{{m.user_id}}</option></select></label><QuotaTable :quota="artifactQuota" :requested="{cpus:0,memory_mib:0,disk_bytes:artifactDraft.size_bytes,vms:0}"/><button class="primary" :disabled="busy">등록</button></form><div class="table-scroll"><table><thead><tr><th>이름</th><th>경로</th><th>노드</th><th>용량</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(artifacts)" :key="item.id"><td>{{item.display_name}}<small>{{resourceLabel(item)}}</small></td><td class="mono">{{item.path||'—'}}</td><td>{{item.node||'—'}}</td><td>{{item.size_bytes}}</td><td><div class="actions"><ResourceShare kind="artifact" :item="item" @changed="loadArtifacts"/><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="deleteArtifact(item)">삭제</button></div></td></tr></tbody></table></div></section>
+    <section v-if="groupAccess.enabled" v-show="tab==='artifact'" class="panel padded"><h2>부팅 아티팩트</h2><form v-if="auth.user?.role==='admin'" class="field-grid" @submit.prevent="registerArtifact"><label>이름<input v-model="artifactDraft.name" required></label><label>노드<select v-model="artifactDraft.node" required><option value="">노드 선택</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label>원본 파일 경로<input v-model="artifactDraft.path" required placeholder="/srv/remu/vmlinuz"></label><label>용량 (바이트)<input v-model.number="artifactDraft.size_bytes" type="number" min="1" required></label><label>소유 그룹<select v-model="artifactDraft.group_id" :disabled="!!groupAccess.selected" required @change="loadArtifactMembers"><option value="">그룹 선택</option><option v-for="g in groupAccess.groups" :key="g.id" :value="g.id">{{g.name}}</option></select></label><label>공개 범위<select v-model="artifactDraft.visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label><label>소유자<select v-model="artifactDraft.owner_id" required><option value="">멤버 선택</option><option v-for="m in artifactMembers" :key="m.user_id" :value="m.user_id">{{m.user_id}}</option></select></label><QuotaTable :quota="artifactQuota" :requested="{cpus:0,memory_mib:0,disk_bytes:artifactDraft.size_bytes,vms:0}"/><PublicationPreview :name="artifactDraft.name" :visibility="artifactDraft.visibility"/><button class="primary" :disabled="busy">등록</button></form><div class="table-scroll"><table><thead><tr><th>이름</th><th>경로</th><th>노드</th><th>용량</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(artifacts)" :key="item.id"><td>{{item.display_name}}<small>{{resourceLabel(item)}}</small></td><td class="mono">{{item.path||'—'}}</td><td>{{item.node||'—'}}</td><td>{{item.size_bytes}}</td><td><div class="actions"><ResourceShare kind="artifact" :item="item" @changed="loadArtifacts"/><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="deleteArtifact(item)">삭제</button></div></td></tr></tbody></table></div></section>
   </template>
   <dialog ref="createDialog" class="modal storage-create-dialog" aria-labelledby="storage-create-title" @cancel.prevent="closeCreate" @click.self="closeCreate" @close="creation = '';nodeOptionsVersion++;rawOptionsVersion++;snapshotOptionsVersion++">
     <form v-if="creation" @submit.prevent="submitCreate">
@@ -375,6 +389,7 @@ function removeIso(item) {
       </div>
       <label v-if="localCreation">생성 노드<select v-model="createNode" required><option value="">허용된 노드 선택</option><option v-for="n in createNodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label>
       <QuotaTable v-if="groupAccess.enabled" :quota="createQuota" :requested="creationRequest"/>
+      <PublicationPreview v-if="groupAccess.enabled" :name="createName" :visibility="createVisibility"/>
 
       <div class="panel-head">
         <h2 id="storage-create-title">{{ createTitles[creation] }}</h2>

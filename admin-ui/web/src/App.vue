@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { auth, request, groupAccess, loadGroups, finishGroupChoice } from './api'
 import AccountMenu from './components/AccountMenu.vue'
 import QuotaTable from './components/QuotaTable.vue'
+import PublicationPreview from './components/PublicationPreview.vue'
 import { cancelIsoUpload, dismissIsoUpload, isoUpload, isoUploadBusy } from './isoUpload'
 import { dismissQCOW2Import, qcow2Import, qcow2ImportBusy } from './qcow2Import'
 
@@ -194,6 +195,7 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
       <label>그룹 선택<select v-model="groupAccess.pending.group" required :disabled="!!groupAccess.selected"><option value="" disabled>그룹을 선택하세요</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label>
       <label>공개 범위<select v-model="groupAccess.pending.visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label>
       <QuotaTable :quota="choiceQuota"/>
+      <PublicationPreview :name="groupAccess.pending.name" :visibility="groupAccess.pending.visibility"/>
       <div class="actions end"><button class="button" type="button" @click="finishGroupChoice(false)">취소</button><button class="primary" :disabled="!groupAccess.pending.group">생성</button></div>
     </form></dialog>
   </div>

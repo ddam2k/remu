@@ -6,6 +6,16 @@ const current = shallowRef(null)
 export const qcow2Import = readonly(current)
 export const qcow2ImportBusy = computed(() => ['uploading', 'converting'].includes(current.value?.phase))
 
+export async function qcow2ImportBytes(file) {
+  if (!file || file.size < 32 || file.size > 129 * 2**30) return null
+  const header = new DataView(await file.slice(0, 32).arrayBuffer())
+  if (header.getUint32(0) !== 0x514649fb) return null
+  const size = header.getBigUint64(24)
+  if (size < 512n || size > 128n * 2n**30n || size % 512n !== 0n) return null
+  // The controller reserves both the upload and expanded RAW until conversion settles.
+  return file.size + Number(size)
+}
+
 watch(() => auth.user?.id, () => { current.value = null }, { flush: 'sync' })
 
 function uploadFile(file, job) {

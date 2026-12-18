@@ -83,6 +83,8 @@ UI에서 삭제 작업을 표시하기 전에 권한을 확인하고, 컨트롤�
 
 두 그룹의 정책과 쿼터를 일관된 순서로 잠그고, 하나의 트랜잭션에서 대상 그룹 사용량 증가, 원래 그룹 사용량 반환, 소유 그룹과 사용자 변경을 완료한다. 리소스 ID·실제 저장 위치·공개 게시 정보와 명시적 공유 목록은 유지한다. 대상 그룹이 기존 공유 대상이면 소유 그룹 권한과 합친다. 기존 소유 그룹에서 유래한 기본 권한은 새 소유 그룹으로 이동하며, 원래 그룹의 접근이 계속 필요하면 관리자가 명시적으로 공유를 설정한다. 소유자 변경 후 이전 소유자에게 남는 접근 권한은 현재 멤버십과 새로운 공유 설정으로 재평가한다.
 
+명시적으로 기록된 조회·사용 권한은 이전 전후 같은 그룹에 유지한다. 소유 그룹이었던 그룹에도 명시적 권한이 설정되어 있었다면 해당 공유는 유지된다. 신규 리소스의 내부 식별자는 표시 이름과 독립적으로 생성하며, 이전으로 비워진 기존 그룹의 표시 이름은 다시 사용할 수 있다. 서비스 그룹의 자동 생성 VM은 상위 서비스 그룹과 소유권을 공유하고 개별 이전을 허용하지 않는다. 서비스 그룹 이전에는 현재 멤버 VM과 종속 스냅샷도 포함한다.
+
 ## 그룹별 노드 할당
 
 | 모드 | 적용 규칙 |
@@ -304,7 +306,7 @@ REMU_DATABASE_URL=postgresql://localhost/remu_test python3 tests/group_cluster_r
   --remud target/debug/remud --kernel /path/to/vmlinuz
 ```
 
-관리 UI와 실제 개인 토큰 CLI의 조회·사용 권한, 멤버십 제거 및 계정 비활성화 후 공개 게시 정보 유지는 `tests/group_admin_cli.py`로 검증한다. 관리 UI를 빌드한 뒤 다음처럼 실행한다.
+관리 UI와 실제 개인 토큰 CLI의 조회·사용 권한, 멤버십 제거 및 계정 비활성화 후 공개 게시 정보 유지는 `tests/group_admin_cli.py`로 검증한다. `--kernel`을 지정하면 combined 모드의 실제 KVM VM에 연결한 콘솔과 화면 WebSocket도 사용 권한·멤버십 회수와 계정 비활성화 후 5초 이내에 종료되는지 검사한다. 관리 UI를 빌드한 뒤 다음처럼 실행한다.
 
 ```bash
 REMU_DATABASE_URL=postgresql://localhost/remu_test python3 tests/group_admin_cli.py --remud target/debug/remud --remu target/debug/remu --admin /path/to/remu-admin
@@ -313,6 +315,8 @@ REMU_DATABASE_URL=postgresql://localhost/remu_test python3 tests/group_admin_cli
 CephFS 게스트 격리 테스트는 `--ceph --iso-root /path/to/remu-iso --kernel /path/to/vmlinuz --share-initrd /path/to/test-initramfs`를 함께 사용한다. 테스트 initramfs는 VirtIO-fs 태그 `remu-share`를 마운트하고 다른 폴더의 파일이 보이지 않는지 검사한 후 마운트한 폴더에 `guest-marker` 파일을 만들고 내용으로 `group-share-isolated`를 기록해야 한다. 독립된 폴더별 CephX 자격 증명의 접근 범위와 쿼터도 실제 Ceph에서 Rust 저장소 테스트로 검증한다. 노드 구성은 [CephFS 공유 폴더 문서](cephfs-shared-folder.md)를 따른다.
 
 컨트롤러는 리소스 작업 의도와 요청 결과를 PostgreSQL에 저장해 재시작 또는 다른 컨트롤러에서의 재시도에 활용한다. 새로운 요청 또는 삭제 승인 전에는 현재 권한을 검사한다. 이미 승인된 삭제 계획은 요청자의 멤버십이 바뀌더라도 기록된 범위에서 정산한다. 응답이 유실되면 실제 노드·스토리지의 상태를 확인하고, 확인할 수 없는 작업은 쿼터 예약을 유지한다. 시스템 관리자는 그룹 관리 화면 또는 `GET /v1/operations`에서 대기 작업을 확인하고 `POST /v1/operations/retry`로 정산을 재요청할 수 있다. QCOW2 스트리밍 요청에 `Idempotency-Key`를 사용할 때는 `Content-Length`와 `X-Remu-Content-SHA256`도 제공해야 한다. ISO 청크 재전송은 업로드 위치를 이용한다. 감사 기록에는 소유권·쿼터·멤버십·공유 변경의 이전 및 이후 값과 요청 식별자가 남는다. 부팅 아티팩트 삭제 시 등록과 그룹 할당량을 회수하며 노드의 내용 기반 캐시는 유지한다.
+
+VM 재시작은 권한과 예약 상태를 검증해 재시작 작업을 기록한 후 기존 노드 프로세스를 정리한다. 정리 응답이 유실되면 같은 VM에 대해 실제 정리 여부를 재확인하고 새 실행을 이어간다. 리소스 복구 작업은 기록된 작업 시작 세대와 현재 세대가 일치하는 경우에만 작업 및 재시도 상태를 변경한다. 스냅샷 템플릿 생성 화면은 대상 그룹의 사용 권한을 검사하는 `GET /v1/snapshots/{id}/template-demand`에서 vCPU·메모리·디스크 예상량을 조회한다.
 
 기존 버전의 대기 예약은 확인된 저장소와 노드 인벤토리를 기준으로 정산한다. 이전 버전에서 삭제 대상이나 스냅샷 ID가 기록되지 않아 작업을 특정할 수 없는 예약은 관리자가 원래 작업을 확인하고 재시도할 수 있도록 보존한다.
 

@@ -137,6 +137,7 @@ pub(super) async fn update(
     Json(update): Json<Update>,
 ) -> Http<Json<Settings>> {
     auth(&controller, &headers)?;
+    let _operation = access::lock_vm_operation(&controller, &vm).await?;
     let target = target(&controller, &vm).await?;
     if !target.editable {
         return Err(conflict(

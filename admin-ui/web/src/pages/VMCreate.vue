@@ -5,6 +5,8 @@ import { useRoute } from 'vue-router'
 import { groupAccess, remu, request } from '../api'
 import ContainerEnvironment from '../components/ContainerEnvironment.vue'
 import QuotaTable from '../components/QuotaTable.vue'
+import PublicationPreview from '../components/PublicationPreview.vue'
+import { useSnapshotDemand } from '../snapshotDemand'
 import { environmentRows, environmentValues } from '../containerEnv'
 const router=useRouter(),route=useRoute(),nodes=ref([]),networks=ref([]),rbdImages=ref([]),shares=ref([]),isoImages=ref([]),error=ref(''),busy=ref(false),advanced=ref(false),raw=ref('')
 let requestKey=crypto.randomUUID().replaceAll('-',''),submittedPayload=''
@@ -22,6 +24,15 @@ const shareMountPath = ref('/mnt/remu-share')
 const shareGroupUsers = ref('')
 const snapshotKey = item => `${item.node}/${item.id}`
 const selectedSnapshot = computed(() => snapshots.value.find(item => snapshotKey(item) === snapshotChoice.value))
+const advancedBody = computed(() => {
+  if (!advanced.value) return null
+  try { return JSON.parse(raw.value) } catch { return null }
+})
+const previewSnapshot = computed(() => advanced.value
+  ? (advancedBody.value?.snapshot_template_id ? { id:advancedBody.value.snapshot_template_id } : null)
+  : selectedSnapshot.value)
+const previewName = computed(() => advanced.value ? advancedBody.value?.name : name.value)
+const snapshotDemand = useSnapshotDemand(previewSnapshot, ownerGroup)
 const loadingSnapshots = ref(false), snapshotsError = ref('')
 const resolutionOptions=[['1024x768',16],['1280x720',16],['1600x900',16],['1920x1080',16],['1920x1200',16],['2560x1440',32],['2560x1600',32],['3840x2160',64]]
 const availableResolutions=computed(()=>resolutionOptions.filter(([,minimum])=>minimum<=Number(vram.value)))
@@ -162,7 +173,28 @@ onMounted(async()=>{try{
   if(route.query.share){shared.value=true;shareExport.value=String(route.query.share)}
   else if(route.query.storage==='cephfs')shared.value=true
 }catch(e){error.value=e.message}})
-const requestedQuota=computed(()=>source.value==='snapshot'?{cpus:null,memory_mib:null,disk_bytes:null,vms:1}:{cpus:Number(cpus.value),memory_mib:Number(memory.value),disk_bytes:usingOverlay.value?overlaySizeBytes.value??selectedBase.value?.size_bytes??null:(creatingDisk.value?Number(createDisk.value)*bytesPerGiB:sourceNode.value?null:0),vms:1})
+const copiedDiskSize = ref(null)
+watch([sourceNode, targetNode, disk, ownerGroup, usingOverlay], async ([source, target, path, group, overlay], _, onCleanup) => {
+  copiedDiskSize.value = null
+  const node = source || (overlay ? target : '')
+  if (!groupAccess.enabled || !group || !node || !path || path.startsWith('rbd:')) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  try {
+    const images = await remu(`storage/raw/${encodeURIComponent(node)}`, { headers:groupHeaders(), signal:controller.signal })
+    if (!controller.signal.aborted) copiedDiskSize.value = images.find(image => image.path === path)?.size_bytes ?? artifacts.value.find(item => item.path === path)?.size_bytes ?? null
+  } catch { /* The node may be unavailable during preview. */ }
+})
+const requestedQuota=computed(()=>previewSnapshot.value||(!advanced.value&&source.value==='snapshot')
+  ? { cpus:snapshotDemand.value?.cpus, memory_mib:snapshotDemand.value?.memory_mib, disk_bytes:snapshotDemand.value?.disk_bytes, vms:1 }
+  : advanced.value
+  ? { cpus:advancedBody.value?.boot?.cpus??null, memory_mib:advancedBody.value?.boot?.memory_mib??null,
+    disk_bytes:advancedBody.value?.boot?.create_disk_gib?advancedBody.value.boot.create_disk_gib*bytesPerGiB
+      : advancedBody.value?.boot?.overlay_size_bytes??null, vms:1 }
+  : { cpus:Number(cpus.value), memory_mib:Number(memory.value), disk_bytes:usingOverlay.value
+    ? overlaySizeBytes.value??selectedBase.value?.size_bytes??copiedDiskSize.value
+    : creatingDisk.value?Number(createDisk.value)*bytesPerGiB
+    : sourceNode.value&&sourceNode.value!==targetNode.value&&!disk.value.startsWith('rbd:')?copiedDiskSize.value:0, vms:1 })
 const payload=computed(()=>{
   const request={name:name.value,network:noNetwork.value?'':'lan',lan:noNetwork.value?'':lan.value}
   if (source.value === 'snapshot') {
@@ -238,7 +270,7 @@ async function submit(){busy.value=true;error.value='';try{
   <p v-if="error" class="error-banner">{{error}}</p>
   <form class="form-layout" @submit.prevent="submit"><datalist id="boot-artifacts"><option v-for="item in artifacts" :key="item.id" :value="item.path">{{item.display_name}} ({{item.node}})</option></datalist>
     <div class="form-main">
-      <section v-if="groupAccess.enabled" class="panel padded"><h2>소유권 및 공개 범위</h2><div class="field-grid"><label>소유 그룹<select v-model="ownerGroup" required :disabled="!!groupAccess.selected"><option value="">그룹 선택</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label><label>공개 범위<select v-model="visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label></div><QuotaTable :quota="groupQuota" :requested="requestedQuota"/></section>
+      <section v-if="groupAccess.enabled" class="panel padded"><h2>소유권 및 공개 범위</h2><div class="field-grid"><label>소유 그룹<select v-model="ownerGroup" required :disabled="!!groupAccess.selected"><option value="">그룹 선택</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label><label>공개 범위<select v-model="visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label></div><QuotaTable :quota="groupQuota" :requested="requestedQuota"/><PublicationPreview :name="previewName" :visibility="visibility"/></section>
       <section class="panel padded"><div class="eyebrow">01 / SOURCE</div><h2>부팅 원본</h2><div class="field-grid"><label>VM 이름<input v-model="name" required placeholder="web-01"></label><label>원본 종류<select v-model="source"><option value="disk">디스크 / 미디어</option><option value="snapshot">스냅샷 디스크 템플릿</option></select></label></div>
         <div v-if="source==='disk'" class="field-grid">
           <label class="wide"><input v-model="overlayEnabled" type="checkbox"> 영구 RAW 오버레이 만들기</label>

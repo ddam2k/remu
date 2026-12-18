@@ -2,6 +2,7 @@
 """Exercise group permissions and storage quotas against a PostgreSQL cluster."""
 
 import argparse
+import http.client
 import json
 import os
 import pathlib
@@ -116,6 +117,20 @@ def main():
             assert any(row["description"] == "retained" for row in call("GET", "catalog/resources", actor="bob"))
             call("DELETE", f"networks/{key}", actor="alice", status=204)
             print("PASS group roles, naming, sharing, public retention and LAN deletion")
+            moved = call("POST", "networks", {"name":"move-lan","cidr":"10.57.0.0/24"},
+                         actor="alice", group=a, visibility="group", status=201)["name"]
+            call("PUT", f"resources/network/{moved}/shares/{a}", {"permission":"use"}, actor="alice", status=204)
+            call("PUT", f"resources/network/{moved}/shares/{b}", {"permission":"view"}, actor="alice", status=204)
+            original_shares = call("GET", f"resources/network/{moved}/shares", actor="admin")
+            call("POST", "resources/transfer", {"resource_ids":[{"kind":"network","id":moved}],
+                 "target_group_id":b,"target_owner_id":"bob"}, actor="admin", status=204)
+            assert call("GET", f"resources/network/{moved}/shares", actor="admin") == original_shares
+            duplicate = call("POST", "networks", {"name":"move-lan","cidr":"10.58.0.0/24"},
+                             actor="alice",group=a,status=201)
+            assert duplicate["name"] != moved
+            call("DELETE", f"networks/{duplicate['name']}", actor="alice", status=204)
+            call("DELETE", f"networks/{moved}", actor="bob", status=204)
+            print("PASS ownership transfer preserves explicit shares and releases display names")
             orphan_group = call("POST", "groups", {"name":"delete-blockers","limits":limits}, actor="admin", status=201)["id"]
             call("PUT", f"groups/{orphan_group}/members/bob", {"role":"member"}, actor="admin", status=204)
             call("DELETE", f"groups/{orphan_group}", actor="admin", status=409)
@@ -133,6 +148,14 @@ def main():
             default = call("GET","networks/default",actor="bob")
             assert default["permissions"]["use_resource"] and not default["permissions"]["manage"] and not default["permissions"]["share"]
             call("PUT", f"resources/network/default/shares/{b}", {"permission":"view"}, actor="alice", status=403)
+            empty = call("POST","groups",{"name":"empty-infrastructure","limits":limits},actor="admin",status=201)["id"]
+            call("POST","resources/transfer",{"resource_ids":[{"kind":"network","id":"default"}],
+                 "target_group_id":empty,"target_owner_id":"system"},actor="admin",status=204)
+            default_resource=next(item for item in call("GET",f"groups/{empty}/resources",actor="admin") if item["id"]=="default")
+            assert default_resource["owner_id"]=="system"
+            call("POST","resources/transfer",{"resource_ids":[{"kind":"network","id":"default"}],
+                 "target_group_id":a,"target_owner_id":"system"},actor="admin",status=204)
+            call("DELETE",f"groups/{empty}",actor="admin",status=204)
             print("PASS group removal blockers and administrator-managed default LAN")
 
             if not args.controller_only:
@@ -145,11 +168,50 @@ def main():
                     raise RuntimeError("combined test node not ready")
                 call("PUT", f"groups/{a}/nodes", {"mode": "selected", "node_ids": ["group-node"]}, actor="admin")
                 raw = call("POST", "storage/raw/group-node", {"name": "data", "size_gib": 1}, actor="alice", group=a, status=201)
+                call("POST", "storage/raw/group-node/unscoped/overlay", {"source":{"type":"raw","name":raw["name"]}},actor="admin",status=400)
+                call("POST", "storage/raw/group-node/unscoped/docker", {},actor="admin",status=400)
+                call("POST", "storage/raw/group-node/unscoped/qcow2", b"bad",actor="admin",status=400)
                 denied = call("POST", "storage/raw/group-node", {"name": "other", "size_gib": 1}, actor="alice", group=a, status=409)
                 assert denied.get("details"), denied
                 call("DELETE", "nodes/group-node", actor="admin", status=409)
                 quota = call("GET", f"groups/{a}/quota", actor="alice")
                 assert quota["disk_bytes"]["allocated"] == 1 << 30 and quota["memory_mib"]["limit"] is None
+                unlimited={item:None for item in limits}
+                call("PUT",f"groups/{a}/quota",unlimited,actor="admin")
+                quota = call("GET",f"groups/{a}/quota",actor="alice")
+                assert all(quota[item]["limit"] is None for item in limits) and quota["disk_bytes"]["allocated"] == 1 << 30
+                call("PUT",f"groups/{a}/quota",{**unlimited,"disk_bytes":0},actor="admin",status=409)
+                call("PUT",f"groups/{a}/quota",limits,actor="admin")
+                if shutil.which("qemu-img"):
+                    file_path=pathlib.Path(raw["path"]).resolve()
+                    assert file_path.is_relative_to(root.resolve())
+                    with file_path.open("r+b") as volume:
+                        volume.write(os.urandom(32<<20))
+                    export_request=urllib.request.Request(f"http://{listen}/v1/storage/raw/group-node/{raw['name']}/qcow2",
+                        headers={"Authorization":"Bearer "+secret,"X-Remu-Actor":"alice","X-Remu-Role":"user"})
+                    with urllib.request.urlopen(export_request,timeout=20) as download:
+                        assert download.read(4)==b"QFI\xfb"
+                        total=int(download.headers["Content-Length"])
+                        call("DELETE",f"groups/{a}/members/alice",actor="admin",status=204)
+                        try:
+                            time.sleep(4)
+                            received=4
+                            while chunk := download.read(1<<20):
+                                received+=len(chunk)
+                        except http.client.IncompleteRead as exc:
+                            received+=len(exc.partial)
+                        finally:
+                            call("PUT",f"groups/{a}/members/alice",{"role":"group_admin"},actor="admin",status=204)
+                        assert received < total, (received,total)
+                    print("PASS active QCOW2 download terminates after membership revocation")
+                raw_key = f"group-node:{raw['name']}"
+                call("POST","resources/transfer",{"resource_ids":[{"kind":"raw","id":raw_key}],
+                     "target_group_id":b,"target_owner_id":"bob"},actor="admin",status=204)
+                replacement=call("POST","storage/raw/group-node",{"name":"data","size_gib":1},actor="alice",group=a,status=201)
+                assert replacement["name"] != raw["name"]
+                call("DELETE","storage/raw/group-node/"+replacement["name"],actor="alice",status=204)
+                call("POST","resources/transfer",{"resource_ids":[{"kind":"raw","id":raw_key}],
+                     "target_group_id":a,"target_owner_id":"alice"},actor="admin",status=204)
                 call("DELETE", "storage/raw/group-node/" + raw["name"], actor="alice", status=204)
                 assert call("GET", f"groups/{a}/quota", actor="alice")["disk_bytes"]["allocated"] == 0
                 print("PASS RAW quota, unlimited memory, and deletion reconciliation")
@@ -203,6 +265,19 @@ def main():
                     call("PUT", f"resources/artifact/{kernel['id']}/shares/{b}", {"permission": "use"}, actor="alice", status=204)
                 transfer(bundle, b, "bob")
                 assert call("GET", f"groups/{b}/quota", actor="bob")["vms"]["allocated"] == 1
+                duplicate_vm=call("POST","vms",request,actor="alice",group=a,status=202)["id"]
+                assert duplicate_vm!=vm_id
+                for _ in range(120):
+                    duplicate_state=call("GET",f"vms/{duplicate_vm}",actor="alice")["state"]
+                    if duplicate_state=="running": break
+                    time.sleep(.25)
+                else: raise RuntimeError("replacement VM did not start")
+                call("POST",f"vms/{duplicate_vm}/stop",actor="alice",status=(200,202))
+                for _ in range(120):
+                    if call("GET",f"vms/{duplicate_vm}",actor="alice")["state"]=="stopped": break
+                    time.sleep(.25)
+                else: raise RuntimeError("replacement VM did not stop")
+                call("DELETE",f"vms/{duplicate_vm}?delete_root_volume=true",actor="alice",status=204)
                 transfer(bundle, a, "alice")
                 if args.kernel:
                     call("PATCH", f"resources/artifact/{kernel['id']}/visibility", {"visibility": "private"}, actor="alice", status=204)
@@ -238,6 +313,10 @@ def main():
                     call("PUT", f"resources/vm/{vm_id}/shares/{b}", {"permission":"view"}, actor="alice", status=204)
                     safe = call("GET", f"vms/{vm_id}/snapshots/{snap_id}", actor="bob")
                     assert safe == call("GET", f"snapshots/{snap_id}", actor="bob")
+                    call("GET",f"snapshots/{snap_id}/template-demand",actor="bob",group=b,status=403)
+                    call("PUT",f"resources/vm/{vm_id}/shares/{b}",{"permission":"use"},actor="alice",status=204)
+                    demand=call("GET",f"snapshots/{snap_id}/template-demand",actor="bob",group=b)
+                    assert demand == {"cpus":1,"memory_mib":256,"disk_bytes":1<<30}, demand
                     assert safe["stored_bytes"] > 0 and safe["type"]=="full" and "error" not in safe and "node" not in safe
                     assert call("GET", f"vms/{vm_id}/snapshots", actor="bob")[0]["id"] == snap_id
                     call("PATCH", f"resources/vm/{vm_id}/visibility", {"visibility":"private"}, actor="alice", status=204)
@@ -269,6 +348,15 @@ def main():
                     raise RuntimeError("test VM did not stop")
                 transfer(private_bundle, a, "alice")
                 print("PASS private resource group administrator stop with restricted response and retry")
+                if args.psql:
+                    settings=call("GET",f"vms/{vm_id}/settings",actor="alice")["settings"]
+                    assert settings["name"]=="vm"
+                    call("PUT",f"vms/{vm_id}/settings",settings,actor="alice")
+                    subprocess.run([args.psql,os.environ["REMU_DATABASE_URL"],"-X","-v","ON_ERROR_STOP=1"],check=True,text=True,
+                        input=f"UPDATE remu_access_idempotency SET status=NULL,response=NULL WHERE cluster='{cluster}' AND actor_id='alice' AND request_key='vm-create';\n")
+                    recovered=call("POST","vms",request,actor="alice",group=a,key="vm-create",status=202)
+                    assert recovered["id"]==vm_id
+                    print("PASS original creation retry after settings changed its backend request key")
                 if iso_id:
                     call("PUT", f"vms/{vm_id}/cdrom", {"name":iso_id}, actor="alice")
                     call("DELETE", f"storage/iso/{iso_id}", actor="alice", status=409)
