@@ -272,6 +272,12 @@ impl Controller {
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(24)", &[])
                 .await?;
         }
+        if version < 25 {
+            tx.batch_execute(include_str!("container_capabilities.sql"))
+                .await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(25)", &[])
+                .await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],
