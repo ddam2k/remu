@@ -23,6 +23,8 @@ pub(super) enum Spec {
         cpus: u8,
         memory_mib: u32,
         #[serde(default)]
+        file_transfer: bool,
+        #[serde(default)]
         lan: String,
         #[serde(default)]
         env: Option<api::ContainerEnv>,
@@ -534,6 +536,7 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
     let Spec::Vm {
         cpus,
         memory_mib,
+        file_transfer,
         lan,
         env,
         autostart,
@@ -551,6 +554,7 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
             .into(),
         cpus,
         memory_mib,
+        file_transfer,
         autostart,
         container_env: env,
         firmware: "uefi".into(),

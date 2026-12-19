@@ -78,6 +78,24 @@ pub(crate) fn image(
     group_users: &[String],
     autostart: Option<&Autostart>,
 ) -> Result<Vec<u8>> {
+    image_with_transfer(
+        config,
+        instance_id,
+        mount_path,
+        group_users,
+        autostart,
+        false,
+    )
+}
+
+pub(crate) fn image_with_transfer(
+    config: Option<&CloudInit>,
+    instance_id: &str,
+    mount_path: &str,
+    group_users: &[String],
+    autostart: Option<&Autostart>,
+    transfer: bool,
+) -> Result<Vec<u8>> {
     let mut user = json!({});
     if let Some(config) = config {
         validate(config)?;
@@ -109,6 +127,15 @@ pub(crate) fn image(
     if autostart.is_some() {
         let mut commands = user["runcmd"].as_array().cloned().unwrap_or_default();
         commands.push(json!(["sh", "-ec", AUTOSTART_INSTALL]));
+        user["runcmd"] = json!(commands);
+    }
+    if transfer {
+        let mut commands = user["runcmd"].as_array().cloned().unwrap_or_default();
+        commands.push(json!([
+            "sh",
+            "-ec",
+            include_str!("../../scripts/remu-transfer-install.sh")
+        ]));
         user["runcmd"] = json!(commands);
     }
     let user = format!("#cloud-config\n{user}\n");

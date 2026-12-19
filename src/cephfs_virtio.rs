@@ -28,16 +28,20 @@ struct State {
     event_idx: bool,
 }
 
-struct Inner {
+struct Inner<F: virtiofsd::filesystem::FileSystem + Sync> {
     state: Mutex<State>,
-    server: Server<CephFs>,
+    server: Server<F>,
     stop: EventFd,
 }
 
-#[derive(Clone)]
-struct Backend(Arc<Inner>);
+struct Backend<F: virtiofsd::filesystem::FileSystem + Sync>(Arc<Inner<F>>);
+impl<F: virtiofsd::filesystem::FileSystem + Sync> Clone for Backend<F> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 
-impl Backend {
+impl<F: virtiofsd::filesystem::FileSystem + Send + Sync + 'static> Backend<F> {
     fn process(&self, index: usize, vring: &VringMutex) -> io::Result<bool> {
         let (memory, event_idx) = {
             let state = self.0.state.lock().unwrap();
@@ -80,7 +84,7 @@ impl Backend {
     }
 }
 
-impl VhostUserBackend for Backend {
+impl<F: virtiofsd::filesystem::FileSystem + Send + Sync + 'static> VhostUserBackend for Backend<F> {
     type Bitmap = ();
     type Vring = VringMutex;
 
@@ -145,34 +149,60 @@ impl Worker {
     }
 
     pub fn start_share(socket: &Path, share: &str) -> anyhow::Result<Self> {
-        let fs = CephFs::connect_share(share)?;
-        let backend = Backend(Arc::new(Inner {
-            state: Mutex::new(State {
-                memory: None,
-                event_idx: false,
-            }),
-            server: Server::new(fs),
-            stop: EventFd::new(libc::EFD_NONBLOCK)?,
-        }));
+        Self::start_fs(socket, CephFs::connect_share(share)?)
+    }
+
+    pub(crate) fn start_fs<F: virtiofsd::filesystem::FileSystem + Send + Sync + 'static>(
+        socket: &Path,
+        fs: F,
+    ) -> anyhow::Result<Self> {
+        Self::start_with(socket, move || Ok(fs))
+    }
+
+    pub(crate) fn start_with<F, C>(socket: &Path, create: C) -> anyhow::Result<Self>
+    where
+        F: virtiofsd::filesystem::FileSystem + Send + Sync + 'static,
+        C: FnOnce() -> anyhow::Result<F> + Send + 'static,
+    {
         let socket = socket.to_owned();
+        let (ready, result) = std::sync::mpsc::sync_channel(1);
         let handle = thread::Builder::new()
-            .name("remu-cephfs".into())
+            .name("remu-virtiofs".into())
             .spawn(move || {
-                let mut daemon = match VhostUserDaemon::new(
-                    "remu-cephfs-vhost".into(),
-                    backend.clone(),
-                    GuestMemoryAtomic::new(GuestMemoryMmap::new()),
-                ) {
-                    Ok(daemon) => daemon,
-                    Err(error) => {
-                        eprintln!("CephFS backend init failed: {error}");
-                        return;
+                let daemon = (|| -> anyhow::Result<_> {
+                    let fs = create()?;
+                    let backend = Backend(Arc::new(Inner {
+                        state: Mutex::new(State {
+                            memory: None,
+                            event_idx: false,
+                        }),
+                        server: Server::new(fs),
+                        stop: EventFd::new(libc::EFD_NONBLOCK)?,
+                    }));
+                    Ok(VhostUserDaemon::new(
+                        "remu-virtiofs-vhost".into(),
+                        backend,
+                        GuestMemoryAtomic::new(GuestMemoryMmap::new()),
+                    )
+                    .map_err(|error| anyhow::anyhow!("VirtIO-fs backend init: {error}"))?)
+                })();
+                match daemon {
+                    Ok(mut daemon) => {
+                        if ready.send(Ok(())).is_ok()
+                            && let Err(error) = daemon.serve(&socket)
+                        {
+                            eprintln!("VirtIO-fs backend failed: {error}");
+                        }
                     }
-                };
-                if let Err(error) = daemon.serve(&socket) {
-                    eprintln!("CephFS backend failed: {error}");
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                    }
                 }
             })?;
+        if let Err(error) = result.recv().map_err(anyhow::Error::from)? {
+            let _ = handle.join();
+            return Err(error);
+        }
         Ok(Self {
             handle: Some(handle),
         })

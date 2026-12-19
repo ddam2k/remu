@@ -3089,7 +3089,7 @@ fn action_for(kind: &str, parts: &[&str], method: &Method, nested: bool) -> Acti
         return match (parts[2], method) {
             ("start" | "pause" | "resume" | "reboot", &Method::POST) => Action::Control,
             ("stop", &Method::POST) => Action::Stop,
-            ("console" | "screen" | "input", _) => Action::Use,
+            ("console" | "screen" | "input" | "transfer", _) => Action::Use,
             ("snapshots", &Method::GET) => Action::View,
             _ => Action::Manage,
         };
@@ -3164,7 +3164,8 @@ async fn guard(
             && (request.method() != Method::GET
                 || path.ends_with("/qcow2")
                 || path.ends_with("/container-env")
-                || path.ends_with("/autostart"))
+                || path.ends_with("/autostart")
+                || parts.get(2) == Some(&"transfer"))
         {
             return Err(forbidden("operator required"));
         }

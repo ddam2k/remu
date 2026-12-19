@@ -43,6 +43,7 @@ defineExpose({ open })
     <form @submit.prevent="remove">
       <h2 id="vm-delete-title">VM 삭제</h2>
       <p><strong>{{ vm?.name || vm?.id }}</strong> VM을 삭제할까요?</p>
+      <p class="muted">자동 생성된 VM 전용 파일 전송 폴더가 있으면 그 안의 파일도 영구 삭제됩니다.</p>
       <label v-if="vm?.vm_type!=='container'" class="inline-check">
         <input v-model="deleteRoot" type="checkbox" :disabled="busy"> 루트 볼륨도 함께 삭제
       </label>

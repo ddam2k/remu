@@ -30,6 +30,7 @@ pub(super) mod container_jobs;
 mod ingress;
 mod raw_qcow2;
 mod storage_attachments;
+mod transfer;
 mod vm_settings;
 
 pub(super) struct Error(
@@ -224,6 +225,18 @@ pub(super) fn router(controller: Controller) -> Router {
         )
         .route("/v1/vms/{vm}", get(vm_status).delete(vm_delete))
         .route("/v1/vms/{vm}/start", axum::routing::post(vm_restart))
+        .route(
+            "/v1/vms/{vm}/transfer",
+            get(transfer::status).put(transfer::attach),
+        )
+        .route(
+            "/v1/vms/{vm}/transfer/files",
+            get(transfer::list).post(transfer::mkdir),
+        )
+        .route(
+            "/v1/vms/{vm}/transfer/file",
+            get(transfer::download).put(transfer::upload),
+        )
         .route(
             "/v1/vms/{vm}/boot",
             get(boot_settings::get_settings).put(boot_settings::update),
@@ -3471,13 +3484,20 @@ async fn vm_delete(
             .node_request(
                 node.endpoint.clone(),
                 Method::DELETE,
-                format!("/v1/vms/{}", guest.id),
+                format!("/v1/vms/{}?delete_transfer=true", guest.id),
                 Bytes::new(),
                 None,
             )
             .await
             .map_err(|_| unavailable("VM node request failed"))?;
         if !matches!(reply.status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND) {
+            if reply.status == StatusCode::CONFLICT {
+                let error = serde_json::from_slice::<serde_json::Value>(&reply.body)
+                    .ok()
+                    .and_then(|body| body["error"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "VM node rejected deletion".into());
+                return Err(conflict(error));
+            }
             return Err(unavailable(format!(
                 "VM node rejected deletion ({})",
                 reply.status

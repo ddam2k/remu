@@ -176,6 +176,8 @@ onMounted(async () => {
             <small>쉼표나 줄바꿈으로 구분하세요. 게스트에 없는 계정은 건너뜁니다.</small>
           </label>
         </div>
+        <label class="inline-check"><input v-model="form.share.file_transfer" type="checkbox"> 로컬 파일 전송 장치</label>
+        <p class="muted">다음 시작부터 파일 관리 탭에서 VM 실행 중 연결·분리할 수 있습니다. 이 장치 사용 시 VM 스냅샷이 제한됩니다.</p>
         <label v-if="response.rbd_data_disks">RBD 데이터 디스크 URI (줄마다 하나)
           <textarea v-model="diskUris" rows="2" placeholder="rbd:remu-vm/data-1"></textarea>
         </label>

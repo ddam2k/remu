@@ -706,6 +706,19 @@ Content-Type: application/json
 }
 ```
 
+
+### VM 로컬 파일 전송
+
+VM 생성 요청 또는 중지된 VM의 설정에서 `boot.file_transfer=true` (VM 설정의 `share.file_transfer`)를 지정하면 별도 VirtIO-fs 장치를 준비한다. 이 장치를 지원하는 VM은 실행 중 `PUT /v1/vms/{vm}/transfer`에 `{"attached":true}` 또는 `{"attached":false}`를 전달하여 공유 폴더를 마운트하거나 언마운트할 수 있다. `GET /v1/vms/{vm}/transfer`는 요청 상태와 게스트 마운트 상태를 반환한다. 데이터는 해당 노드의 VM 전용 로컬 디렉터리에 저장하며 연결 해제, VM 중지 및 재시작 후에도 유지된다. VM을 영구 삭제하면 해당 전송 디렉터리와 파일을 자동으로 삭제한다. 파일 전송 중이면 전송이 끝난 뒤 삭제할 수 있다.
+
+- `GET /v1/vms/{vm}/transfer/files?path=folder` — 폴더의 파일명, 유형, 크기, 8진수 모드, UID/GID 및 수정 시간 조회
+- `POST /v1/vms/{vm}/transfer/files` — JSON `{"path":"folder"}`로 폴더 생성
+- `PUT /v1/vms/{vm}/transfer/file?path=folder/file.bin` — 알려진 Content-Length의 바이너리 업로드 (기존 파일 덮어쓰기 금지)
+- `GET /v1/vms/{vm}/transfer/file?path=folder/file.bin` — 파일 다운로드
+
+게스트 마운트 경로는 `/mnt/remu-transfer`다. 컨테이너 이미지 VM은 부팅 시 마운트 도우미를 실행한다. 일반 Linux VM에서 cloud-init이 지원되면 설치 명령을 실행하며, 수동 설치는 VM의 파일 관리 화면에 표시된 명령을 사용할 수 있다. 구버전 실행 VM에 처음 장치를 추가할 때는 설정을 변경하고 다음 시작이 필요하다. 장치가 준비되면 VM 실행 중 연결 및 분리가 가능하며, 현재 이 장치를 사용하는 VM의 스냅샷은 지원하지 않는다.
+
+
 ## 클러스터 가상 라우터 API
 
 가상 라우터는 NAT가 꺼진 기존 클러스터 LAN에 연결한다. `owner_node`는 필수이며 등록된 underlay 노드여야 한다. 컨트롤러는 라우터 설정을 PostgreSQL에 저장하고, 소유 노드에 상태 유지 라우터를 적용하며 다른 노드에는 게이트웨이 중계 설정을 적용한다. `gateway_owner`는 컨트롤러가 노드별로 결정한다. 노드별 적용은 비동기일 수 있으므로 `/nodes`에서 확인한다.

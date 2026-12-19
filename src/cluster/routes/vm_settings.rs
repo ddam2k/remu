@@ -59,6 +59,8 @@ struct Share {
     shared_mount_path: String,
     #[serde(default)]
     shared_group_users: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_transfer: Option<bool>,
 }
 
 fn settings(request: Request, guest: &Guest, editable: bool) -> Settings {
@@ -104,6 +106,7 @@ fn settings(request: Request, guest: &Guest, editable: bool) -> Settings {
                 shared_folder: boot.shared_folder,
                 shared_mount_path: boot.shared_mount_path,
                 shared_group_users: Some(boot.shared_group_users),
+                file_transfer: Some(boot.file_transfer),
             },
             data_disks: boot.data_disks,
             lan,
@@ -327,6 +330,9 @@ fn apply(
     boot.append = options.append;
     boot.seed = options.seed;
     boot.debug_firmware = options.debug_firmware;
+    if let Some(enabled) = share.file_transfer {
+        boot.file_transfer = enabled;
+    }
     boot.shared_folder = share.shared_folder;
     boot.shared_mount_path = share.shared_mount_path;
     if let Some(users) = share.shared_group_users {

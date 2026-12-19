@@ -93,7 +93,7 @@ impl Vm {
     ) -> Result<Self> {
         setup_signal()?;
         let backend = open()?;
-        if !config.shared_folder.is_empty() {
+        if !config.shared_folder.is_empty() || config.file_transfer {
             ensure!(
                 backend.check_extension(Cap::SignalMsi),
                 "KVM SIGNAL_MSI is required for VirtIO-fs MSI-X"
@@ -461,7 +461,7 @@ fn cpu_sample(clocks: &[AtomicI32], previous: &mut Option<(Instant, u64)>) -> Op
 
 pub fn ram(config: &Boot, rom: &[u8], backing: Option<&File>) -> Result<Memory> {
     let len = (config.memory_mib as usize) << 20;
-    if config.shared_folder.is_empty() {
+    if config.shared_folder.is_empty() && !config.file_transfer {
         Memory::new(len, rom, backing)
     } else {
         ensure!(backing.is_none(), "VirtIO-fs snapshots are unsupported");

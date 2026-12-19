@@ -527,6 +527,66 @@ func TestQCOW2Transfers(t *testing.T) {
 	}
 }
 
+func TestVMFileTransferProxy(t *testing.T) {
+	a, _ := testApp(t)
+	admin, csrf := loginTest(t, a, "admin", "admin-password-123")
+	viewer, _ := loginTest(t, a, "viewer", "viewer-password-123")
+	const path = "/vms/vm-test/transfer/file"
+	const name = "folder/한글 file.bin"
+	const attachment = "attachment; filename=sample.bin"
+	data := bytes.Repeat([]byte{0, 0xff, 0x21}, 2<<20)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/groups" {
+			writeJSON(w, 200, map[string]bool{"enabled": false})
+			return
+		}
+		if r.URL.Path != "/v1"+path || r.URL.Query().Get("path") != name {
+			t.Errorf("wrong transfer URL: %s", r.URL.String())
+		}
+		if r.Method == "PUT" {
+			received, err := io.ReadAll(r.Body)
+			if err != nil || !bytes.Equal(received, data) || r.Header.Get("X-Remu-Upload-Length") != strconv.Itoa(len(data)) {
+				t.Error("file upload bytes or length changed")
+			}
+			w.WriteHeader(201)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", attachment)
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		_, _ = w.Write(data)
+	}))
+	defer up.Close()
+	a.upstream, _ = url.Parse(up.URL)
+	call := func(method string, user *http.Cookie, query string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/api/remu"+path+"?"+query, nil)
+		r.AddCookie(user)
+		if method == "PUT" {
+			r.Header.Set("Content-Type", "application/octet-stream")
+			r.Header.Set("X-CSRF-Token", csrf)
+			r.Body = io.NopCloser(bytes.NewReader(data))
+			r.ContentLength = int64(len(data))
+		}
+		w := httptest.NewRecorder()
+		a.api(w, r)
+		return w
+	}
+	query := url.Values{"path": {name}}.Encode()
+	if got := call("PUT", admin, query); got.Code != 201 {
+		t.Fatalf("upload: %d %s", got.Code, got.Body.String())
+	}
+	got := call("GET", admin, query)
+	if got.Code != 200 || got.Header().Get("Content-Disposition") != attachment || !bytes.Equal(got.Body.Bytes(), data) {
+		t.Fatal("download bytes/header changed")
+	}
+	if got := call("GET", viewer, query); got.Code != 403 {
+		t.Fatalf("viewer download: %d", got.Code)
+	}
+	if got := call("GET", admin, "path=a&path=b"); got.Code != 400 {
+		t.Fatalf("duplicate path query: %d", got.Code)
+	}
+}
+
 func TestISOUploadCancellationProxy(t *testing.T) {
 	a, _ := testApp(t)
 	admin, adminCSRF := loginTest(t, a, "admin", "admin-password-123")

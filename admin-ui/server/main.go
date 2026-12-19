@@ -868,7 +868,7 @@ func allowedRemu(method string, p []string) bool {
 			if p[2] == "compute" {
 				return method == "PUT"
 			}
-			if p[2] == "boot" || p[2] == "settings" || p[2] == "container-env" || p[2] == "autostart" {
+			if p[2] == "boot" || p[2] == "settings" || p[2] == "container-env" || p[2] == "autostart" || p[2] == "transfer" {
 				return method == "GET" || method == "PUT"
 			}
 			if p[2] == "cdrom" {
@@ -887,6 +887,9 @@ func allowedRemu(method string, p []string) bool {
 				return method == "GET" || method == "POST"
 			}
 			return (p[2] == "pause" || p[2] == "resume" || p[2] == "stop") && method == "POST"
+		}
+		if len(p) == 4 && p[2] == "transfer" {
+			return (p[3] == "files" && (method == "GET" || method == "POST")) || (p[3] == "file" && (method == "GET" || method == "PUT"))
 		}
 		if len(p) == 4 && p[2] == "console" && p[3] == "size" {
 			return method == "GET" || method == "PUT"
@@ -941,8 +944,12 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		return
 	}
 	qcow2 := rawQCOW2Path(parts)
+	transfer := len(parts) >= 3 && parts[0] == "vms" && parts[2] == "transfer"
+	transferFile := transfer && len(parts) == 4 && parts[3] == "file"
+	streamDownload := (qcow2 || transferFile) && r.Method == "GET"
+	streamUpload := (qcow2 && r.Method == "POST") || (transferFile && r.Method == "PUT")
 	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && (parts[2] == "container-env" || parts[2] == "autostart")
-	if (r.Method != "GET" || qcow2 || vmEnvironment) && s.User.Role == "viewer" && r.Header.Get("X-Remu-Group-Mode") != "true" && !s.APIToken {
+	if (r.Method != "GET" || qcow2 || vmEnvironment || transfer) && s.User.Role == "viewer" && r.Header.Get("X-Remu-Group-Mode") != "true" && !s.APIToken {
 		groups := a.sessionGroups(r.Context(), s)
 		if groups == nil || !groups.Enabled {
 			fail(w, 403, "operator required")
@@ -951,9 +958,16 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	readConsole := len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" && r.Method == "GET"
 	deleteOptions := len(parts) == 2 && parts[0] == "vms" && r.Method == "DELETE"
-	if r.URL.RawQuery != "" && !readConsole && !deleteOptions {
+	if r.URL.RawQuery != "" && !readConsole && !deleteOptions && !(transfer && len(parts) == 4) {
 		fail(w, 400, "unsupported query")
 		return
+	}
+	if transfer && r.URL.RawQuery != "" {
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || len(query) != 1 || len(query["path"]) != 1 || len(query.Get("path")) > 4096 {
+			fail(w, 400, "invalid transfer path")
+			return
+		}
 	}
 	if deleteOptions {
 		query, err := url.ParseQuery(r.URL.RawQuery)
@@ -985,13 +999,25 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	var body io.Reader
 	isoChunk := r.Method == "PUT" && len(parts) == 5 && parts[0] == "storage" && parts[1] == "iso" && parts[3] == "chunks"
-	if qcow2 && r.Method == "POST" {
-		if r.ContentLength > qcow2UploadLimit {
-			fail(w, 413, "QCOW2 upload exceeds 129 GiB")
+	if streamUpload {
+		limit := int64(qcow2UploadLimit)
+		if transferFile {
+			limit = 128 << 30
+			if r.ContentLength < 0 {
+				fail(w, 400, "file content length required")
+				return
+			}
+		}
+		if r.ContentLength > limit {
+			if transferFile {
+				fail(w, 413, "file upload exceeds 128 GiB")
+			} else {
+				fail(w, 413, "QCOW2 upload exceeds 129 GiB")
+			}
 			return
 		}
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(qcow2TransferTimeout))
-		body = http.MaxBytesReader(w, r.Body, qcow2UploadLimit)
+		body = http.MaxBytesReader(w, r.Body, limit)
 	} else if r.Method != "GET" {
 		limit := int64(64 << 10)
 		if vmEnvironment || (len(parts) == 1 && (parts[0] == "vms" || parts[0] == "container-jobs") && r.Method == "POST") {
@@ -1041,7 +1067,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	up.Path = "/v1/" + strings.Join(parts, "/")
 	up.RawQuery = r.URL.RawQuery
 	upstreamContext := r.Context()
-	if qcow2 && r.Method == "GET" {
+	if streamDownload || (transferFile && streamUpload) {
 		var cancel context.CancelFunc
 		upstreamContext, cancel = context.WithCancel(upstreamContext)
 		defer cancel()
@@ -1083,8 +1109,11 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	if r.Method != "GET" {
 		req.Header.Set("Content-Type", r.Header.Get("Content-Type"))
 	}
-	if qcow2 && r.Method == "POST" {
+	if streamUpload {
 		req.ContentLength = r.ContentLength
+		if transferFile {
+			req.Header.Set("X-Remu-Upload-Length", strconv.FormatInt(r.ContentLength, 10))
+		}
 		if digest := r.Header.Get("X-Remu-Content-SHA256"); digest != "" {
 			if decoded, err := hex.DecodeString(digest); err != nil || len(decoded) != 32 {
 				fail(w, 400, "invalid QCOW2 upload digest")
@@ -1112,7 +1141,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		}
 	}
 	client := a.client
-	if qcow2 {
+	if qcow2 || transferFile {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(qcow2TransferTimeout))
 		transferClient := *client
 		transferClient.Timeout = qcow2TransferTimeout
@@ -1128,8 +1157,12 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 			a.audit(&s.User, r.Method, auditPath, "upstream unavailable")
 		}
 		var tooLarge *http.MaxBytesError
-		if qcow2 && errors.As(err, &tooLarge) {
-			fail(w, 413, "QCOW2 upload exceeds 129 GiB")
+		if streamUpload && errors.As(err, &tooLarge) {
+			if transferFile {
+				fail(w, 413, "file upload exceeds 128 GiB")
+			} else {
+				fail(w, 413, "QCOW2 upload exceeds 129 GiB")
+			}
 			return
 		}
 		fail(w, 503, "cluster API unavailable")
@@ -1142,14 +1175,14 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	if v := resp.Header.Get("Content-Type"); v != "" {
 		w.Header().Set("Content-Type", v)
 	}
-	if (r.Method != "GET" || qcow2) && (!isoChunk || parts[4] == "0" || resp.StatusCode >= 400) {
+	if (r.Method != "GET" || streamDownload) && (!isoChunk || parts[4] == "0" || resp.StatusCode >= 400) {
 		result := "ok"
 		if resp.StatusCode >= 400 {
 			result = "HTTP " + strconv.Itoa(resp.StatusCode)
 		}
 		a.audit(&s.User, r.Method, auditPath, result)
 	}
-	if qcow2 && r.Method == "GET" && resp.StatusCode == http.StatusOK {
+	if streamDownload && resp.StatusCode == http.StatusOK {
 		for _, header := range []string{"Content-Disposition", "Content-Length", "Cache-Control"} {
 			if value := resp.Header.Get(header); value != "" {
 				w.Header().Set(header, value)
@@ -1160,6 +1193,9 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		return
 	}
 	limit := int64(2 << 20)
+	if transfer && len(parts) == 4 && parts[3] == "files" {
+		limit = 16 << 20
+	}
 	if len(parts) == 3 && parts[0] == "vms" && parts[2] == "screen" {
 		limit = 40 << 20
 		w.Header().Set("Cache-Control", "no-store")

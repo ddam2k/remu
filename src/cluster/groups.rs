@@ -269,7 +269,7 @@ impl Controller {
             .node_request(
                 endpoint,
                 Method::DELETE,
-                format!("/v1/vms/{id}"),
+                format!("/v1/vms/{id}?delete_transfer=true"),
                 Bytes::new(),
                 None,
             )

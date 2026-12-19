@@ -239,6 +239,8 @@ pub struct Boot {
     pub data_disks: Vec<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub shared_folder: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_transfer: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub shared_mount_path: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -283,6 +285,7 @@ impl Default for Boot {
             overlay_size_bytes: None,
             data_disks: Vec::new(),
             shared_folder: String::new(),
+            file_transfer: false,
             shared_mount_path: String::new(),
             shared_group_users: Vec::new(),
             disk_controller: "ide".into(),
@@ -548,6 +551,8 @@ pub struct Guest {
     pub state: State,
     #[serde(default)]
     pub can_snapshot: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_transfer: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub serial_log: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

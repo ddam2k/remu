@@ -10,6 +10,7 @@ pub mod cephfs;
 pub mod cephfs_virtio;
 pub mod cluster;
 pub mod disk;
+mod file_transfer;
 mod ingress;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm;

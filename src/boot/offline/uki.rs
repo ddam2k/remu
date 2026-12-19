@@ -102,6 +102,23 @@ impl Image {
         container_env: Option<&[u8]>,
         container_autostart: Option<&[u8]>,
     ) -> Result<bool> {
+        self.runtime_initrd_with_transfer(
+            mount_path,
+            group_users,
+            container_env,
+            container_autostart,
+            false,
+        )
+    }
+
+    pub(super) fn runtime_initrd_with_transfer(
+        &mut self,
+        mount_path: &str,
+        group_users: &[String],
+        container_env: Option<&[u8]>,
+        container_autostart: Option<&[u8]>,
+        transfer: bool,
+    ) -> Result<bool> {
         let Some(init) = &self.oci_init else {
             ensure!(
                 container_env.is_none() && container_autostart.is_none(),
@@ -115,6 +132,7 @@ impl Image {
         );
         let mount_share = !mount_path.is_empty();
         if !mount_share
+            && !transfer
             && !init.needs_console
             && !init.needs_log
             && container_env.is_none()
@@ -130,6 +148,9 @@ impl Image {
         let mut hooks = String::new();
         if mount_share {
             hooks.push_str("/bin/remu-mount-share\n");
+        }
+        if transfer {
+            hooks.push_str("/bin/remu-transfer-agent &\n");
         }
         if init.needs_console {
             hooks.push_str(container::PREPARE_CONSOLE);
@@ -191,14 +212,22 @@ impl Image {
                     users.as_bytes(),
                 );
             }
-            if !init.has_virtiofs {
-                let module = virtiofs_module(
-                    init.release
-                        .as_deref()
-                        .context("REmu UKI has no kernel release")?,
-                )?;
-                cpio_entry(&mut extra, "remu-virtiofs.ko", 0o100644, &module);
-            }
+        }
+        if transfer {
+            cpio_entry(
+                &mut extra,
+                "bin/remu-transfer-agent",
+                0o100755,
+                include_bytes!("../../disk/container/transfer-agent.sh"),
+            );
+        }
+        if (mount_share || transfer) && !init.has_virtiofs {
+            let module = virtiofs_module(
+                init.release
+                    .as_deref()
+                    .context("REmu UKI has no kernel release")?,
+            )?;
+            cpio_entry(&mut extra, "remu-virtiofs.ko", 0o100644, &module);
         }
         cpio_entry(&mut extra, "TRAILER!!!", 0, &[]);
         self.legacy_init = compress(&extra)?;

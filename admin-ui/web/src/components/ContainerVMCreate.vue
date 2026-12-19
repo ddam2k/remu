@@ -10,7 +10,7 @@ const emit = defineEmits(['submitted'])
 const dialog = ref(null), group = ref(''), visibility = ref('private')
 const nodes = ref([]), networks = ref([]), shares = ref([]), quota = ref(null)
 const node = ref(''), name = ref(''), image = ref(''), size = ref(8)
-const cpus = ref(2), memory = ref(1024), lan = ref('')
+const cpus = ref(2), memory = ref(1024), lan = ref(''), fileTransfer = ref(true)
 const envRows = ref([]), startup = ref({ enabled: true, container: true, entrypoint: [], command: [] })
 const loadedImage = ref(''), overrideEnv = ref(false), overrideStartup = ref(false)
 const ports = ref([]), volume = ref('none'), exportName = ref(''), mountPath = ref('/data'), volumeGiB = ref(1)
@@ -43,7 +43,7 @@ async function loadChoices() {
 watch(group, () => { if (dialog.value?.open) loadChoices() })
 watch([image,node], () => { loadedImage.value=''; overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value={enabled:true,container:true,entrypoint:[],command:[]} })
 async function open() {
-  name.value=''; image.value=''; size.value=8; cpus.value=2; memory.value=1024; group.value=groupAccess.selected || groupAccess.groups[0]?.id || ''; visibility.value='private'
+  name.value=''; image.value=''; size.value=8; fileTransfer.value=true; cpus.value=2; memory.value=1024; group.value=groupAccess.selected || groupAccess.groups[0]?.id || ''; visibility.value='private'
   node.value=''; lan.value=''; ports.value=[]; volume.value='none'; mountPath.value='/data'; volumeGiB.value=1
   loadedImage.value=''; overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value={enabled:true,container:true,entrypoint:[],command:[]}
   dialog.value.showModal()
@@ -68,7 +68,7 @@ async function submit() {
     const vars=envRows.value
     if(overrideEnv.value && (vars.some(row=>!row.name||row.name.includes('=')) || new Set(vars.map(row=>row.name)).size!==vars.length)) throw new Error('환경변수 이름을 입력하고 중복을 제거하세요.')
     const env=Object.fromEntries(vars.map(row=>[row.name,row.value]))
-    const body={kind:'vm',name:name.value,node:node.value,image:{image:image.value,size_bytes:Number(size.value)*gib},cpus:cpus.value,memory_mib:memory.value,lan:lan.value,ports:ports.value}
+    const body={kind:'vm',name:name.value,node:node.value,image:{image:image.value,size_bytes:Number(size.value)*gib},cpus:cpus.value,memory_mib:memory.value,file_transfer:fileTransfer.value,lan:lan.value,ports:ports.value}
     if(overrideEnv.value) {
       if(loadedImage.value===image.value) body.env=env
       else body.image.env=env
@@ -116,6 +116,7 @@ defineExpose({open})
         <section>
           <h3>컴퓨팅</h3>
           <div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" max="16" required></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536" required></label></div>
+          <label class="inline-check"><input v-model="fileTransfer" type="checkbox"> 로컬 파일 전송 장치 (스냅샷 제한)</label>
           <QuotaTable v-if="quota" :quota="quota" :requested="demand" />
         </section>
         <section>

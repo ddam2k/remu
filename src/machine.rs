@@ -32,6 +32,7 @@ const DEVS: [u8; 7] = [0, 8, 9, 24, 32, 11, 40];
 pub(crate) const FIRST_EXTRA_NIC: u8 = 6;
 pub(crate) const FIRST_DATA_DISK: u8 = 13;
 pub(crate) const SHARE_SLOT: u8 = 20;
+pub(crate) const TRANSFER_SLOT: u8 = 22;
 pub(crate) const NIC_IRQ: u8 = 11;
 const NIC_BAR_SIZE: u32 = 32;
 const DISCARD_BLOCK_BAR_SIZE: u32 = 128;
@@ -79,11 +80,20 @@ pub struct Devices {
     extra_blocks: Vec<Virtio>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     virtiofs: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    transfer: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     video: Option<video::Registers>,
 }
 
 impl Devices {
+    fn share_index(&self) -> usize {
+        DEVS.len()
+            + self.extra_nics.len()
+            + self.extra_blocks.len()
+            + usize::from(self.video.is_some())
+    }
+
     pub fn reported_pages(&self) -> u64 {
         self.balloon.reported_pages
     }
@@ -98,6 +108,7 @@ impl Devices {
                         + self.extra_blocks.len()
                         + usize::from(self.video.is_some())
                         + usize::from(self.virtiofs)
+                        + usize::from(self.transfer)
                 && self.pci.iter().all(|row| row.len() == 256)
                 && self.pci[DEVS.len()..DEVS.len() + self.extra_nics.len()]
                     .iter()
@@ -106,7 +117,8 @@ impl Devices {
                     ..DEVS.len() + self.extra_nics.len() + self.extra_blocks.len()]
                     .iter()
                     .all(|row| le32(row, 0) == 0x10011af4)
-                && (!self.virtiofs || le32(self.pci.last().unwrap(), 0) == 0x105a1af4)
+                && (!self.virtiofs || le32(&self.pci[self.share_index()], 0) == 0x105a1af4)
+                && (!self.transfer || le32(self.pci.last().unwrap(), 0) == 0x105a1af4)
                 && self.video.as_ref().is_none_or(|_| {
                     le32(
                         &self.pci[DEVS.len() + self.extra_nics.len() + self.extra_blocks.len()],
@@ -138,6 +150,7 @@ pub struct Machine {
     pub network: Option<Network>,
     extra_networks: Vec<Network>,
     virtiofs: Option<VirtioFs>,
+    transfer: Option<VirtioFs>,
     video: Option<video::Memory>,
     video_mapped: Option<u64>,
     video_dirty_logging: bool,
@@ -177,6 +190,7 @@ impl Machine {
         extra_networks: Vec<(Network, [u8; 6])>,
         devices: Option<Devices>,
         seed: Seed<'_>,
+        transfer: Option<std::sync::Arc<crate::file_transfer::Transfer>>,
     ) -> Result<Self> {
         let autostart = cfg
             .autostart
@@ -186,14 +200,16 @@ impl Machine {
             Seed::Boot(vm_id)
                 if cfg.cloud_init.is_some()
                     || !cfg.shared_mount_path.is_empty()
-                    || autostart.is_some() =>
+                    || autostart.is_some()
+                    || (cfg.file_transfer && cfg.seed.is_empty()) =>
             {
-                Some(Cd::from_image(boot::cloud_init::image(
+                Some(Cd::from_image(boot::cloud_init::image_with_transfer(
                     cfg.cloud_init.as_ref(),
                     vm_id,
                     &cfg.shared_mount_path,
                     &cfg.shared_group_users,
                     autostart,
+                    cfg.file_transfer,
                 )?))
             }
             Seed::Uki(vm_id) if cfg.cloud_init.is_some() || autostart.is_some() => {
@@ -230,6 +246,9 @@ impl Machine {
         } else {
             Some(VirtioFs::new(&memory, &cfg.shared_folder)?)
         };
+        let transfer = transfer
+            .map(|transfer| VirtioFs::transfer(&memory, transfer))
+            .transpose()?;
         let video = cfg
             .graphics
             .then(|| video::Memory::new(video_rom.as_deref(), usize::from(cfg.vram_mib) << 20))
@@ -255,6 +274,7 @@ impl Machine {
                 + extra_disks.len()
                 + usize::from(video.is_some())
                 + usize::from(virtiofs.is_some())
+                + usize::from(transfer.is_some())
         ];
         for (slot, id) in [(0, 0x12378086), (1, 0x70008086), (2, 0x70108086)] {
             p32(&mut pci[slot], 0, id);
@@ -306,7 +326,16 @@ impl Machine {
             video_pci(&mut pci[slot], video_rom.is_some());
         }
         if virtiofs.is_some() {
-            virtio_fs_pci(pci.last_mut().unwrap());
+            let index = DEVS.len()
+                + extra_networks.len()
+                + extra_disks.len()
+                + usize::from(video.is_some());
+            virtio_fs_pci(&mut pci[index]);
+        }
+        if transfer.is_some() {
+            let config = pci.last_mut().unwrap();
+            virtio_fs_pci(config);
+            p32(config, 0x10, 0xf0108000);
         }
         if cfg.free_page_reporting || cfg.memory_stats {
             p32(&mut pci[6], 0, 0x10021af4);
@@ -367,6 +396,7 @@ impl Machine {
                 .collect(),
             extra_blocks: (0..extra_disks.len()).map(|_| Virtio::default()).collect(),
             virtiofs: virtiofs.is_some(),
+            transfer: transfer.is_some(),
             video: video
                 .as_ref()
                 .map(|_| video::Registers::new(cfg.vram_mib, cfg.max_width, cfg.max_height)),
@@ -378,6 +408,7 @@ impl Machine {
             devices.extra_nics.len() == extra_networks.len()
                 && devices.extra_blocks.len() == extra_disks.len()
                 && devices.virtiofs == virtiofs.is_some()
+                && devices.transfer == transfer.is_some()
                 && devices.video.is_some() == video.is_some()
                 && devices.log_uart.is_some() == cfg.serial_log,
             "snapshot devices do not match the VM configuration"
@@ -400,6 +431,7 @@ impl Machine {
                 .map(|(network, _)| network)
                 .collect(),
             virtiofs,
+            transfer,
             video,
             video_mapped: None,
             video_dirty_logging: false,
@@ -671,24 +703,32 @@ impl Machine {
     }
 
     pub(crate) fn set_virtiofs_waker(&self, worker: std::thread::Thread) {
-        if let Some(virtiofs) = &self.virtiofs {
-            virtiofs.set_waker(worker);
+        for fs in [&self.virtiofs, &self.transfer].into_iter().flatten() {
+            fs.set_waker(worker.clone());
         }
     }
 
     pub(crate) fn sync_virtiofs_ioevents(&mut self, vm: &kvm_ioctls::VmFd) -> Result<()> {
-        if let Some(virtiofs) = &mut self.virtiofs {
-            let config = self.devices.pci.last().unwrap();
-            let base = u64::from(le32(config, 0x10) & !0x7fff);
-            let base = (config[4] & 2 != 0 && base != 0).then_some(base);
-            virtiofs.sync_ioevents(vm, base)?;
+        let share = self.devices.share_index();
+        for (fs, index) in [
+            (&mut self.virtiofs, share),
+            (&mut self.transfer, self.devices.pci.len() - 1),
+        ] {
+            if let Some(fs) = fs {
+                let config = &self.devices.pci[index];
+                let base = u64::from(le32(config, 0x10) & !0x7fff);
+                fs.sync_ioevents(vm, (config[4] & 2 != 0 && base != 0).then_some(base))?;
+            }
         }
         Ok(())
     }
 
     pub(crate) fn attach_virtiofs_vm(&mut self, vm: std::sync::Arc<kvm_ioctls::VmFd>) {
-        if let Some(virtiofs) = &mut self.virtiofs {
-            virtiofs.attach_vm(vm);
+        for fs in [&mut self.virtiofs, &mut self.transfer]
+            .into_iter()
+            .flatten()
+        {
+            fs.attach_vm(vm.clone());
         }
     }
 
@@ -791,8 +831,14 @@ impl Machine {
                         ..DEVS.len() + d.extra_nics.len() + d.extra_blocks.len()],
                 )
                 .any(|(block, pci)| block.interrupt != 0 && pci[5] & 4 == 0);
-        let virtiofs = self.virtiofs.as_ref().is_some_and(|v| {
-            !v.msix_enabled() && v.interrupt() && d.pci.last().unwrap()[5] & 4 == 0
+        let virtiofs = [
+            (&self.virtiofs, d.share_index()),
+            (&self.transfer, d.pci.len() - 1),
+        ]
+        .into_iter()
+        .any(|(fs, index)| {
+            fs.as_ref()
+                .is_some_and(|v| !v.msix_enabled() && v.interrupt() && d.pci[index][5] & 4 == 0)
         });
         let rtc = d.cmos.bytes[0xc] & d.cmos.bytes[0xb] & 0x70 != 0;
         d.cmos.bytes[0xc] = d.cmos.bytes[0xc] & 0x7f | (u8::from(rtc) << 7);
@@ -845,8 +891,11 @@ impl Machine {
 
     pub fn poll(&mut self) {
         self.process_block();
-        if let Some(virtiofs) = &mut self.virtiofs {
-            virtiofs.poll();
+        for fs in [&mut self.virtiofs, &mut self.transfer]
+            .into_iter()
+            .flatten()
+        {
+            fs.poll();
         }
         let now = self.now();
         if self.cfg.memory_stats && now >= self.next_memory_sample {
@@ -892,9 +941,14 @@ impl Machine {
 
     pub fn io(&mut self, port: u16, width: usize, value: u32, write: bool) -> u32 {
         let result = self.port(port, width, value, write);
-        if let Some(virtiofs) = &mut self.virtiofs {
-            let config = self.devices.pci.last().unwrap();
-            virtiofs.set_msix_control(le16(config, 0x86));
+        let share = self.devices.share_index();
+        for (fs, index) in [
+            (&mut self.virtiofs, share),
+            (&mut self.transfer, self.devices.pci.len() - 1),
+        ] {
+            if let Some(fs) = fs {
+                fs.set_msix_control(le16(&self.devices.pci[index], 0x86));
+            }
         }
         self.refresh_irq();
         result
@@ -1287,18 +1341,29 @@ impl Machine {
                 return Ok(());
             }
         }
-        if let Some(virtiofs) = &mut self.virtiofs {
-            let config = self.devices.pci.last().unwrap();
-            let base = u64::from(le32(config, 0x10) & !0x7fff);
-            if config[4] & 2 != 0
-                && base != 0
-                && address >= base
-                && address - base + data.len() as u64 <= 0x8000
-            {
-                virtiofs.mmio((address - base) as usize, data, write, &self.memory)?;
-                self.refresh_irq();
-                return Ok(());
+        let share = self.devices.share_index();
+        let mut fs_access = false;
+        for (fs, index) in [
+            (&mut self.virtiofs, share),
+            (&mut self.transfer, self.devices.pci.len() - 1),
+        ] {
+            if let Some(fs) = fs {
+                let config = &self.devices.pci[index];
+                let base = u64::from(le32(config, 0x10) & !0x7fff);
+                if config[4] & 2 != 0
+                    && base != 0
+                    && address >= base
+                    && address - base + data.len() as u64 <= 0x8000
+                {
+                    fs.mmio((address - base) as usize, data, write, &self.memory)?;
+                    fs_access = true;
+                    break;
+                }
             }
+        }
+        if fs_access {
+            self.refresh_irq();
+            return Ok(());
         }
         if let Some(flash) = &mut self.flash
             && address >= boot::UEFI_VAR_BASE
@@ -1473,6 +1538,8 @@ fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> 
         {
             Some(DEVS.len() + d.extra_nics.len() + usize::from(number - FIRST_DATA_DISK))
         } else if number == SHARE_SLOT && d.virtiofs {
+            Some(d.share_index())
+        } else if number == TRANSFER_SLOT && d.transfer {
             Some(d.pci.len() - 1)
         } else if number == 21 && d.video.is_some() {
             Some(DEVS.len() + d.extra_nics.len() + d.extra_blocks.len())
@@ -1482,7 +1549,8 @@ fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> 
     }) else {
         return 255;
     };
-    let virtiofs = d.virtiofs && slot == d.pci.len() - 1;
+    let virtiofs =
+        (d.virtiofs && slot == d.share_index()) || (d.transfer && slot == d.pci.len() - 1);
     let video = d.video.is_some() && slot == DEVS.len() + d.extra_nics.len() + d.extra_blocks.len();
     let Some(config) = d.pci.get_mut(slot) else {
         return 255;

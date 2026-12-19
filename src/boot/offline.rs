@@ -644,7 +644,7 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
     } else {
         None
     };
-    let needs_runtime = !config.shared_mount_path.is_empty() || docker_root;
+    let needs_runtime = !config.shared_mount_path.is_empty() || docker_root || config.file_transfer;
     for region in regions
         .into_iter()
         .filter(|region| needs_runtime && region.esp)
@@ -657,11 +657,12 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
             continue;
         };
         let serial_log = config.serial_log || image.is_container();
-        let patch = image.runtime_initrd(
+        let patch = image.runtime_initrd_with_transfer(
             &config.shared_mount_path,
             &config.shared_group_users,
             container_env.as_deref(),
             container_autostart.as_deref(),
+            config.file_transfer,
         )?;
         // Older container disks need the extracted kernel to apply a new command line.
         let direct = patch || (image.needs_quiet && config.kernel.is_empty());

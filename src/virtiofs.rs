@@ -130,6 +130,7 @@ impl Msix {
 }
 
 pub struct VirtioFs {
+    tag: &'static str,
     frontend: Frontend,
     _worker: Worker,
     _directory: tempfile::TempDir,
@@ -159,13 +160,37 @@ pub fn available() -> Result<()> {
 impl VirtioFs {
     pub fn new(memory: &Memory, share: &str) -> Result<Self> {
         available()?;
+        Self::with_backend(memory, NAME, |socket| Worker::start_share(socket, share))
+    }
+
+    pub(crate) fn transfer(
+        memory: &Memory,
+        transfer: Arc<crate::file_transfer::Transfer>,
+    ) -> Result<Self> {
+        Self::with_backend(memory, crate::file_transfer::TAG, |socket| {
+            Worker::start_with(socket, move || {
+                // PassthroughFs sets umask(0). Isolate the backend thread's
+                // filesystem context from the API and other VM threads.
+                if unsafe { libc::unshare(libc::CLONE_FS) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                Ok(crate::file_transfer::LocalFs::new(transfer)?)
+            })
+        })
+    }
+
+    fn with_backend(
+        memory: &Memory,
+        tag: &'static str,
+        start: impl FnOnce(&Path) -> Result<Worker>,
+    ) -> Result<Self> {
         ensure!(
             memory.shared_fd().is_some(),
             "VirtIO-fs requires shared guest RAM"
         );
         let directory = tempfile::Builder::new().prefix("remu-vfs-").tempdir()?;
         let socket = directory.path().join("daemon.sock");
-        let worker = Worker::start_share(&socket, share)?;
+        let worker = start(&socket)?;
         let frontend = connect(&socket)?;
         frontend.set_owner().context("CephFS backend SET_OWNER")?;
         let backend_features = frontend
@@ -198,6 +223,7 @@ impl VirtioFs {
                 move || watch(calls, stop_clone, pending, msix, wake)
             })?;
         Ok(Self {
+            tag,
             frontend,
             _worker: worker,
             _directory: directory,
@@ -331,7 +357,7 @@ impl VirtioFs {
             0x3000..=0x3fff => {
                 if !write {
                     let mut config = [0; 40];
-                    config[..NAME.len()].copy_from_slice(NAME.as_bytes());
+                    config[..self.tag.len()].copy_from_slice(self.tag.as_bytes());
                     p32(&mut config, 36, 1);
                     for (i, byte) in data.iter_mut().enumerate() {
                         *byte = config.get(offset - 0x3000 + i).copied().unwrap_or(0);

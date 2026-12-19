@@ -133,6 +133,7 @@ pub(super) async fn invoke(
         || path.starts_with("container-jobs")
         || method == Method::GET
         || path.contains("/chunks/")
+        || path.contains("/transfer")
         || path.contains("/container-env")
         || path.contains("/autostart")
         || path.ends_with("/input")

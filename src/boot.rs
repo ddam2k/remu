@@ -1,6 +1,6 @@
 use crate::{
     api::Boot,
-    machine::{FIRST_DATA_DISK, FIRST_EXTRA_NIC, NIC_IRQ, SHARE_SLOT},
+    machine::{FIRST_DATA_DISK, FIRST_EXTRA_NIC, NIC_IRQ, SHARE_SLOT, TRANSFER_SLOT},
     memory::{HIGH_RAM, LOW_LIMIT, Memory},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -228,6 +228,7 @@ pub fn validate(b: &Boot) -> Result<()> {
 
 pub fn can_snapshot(b: &Boot) -> bool {
     b.shared_folder.is_empty()
+        && !b.file_transfer
         && !b.kernel.is_empty()
         && !crate::rbd::is_uri(&b.disk)
         && b.data_disks.is_empty()
@@ -653,6 +654,11 @@ fn devices(b: &Boot, extra_nics: usize) -> Vec<u8> {
         !b.shared_folder.is_empty(),
         u32::from(SHARE_SLOT),
         10,
+    )))
+    .chain(std::iter::once((
+        b.file_transfer,
+        u32::from(TRANSFER_SLOT),
+        10,
     ))) {
         if enabled {
             routes[0] += 1;
@@ -849,6 +855,13 @@ pub(crate) fn firmware_data_with_nics(
             0x103,
             "opt/remu/autostart.sh",
             startup.linux_script().into_bytes(),
+        ));
+    }
+    if b.file_transfer {
+        console_files.push((
+            0x104,
+            "opt/remu/transfer-install.sh",
+            include_bytes!("../scripts/remu-transfer-install.sh").to_vec(),
         ));
     }
     let mut dir = ((files.len() + console_files.len()) as u32)

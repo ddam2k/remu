@@ -898,6 +898,7 @@ impl Controller {
             },
             name: request.name.clone(),
             vm_type: request.vm_type,
+            file_transfer: request.boot.as_ref().is_some_and(|boot| boot.file_transfer),
             state: State::Starting,
             can_snapshot: false,
             serial_log: boot.serial_log,

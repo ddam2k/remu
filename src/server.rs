@@ -11,6 +11,7 @@ mod screen_ws;
 mod snapshot_admin;
 mod snapshots;
 mod storage;
+mod transfer;
 
 #[cfg(target_arch = "x86_64")]
 use crate::{
@@ -91,6 +92,7 @@ struct Entry {
     changed: Condvar,
     worker: OnceLock<thread::Thread>,
     boot_cancel: Notify,
+    transfer: Option<Arc<crate::file_transfer::Transfer>>,
 }
 struct EntryState {
     info: Guest,
@@ -207,6 +209,9 @@ impl Entry {
         Ok(())
     }
     fn stopped(&self, error: Option<String>) {
+        if let Some(transfer) = &self.transfer {
+            transfer.stopped();
+        }
         let mut state = self.state.lock().unwrap();
         state.info.state = if error.is_some() {
             State::Failed
@@ -388,6 +393,18 @@ fn vm_routes() -> Router<App> {
         .route("/v1/node/vms/{vm}/tcp/{port}", get(ingress::tunnel))
         .route("/v1/vms", get(list).post(create))
         .route("/v1/vms/{vm}", get(status).delete(delete))
+        .route(
+            "/v1/vms/{vm}/transfer",
+            get(transfer::status).put(transfer::attach),
+        )
+        .route(
+            "/v1/vms/{vm}/transfer/files",
+            get(transfer::list).post(transfer::mkdir),
+        )
+        .route(
+            "/v1/vms/{vm}/transfer/file",
+            get(transfer::download).put(transfer::upload),
+        )
         .route("/v1/vms/{vm}/pause", post(pause))
         .route("/v1/vms/{vm}/resume", post(resume))
         .route("/v1/vms/{vm}/stop", post(stop))
@@ -531,11 +548,53 @@ async fn status(
     ))
 }
 
+#[derive(Deserialize)]
+struct NodeVmDelete {
+    #[serde(default)]
+    delete_transfer: bool,
+}
+
 async fn delete(
     AxState(app): AxState<App>,
     headers: HeaderMap,
     UrlPath(vm): UrlPath<String>,
+    Query(options): Query<NodeVmDelete>,
 ) -> Http<StatusCode> {
+    app.auth(&headers)?;
+    if options.delete_transfer {
+        if !crate::cluster::valid_vm_id(&vm) {
+            return Err(bad("VM ID required for permanent deletion"));
+        }
+        return tokio::task::spawn_blocking(move || {
+            let mut guests = app.0.guests.lock().unwrap();
+            let transfer = if let Some(entry) = guests.get(&vm) {
+                if !entry.state.lock().unwrap().info.state.finished() {
+                    return Err(conflict("stop the VM before deleting it"));
+                }
+                entry.transfer.clone()
+            } else {
+                None
+            };
+            let base = &app.0.store.root;
+            // Stopped VMs may be absent from the node inventory after a daemon
+            // restart, or have previously disabled their transfer device.
+            let removal = match transfer {
+                Some(transfer) => transfer.remove(base, &vm),
+                None => crate::file_transfer::Transfer::remove_directory(base, &vm),
+            };
+            removal.map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    conflict(&error.to_string())
+                } else {
+                    internal(error)
+                }
+            })?;
+            guests.remove(&vm);
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
+        .map_err(internal)?;
+    }
     let entry = app.guest(&headers, &vm)?;
     let mut guests = app.0.guests.lock().unwrap();
     let state = entry.state.lock().unwrap();
@@ -665,6 +724,7 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
         vm_type: request.vm_type,
         state: State::Starting,
         can_snapshot: false,
+        file_transfer: config.is_some_and(|boot| boot.file_transfer),
         serial_log: config.is_some_and(|boot| boot.serial_log),
         graphics: config.is_some_and(|boot| boot.graphics),
         vram_mib: config
@@ -724,6 +784,11 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
         changed: Condvar::new(),
         worker: OnceLock::new(),
         boot_cancel: Notify::new(),
+        transfer: if guest.file_transfer {
+            Some(crate::file_transfer::Transfer::new(&app.0.store.root, &id).map_err(internal)?)
+        } else {
+            None
+        },
     });
     let mut guests = app.0.guests.lock().unwrap();
     if let Some(existing) = guests.get(&id) {
@@ -1254,6 +1319,9 @@ fn work(
         original.clone()
     };
     loop {
+        if let Some(transfer) = &entry.transfer {
+            transfer.stopped();
+        }
         let mut boot_slot = if !active.kernel.is_empty() {
             let Some(slot) = reserve_boot(inner, entry, active.cpus, runtime) else {
                 return Ok(());
@@ -1346,6 +1414,7 @@ fn work(
                 extra_networks,
                 None,
                 seed,
+                entry.transfer.clone(),
             )?;
             board.monitor_network(&mut entry.state.lock().unwrap().network_monitors);
             Vm::new(board, active, rom.len(), None, Default::default())
