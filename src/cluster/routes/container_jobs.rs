@@ -1,0 +1,863 @@
+use super::*;
+use axum::body::{Body, to_bytes};
+use serde_json::Value;
+use tower::ServiceExt;
+
+tokio::task_local! { static EXECUTION: (); }
+pub(super) fn internal_job() -> bool {
+    EXECUTION.try_with(|_| ()).is_ok()
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Spec {
+    Raw {
+        node: String,
+        name: String,
+        image: api::CreateDockerRaw,
+    },
+    Vm {
+        node: String,
+        name: String,
+        image: api::CreateDockerRaw,
+        cpus: u8,
+        memory_mib: u32,
+        #[serde(default)]
+        lan: String,
+        #[serde(default)]
+        env: Option<api::ContainerEnv>,
+        #[serde(default)]
+        autostart: Option<api::Autostart>,
+        #[serde(default)]
+        ports: Vec<Port>,
+        #[serde(default)]
+        volume: Option<Volume>,
+    },
+}
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct Port {
+    protocol: String,
+    external_port: u16,
+    guest_port: u16,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Volume {
+    Existing {
+        export: String,
+        mount_path: String,
+    },
+    New {
+        quota_bytes: u64,
+        mount_path: String,
+    },
+}
+impl Spec {
+    fn fields(&self) -> (&str, &str, &api::CreateDockerRaw) {
+        match self {
+            Self::Raw { node, name, image }
+            | Self::Vm {
+                node, name, image, ..
+            } => (node, name, image),
+        }
+    }
+    fn kind(&self) -> &str {
+        if matches!(self, Self::Raw { .. }) {
+            "raw"
+        } else {
+            "vm"
+        }
+    }
+    fn validate(&self) -> Http<()> {
+        let (node, name, image) = self.fields();
+        let name_valid = if self.kind() == "raw" {
+            super::valid_name(name) && name != crate::disk::container::BASE
+        } else {
+            !name.is_empty()
+                && name.trim() == name
+                && name.len() <= 100
+                && !name.chars().any(char::is_control)
+        };
+        if !super::valid_name(node) || !name_valid || !image.valid() {
+            return Err(bad("invalid name, node, image, disk size or environment"));
+        }
+        if let Self::Vm {
+            cpus,
+            memory_mib,
+            lan,
+            env,
+            autostart,
+            ports,
+            volume,
+            ..
+        } = self
+        {
+            if !(1..=16).contains(cpus)
+                || !(256..=65536).contains(memory_mib)
+                || (!lan.is_empty() && !valid_name(lan))
+                || ports.len() > 32
+                || (!ports.is_empty() && lan.is_empty())
+            {
+                return Err(bad("invalid CPU, memory, LAN or port forwarding settings"));
+            }
+            let mut unique = std::collections::HashSet::new();
+            for p in ports {
+                if !matches!(p.protocol.as_str(), "tcp" | "udp")
+                    || p.external_port == 0
+                    || p.guest_port == 0
+                    || !unique.insert((&p.protocol, p.external_port))
+                {
+                    return Err(bad("invalid or duplicate forwarding port"));
+                }
+            }
+            if let Some(env) = env {
+                env.validate().map_err(|e| bad(e.to_string()))?;
+            }
+            if let Some(a) = autostart {
+                if !a.container {
+                    return Err(bad("container autostart required"));
+                }
+                a.validate().map_err(|e| bad(e.to_string()))?;
+            }
+            if let Some(v) = volume {
+                let path = match v {
+                    Volume::Existing { export, mount_path } => {
+                        if !crate::cephfs::CephFs::valid_export(export) || export == "remu-share" {
+                            return Err(bad("invalid volume export"));
+                        }
+                        mount_path
+                    }
+                    Volume::New {
+                        quota_bytes,
+                        mount_path,
+                    } => {
+                        if *quota_bytes == 0 || *quota_bytes > i64::MAX as u64 {
+                            return Err(bad("volume quota required"));
+                        }
+                        mount_path
+                    }
+                };
+                if !path.starts_with('/')
+                    || path == "/"
+                    || path.split('/').any(|p| p == ".." || p == ".")
+                {
+                    return Err(bad("invalid volume mount path"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct Resources {
+    raw: Option<Value>,
+    volume: Option<Value>,
+    vm: Option<Value>,
+    forwards: Vec<Value>,
+}
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct Job {
+    id: String,
+    actor: String,
+    role: Option<String>,
+    group: Option<String>,
+    visibility: String,
+    spec: Spec,
+    state: String,
+    phase: String,
+    error: Option<String>,
+    resources: Resources,
+    retained: Vec<String>,
+    delete_snapshots: bool,
+    #[serde(default)]
+    deleted_by: Option<String>,
+    #[serde(default)]
+    cleaned: Vec<String>,
+}
+impl Job {
+    pub(super) fn is_active(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "queued" | "running" | "rollback" | "deleting"
+        )
+    }
+    fn is_cleaning(&self) -> bool {
+        matches!(self.state.as_str(), "rollback" | "deleting")
+    }
+    fn summary(&self) -> Value {
+        let (node, name, _) = self.spec.fields();
+        json!({"id":self.id,"kind":self.spec.kind(),"node":node,"name":name,"state":self.state,
+            "phase":self.phase,"error":self.error,"vm_id":self.resources.vm.as_ref().and_then(|v|v["id"].as_str()),
+            "raw_name":self.resources.raw.as_ref().and_then(|v|v["name"].as_str()),"retained":self.retained})
+    }
+    fn visible(&self, ctx: &access::Context) -> bool {
+        ctx.actor.admin
+            || self.deleted_by.as_deref() == Some(&ctx.actor.id)
+            || (self.actor == ctx.actor.id
+                && self
+                    .group
+                    .as_ref()
+                    .is_none_or(|g| ctx.members.contains_key(g)))
+    }
+    fn generated(&self, suffix: &str) -> String {
+        format!("ct-{}-{suffix}", self.id)
+    }
+}
+async fn save(controller: &Controller, job: &Job) -> Http<()> {
+    let slot = controller.db().await.map_err(internal)?;
+    slot.as_ref().unwrap().execute("UPDATE remu_cluster_container_job SET state=$3,data=$4,updated_at=clock_timestamp() WHERE cluster=$1 AND id=$2",
+        &[&controller.0.name,&job.id,&job.state,&serde_json::to_value(job).map_err(internal)?]).await.map_err(internal)?;
+    Ok(())
+}
+async fn load(controller: &Controller, id: &str) -> Http<Job> {
+    let slot = controller.db().await.map_err(internal)?;
+    let row = slot
+        .as_ref()
+        .unwrap()
+        .query_opt(
+            "SELECT data FROM remu_cluster_container_job WHERE cluster=$1 AND id=$2",
+            &[&controller.0.name, &id],
+        )
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| missing("container job not found"))?;
+    serde_json::from_value(row.get(0)).map_err(internal)
+}
+pub(super) async fn submit(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Json(spec): Json<Spec>,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    spec.validate()?;
+    let ctx = access::current().ok_or_else(|| bad("missing access context"))?;
+    access::validate_container_job(&controller, &ctx, spec.fields().0).await?;
+    if spec.kind() == "vm" {
+        container_node(&controller, spec.fields().0).await?;
+    } else {
+        raw_node(&controller, spec.fields().0).await?;
+    }
+    let id = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or(api::random_id().map_err(internal)?);
+    if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(bad("job id must contain 32 hexadecimal characters"));
+    }
+    let job = Job {
+        id: id.clone(),
+        actor: ctx.actor.id,
+        role: headers
+            .get(access::ROLE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+        group: ctx.group,
+        visibility: ctx.visibility,
+        spec,
+        state: "queued".into(),
+        phase: "queued".into(),
+        error: None,
+        resources: Resources::default(),
+        retained: vec![],
+        delete_snapshots: false,
+        deleted_by: None,
+        cleaned: Vec::new(),
+    };
+    {
+        let slot = controller.db().await.map_err(internal)?;
+        slot.as_ref().unwrap().execute("INSERT INTO remu_cluster_container_job(cluster,id,actor,state,data) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+            &[&controller.0.name,&id,&job.actor,&job.state,&serde_json::to_value(&job).map_err(internal)?]).await.map_err(internal)?;
+    }
+    let stored = load(&controller, &id).await?;
+    if stored.actor != job.actor
+        || stored.group != job.group
+        || stored.visibility != job.visibility
+        || serde_json::to_value(&stored.spec).map_err(internal)?
+            != serde_json::to_value(&job.spec).map_err(internal)?
+    {
+        return Err(conflict("job idempotency key already used"));
+    }
+    Ok((StatusCode::ACCEPTED, Json(stored.summary())).into_response())
+}
+pub(super) async fn list(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+) -> Http<Json<Vec<Value>>> {
+    auth(&controller, &headers)?;
+    let ctx = access::current().ok_or_else(|| bad("missing access context"))?;
+    let slot = controller.db().await.map_err(internal)?;
+    let rows=slot.as_ref().unwrap().query("SELECT data FROM remu_cluster_container_job WHERE cluster=$1 AND ($2 OR actor=$3 OR data->>'deleted_by'=$3) ORDER BY (state IN ('queued','running','deleting','rollback')) DESC, updated_at DESC LIMIT 100",&[&controller.0.name,&ctx.actor.admin,&ctx.actor.id]).await.map_err(internal)?;
+    let mut jobs = Vec::new();
+    for row in rows {
+        let job: Job = serde_json::from_value(row.get(0)).map_err(internal)?;
+        if job.visible(&ctx) {
+            jobs.push(job.summary());
+        }
+    }
+    Ok(Json(jobs))
+}
+pub(super) async fn show(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Http<Json<Value>> {
+    auth(&controller, &headers)?;
+    let job = load(&controller, &id).await?;
+    if !access::current().is_some_and(|ctx| job.visible(&ctx)) {
+        return Err(missing("container job not found"));
+    }
+    Ok(Json(job.summary()))
+}
+async fn container_node(controller: &Controller, node: &str) -> Http<Endpoint> {
+    let endpoint = raw_node(controller, node).await?;
+    let (nodes, _) = controller.inventory().await.map_err(internal)?;
+    if !nodes
+        .iter()
+        .any(|n| n.endpoint.name == node && n.container_vms())
+    {
+        return Err(conflict("node does not support container VM creation"));
+    }
+    Ok(endpoint)
+}
+
+pub(super) async fn image_settings(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(node): Path<String>,
+    Json(body): Json<api::DockerImageReference>,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    let ctx = access::current().ok_or_else(|| bad("missing access context"))?;
+    access::validate_container_job(&controller, &ctx, &node).await?;
+    if !api::CreateDockerRaw::valid_image(&body.image) {
+        return Err(bad("invalid Docker image reference"));
+    }
+    controller
+        .node_request(
+            container_node(&controller, &node).await?,
+            Method::POST,
+            "/v1/node/storage/docker-config".into(),
+            Bytes::from(serde_json::to_vec(&body).map_err(internal)?),
+            None,
+        )
+        .await
+        .map(storage_response)
+        .map_err(internal)
+}
+pub(super) async fn for_vm(controller: &Controller, vm: &str) -> Http<Option<Job>> {
+    let slot = controller.db().await.map_err(internal)?;
+    slot.as_ref().unwrap().query_opt("SELECT data FROM remu_cluster_container_job WHERE cluster=$1 AND data->'resources'->'vm'->>'id'=$2 AND state NOT IN ('deleted','failed')",&[&controller.0.name,&vm]).await.map_err(internal)?.map(|row|serde_json::from_value(row.get(0)).map_err(internal)).transpose()
+}
+pub(super) async fn enqueue_delete(
+    controller: &Controller,
+    mut job: Job,
+    delete_snapshots: bool,
+) -> Http<Response> {
+    if job.state == "deleting" {
+        return Ok((StatusCode::ACCEPTED, Json(job.summary())).into_response());
+    }
+    let _lock = access::operations::try_lock(controller, "container_job", &job.id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| conflict("container job in progress"))?;
+    job = load(controller, &job.id).await?;
+    if !matches!(job.state.as_str(), "complete" | "delete_failed") {
+        return Err(conflict("container job in progress"));
+    }
+    let vm = job
+        .resources
+        .vm
+        .as_ref()
+        .and_then(|v| v["id"].as_str())
+        .ok_or_else(|| missing("VM not found"))?;
+    {
+        let slot = controller.db().await.map_err(internal)?;
+        let row=slot.as_ref().unwrap().query_opt("SELECT observed AND guest->>'state' IN ('stopped','failed') FROM remu_cluster_vm WHERE cluster=$1 AND id=$2",&[&controller.0.name,&vm]).await.map_err(internal)?;
+        if row.is_some_and(|r| !r.get::<_, bool>(0)) {
+            return Err(conflict("stop VM before deleting"));
+        }
+    }
+    job.state = "deleting".into();
+    job.phase = "cleanup".into();
+    job.error = None;
+    job.delete_snapshots = delete_snapshots;
+    job.deleted_by = access::current().map(|ctx| ctx.actor.id);
+    save(controller, &job).await?;
+    Ok((StatusCode::ACCEPTED, Json(job.summary())).into_response())
+}
+
+pub(in crate::cluster) async fn reconcile(controller: &Controller) -> anyhow::Result<()> {
+    let ids = {
+        let slot = controller.db().await?;
+        slot.as_ref().unwrap().query("SELECT id FROM remu_cluster_container_job WHERE cluster=$1 AND state IN ('queued','running','rollback','deleting') AND (state='queued' OR updated_at<clock_timestamp()-interval '3 seconds') ORDER BY updated_at LIMIT 16",&[&controller.0.name]).await?
+    };
+    for row in ids {
+        let id: String = row.get(0);
+        if let Some(lock) = access::operations::try_lock(controller, "container_job", &id).await? {
+            let controller = controller.clone();
+            tokio::spawn(async move {
+                let _lock = lock;
+                EXECUTION
+                    .scope((), async {
+                        if let Err(e) = run(&controller, &id).await {
+                            eprintln!("container job {id}: {}", e.1);
+                        }
+                    })
+                    .await;
+            });
+        }
+    }
+    Ok(())
+}
+async fn call(
+    controller: &Controller,
+    job: &Job,
+    system: bool,
+    method: Method,
+    path: &str,
+    body: Value,
+    key: &str,
+) -> Http<Value> {
+    let mut req = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", controller.0.token),
+        )
+        .header(header::CONTENT_TYPE, "application/json");
+    if !system {
+        if let Some(role) = &job.role {
+            req = req
+                .header(access::ACTOR_HEADER, &job.actor)
+                .header(access::ROLE_HEADER, role);
+        }
+        if let Some(group) = &job.group {
+            req = req
+                .header(access::GROUP_HEADER, group)
+                .header(access::VISIBILITY_HEADER, &job.visibility);
+        }
+        if !key.is_empty() {
+            req = req.header("idempotency-key", format!("{}-{key}", job.id));
+        }
+        req = req.header("x-remu-target-node", job.spec.fields().0);
+    }
+    let response = router(controller.clone())
+        .oneshot(
+            req.body(Body::from(if body.is_null() {
+                vec![]
+            } else {
+                serde_json::to_vec(&body).map_err(internal)?
+            }))
+            .map_err(internal)?,
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let data = to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .map_err(internal)?;
+    let value: Value = serde_json::from_slice(&data).unwrap_or(Value::Null);
+    if status.is_success() {
+        Ok(value)
+    } else {
+        Err(Error(
+            status,
+            value["error"]
+                .as_str()
+                .unwrap_or(status.canonical_reason().unwrap_or("request failed"))
+                .to_owned(),
+            None,
+        ))
+    }
+}
+async fn phase(controller: &Controller, job: &mut Job, name: &str) -> Http<bool> {
+    let retry = job.phase == name;
+    job.phase = name.into();
+    job.error = None;
+    save(controller, job).await?;
+    Ok(retry)
+}
+async fn create_named(
+    controller: &Controller,
+    job: &Job,
+    retry: bool,
+    path: &str,
+    lookup: &str,
+    body: Value,
+    key: &str,
+) -> Http<Value> {
+    // Group admission already has durable idempotency. For unmanaged resources,
+    // recover the deterministic name if the controller stopped after creation.
+    if retry && job.group.is_none() {
+        match call(controller, job, false, Method::GET, lookup, Value::Null, "").await {
+            Ok(v) => return Ok(v),
+            Err(e) if e.0 == StatusCode::NOT_FOUND => {}
+            Err(e) => return Err(e),
+        }
+    }
+    call(controller, job, false, Method::POST, path, body, key).await
+}
+async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
+    let spec = job.spec.clone();
+    let (node, name, image) = spec.fields();
+    if job.resources.raw.is_none() {
+        let name = if spec.kind() == "vm" {
+            job.generated("root")
+        } else {
+            name.into()
+        };
+        let lookup = format!("/v1/storage/raw/{node}/{name}");
+        // A user-selected RAW name must be absent before the job claims it.
+        if job.phase != "raw"
+            && job.group.is_none()
+            && lookup_resource(controller, job, &lookup).await?.is_some()
+        {
+            return Err(conflict("RAW image name already exists"));
+        }
+        let retry = phase(controller, job, "raw").await?;
+        job.resources.raw = Some(
+            create_named(
+                controller,
+                job,
+                retry,
+                &format!("{lookup}/docker"),
+                &lookup,
+                serde_json::to_value(image).map_err(internal)?,
+                "raw",
+            )
+            .await?,
+        );
+        save(controller, job).await?;
+    }
+    let Spec::Vm {
+        cpus,
+        memory_mib,
+        lan,
+        env,
+        autostart,
+        ports,
+        volume,
+        ..
+    } = spec
+    else {
+        return Ok(());
+    };
+    let mut boot = api::Boot {
+        disk: job.resources.raw.as_ref().unwrap()["path"]
+            .as_str()
+            .ok_or_else(|| unavailable("RAW path missing"))?
+            .into(),
+        cpus,
+        memory_mib,
+        autostart,
+        container_env: env,
+        firmware: "uefi".into(),
+        disk_controller: "virtio-blk".into(),
+        nic: "virtio-net".into(),
+        no_network: lan.is_empty(),
+        serial_log: true,
+        memory_stats: true,
+        ..Default::default()
+    };
+    match volume {
+        Some(Volume::Existing { export, mount_path }) => {
+            boot.shared_folder = export;
+            boot.shared_mount_path = mount_path;
+        }
+        Some(Volume::New {
+            quota_bytes,
+            mount_path,
+        }) => {
+            if job.resources.volume.is_none() {
+                let retry = phase(controller, job, "volume").await?;
+                let name = job.generated("volume");
+                job.resources.volume = Some(
+                    create_named(
+                        controller,
+                        job,
+                        retry,
+                        "/v1/storage/cephfs",
+                        &format!("/v1/storage/cephfs/{name}"),
+                        json!({"name":name,"quota_bytes":quota_bytes}),
+                        "volume",
+                    )
+                    .await?,
+                );
+                save(controller, job).await?;
+            }
+            let v = job.resources.volume.as_ref().unwrap();
+            boot.shared_folder = v["export"].as_str().map(str::to_owned).unwrap_or_else(|| {
+                format!("remu-share/{}", v["name"].as_str().unwrap_or_default())
+            });
+            boot.shared_mount_path = mount_path;
+        }
+        None => {}
+    }
+    if job.resources.vm.is_none() {
+        phase(controller, job, "vm").await?;
+        let request = api::Request {
+            name: job.spec.fields().1.into(),
+            vm_type: api::VmType::Container,
+            boot: Some(boot),
+            network: if lan.is_empty() {
+                String::new()
+            } else {
+                "lan".into()
+            },
+            lan,
+            ..Default::default()
+        };
+        job.resources.vm = Some(
+            call(
+                controller,
+                job,
+                false,
+                Method::POST,
+                "/v1/vms",
+                serde_json::to_value(request).map_err(internal)?,
+                "vm",
+            )
+            .await?,
+        );
+        save(controller, job).await?;
+    }
+    let vm = job.resources.vm.as_ref().unwrap().clone();
+    let vm_id = vm["id"]
+        .as_str()
+        .ok_or_else(|| unavailable("VM id missing"))?;
+    if !job.phase.starts_with("port-") {
+        phase(controller, job, "boot").await?;
+    }
+    let current = call(
+        controller,
+        job,
+        false,
+        Method::GET,
+        &format!("/v1/vms/{vm_id}"),
+        Value::Null,
+        "",
+    )
+    .await?;
+    match current["state"].as_str() {
+        Some("running") => {}
+        Some("failed" | "stopped") => {
+            return Err(conflict(format!(
+                "VM boot failed: {}",
+                current["error"].as_str().unwrap_or("VM stopped")
+            )));
+        }
+        _ => return Err(unavailable("waiting for VM to boot")),
+    }
+    for (i, p) in ports.iter().enumerate().skip(job.resources.forwards.len()) {
+        let retry = phase(controller, job, &format!("port-{i}")).await?;
+        let key = format!("p{i}");
+        let name = job.generated(&key);
+        let lease = current["lan"]
+            .as_object()
+            .ok_or_else(|| bad("VM has no LAN address"))?;
+        let value=create_named(controller,job,retry,"/v1/network-forwards",&format!("/v1/network-forwards/{name}"),json!({"name":name,"protocol":p.protocol,"external_port":p.external_port,"target":{"type":"lan_ip","lan":lease.get("name"),"ip":lease.get("address"),"port":p.guest_port}}),&key).await?;
+        job.resources.forwards.push(value);
+        save(controller, job).await?;
+    }
+    Ok(())
+}
+async fn remove(controller: &Controller, job: &Job, path: &str) -> Http<()> {
+    match call(controller, job, true, Method::DELETE, path, Value::Null, "").await {
+        Ok(_) => Ok(()),
+        Err(e) if e.0 == StatusCode::NOT_FOUND => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+async fn lookup_resource(controller: &Controller, job: &Job, path: &str) -> Http<Option<Value>> {
+    match call(controller, job, true, Method::GET, path, Value::Null, "").await {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.0 == StatusCode::NOT_FOUND => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+fn ownership_changed(original: &Value, current: &Value) -> bool {
+    ["group_id", "owner_id"]
+        .iter()
+        .any(|key| original[*key].is_string() && original[*key] != current[*key])
+}
+async fn cleanup(controller: &Controller, job: &mut Job) -> Http<()> {
+    // Forward rules must release their LAN lease before the VM is removed.
+    for forward in job.resources.forwards.clone() {
+        let name = forward["name"]
+            .as_str()
+            .ok_or_else(|| bad("forward name missing"))?;
+        let path = format!("/v1/network-forwards/{name}");
+        if job.cleaned.contains(&path) {
+            continue;
+        }
+        if let Some(current) = lookup_resource(controller, job, &path).await? {
+            if current["target"] != forward["target"] || ownership_changed(&forward, &current) {
+                let reason = format!("forward {name}: target or ownership changed");
+                if !job.retained.contains(&reason) {
+                    job.retained.push(reason);
+                }
+                job.cleaned.push(path);
+                save(controller, job).await?;
+                continue;
+            }
+            if current["deleting"] != true {
+                remove(controller, job, &path).await?;
+            }
+            return Err(unavailable("waiting for port forwarding deletion"));
+        }
+        job.cleaned.push(path);
+        save(controller, job).await?;
+    }
+    if let Some(vm) = &job.resources.vm {
+        let id = vm["id"].as_str().ok_or_else(|| bad("VM id missing"))?;
+        let path = format!("/v1/vms/{id}");
+        if let Some(current) = lookup_resource(controller, job, &path).await? {
+            if !matches!(current["state"].as_str(), Some("stopped" | "failed")) {
+                if job.state == "rollback" {
+                    call(
+                        controller,
+                        job,
+                        true,
+                        Method::POST,
+                        &format!("{path}/stop"),
+                        Value::Null,
+                        "",
+                    )
+                    .await?;
+                    return Err(unavailable("waiting for VM to stop"));
+                }
+                return Err(conflict("stop VM before deleting"));
+            }
+            remove(
+                controller,
+                job,
+                &format!("{path}?delete_snapshots={}", job.delete_snapshots),
+            )
+            .await?;
+        }
+    }
+    let node = job.spec.fields().0.to_owned();
+    for (kind, item) in [
+        ("raw", job.resources.raw.clone()),
+        ("volume", job.resources.volume.clone()),
+    ] {
+        let Some(item) = item else { continue };
+        let name = item["name"]
+            .as_str()
+            .ok_or_else(|| bad("resource name missing"))?;
+        let path = if kind == "raw" {
+            format!("/v1/storage/raw/{node}/{name}")
+        } else {
+            format!("/v1/storage/cephfs/{name}")
+        };
+        if job.cleaned.contains(&path) {
+            continue;
+        }
+        let Some(current) = lookup_resource(controller, job, &path).await? else {
+            job.cleaned.push(path);
+            save(controller, job).await?;
+            continue;
+        };
+        let reference = if kind == "raw" {
+            item["path"].as_str().unwrap_or_default().into()
+        } else {
+            item["export"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("remu-share/{name}"))
+        };
+        let assigned = {
+            let slot = controller.db().await.map_err(internal)?;
+            slot.as_ref().unwrap().query_opt("SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND (CASE WHEN $2='raw' THEN (node=$3 AND (request->'boot'->>'disk'=$4 OR (request->'boot'->'data_disks') ? $4)) ELSE request->'boot'->>'shared_folder'=$4 END) LIMIT 1",&[&controller.0.name,&kind,&node,&reference]).await.map_err(internal)?.is_some()
+        };
+        let reason = if ownership_changed(&item, &current) {
+            Some("ownership changed".into())
+        } else if assigned {
+            Some("assigned to another VM".into())
+        } else {
+            match remove(controller, job, &path).await {
+                Ok(()) => None,
+                Err(e)
+                    if e.0 == StatusCode::CONFLICT
+                        && !e.1.contains("in progress")
+                        && !e.1.contains("pending") =>
+                {
+                    Some(e.1)
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        if let Some(reason) = reason {
+            let note = format!("{kind} {name}: {reason}");
+            if !job.retained.contains(&note) {
+                job.retained.push(note);
+            }
+        }
+        job.cleaned.push(path);
+        save(controller, job).await?;
+    }
+    Ok(())
+}
+async fn run(controller: &Controller, id: &str) -> Http<()> {
+    let mut job = load(controller, id).await?;
+    if !matches!(
+        job.state.as_str(),
+        "queued" | "running" | "deleting" | "rollback"
+    ) {
+        return Ok(());
+    }
+    if job.state == "queued" {
+        job.state = "running".into();
+        save(controller, &job).await?;
+    }
+    let cleaning = job.is_cleaning();
+    let result = if cleaning {
+        cleanup(controller, &mut job).await
+    } else {
+        create(controller, &mut job).await
+    };
+    match result {
+        Ok(()) => {
+            job.state = match job.state.as_str() {
+                "deleting" => "deleted",
+                "rollback" => "failed",
+                _ => "complete",
+            }
+            .into();
+            job.phase = job.state.clone();
+            if job.state != "failed" {
+                job.error = None;
+            }
+        }
+        Err(e)
+            if e.0.is_server_error()
+                || (e.0 == StatusCode::CONFLICT
+                    && (e.1.contains("in progress") || e.1.contains("pending"))) =>
+        {
+            if job.state != "rollback" {
+                job.error = Some(e.1);
+            }
+        }
+        Err(e) => {
+            job.error = Some(e.1);
+            job.state = if cleaning {
+                if job.state == "rollback" && job.resources.vm.is_none() {
+                    "failed"
+                } else {
+                    "delete_failed"
+                }
+            } else if job.spec.kind() == "vm" {
+                "rollback"
+            } else {
+                "failed"
+            }
+            .into();
+            if job.state == "rollback" {
+                job.phase = "cleanup".into();
+            }
+        }
+    }
+    save(controller, &job).await
+}

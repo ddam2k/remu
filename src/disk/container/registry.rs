@@ -29,14 +29,11 @@ const MAX_METADATA: u64 = 4 << 20;
 const MAX_BLOBS: u64 = MAX_DISK + (128 << 20);
 const OCI_ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
 
-pub(super) async fn pull(
+async fn read_image(
     work: &Path,
-    request: CreateDockerRaw,
-) -> Result<(Vec<u8>, crate::api::Autostart, u64)> {
-    let reference: Reference = request
-        .image
-        .parse()
-        .context("parse Docker image reference")?;
+    image: &str,
+) -> Result<(Client, Reference, RegistryAuth, OciImageManifest, Image)> {
+    let reference: Reference = image.parse().context("parse Docker image reference")?;
     let registry = reference.resolve_registry();
     let protocol = if loopback_registry(registry) {
         ClientProtocol::HttpsExcept(vec![registry.into()])
@@ -74,6 +71,24 @@ pub(super) async fn pull(
         image.os == "linux" && image.architecture == "amd64",
         "Docker image must target linux/amd64"
     );
+    Ok((client, reference, auth, manifest, image))
+}
+
+pub(crate) async fn inspect(image: &str) -> Result<crate::api::DockerImageSettings> {
+    let work = tempfile::tempdir()?;
+    let (_, _, _, _, image) = read_image(work.path(), image).await?;
+    let (config, autostart) = image.config.encode(BTreeMap::new())?;
+    let (env, _) = super::read_config(&config)?;
+    Ok(crate::api::DockerImageSettings { env, autostart })
+}
+
+pub(super) async fn pull(
+    work: &Path,
+    request: CreateDockerRaw,
+) -> Result<(Vec<u8>, crate::api::Autostart, u64)> {
+    let (client, reference, _auth, manifest, image) = read_image(work, &request.image).await?;
+    let layout = work.join("oci");
+    let blobs = layout.join("blobs/sha256");
     let (config, startup) = image.config.encode(request.env)?;
 
     let mut config_blob = manifest.config;

@@ -41,6 +41,12 @@ impl StoredNode {
             .is_some_and(|sample| sample.network_only)
     }
 
+    pub fn container_vms(&self) -> bool {
+        self.sample
+            .as_ref()
+            .is_some_and(|sample| sample.container_vms)
+    }
+
     pub fn ready_for_vms(&self) -> bool {
         self.fresh && !self.network_only()
     }
@@ -110,6 +116,7 @@ impl StoredNode {
             ingress_bind_ip: self.ingress_bind_ip,
             network_ready: self.network_ready,
             network_only: self.network_only(),
+            container_vms: self.container_vms(),
             state: if self.fresh {
                 "ready"
             } else if self.seen.is_some() {
@@ -258,6 +265,11 @@ impl Controller {
             tx.batch_execute("ALTER TABLE remu_cluster_vm ADD COLUMN restart_cleanup boolean NOT NULL DEFAULT false;
                 ALTER TABLE remu_cluster_vm ADD COLUMN sample_after timestamptz NOT NULL DEFAULT '-infinity'").await?;
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(23)", &[])
+                .await?;
+        }
+        if version < 24 {
+            tx.batch_execute(include_str!("container_jobs.sql")).await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(24)", &[])
                 .await?;
         }
         tx.execute(
@@ -879,6 +891,7 @@ impl Controller {
                 None => format!("vm-{}", api::random_id()?),
             },
             name: request.name.clone(),
+            vm_type: request.vm_type,
             state: State::Starting,
             can_snapshot: false,
             serial_log: boot.serial_log,
@@ -1293,6 +1306,7 @@ mod tests {
             let client = slot.as_ref().unwrap();
             let sample = NodeSample {
                 instance: "instance".into(),
+                container_vms: true,
                 network_only: false,
                 total: Resources {
                     cpus: 4,

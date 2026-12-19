@@ -43,7 +43,7 @@ chown mgkim:mgkim /etc/ceph/ceph.client.remu_virtiofs_a.keyring
 chmod 0600 /etc/ceph/ceph.client.remu_virtiofs_a.keyring
 ```
 
-node-b에는 `client.remu_virtiofs_b` 키만 안전하게 전송해 `/etc/ceph/ceph.client.remu_virtiofs_b.keyring`에 `mkkim:mkkim`, `0600`으로 설치한다. 양쪽 노드에 `/etc/ceph/ceph.conf`와 `libcephfs.so.2`가 필요하다. 그룹별 폴더 쿼터를 설정하려면 전용 클라이언트의 MDS 권한에 쿼터 변경을 위한 `p`가 포함되어야 한다. `remud` 서비스 계정이 자기 노드의 전용 키링을 읽을 수 있어야 한다. 관리자 키와 기존 호스트 마운트용 키는 서비스 계정에 공개하지 않는다.
+node-b에는 `client.remu_virtiofs_b` 키만 안전하게 전송해 `/etc/ceph/ceph.client.remu_virtiofs_b.keyring`에 `mkkim:mkkim`, `0600`으로 설치한다. 양쪽 노드에 `/etc/ceph/ceph.conf`와 `libcephfs.so.2`가 필요하다. 관리 클라이언트의 MDS 권한에 쿼터 변경을 위한 `p`가 있으면 해당 키로 쿼터를 설정한다. 기존 관리 키에 `p`가 없는 노드는 발급용 클라이언트로 해당 폴더에 한정된 임시 `rwp` 키를 발급해 쿼터를 설정하고 즉시 폐기한다. `remud` 서비스 계정이 자기 노드의 전용 키링을 읽을 수 있어야 한다. 관리자 키와 기존 호스트 마운트용 키는 서비스 계정에 공개하지 않는다.
 
 이미 존재하는 클라이언트는 `get-or-create`로 키 형식이 바뀌지 않는다. VM을 중지하고 `ceph auth rotate --key-type=aes256k client.NAME`으로 발급용·노드별 관리 키와 폴더별 키를 순서대로 교체한다. 발급용·관리 키는 해당 노드의 키링도 함께 갱신한 뒤 다음 키를 교체한다. ISO 전용 호스트 마운트 키는 별도 커널 클라이언트 호환성을 확인하기 전까지 이 절차에 포함하지 않는다.
 

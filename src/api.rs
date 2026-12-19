@@ -59,7 +59,7 @@ pub(crate) enum NodeOverlaySource {
     Snapshot { id: String, sha256: String },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateDockerRaw {
     pub image: String,
@@ -70,19 +70,34 @@ pub(crate) struct CreateDockerRaw {
 
 impl CreateDockerRaw {
     pub(crate) fn valid(&self) -> bool {
-        (1..=512).contains(&self.image.len())
-            && !self.image.starts_with('-')
-            && !self.image.contains("://")
-            && self
-                .image
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-:/@[]".contains(&byte))
+        Self::valid_image(&self.image)
             && (512..=crate::disk::MAX_DISK).contains(&self.size_bytes)
             && self.size_bytes % 512 == 0
             && self.env.iter().all(|(key, value)| {
                 !key.is_empty() && !key.contains(['=', '\0']) && !value.contains('\0')
             })
     }
+
+    pub(crate) fn valid_image(image: &str) -> bool {
+        (1..=512).contains(&image.len())
+            && !image.starts_with('-')
+            && !image.contains("://")
+            && image
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-:/@[]".contains(&byte))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DockerImageReference {
+    pub image: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct DockerImageSettings {
+    pub env: ContainerEnv,
+    pub autostart: Autostart,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -319,10 +334,26 @@ impl std::fmt::Debug for CloudInit {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmType {
+    #[default]
+    Vm,
+    Container,
+}
+
+impl VmType {
+    fn is_vm(&self) -> bool {
+        *self == Self::Vm
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Request {
     pub name: String,
+    #[serde(skip_serializing_if = "VmType::is_vm")]
+    pub vm_type: VmType,
     pub boot: Option<Boot>,
     pub snapshot_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -512,6 +543,8 @@ impl NetworkStats {
 pub struct Guest {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "VmType::is_vm")]
+    pub vm_type: VmType,
     pub state: State,
     #[serde(default)]
     pub can_snapshot: bool,

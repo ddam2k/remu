@@ -130,6 +130,7 @@ pub(super) async fn invoke(
     let path = request.uri().path().trim_start_matches("/v1/").to_owned();
     let parts: Vec<_> = path.split('/').collect();
     if (!context.enabled && path != "groups")
+        || path.starts_with("container-jobs")
         || method == Method::GET
         || path.contains("/chunks/")
         || path.contains("/container-env")
@@ -343,13 +344,20 @@ pub(super) async fn invoke(
                 save(controller, &identity, StatusCode::ACCEPTED, &value).await?;
                 return Ok(response(StatusCode::ACCEPTED, value));
             }
+            if item.as_ref().is_some_and(|item| item.pending)
+                && !matches!(kind.as_str(), "vm" | "snapshot")
+            {
+                return Err(conflict("resource creation pending"));
+            }
             if let Some(item) = item
                 && !item.pending
                 && !matches!(kind.as_str(), "vm" | "snapshot")
             {
-                if let operations::Backend::Present(mut value) =
-                    operations::probe(controller, &item).await?
-                {
+                let probe = operations::probe(controller, &item).await?;
+                if matches!(probe, operations::Backend::Unknown) {
+                    return Err(unavailable("resource creation outcome unavailable"));
+                }
+                if let operations::Backend::Present(mut value) = probe {
                     let permission = {
                         let slot = controller.db().await.map_err(internal)?;
                         rights(slot.as_ref().unwrap(), &controller.0.name, context, &item)

@@ -6,6 +6,7 @@ import AccountMenu from './components/AccountMenu.vue'
 import QuotaTable from './components/QuotaTable.vue'
 import PublicationPreview from './components/PublicationPreview.vue'
 import { cancelIsoUpload, dismissIsoUpload, isoUpload, isoUploadBusy } from './isoUpload'
+import { displayedContainerJobs, refreshContainerJobs, resetContainerJobs, dismissContainerJob, containerJobTerminal, containerJobText } from './containerJobs'
 import { dismissQCOW2Import, qcow2Import, qcow2ImportBusy } from './qcow2Import'
 
 const route = useRoute(), router = useRouter()
@@ -57,7 +58,7 @@ watch(() => route.fullPath, () => {
   closeMenu()
 })
 watch(() => route.path, () => contentScroll.value?.scrollTo(0, 0))
-watch(() => auth.user, closeMenu)
+watch(() => auth.user, () => { closeMenu(); resetContainerJobs(); refreshContainerJobs() })
 
 function openMenu() {
   sidebar.value.showModal()
@@ -79,12 +80,14 @@ function updateLayout(event) {
   compactLayout.value = event.matches
 }
 
-let groupRefresh
+let groupRefresh, jobRefresh
 onMounted(() => {
   narrowScreen.addEventListener('change', updateLayout)
+  jobRefresh=setInterval(refreshContainerJobs,3000)
+  refreshContainerJobs()
   groupRefresh=setInterval(()=>{if(auth.user)loadGroups()},10000)
 })
-onUnmounted(() => {narrowScreen.removeEventListener('change', updateLayout);clearInterval(groupRefresh)})
+onUnmounted(() => {narrowScreen.removeEventListener('change', updateLayout);clearInterval(groupRefresh);clearInterval(jobRefresh)})
 
 async function login() {
   busy.value = true; error.value = ''
@@ -150,7 +153,12 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
       <div ref="contentScroll" class="content-scroll">
         <div class="content">
           <p v-if="accountNotice" class="success-banner" role="status">{{ accountNotice }}</p>
-          <div v-if="isoUpload || qcow2Import" class="storage-transfers">
+          <div v-if="isoUpload || qcow2Import || displayedContainerJobs.length" class="storage-transfers">
+            <section v-for="job in displayedContainerJobs" :key="job.id" class="panel storage-transfer" aria-label="컨테이너 작업 상태">
+              <div class="storage-transfer-status"><strong>{{job.name}} · {{containerJobText(job)}}</strong><small>{{job.node}}</small><small v-if="job.error" :class="containerJobTerminal(job)?'error-banner':'muted'">{{job.error}}</small><small v-for="item in job.retained" :key="item">보존: {{item}}</small></div>
+              <div v-if="!containerJobTerminal(job)" class="storage-transfer-progress"><progress></progress></div>
+              <div class="actions storage-transfer-actions"><RouterLink v-if="job.state==='complete'&&job.vm_id" class="button small" :to="'/vms/'+job.vm_id">VM 보기</RouterLink><RouterLink v-if="job.kind==='raw'&&job.state==='complete'" class="button small" :to="{path:'/storage',query:{node:job.node,kind:'raw',resource:job.raw_name}}">RAW 스토리지</RouterLink><button v-if="containerJobTerminal(job)" class="button small" @click="dismissContainerJob(job)">닫기</button></div>
+            </section>
             <section v-if="isoUpload" class="panel storage-transfer" aria-label="ISO 업로드 상태">
               <div class="storage-transfer-status">
                 <strong>{{ isoUpload.name }}</strong>

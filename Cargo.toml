@@ -37,6 +37,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tokio-tungstenite = "0.29"
 tokio-util = { version = "0.7", features = ["io-util"] }
+tower = { version = "0.5", features = ["util"] }
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }

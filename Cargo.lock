@@ -2093,6 +2093,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
+ "tower",
  "ureq",
  "vhost 0.10.0",
  "vhost 0.18.1",

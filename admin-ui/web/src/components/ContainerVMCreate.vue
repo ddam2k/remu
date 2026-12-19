@@ -1,0 +1,157 @@
+<script setup>
+import { computed, ref, watch } from 'vue'
+import { groupAccess, ownershipHeaders, remu, request } from '../api'
+import { submitContainerJob } from '../containerJobs'
+import AutostartFields from './AutostartFields.vue'
+import ContainerEnvironment from './ContainerEnvironment.vue'
+import QuotaTable from './QuotaTable.vue'
+
+const emit = defineEmits(['submitted'])
+const dialog = ref(null), group = ref(''), visibility = ref('private')
+const nodes = ref([]), networks = ref([]), shares = ref([]), quota = ref(null)
+const node = ref(''), name = ref(''), image = ref(''), size = ref(8)
+const cpus = ref(2), memory = ref(1024), lan = ref('')
+const envRows = ref([]), startup = ref({ enabled: true, container: true, entrypoint: [], command: [] })
+const loadedImage = ref(''), overrideEnv = ref(false), overrideStartup = ref(false)
+const ports = ref([]), volume = ref('none'), exportName = ref(''), mountPath = ref('/data'), volumeGiB = ref(1)
+const error = ref(''), busy = ref(false), inspecting = ref(false), loading = ref(false)
+const headers = () => ownershipHeaders(group.value, visibility.value)
+const gib = 2 ** 30
+const demand = computed(() => ({cpus:cpus.value, memory_mib:memory.value, vms:1, disk_bytes:(Number(size.value)+(volume.value==='new'?Number(volumeGiB.value):0))*gib}))
+const available = item => !groupAccess.enabled || item.group_use === true
+let generation = 0
+async function loadChoices() {
+  const current = ++generation
+  loading.value = true; error.value = ''
+  nodes.value = []; networks.value = []; shares.value = []; quota.value = null
+  if (groupAccess.enabled && !group.value) { loading.value = false; return }
+  try {
+    const [n, l, s, q] = await Promise.all([
+      remu('nodes', {headers: headers()}), remu('networks', {headers: headers()}),
+      remu('storage/cephfs', {headers: headers()}).catch(() => []),
+      group.value ? request('/groups/'+encodeURIComponent(group.value)+'/quota') : null
+    ])
+    if (current !== generation) return
+    nodes.value = n.filter(item => item.state==='ready' && item.container_vms===true && !item.network_only && item.placement_allowed!==false)
+    networks.value = l.filter(available); shares.value = s.filter(available); quota.value = q
+    if (!nodes.value.some(item=>item.name===node.value)) node.value = nodes.value[0]?.name || ''
+    if (!networks.value.some(item=>item.name===lan.value)) lan.value = networks.value.find(item=>item.name==='default')?.name || networks.value[0]?.name || ''
+    if (!shares.value.some(item=>item.export===exportName.value)) exportName.value = shares.value[0]?.export || ''
+  } catch(e) { if (current===generation) error.value=e.message }
+  finally { if(current===generation) loading.value=false }
+}
+watch(group, () => { if (dialog.value?.open) loadChoices() })
+watch([image,node], () => { loadedImage.value=''; overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value={enabled:true,container:true,entrypoint:[],command:[]} })
+async function open() {
+  name.value=''; image.value=''; size.value=8; cpus.value=2; memory.value=1024; group.value=groupAccess.selected || groupAccess.groups[0]?.id || ''; visibility.value='private'
+  node.value=''; lan.value=''; ports.value=[]; volume.value='none'; mountPath.value='/data'; volumeGiB.value=1
+  loadedImage.value=''; overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value={enabled:true,container:true,entrypoint:[],command:[]}
+  dialog.value.showModal()
+  await loadChoices()
+}
+async function inspect() {
+  const reference=image.value, selectedNode=node.value
+  inspecting.value=true; error.value=''
+  try {
+    const config=await remu('container-jobs/image/'+encodeURIComponent(selectedNode), {method:'POST',headers:headers(),body:{image:reference}})
+    if(image.value!==reference || node.value!==selectedNode) return
+    envRows.value=Object.entries(config.env).map(([name,value])=>({key:Symbol(),name,value}))
+    startup.value=config.autostart; loadedImage.value=reference
+    overrideEnv.value=true; overrideStartup.value=true
+  } catch(e) { error.value=e.message }
+  finally { inspecting.value=false }
+}
+function addPort() { ports.value.push({protocol:'tcp',external_port:8080,guest_port:80}) }
+async function submit() {
+  busy.value=true; error.value=''
+  try {
+    const vars=envRows.value
+    if(overrideEnv.value && (vars.some(row=>!row.name||row.name.includes('=')) || new Set(vars.map(row=>row.name)).size!==vars.length)) throw new Error('환경변수 이름을 입력하고 중복을 제거하세요.')
+    const env=Object.fromEntries(vars.map(row=>[row.name,row.value]))
+    const body={kind:'vm',name:name.value,node:node.value,image:{image:image.value,size_bytes:Number(size.value)*gib},cpus:cpus.value,memory_mib:memory.value,lan:lan.value,ports:ports.value}
+    if(overrideEnv.value) {
+      if(loadedImage.value===image.value) body.env=env
+      else body.image.env=env
+    }
+    if(overrideStartup.value) body.autostart=startup.value
+    if(volume.value==='existing') body.volume={type:'existing',export:exportName.value,mount_path:mountPath.value}
+    if(volume.value==='new') body.volume={type:'new',quota_bytes:Number(volumeGiB.value)*gib,mount_path:mountPath.value}
+    await submitContainerJob(body,headers())
+    dialog.value.close(); emit('submitted')
+  } catch(e) {error.value=e.message}
+  finally {busy.value=false}
+}
+defineExpose({open})
+</script>
+
+<template>
+  <dialog ref="dialog" class="modal container-create" aria-labelledby="container-create-title" @cancel="(busy||inspecting)&&$event.preventDefault()">
+    <form @submit.prevent="submit">
+      <h2 id="container-create-title">컨테이너 이미지에서 VM 생성</h2>
+      <p class="muted">이미지를 RAW 디스크로 가져와 VM을 생성합니다. 생성 작업은 백그라운드에서 진행됩니다.</p>
+      <fieldset :disabled="busy||inspecting||loading">
+        <div v-if="groupAccess.enabled" class="field-grid">
+          <label>소유 그룹<select v-model="group" required><option value="">선택</option><option v-for="g in groupAccess.groups" :key="g.id" :value="g.id">{{g.name}}</option></select></label>
+          <label>공개 범위<select v-model="visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label>
+        </div>
+        <div class="field-grid">
+          <label>VM 이름<input v-model.trim="name" required maxlength="100" placeholder="my-nginx"></label>
+          <label>배치 노드<select v-model="node" required><option value="">선택</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label>
+          <label>컨테이너 이미지<input v-model.trim="image" required maxlength="512" placeholder="nginx:alpine"></label>
+          <label>RAW 디스크 (GiB)<input v-model.number="size" type="number" min="1" max="128" required></label>
+        </div>
+        <button type="button" class="button" :disabled="!image||!node" @click="inspect">{{inspecting?'이미지 설정 불러오는 중…':'이미지의 환경변수 및 실행 명령 불러오기'}}</button>
+        <p v-if="loadedImage" class="muted">{{loadedImage}} 설정을 불러왔습니다.</p>
+        <section>
+          <h3>환경변수</h3>
+          <label class="inline-check"><input v-model="overrideEnv" type="checkbox"> 환경변수 설정</label>
+          <ContainerEnvironment v-if="overrideEnv" v-model="envRows" />
+        </section>
+        <section>
+          <h3>자동 실행</h3>
+          <label class="inline-check"><input v-model="overrideStartup" type="checkbox"> 이미지의 실행 명령 변경</label>
+          <AutostartFields v-if="overrideStartup" v-model="startup" />
+          <p v-else class="muted">이미지의 ENTRYPOINT 및 CMD를 사용합니다.</p>
+        </section>
+        <section>
+          <h3>컴퓨팅</h3>
+          <div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" max="16" required></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536" required></label></div>
+          <QuotaTable v-if="quota" :quota="quota" :requested="demand" />
+        </section>
+        <section>
+          <h3>네트워크 및 포트 포워딩</h3>
+          <label>LAN<select v-model="lan" :required="ports.length>0"><option value="">네트워크 없음</option><option v-for="n in networks" :key="n.name" :value="n.name">{{n.display_name||n.name}} ({{n.cidr}})</option></select></label>
+          <div v-for="(port,index) in ports" :key="index" class="port-row">
+            <label>프로토콜<select v-model="port.protocol"><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+            <label>외부 포트<input v-model.number="port.external_port" type="number" min="1" max="65535" required></label>
+            <label>VM 포트<input v-model.number="port.guest_port" type="number" min="1" max="65535" required></label>
+            <button class="danger small" type="button" @click="ports.splice(index,1)">삭제</button>
+          </div>
+          <button type="button" class="button" :disabled="!lan||ports.length>=32" @click="addPort">+ 포트 포워딩 추가</button>
+        </section>
+        <section>
+          <h3>볼륨 (CephFS)</h3>
+          <label>볼륨<select v-model="volume"><option value="none">사용 안 함</option><option value="existing">기존 공유 폴더 연결</option><option value="new">새 공유 폴더 생성</option></select></label>
+          <div v-if="volume!=='none'" class="field-grid">
+            <label v-if="volume==='existing'">공유 폴더<select v-model="exportName" required><option value="">선택</option><option v-for="s in shares" :key="s.export" :value="s.export">{{s.display_name||s.name}}</option></select></label>
+            <label v-else>용량 (GiB)<input v-model.number="volumeGiB" type="number" min="1" max="128" required></label>
+            <label>VM 마운트 경로<input v-model.trim="mountPath" required placeholder="/data"></label>
+          </div>
+        </section>
+      </fieldset>
+      <p v-if="error" class="error-banner" role="alert">{{error}}</p>
+      <div class="actions end"><button type="button" class="button" :disabled="busy||inspecting" @click="dialog.close()">취소</button><button type="submit" class="primary" :disabled="busy||inspecting||loading||!node||(groupAccess.enabled&&!group)">{{busy?'작업 등록 중…':'생성'}}</button></div>
+    </form>
+  </dialog>
+</template>
+
+<style scoped>
+.container-create { width: min(760px, calc(100% - 24px)); max-height: calc(100dvh - 32px); overflow: auto; }
+fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+section { border-top: 1px solid var(--line, #d8dee5); margin-top: 18px; padding-top: 12px; }
+h3 { margin: 0 0 10px; font-size: 16px; }
+.port-row { display: grid; grid-template-columns: 1fr 1fr 1fr auto; gap: 8px; align-items: end; }
+.port-row label { margin-bottom: 0; }
+.port-row { margin-bottom: 8px; }
+@media (max-width: 520px) { .port-row { grid-template-columns: 1fr 1fr; } }
+</style>

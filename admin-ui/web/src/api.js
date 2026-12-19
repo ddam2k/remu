@@ -76,7 +76,7 @@ export async function request(path, { responseType, ...options } = {}) {
   }
   if (options.method && options.method !== 'GET' && auth.csrf) headers['X-CSRF-Token'] = auth.csrf
   let fingerprint
-  if (groupAccess.enabled && options.method && options.method !== 'GET' && !headers['Idempotency-Key'] &&
+  if ((groupAccess.enabled || path === '/remu/container-jobs') && options.method && options.method !== 'GET' && !headers['Idempotency-Key'] &&
       /^(\/remu\/|\/groups(?:\/|$)|\/resources\/)/.test(path) &&
       !/\/(?:console|input|screen|container-env|autostart|chunks|qcow2)(?:\/|$)/.test(path) &&
       (options.body === undefined || typeof options.body === 'string') && globalThis.crypto?.subtle) {
@@ -142,7 +142,7 @@ export async function checkSession() {
 
 function createsResource(path, method) {
   if (method !== 'POST') return false
-  return /^(vms|networks|routers|network-forwards|ingresses|ingress-certificates|service-groups|storage\/(rbd|cephfs)|storage\/raw\/[^/]+(?:\/[^/]+\/(?:overlay|docker|qcow2))?)$/.test(path)
+  return /^(container-jobs|vms|networks|routers|network-forwards|ingresses|ingress-certificates|service-groups|storage\/(rbd|cephfs)|storage\/raw\/[^/]+(?:\/[^/]+\/(?:overlay|docker|qcow2))?)$/.test(path)
 }
 
 export async function remu(path, options = {}) {

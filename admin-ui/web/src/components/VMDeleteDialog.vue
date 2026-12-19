@@ -1,6 +1,7 @@
 <script setup>
 import { ref } from 'vue'
 import { remu } from '../api'
+import { refreshContainerJobs } from '../containerJobs'
 
 const emit = defineEmits(['deleted'])
 const dialog = ref(null), vm = ref(null), deleteRoot = ref(false), deleteSnapshots = ref(false), snapshotCount = ref(null), busy = ref(false), error = ref('')
@@ -25,6 +26,7 @@ async function remove() {
     const options = query.size ? '?' + query.toString() : ''
     await remu(`vms/${encodeURIComponent(vm.value.id)}${options}`, { method: 'DELETE' })
     dialog.value.close()
+    refreshContainerJobs()
     emit('deleted')
   } catch (e) {
     error.value = e.message
@@ -41,10 +43,10 @@ defineExpose({ open })
     <form @submit.prevent="remove">
       <h2 id="vm-delete-title">VM 삭제</h2>
       <p><strong>{{ vm?.name || vm?.id }}</strong> VM을 삭제할까요?</p>
-      <label class="inline-check">
+      <label v-if="vm?.vm_type!=='container'" class="inline-check">
         <input v-model="deleteRoot" type="checkbox" :disabled="busy"> 루트 볼륨도 함께 삭제
       </label>
-      <p class="muted">선택하면 이 VM의 관리형 루트 볼륨과 그 안의 데이터가 영구 삭제됩니다.</p>
+      <p v-if="vm?.vm_type==='container'" class="muted">VM과 함께 자동 생성된 루트 RAW, 포트 포워딩, 미사용 빈 볼륨을 영구 삭제합니다. 다른 VM에서 참조하거나 데이터가 저장된 공유 볼륨은 보존합니다.</p><p v-else class="muted">선택하면 이 VM의 관리형 루트 볼륨과 그 안의 데이터가 영구 삭제됩니다.</p>
       <label v-if="snapshotCount!==0" class="inline-check"><input v-model="deleteSnapshots" type="checkbox" :disabled="busy"> 연결된 스냅샷도 삭제 <span v-if="snapshotCount!==null">({{snapshotCount}}개)</span></label>
       <p v-if="deleteSnapshots" class="muted">연결된 스냅샷도 영구 삭제됩니다.</p>
       <p v-if="error" class="error-banner" role="alert">{{ error }}</p>

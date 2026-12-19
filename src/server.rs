@@ -662,6 +662,7 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
     let guest = Guest {
         id: id.clone(),
         name: request.name.clone(),
+        vm_type: request.vm_type,
         state: State::Starting,
         can_snapshot: false,
         serial_log: config.is_some_and(|boot| boot.serial_log),

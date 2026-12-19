@@ -55,6 +55,7 @@ pub(super) fn routes() -> Router<App> {
         .route("/v1/node/storage/vm-root/check", post(check_vm_root))
         .route("/v1/node/storage/container-env", post(container_env))
         .route("/v1/node/storage/autostart", post(autostart))
+        .route("/v1/node/storage/docker-config", post(docker_config))
         .route(
             "/v1/node/storage/raw/{name}",
             get(show).put(resize).delete(remove),
@@ -121,6 +122,25 @@ async fn autostart(
     })
     .await
     .map_err(internal)?
+}
+
+async fn docker_config(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<crate::api::DockerImageReference>,
+) -> Http<Json<crate::api::DockerImageSettings>> {
+    app.auth(&headers)?;
+    if !CreateDockerRaw::valid_image(&body.image) {
+        return Err(bad("invalid Docker image reference"));
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        disk::container::inspect_image(&body.image),
+    )
+    .await
+    .map_err(|_| conflict("Docker image metadata request timed out"))?
+    .map(Json)
+    .map_err(|error| conflict(&format!("read Docker image metadata: {error:#}")))
 }
 
 #[derive(Serialize)]

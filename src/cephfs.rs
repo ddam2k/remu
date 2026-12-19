@@ -559,8 +559,15 @@ impl CephFs {
     }
 
     fn folder_key(name: &str) -> anyhow::Result<(String, String)> {
+        Self::provision_folder_key(name, Self::folder_identity(name), false)
+    }
+
+    fn provision_folder_key(
+        name: &str,
+        id: String,
+        quota: bool,
+    ) -> anyhow::Result<(String, String)> {
         anyhow::ensure!(Self::valid_share(name), "invalid CephFS shared folder");
-        let id = Self::folder_identity(name);
         let mut command = Self::auth_command()?;
         command.args(["auth", "get-or-create"]);
         if let Ok(key_type) = std::env::var("REMU_CEPHFS_AUTH_KEY_TYPE") {
@@ -576,7 +583,10 @@ impl CephFs {
                 "mon",
                 "allow r fsname=remu-share",
                 "mds",
-                &format!("allow rw fsname=remu-share path=/vm-shared/{name}"),
+                &format!(
+                    "allow {} fsname=remu-share path=/vm-shared/{name}",
+                    if quota { "rwp" } else { "rw" }
+                ),
                 "osd",
                 "allow rw tag cephfs data=remu-share",
                 "--format",
@@ -600,7 +610,14 @@ impl CephFs {
     }
 
     fn revoke_folder(name: &str) -> anyhow::Result<()> {
-        let entity = format!("client.{}", Self::folder_identity(name));
+        let id = Self::folder_identity(name);
+        let folder = Self::revoke_identity(&id);
+        let quota = Self::revoke_identity(&format!("{id}.quota"));
+        folder.and(quota)
+    }
+
+    fn revoke_identity(id: &str) -> anyhow::Result<()> {
+        let entity = format!("client.{id}");
         let output = Self::auth_command()?
             .args(["auth", "del", &entity])
             .output()
@@ -713,15 +730,7 @@ impl CephFs {
         Ok(out)
     }
 
-    pub(crate) fn set_share_quota(name: &str, bytes: u64) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            Self::valid_share(name) && bytes > 0 && bytes <= i64::MAX as u64,
-            "invalid CephFS share quota"
-        );
-        let _mutation = SHARE_MUTATIONS.lock().unwrap();
-        let fs = Self::connect_management(&format!("remu-share/{name}"))?;
-        let state = fs.state.lock().unwrap();
-        let inode = state.inode(1)?;
+    fn set_quota(state: &State, inode: *mut c_void, bytes: u64) -> anyhow::Result<()> {
         let admin = Perm::new(0, 0)?;
         let quota = c"ceph.quota.max_bytes";
         let value = bytes.to_string();
@@ -735,7 +744,8 @@ impl CephFs {
                 0,
                 admin.0,
             )
-        })?;
+        })
+        .context("set CephFS share quota")?;
         let mut actual = [0u8; 32];
         let len = result(unsafe {
             ceph_ll_getxattr(
@@ -752,6 +762,50 @@ impl CephFs {
             "CephFS did not apply the requested quota"
         );
         Ok(())
+    }
+
+    fn apply_share_quota(
+        name: &str,
+        state: &State,
+        inode: *mut c_void,
+        bytes: u64,
+    ) -> anyhow::Result<()> {
+        match Self::set_quota(state, inode, bytes) {
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) => {}
+            result => return result,
+        }
+        // On older nodes the shared management identity may lack the MDS p cap.
+        // Give only this folder a temporary quota credential. Guest credentials
+        // remain the existing rw-only identities.
+        let id = format!("{}.quota", Self::folder_identity(name));
+        let (id, key) = Self::provision_folder_key(name, id, true)?;
+        let quota_result = (|| {
+            let fs = Self::mount_export(&format!("remu-share/{name}"), &id, "key", &key)?;
+            let state = fs.state.lock().unwrap();
+            Self::set_quota(&state, state.inode(1)?, bytes)
+        })();
+        let revoke = Self::revoke_identity(&id);
+        match (quota_result, revoke) {
+            (Ok(()), result) => result,
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(revoke)) => Err(error.context(format!(
+                "could not revoke temporary quota credential: {revoke:#}"
+            ))),
+        }
+    }
+
+    pub(crate) fn set_share_quota(name: &str, bytes: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Self::valid_share(name) && bytes > 0 && bytes <= i64::MAX as u64,
+            "invalid CephFS share quota"
+        );
+        let _mutation = SHARE_MUTATIONS.lock().unwrap();
+        let fs = Self::connect_management(&format!("remu-share/{name}"))?;
+        let state = fs.state.lock().unwrap();
+        Self::apply_share_quota(name, &state, state.inode(1)?, bytes)
     }
 
     pub(crate) fn share_quota(name: &str) -> anyhow::Result<Option<u64>> {
@@ -829,36 +883,7 @@ impl CephFs {
         anyhow::ensure!(!inode.is_null(), "CephFS mkdir did not return an inode");
         let result: anyhow::Result<()> = (|| {
             if let Some(bytes) = quota_bytes {
-                let admin = Perm::new(0, 0)?;
-                let value = bytes.to_string();
-                let name = c"ceph.quota.max_bytes";
-                ok(unsafe {
-                    ceph_ll_setxattr(
-                        state.mount,
-                        inode,
-                        name.as_ptr(),
-                        value.as_ptr().cast(),
-                        value.len(),
-                        0,
-                        admin.0,
-                    )
-                })
-                .context("set CephFS share quota")?;
-                let mut actual = [0u8; 32];
-                let len = result(unsafe {
-                    ceph_ll_getxattr(
-                        state.mount,
-                        inode,
-                        name.as_ptr(),
-                        actual.as_mut_ptr().cast(),
-                        actual.len(),
-                        admin.0,
-                    )
-                })?;
-                anyhow::ensure!(
-                    std::str::from_utf8(&actual[..len])?.trim().parse::<u64>()? == bytes,
-                    "CephFS did not apply the requested quota"
-                );
+                Self::apply_share_quota(&share_name, &state, inode, bytes)?;
             }
             if !permissions.matches(st) {
                 // Only managed share creation can submit ownership changes as UID 0.
@@ -936,9 +961,13 @@ impl CephFs {
         let fs = Self::connect()?;
         let state = fs.state.lock().unwrap();
         let perm = Perm::service()?;
+        let entry = CString::new(name)?;
+        match ok(unsafe { ceph_ll_rmdir(state.mount, state.inode(1)?, entry.as_ptr(), perm.0) }) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         Self::revoke_folder(name)?;
-        let name = CString::new(name)?;
-        ok(unsafe { ceph_ll_rmdir(state.mount, state.inode(1)?, name.as_ptr(), perm.0) })?;
         Ok(())
     }
 }

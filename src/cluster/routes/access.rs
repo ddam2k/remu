@@ -2905,6 +2905,7 @@ fn decorate(value: &mut Value, item: &Resource, rights: Rights, restricted: bool
                         | "size_bytes"
                         | "kind"
                         | "ready"
+                        | "vm_type"
                         | "vm_id"
                 )
             });
@@ -3108,9 +3109,52 @@ async fn guard(
 ) -> Http<Response> {
     let path = request.uri().path().trim_start_matches("/v1/").to_owned();
     let parts: Vec<_> = path.split('/').collect();
+    if parts.first() == Some(&"vms")
+        && parts.len() >= 2
+        && request.method() != Method::GET
+        && !container_jobs::internal_job()
+        && let Some(job) = container_jobs::for_vm(controller, parts[1]).await?
+    {
+        if request.method() == Method::DELETE && parts.len() == 2 {
+            if !context.enabled && context.actor.viewer {
+                return Err(forbidden("operator required"));
+            }
+            if context.enabled {
+                let slot = controller.db().await.map_err(internal)?;
+                let client = slot.as_ref().unwrap();
+                if let Some(item) = resource(client, &controller.0.name, "vm", parts[1])
+                    .await
+                    .map_err(internal)?
+                {
+                    require(
+                        rights(client, &controller.0.name, context, &item)
+                            .await
+                            .map_err(internal)?,
+                        Action::Delete,
+                    )?;
+                } else if !context.actor.admin {
+                    return Err(missing("VM not found"));
+                }
+            }
+            let options = Query::<VmDelete>::try_from_uri(request.uri())
+                .map_err(|_| bad("invalid VM delete options"))?
+                .0;
+            return container_jobs::enqueue_delete(controller, job, options.delete_snapshots).await;
+        }
+        if job.is_active() {
+            return Err(conflict("container VM creation or cleanup in progress"));
+        }
+    }
     if matches!(
         parts.first(),
-        Some(&"groups" | &"resources" | &"catalog" | &"access-audit" | &"operations")
+        Some(
+            &"groups"
+                | &"resources"
+                | &"catalog"
+                | &"access-audit"
+                | &"operations"
+                | &"container-jobs"
+        )
     ) || path == "storage/iso/uploads"
     {
         return Ok(next.run(request).await);
@@ -3793,6 +3837,36 @@ async fn guard(
     Ok(response)
 }
 
+pub(super) async fn validate_container_job(
+    controller: &Controller,
+    context: &Context,
+    node: &str,
+) -> Http<()> {
+    if !context.enabled {
+        if context.actor.viewer {
+            return Err(forbidden("operator required"));
+        }
+        return Ok(());
+    }
+    let Some(group) = context.group.as_deref() else {
+        return if context.actor.id == "system" {
+            Ok(())
+        } else {
+            Err(bad("group_id required"))
+        };
+    };
+    let slot = controller.db().await.map_err(internal)?;
+    let client = slot.as_ref().unwrap();
+    validate_create(client, &controller.0.name, context, group).await?;
+    if allowed_nodes(client, &controller.0.name, group)
+        .await?
+        .is_some_and(|nodes| !nodes.contains(node))
+    {
+        return Err(forbidden("node_not_allowed"));
+    }
+    Ok(())
+}
+
 async fn iso_upload_request(
     controller: &Controller,
     item: &Resource,
@@ -4275,6 +4349,7 @@ fn redact_node(value: &mut Value) {
                     | "status"
                     | "network_ready"
                     | "network_only"
+                    | "container_vms"
             )
         });
     }

@@ -18,6 +18,7 @@ use std::{
 };
 
 mod registry;
+pub(crate) use registry::inspect as inspect_image;
 
 pub const BASE: &str = "container-base";
 pub(crate) const ROOT_LABEL: &str = "remu-container";

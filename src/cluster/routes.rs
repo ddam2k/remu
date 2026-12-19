@@ -26,6 +26,7 @@ pub(super) mod access;
 mod autostart;
 mod boot_settings;
 mod container_env;
+pub(super) mod container_jobs;
 mod ingress;
 mod raw_qcow2;
 mod storage_attachments;
@@ -83,6 +84,15 @@ fn auth(controller: &Controller, headers: &HeaderMap) -> Http<()> {
 
 pub(super) fn router(controller: Controller) -> Router {
     let router = Router::new()
+        .route(
+            "/v1/container-jobs",
+            get(container_jobs::list).post(container_jobs::submit),
+        )
+        .route("/v1/container-jobs/{id}", get(container_jobs::show))
+        .route(
+            "/v1/container-jobs/image/{node}",
+            axum::routing::post(container_jobs::image_settings),
+        )
         .route("/v1/cluster/status", get(cluster_status))
         .route("/v1/nodes", get(node_list).post(node_add))
         .route(
@@ -811,7 +821,12 @@ async fn cephfs_proxy(
         }
     }
     let (nodes, _) = controller.inventory().await.map_err(internal)?;
-    let mut ready = nodes.into_iter().filter(StoredNode::ready_for_vms);
+    let mut candidates: Vec<_> = nodes
+        .into_iter()
+        .filter(StoredNode::ready_for_vms)
+        .collect();
+    candidates.sort_by_key(|node| !node.container_vms());
+    let mut ready = candidates.into_iter();
     let node = ready.next().ok_or_else(|| unavailable("no ready node"))?;
     let path = format!(
         "/v1/node/storage/cephfs{}",
@@ -3595,6 +3610,9 @@ async fn vm_start(
     Json(mut request): Json<Request>,
 ) -> Http<(StatusCode, Json<Guest>)> {
     auth(&controller, &headers)?;
+    if request.vm_type == api::VmType::Container && !container_jobs::internal_job() {
+        return Err(bad("container VM creation requires a container job"));
+    }
     let template = !request.snapshot_template_id.is_empty();
     if template {
         if request.boot.is_some()

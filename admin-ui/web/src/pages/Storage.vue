@@ -4,6 +4,7 @@ import { auth, remu, request, groupAccess, canCreate, canResource, resourceLabel
 import { isoUpload, isoUploadBusy, uploadIso } from '../isoUpload'
 import { qcow2Import, qcow2ImportBusy, startQCOW2Import, qcow2ImportBytes } from '../qcow2Import'
 import { bytes } from '../vmMetrics'
+import { containerJobs, submitContainerJob } from '../containerJobs'
 import StorageVMs from '../components/StorageVMs.vue'
 import ResourceShare from '../components/ResourceShare.vue'
 import QuotaTable from '../components/QuotaTable.vue'
@@ -177,6 +178,7 @@ async function loadQCOW2Support() {
   }
 }
 watch(node, () => { raw.value = []; loadRaw(); loadQCOW2Support() }, { immediate: true })
+watch(() => containerJobs.value.filter(job => job.node === node.value && ['complete','deleted'].includes(job.state)).map(job => job.id + job.state).join(','), () => { loadRaw(); load(); loadAttachments() })
 watch(() => isoUpload.value?.phase, phase => { if (phase === 'complete') loadIso() })
 watch(() => qcow2Import.value?.phase, phase => {
   if (phase === 'complete' && qcow2Import.value.node === node.value) loadRaw()
@@ -275,7 +277,7 @@ async function submitCreate() {
       return [line.slice(0, separator), line.slice(separator + 1)]
     }))
     const body = { image: dockerImage.value, size_bytes: Number(createSize.value) * bytesPerGiB, env }
-    await change(() => remu(creationPath(name) + '/docker', { method: 'POST', headers:createHeaders(), body }), `${name} Docker RAW 생성 완료`, true)
+    await change(() => submitContainerJob({kind:'raw', node:createNode.value, name, image:body}, createHeaders()), `${name} Docker RAW 가져오기 시작`, true)
     return
   }
   const body = kind === 'cephfs' ? { name, ...sharePermissions.value, ...(groupAccess.enabled?{quota_bytes:Number(createSize.value)*bytesPerGiB}:{}) } : { name, size_gib: Number(createSize.value) }

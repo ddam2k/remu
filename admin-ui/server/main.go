@@ -783,6 +783,11 @@ func allowedRemu(method string, p []string) bool {
 		return false
 	}
 	switch p[0] {
+	case "container-jobs":
+		if len(p) == 1 {
+			return method == "GET" || method == "POST"
+		}
+		return (len(p) == 2 && validName(p[1]) && method == "GET") || (len(p) == 3 && p[1] == "image" && validName(p[2]) && method == "POST")
 	case "snapshots":
 		if len(p) == 1 {
 			return method == "GET"
@@ -989,7 +994,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		body = http.MaxBytesReader(w, r.Body, qcow2UploadLimit)
 	} else if r.Method != "GET" {
 		limit := int64(64 << 10)
-		if vmEnvironment || (len(parts) == 1 && parts[0] == "vms" && r.Method == "POST") {
+		if vmEnvironment || (len(parts) == 1 && (parts[0] == "vms" || parts[0] == "container-jobs") && r.Method == "POST") {
 			limit = 512 << 10
 		}
 		if parts[0] == "ingress-certificates" || parts[0] == "ingresses" {

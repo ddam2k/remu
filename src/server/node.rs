@@ -78,6 +78,7 @@ pub(super) async fn resources(
         return Ok(Json(NodeSample {
             instance: app.0.instance.clone(),
             network_only: true,
+            container_vms: false,
             total: Resources::default(),
             memory_available_mib: 0,
             disk_free_bytes: 0,
@@ -112,6 +113,7 @@ pub(super) async fn resources(
     Ok(Json(NodeSample {
         instance: app.0.instance.clone(),
         network_only: false,
+        container_vms: true,
         total,
         memory_available_mib: memory_mib("MemAvailable:").map_err(internal)?,
         disk_free_bytes,

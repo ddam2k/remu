@@ -65,6 +65,8 @@ pub(crate) struct DiskDemand {
 pub(crate) struct NodeSample {
     pub instance: String,
     #[serde(default)]
+    pub container_vms: bool,
+    #[serde(default)]
     pub network_only: bool,
     pub total: Resources,
     pub memory_available_mib: u64,
@@ -255,6 +257,8 @@ pub struct NetworkForwardStatus {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct NodeStatus {
     pub name: String,
+    #[serde(default)]
+    pub container_vms: bool,
     pub url: String,
     pub underlay_ip: Option<Ipv4Addr>,
     pub ingress_bind_ip: Ipv4Addr,
@@ -413,6 +417,8 @@ impl Controller {
             && (iso_chunk || method == Method::POST || path.ends_with("/upload")))
             || path.starts_with("/v1/node/artifacts/")
             || path == "/v1/node/boot-profile"
+            || path == "/v1/node/storage/docker-config"
+            || path.starts_with("/v1/node/storage/cephfs")
             || (method == Method::POST
                 && path.starts_with("/v1/node/storage/raw/")
                 && path.ends_with("/docker"))
@@ -555,6 +561,9 @@ pub async fn serve(
             interval.tick().await;
             if let Err(error) = routes::access::reconcile_operations(&access_controller).await {
                 eprintln!("cluster resource reconciliation: {error:#}");
+            }
+            if let Err(error) = routes::container_jobs::reconcile(&access_controller).await {
+                eprintln!("container job reconciliation: {error:#}");
             }
         }
     });
