@@ -49,3 +49,38 @@ RAM 128 MiB를 읽는 헬스체크로 부하를 높였을 때 복원된 VM의 TC
 최종 로그: `/var/tmp/remu-live-cow-final-20261221.log`
 
 테스트 코드: [서비스 그룹 KVM 시험 실행기](../.local/live-cow-e2e.py), [게스트 RAM/디스크 검증 서비스](../.local/live-cow-service.c)
+
+## 운영 클러스터 `node-b` 배포 및 검증
+
+`master`에 `dd00edf332c336b6072f7e512b8b791627abd229`를 머지하고 푸시했다. 커밋을 별도 작업 디렉터리에 내보내 릴리스 빌드를 수행한 뒤, `combined` 역할로 실행되는 운영 `node-b`의 `remud`와 `remu`만 교체했다. `node-a`에는 바이너리를 배포하거나 서비스를 재시작하지 않았다. 배포 직후 두 노드 모두 ready 상태였다.
+
+- 설치 및 실행 중인 `remud` SHA-256: `d84c6e17f1769ec5c30d671b60b914f174f2e42b3a7fd1abbd828ff00b76897c`
+- 기존 바이너리 백업: `/var/tmp/remu-node-b-master-backup-qi6g4ynw`
+- 운영 클러스터: `remu`, 테스트 그룹: `cow-test-bd6c5343`, 실행 노드: `node-b`
+- 자동 스냅샷: `snap-bdab425d66bd66477c6b75f02db8175f`, RAM 기반 inode: `1299052`, 디스크 기반 inode: `1299053`
+
+| 검증 항목 | 결과 |
+| --- | --- |
+| HTTP 헬스체크 성공 후 자동 스냅샷, 최초 VM 동일 ID/IP로 복원 | PASS |
+| 리플리카 1 → 3, 전원 준비 상태, 동일 애플리케이션 PID 454 | PASS |
+| 512 MiB RAM 매핑 3개가 하나의 inode를 `MAP_PRIVATE`로 공유 | PASS |
+| 128 MiB 디스크 기반 파일 핸들 3개가 하나의 inode를 공유 | PASS |
+| 복제본별 RAM 16 MiB 및 디스크 4 MiB 쓰기 격리 | PASS |
+| 리플리카 3 → 1 축소, 원본과 스냅샷 보존 | PASS |
+| 리플리카 1 → 2 재확장, 초기 상태 복원 | PASS |
+| 그룹 사용 중 자동 스냅샷 삭제 요청 거절 | PASS (409) |
+| 그룹 삭제 후 자동 스냅샷 API 및 기반 파일 디렉터리 삭제 | PASS |
+| 시험 후 클러스터 노드 2대 ready, VM 0대, 서비스 그룹 0개 | PASS |
+
+복제본 두 대에 서로 다른 값을 기록한 직후의 측정 결과다. 게스트에서 128 MiB의 서비스 RAM 전체를 읽고 체크섬을 검증했다.
+
+| VM | RAM 첫 값 | Disk 첫 값 | RAM PSS | RAM 개별 페이지 | Disk 개별 할당 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 원본 | 42 | 42 | 63.59 MiB | 2.92 MiB | 0 MiB |
+| 복제본 1 | 17 | 17 | 67.83 MiB | 23.16 MiB | 4 MiB |
+| 복제본 2 | 29 | 29 | 67.85 MiB | 23.13 MiB | 4 MiB |
+| 합계 | | | 199.27 MiB | 49.21 MiB | 8 MiB |
+
+관리 UI의 `PUT /api/remu/service-groups/{name}/scale` 프록시 허용 경로 누락을 발견해 추가했다. 인증된 관리자 요청은 전달하고, viewer와 CSRF 토큰 없는 요청은 차단하는 회귀 테스트를 포함해 Go 서버 테스트 전체를 통과했다. Vue 프로덕션 빌드와 `node-b` 관리 UI 배포도 성공했으며 Windows에서 `http://10.1.0.10:3400/login`의 HTTP 200 응답을 확인했다.
+
+운영 검증용 게스트 콘솔 및 테스트 이미지: `/var/tmp/cow-test-bd6c5343-ku74ve1b`

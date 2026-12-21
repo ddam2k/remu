@@ -427,6 +427,40 @@ func TestVMDeleteProxy(t *testing.T) {
 	}
 }
 
+func TestServiceGroupScaleProxy(t *testing.T) {
+	a, calls := testApp(t)
+	adminCookie, adminCSRF := loginTest(t, a, "admin", "admin-password-123")
+	viewerCookie, viewerCSRF := loginTest(t, a, "viewer", "viewer-password-123")
+	path := "/api/remu/service-groups/test-group/scale"
+	for _, tc := range []struct {
+		method string
+		cookie *http.Cookie
+		csrf   string
+		want   int
+	}{
+		{"PUT", adminCookie, adminCSRF, 200},
+		{"PUT", viewerCookie, viewerCSRF, 403},
+		{"PUT", adminCookie, "", 403},
+		{"POST", adminCookie, adminCSRF, 404},
+	} {
+		r := httptest.NewRequest(tc.method, path, strings.NewReader(`{"replicas":3}`))
+		r.AddCookie(tc.cookie)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-CSRF-Token", tc.csrf)
+		w := httptest.NewRecorder()
+		a.api(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("%s scale status=%d, want %d", tc.method, w.Code, tc.want)
+		}
+	}
+	if *calls != 1 {
+		t.Fatalf("upstream calls=%d, want 1", *calls)
+	}
+	if allowedRemu("PUT", []string{"service-groups", "../token", "scale"}) {
+		t.Fatal("invalid service group path accepted")
+	}
+}
+
 func TestGraphicalConsoleAllowlist(t *testing.T) {
 	id := "vm-0123456789abcdef0123456789abcdef"
 	for _, tc := range []struct {
