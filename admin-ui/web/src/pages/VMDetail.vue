@@ -4,7 +4,7 @@ import { useRoute,useRouter } from 'vue-router'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
-import { auth,remu,groupAccess,canResource } from '../api'
+import { auth,remu,cachedRemu,groupAccess,canResource } from '../api'
 import VMSettings from '../components/VMSettings.vue'
 import VMContainerEnv from '../components/VMContainerEnv.vue'
 import VMAutostart from '../components/VMAutostart.vue'
@@ -15,17 +15,20 @@ import ResourceShare from '../components/ResourceShare.vue'
 import { bytes,percent,guestMemory,rawDisk } from '../vmMetrics'
 const id=useRoute().params.id
 const router=useRouter()
-const vm=ref(null),error=ref(''),notice=ref(''),loading=ref(true),busy=ref(false),tab=ref('overview'),screenCanvas=ref(null),screenHost=ref(null),screenReady=ref(false),screenWaiting=ref(true),screenFullscreen=ref(false),snapshotId=ref(''),snapshot=ref(null),snapshots=ref([]),isoImages=ref([]),isoName=ref('')
+const cachedVM=cachedRemu('vms/'+encodeURIComponent(id))
+const defaultTab=cachedVM&&(!groupAccess.enabled||canResource(cachedVM,'use_resource'))&&cachedVM.graphics&&['running','paused'].includes(cachedVM.state)?'screen':'overview'
+const vm=ref(cachedVM??null),error=ref(''),notice=ref(''),loading=ref(cachedVM===undefined),busy=ref(false),tab=ref(defaultTab),screenCanvas=ref(null),screenHost=ref(null),screenReady=ref(false),screenWaiting=ref(true),screenFullscreen=ref(false),snapshotId=ref(''),snapshot=ref(null),snapshots=ref((cachedRemu('snapshots')??[]).filter(item=>item.vm_id===id)),isoImages=ref(cachedRemu('storage/iso')??[]),isoName=ref('')
 const consolePanel=ref(null),consoleHost=ref(null),consoleFullscreen=ref(false),consoleStatus=ref('connecting'),consoleError=ref('')
 const deleteDialog=ref(null)
 const serialLogOpen=computed(()=>tab.value==='serialLog')
 const consoleOpen=computed(()=>tab.value==='console'||serialLogOpen.value)
 const consoleWritable=computed(()=>tab.value==='console'&&consoleStatus.value==='connected'&&vm.value?.state==='running'&&Boolean(auth.user)&&canResource(vm.value,'use_resource'))
 const bootSettings=ref(null),bootError=ref(''),bootNotice=ref(''),bootAction=ref(null)
+const restoreTarget=ref(''),restoreError=ref('')
 const stopped=computed(()=>['stopped','failed'].includes(vm.value?.state))
 const bootPath='vms/'+encodeURIComponent(id)+'/boot'
 const consoleSizePath='vms/'+encodeURIComponent(id)+'/console/size'
-let timer,screenReconnect,screenWs,screenGeneration=0,screenRender=Promise.resolve(),terminal,firstLoad=true,mouseButtons=0
+let timer,screenReconnect,screenWs,screenGeneration=0,screenRender=Promise.resolve(),terminal,firstLoad=cachedVM===undefined,mouseButtons=0
 let consoleResize
 let consoleWs,consoleReconnect,consoleStream='',consoleOffset=0n
 let consoleSizeTimer,consoleSizeSending=false,consoleSizeSupported=true
@@ -33,7 +36,24 @@ const consoleEncoder=new TextEncoder(),consoleDecoder=new TextDecoder()
 let wheelRemainder=0
 const pressedKeys=new Set()
 let snapshotTicks=0
-async function load(){try{vm.value=await remu('vms/'+encodeURIComponent(id));if(firstLoad&&(!groupAccess.enabled||canResource(vm.value,'use_resource'))&&vm.value.graphics&&['running','paused'].includes(vm.value.state))tab.value='screen';firstLoad=false;error.value=''}catch(e){error.value=e.message}finally{loading.value=false}}
+async function load(){
+  try{
+    vm.value=await remu('vms/'+encodeURIComponent(id))
+    if(firstLoad&&(!groupAccess.enabled||canResource(vm.value,'use_resource'))&&vm.value.graphics&&['running','paused'].includes(vm.value.state))tab.value='screen'
+    firstLoad=false
+    error.value=''
+    if(restoreTarget.value){
+      if(vm.value.state==='running'&&vm.value.snapshot_base===restoreTarget.value){
+        notice.value='스냅샷 복원이 완료되었습니다.'
+        restoreTarget.value=''
+      }else if(stopped.value){
+        notice.value=''
+        restoreError.value=vm.value.error||'스냅샷 복원 중 VM이 중지되었습니다.'
+        restoreTarget.value=''
+      }
+    }
+  }catch(e){if([403,404].includes(e.status))vm.value=null;error.value=e.message}finally{loading.value=false}
+}
 function refreshScreen(){stopScreen();screenReady.value=false;screenWaiting.value=true;connectScreen()}
 async function renderScreenPacket(data,generation){
   const bytes=new Uint8Array(data),view=new DataView(data)
@@ -76,7 +96,7 @@ function stopScreen(){
   socket?.close()
 }
 function connectScreen(){
-  if(tab.value!=='screen'||!vm.value?.graphics||document.hidden||screenWs)return
+  if(!screenHost.value||tab.value!=='screen'||!vm.value?.graphics||document.hidden||screenWs)return
   const generation=++screenGeneration
   const scheme=location.protocol==='https:'?'wss:':'ws:'
   const socket=new WebSocket(scheme+'//'+location.host+'/api/remu/vms/'+encodeURIComponent(id)+'/screen/ws')
@@ -372,31 +392,55 @@ async function settingsSaved(){
   notice.value='설정을 저장했습니다. 다음 시작에 적용됩니다.'
   await Promise.all([load(),loadBootSettings()])
 }
-async function makeSnapshot(type){busy.value=true;try{snapshot.value=await remu('vms/'+encodeURIComponent(id)+'/snapshots',{method:'POST',body:{type}});snapshotId.value=snapshot.value.id;notice.value='스냅샷 작업이 시작되었습니다.';await loadSnapshots()}catch(e){error.value=e.message}finally{busy.value=false}}
+async function makeSnapshot(type){busy.value=true;try{snapshot.value=await remu('vms/'+encodeURIComponent(id)+'/snapshots',{method:'POST',body:{type}});snapshotId.value=snapshot.value.id;notice.value='스냅샷 작업이 시작되었습니다.';await loadSnapshots(true)}catch(e){error.value=e.message}finally{busy.value=false}}
 async function checkSnapshot(){if(!snapshotId.value)return;try{snapshot.value=await remu('vms/'+encodeURIComponent(id)+'/snapshots/'+encodeURIComponent(snapshotId.value));error.value=''}catch(e){error.value=e.message}}
-async function loadSnapshots(){try{snapshots.value=(await remu('snapshots')).filter(item=>item.vm_id===(vm.value?.id||id));error.value=''}catch(e){error.value=e.message}}
-async function removeSnapshot(item){if(!confirm(item.id+' 스냅샷을 삭제할까요?'))return;busy.value=true;try{await remu('snapshots/'+encodeURIComponent(item.id),{method:'DELETE'});if(snapshotId.value===item.id){snapshotId.value='';snapshot.value=null}notice.value='스냅샷을 삭제했습니다.';await loadSnapshots()}catch(e){error.value=e.message}finally{busy.value=false}}
-async function loadIso(){try{isoImages.value=await remu('storage/iso')}catch(e){error.value=e.message}}
+async function loadSnapshots(fresh=false){try{snapshots.value=(await remu('snapshots',{inventory:!fresh})).filter(item=>item.vm_id===(vm.value?.id||id));error.value=''}catch(e){error.value=e.message}}
+async function restoreSnapshot(item){
+  const needsStop=!stopped.value
+  const message=`${item.id} 시점으로 이 VM을 복원할까요? 스냅샷 이후에 변경된 디스크 내용과 실행 상태가 사라집니다.${needsStop?' 현재 VM을 중지한 후 복원합니다.':''}`
+  if(!confirm(message))return
+  busy.value=true;error.value='';notice.value='';restoreError.value=''
+  const path='vms/'+encodeURIComponent(id)
+  try{
+    if(needsStop){
+      notice.value='복원을 위해 VM을 중지하고 있습니다.'
+      await remu(path+'/stop',{method:'POST',body:{}})
+      const deadline=Date.now()+60000
+      while(Date.now()<deadline){
+        vm.value=await remu(path)
+        if(stopped.value)break
+        await new Promise(resolve=>setTimeout(resolve,1000))
+      }
+      if(!stopped.value)throw new Error('VM 중지가 완료되지 않았습니다. VM 상태를 확인한 후 다시 시도해 주세요.')
+    }
+    await remu(path+'/snapshots/'+encodeURIComponent(item.id)+'/restore',{method:'POST',body:{}})
+    restoreTarget.value=item.id
+    notice.value='스냅샷 복원이 시작되었습니다. VM 상태가 실행 중으로 바뀔 때까지 기다려 주세요.'
+    await load()
+  }catch(e){notice.value='';restoreError.value=e.message}finally{busy.value=false}
+}
+async function removeSnapshot(item){if(!confirm(item.id+' 스냅샷을 삭제할까요?'))return;busy.value=true;try{await remu('snapshots/'+encodeURIComponent(item.id),{method:'DELETE'});if(snapshotId.value===item.id){snapshotId.value='';snapshot.value=null}notice.value='스냅샷을 삭제했습니다.';await loadSnapshots(true)}catch(e){error.value=e.message}finally{busy.value=false}}
+async function loadIso(){try{isoImages.value=await remu('storage/iso',{inventory:true})}catch(e){error.value=e.message}}
 async function changeIso(mount){busy.value=true;error.value='';notice.value='';try{
   vm.value=await remu(`vms/${encodeURIComponent(id)}/cdrom`,mount?{method:'PUT',body:{name:isoName.value}}:{method:'DELETE'})
   notice.value=['stopped','failed'].includes(vm.value.state)?'ISO 설정을 저장했습니다. 다음 시작에 적용됩니다.':mount?'ISO를 연결했습니다.':'ISO를 분리했습니다.'
   await load()
 }catch(e){error.value=e.message}finally{busy.value=false}}
 function snapshotDate(value){return value?new Date(value).toLocaleString('ko-KR'):'기록 없음'}
-onMounted(async()=>{document.addEventListener('pointerlockchange',graphicLockChanged);document.addEventListener('fullscreenchange',fullscreenChanged);document.addEventListener('visibilitychange',screenVisibility);await load();await loadIso();timer=setInterval(()=>{load();if(snapshotId.value&&snapshot.value?.state==='saving')checkSnapshot();if(tab.value==='snapshots'&&++snapshotTicks%5===0)loadSnapshots()},2000);connectScreen()})
+onMounted(()=>{document.addEventListener('pointerlockchange',graphicLockChanged);document.addEventListener('fullscreenchange',fullscreenChanged);document.addEventListener('visibilitychange',screenVisibility);load().then(connectScreen);loadIso();timer=setInterval(()=>{load();if(snapshotId.value&&snapshot.value?.state==='saving')checkSnapshot();if(tab.value==='snapshots'&&++snapshotTicks%5===0)loadSnapshots()},2000)})
 onBeforeUnmount(()=>{exitScreenFullscreen()})
 onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock();document.removeEventListener('pointerlockchange',graphicLockChanged);document.removeEventListener('fullscreenchange',fullscreenChanged);document.removeEventListener('visibilitychange',screenVisibility);unmountConsole()})
 </script>
 <template>
   <div class="page-head"><div><div class="eyebrow">{{vm?.vm_type==='container'?'CONTAINER VM':'VIRTUAL MACHINE'}}</div><h1>{{vm?.display_name||vm?.name||id}}</h1><p class="mono">{{id}}</p></div><div class="actions"><ResourceShare v-if="vm" kind="vm" :item="vm" @changed="load" /><RouterLink class="button" to="/vms">← VM 목록</RouterLink></div></div>
-  <p v-if="error" class="error-banner">{{error}}</p><p v-if="notice" class="success-banner">{{notice}}</p><div v-if="loading" class="empty">불러오는 중…</div>
-  <template v-else-if="vm"><div class="vm-summary"><span :class="['badge',vm.state==='running'?'good':vm.state==='failed'?'bad':'neutral']">{{vm.state}}</span><span>{{vm.node||'노드 미확인'}}</span><span>{{vm.cpus??'—'}} vCPU</span><span>{{vm.memory_mib??'—'}} MiB RAM</span><span v-if="vm.graphics">{{vm.vram_mib??16}} MiB VRAM · 최대 {{vm.max_width??1920}}×{{vm.max_height??1200}}</span><span v-if="vm.unreachable" class="badge bad">노드 연결 끊김</span></div>
+  <p v-if="error" class="error-banner">{{error}}</p><p v-if="restoreError" class="error-banner" role="alert">{{restoreError}}</p><p v-if="notice" class="success-banner">{{notice}}</p><div v-if="loading" class="empty">불러오는 중…</div>
+  <template v-else-if="vm"><div class="vm-summary"><span :class="['badge',vm.state==='running'?'good':vm.state==='failed'?'bad':'neutral']">{{vm.state}}</span><span>{{vm.node||'노드 미확인'}}</span><span>{{vm.cpus??'—'}} vCPU</span><span>{{vm.memory_mib??'—'}} MiB RAM</span><span v-if="vm.gpu_devices?.length">GPU {{vm.gpu_devices.join(', ')}}</span><span v-if="vm.dxg_proxy">WSL GPU-P<span v-if="vm.dxg_vram_max_mib || vm.dxg_vram_fixed_mib"> · 최대 {{vm.dxg_vram_max_mib || vm.dxg_vram_fixed_mib}} MiB</span><span v-if="vm.dxg_vram_fixed_mib"> · 예약 {{vm.dxg_vram_fixed_mib}} MiB</span></span><span v-if="vm.graphics">{{vm.vram_mib??16}} MiB VRAM · 최대 {{vm.max_width??1920}}×{{vm.max_height??1200}}</span><span v-if="vm.unreachable" class="badge bad">노드 연결 끊김</span></div>
     <div class="actions vm-actions"><button v-if="canResource(vm,'control')" class="button" :disabled="busy||vm.state!=='running'" @click="action('pause')">Ⅱ 일시 정지</button><button v-if="canResource(vm,'control')" class="button" :disabled="busy||vm.unreachable||!['paused','stopped','failed'].includes(vm.state)" @click="action(vm.state==='paused'?'resume':'start')">{{vm.state==='paused'?'▶ 재개':'▶ 시작'}}</button><button v-if="canResource(vm,'control')" class="button" :disabled="busy||vm.unreachable||!['running','paused'].includes(vm.state)" @click="action('reboot')">↻ 재부팅</button><button v-if="canResource(vm,'stop')" class="danger" :disabled="busy||['stopped','failed','stopping'].includes(vm.state)" @click="action('stop')">■ 중지</button><button v-if="canResource(vm,'delete')" class="danger" :disabled="busy||vm.unreachable||!['stopped','failed'].includes(vm.state)" @click="deleteDialog.open(vm)">VM 삭제</button></div>
     <div class="tabs"><button v-for="t in [['overview','개요'],...(!groupAccess.enabled||canResource(vm,'use_resource')?[...(vm.graphics?[['screen','화면·입력']]:[]),['console','시리얼 콘솔'],...(vm.serial_log?[['serialLog','시리얼 로그']]:[])]:[]),...((!groupAccess.enabled && auth.user.role!=='viewer'||groupAccess.enabled&&canResource(vm,'use_resource'))?[['files','파일 관리']]:[]),['snapshots','스냅샷'],...(!groupAccess.enabled||canResource(vm,'manage')?[['settings','설정']]:[])]" :key="t[0]" :class="{active:tab===t[0]}" :disabled="busy" @click="tab=t[0];if(t[0]==='snapshots')loadSnapshots()">{{t[1]}}</button></div>
     <div v-if="tab==='overview'" class="grid-two"><section class="panel padded"><div class="eyebrow">COMPUTE</div><h2>자원 상태</h2><div class="kv"><div v-for="[key,value] in [['상태',vm.state],['vCPU',vm.cpus],['CPU 사용률',vm.state==='running'&&!vm.unreachable?percent(vm.cpu_percent):'—'],['할당 메모리',vm.memory_mib==null?'—':vm.memory_mib+' MiB'],['게스트 메모리 사용 / 전체',vm.state==='running'&&!vm.unreachable?guestMemory(vm):'—'],['게스트 메모리 사용률',vm.state==='running'&&!vm.unreachable?percent(vm.memory_percent):'—'],['호스트 상주 RAM',vm.state==='running'&&!vm.unreachable?bytes(vm.host_memory_resident_bytes):'—'],['RAW 디스크 할당 / 용량',vm.unreachable?'—':rawDisk(vm)],['디스크 가상 용량',bytes(vm.disk_bytes)] ]" :key="key" class="kv-row"><span>{{key}}</span><strong>{{value}}</strong></div></div><p class="muted">CPU는 할당된 vCPU 전체 대비 사용률입니다. 게스트 메모리는 VirtIO 통계를 켠 경우에만 표시됩니다. 호스트 상주 RAM에는 파일 캐시가 포함됩니다. RAW 디스크 할당량은 호스트 파일 블록 사용량이며 게스트 파일시스템 사용량과 다릅니다. RBD 할당량은 표시하지 않습니다.</p></section><section class="panel padded"><div class="eyebrow">NETWORK</div><h2>네트워크</h2><div class="kv"><div v-for="l in (vm.lans?.length?vm.lans:vm.lan?[vm.lan]:[])" :key="l.name" class="kv-row"><span>{{l.name||l.lan||'LAN'}}</span><strong>{{l.address||'—'}}</strong></div><div class="kv-row"><span>RX</span><strong>{{vm.network_stats?.rx_bytes??0}} bytes</strong></div><div class="kv-row"><span>TX</span><strong>{{vm.network_stats?.tx_bytes??0}} bytes</strong></div></div><p v-if="vm.error" class="error-banner">{{vm.error}}</p></section></div>
     <VMFileTransfer v-else-if="tab==='files'" :vm="vm" />
     <div v-else-if="tab==='settings'" class="grid-two">
-      <VMSettings :id="id" :stopped="stopped" :unreachable="vm.unreachable" :busy="busy" @busy="busy=$event" @saved="settingsSaved" />
+      <VMSettings :id="id" :node="vm.node" :stopped="stopped" :unreachable="vm.unreachable" :busy="busy" @busy="busy=$event" @saved="settingsSaved" />
       <VMAutostart v-if="canResource(vm,'manage')" :id="id" :stopped="stopped" :unreachable="vm.unreachable" :busy="busy" @busy="busy=$event" />
       <VMContainerEnv v-if="canResource(vm,'use_resource')" :id="id" :stopped="stopped" :unreachable="vm.unreachable" :busy="busy" @busy="busy=$event" />
       <section class="panel padded"><div class="eyebrow">OPTICAL DRIVE</div><h2>CD-ROM 미디어</h2><p class="mono">{{vm.cdrom||'비어 있음'}}</p><div v-if="canResource(vm,'use_resource')" class="actions"><select v-model="isoName" :disabled="busy || vm.unreachable || !['running','paused','stopped','failed'].includes(vm.state)"><option value="">ISO 선택</option><option v-for="image in isoImages" :key="image.name" :value="image.name">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB</option></select><button class="primary" :disabled="busy || vm.unreachable || !isoName || !['running','paused','stopped','failed'].includes(vm.state)" @click="changeIso(true)">연결</button><button class="button" :disabled="busy || vm.unreachable || !vm.cdrom || !['running','paused','stopped','failed'].includes(vm.state)" @click="changeIso(false)">분리</button></div><p class="muted">중지된 VM에서 변경하면 다음 시작에 적용됩니다.</p></section>
@@ -445,7 +489,7 @@ onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(docum
       <div class="console-input"><input v-model="snapshotId" placeholder="snap-... 작업 ID"><button class="button" @click="checkSnapshot">상태 조회</button></div>
       <pre v-if="snapshot" class="json-view">{{JSON.stringify(snapshot,null,2)}}</pre>
       <div v-if="!snapshots.length" class="empty">이 VM의 스냅샷이 없습니다.</div>
-      <div v-else class="table-scroll"><table><thead><tr><th>ID</th><th>종류</th><th>상태</th><th>부모</th><th>생성 시각</th><th>저장량</th><th>작업</th></tr></thead><tbody><tr v-for="item in snapshots" :key="item.id"><td class="mono">{{item.id}}</td><td>{{item.type==='incremental'?'증분':'전체'}}</td><td><span :class="['badge',item.state==='complete'?'good':item.state==='failed'?'bad':'warn']">{{item.state}}</span></td><td class="mono">{{item.parent||'—'}}</td><td>{{snapshotDate(item.created_at_unix_ms)}}</td><td>{{((item.stored_bytes||0)/1073741824).toFixed(2)}} GiB</td><td><div class="actions"><RouterLink v-if="canResource(vm,'use_resource')&&item.state==='complete'" class="button small" :to="{path:'/vms/new',query:{snapshot:item.id,node:item.node}}">템플릿으로 VM 생성</RouterLink><button v-if="canResource(vm,'delete')&&item.state!=='saving'" class="danger small" :disabled="busy" @click="removeSnapshot(item)">삭제</button></div></td></tr></tbody></table></div>
+      <div v-else class="table-scroll"><table><thead><tr><th>ID</th><th>종류</th><th>상태</th><th>부모</th><th>생성 시각</th><th>저장량</th><th>작업</th></tr></thead><tbody><tr v-for="item in snapshots" :key="item.id"><td class="mono">{{item.id}}</td><td>{{item.type==='incremental'?'증분':'전체'}}</td><td><span :class="['badge',item.state==='complete'?'good':item.state==='failed'?'bad':'warn']">{{item.state}}</span></td><td class="mono">{{item.parent||'—'}}</td><td>{{snapshotDate(item.created_at_unix_ms)}}</td><td>{{((item.stored_bytes||0)/1073741824).toFixed(2)}} GiB</td><td><div class="actions"><button v-if="canResource(vm,'manage')&&canResource(vm,'control')&&item.state==='complete'" class="button small" :disabled="busy||vm.unreachable||(!stopped&&(!['running','paused'].includes(vm.state)||!canResource(vm,'stop')))" @click="restoreSnapshot(item)">이 VM으로 복원</button><RouterLink v-if="canResource(vm,'use_resource')&&item.state==='complete'" class="button small" :to="{path:'/vms/new',query:{snapshot:item.id,node:item.node}}">템플릿으로 VM 생성</RouterLink><button v-if="canResource(vm,'delete')&&item.state!=='saving'" class="danger small" :disabled="busy" @click="removeSnapshot(item)">삭제</button></div></td></tr></tbody></table></div>
     </section>
   </template>
   <VMDeleteDialog ref="deleteDialog" @deleted="router.push('/vms')" />

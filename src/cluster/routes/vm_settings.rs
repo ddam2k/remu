@@ -36,6 +36,14 @@ struct Hardware {
     max_width: u16,
     max_height: u16,
     nic: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gpu_devices: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dxg_proxy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dxg_vram_max_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dxg_vram_fixed_mib: Option<u32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -90,6 +98,10 @@ fn settings(request: Request, guest: &Guest, editable: bool) -> Settings {
                     boot.max_height
                 },
                 nic: boot.nic,
+                gpu_devices: Some(boot.gpu_devices),
+                dxg_proxy: Some(boot.dxg_proxy),
+                dxg_vram_max_mib: Some(boot.dxg_vram_max_mib),
+                dxg_vram_fixed_mib: Some(boot.dxg_vram_fixed_mib),
             },
             boot: BootOptions {
                 firmware: boot.firmware,
@@ -191,6 +203,7 @@ pub(super) async fn update(
         .await
         .map_err(internal)?
         .ok_or_else(|| missing("VM not found"))?;
+    let node_name: String = row.get(4);
     let (mut request, mut guest, editable) = read_row(row)?;
     if !editable {
         return Err(conflict(
@@ -262,12 +275,39 @@ pub(super) async fn update(
         guest.lans.clear();
     }
     boot::validate(boot).map_err(|error| bad(error.to_string()))?;
+    let check_pci = !boot.gpu_devices.is_empty()
+        && original_request.boot.as_ref().is_none_or(|previous| previous.gpu_devices != boot.gpu_devices);
+    let check_dxg = boot.dxg_proxy
+        && original_request.boot.as_ref().is_none_or(|previous| !previous.dxg_proxy);
+    if check_pci || check_dxg {
+        let nodes = controller.nodes(&tx).await.map_err(internal)?;
+        let tracked = controller.tracked(&tx).await.map_err(internal)?;
+        let node = nodes.iter().find(|node| node.endpoint.name == node_name)
+            .ok_or_else(|| missing("VM node not found"))?;
+        let status = node.status(&tracked);
+        if check_dxg && !status.dxg_proxy_available {
+            return Err(conflict("DXG proxy is unavailable on the VM node"));
+        }
+        let devices = status.gpu_devices;
+        let mut groups = std::collections::BTreeSet::new();
+        for address in &boot.gpu_devices {
+            let device = devices.iter().find(|device| device.address == *address && device.available)
+                .ok_or_else(|| conflict(&format!("GPU {address} is unavailable on the VM node")))?;
+            if !groups.insert(device.iommu_group.clone()) {
+                return Err(bad("select at most one GPU per IOMMU group"));
+            }
+        }
+    }
     let no_network = boot.no_network;
     guest.name = request.name.clone();
     guest.cpus = Some(boot.cpus);
     guest.memory_mib = Some(boot.memory_mib);
     guest.memory_stats_enabled = boot.memory_stats;
     guest.graphics = boot.graphics;
+    guest.gpu_devices = boot.gpu_devices.clone();
+    guest.dxg_proxy = boot.dxg_proxy;
+    guest.dxg_vram_max_mib = boot.dxg_vram_max_mib;
+    guest.dxg_vram_fixed_mib = boot.dxg_vram_fixed_mib;
     guest.vram_mib = boot.graphics.then_some(boot.vram_mib);
     guest.max_width = boot.graphics.then_some(boot.max_width);
     guest.max_height = boot.graphics.then_some(boot.max_height);
@@ -321,6 +361,26 @@ fn apply(
     boot.max_width = hardware.max_width;
     boot.max_height = hardware.max_height;
     boot.nic = hardware.nic;
+    if let Some(devices) = hardware.gpu_devices {
+        boot.gpu_devices = devices;
+    }
+    if let Some(dxg_proxy) = hardware.dxg_proxy {
+        boot.dxg_proxy = dxg_proxy;
+    }
+    if let Some(max) = hardware.dxg_vram_max_mib {
+        boot.dxg_vram_max_mib = max;
+    }
+    if let Some(fixed) = hardware.dxg_vram_fixed_mib {
+        boot.dxg_vram_fixed_mib = fixed;
+    }
+    if !boot.dxg_proxy && hardware.dxg_proxy == Some(false) {
+        if hardware.dxg_vram_max_mib.is_none() {
+            boot.dxg_vram_max_mib = 0;
+        }
+        if hardware.dxg_vram_fixed_mib.is_none() {
+            boot.dxg_vram_fixed_mib = 0;
+        }
+    }
     boot.firmware = options.firmware;
     boot.order = options.order;
     boot.disk_controller = options.disk_controller;

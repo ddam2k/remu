@@ -19,9 +19,8 @@ pub(super) async fn list(
 ) -> Http<Json<Vec<RuleStatus>>> {
     auth(&controller, &headers)?;
     let rows = {
-        let slot = controller.db().await.map_err(internal)?;
-        slot.as_ref()
-            .unwrap()
+        let slot = controller.read_db().await.map_err(internal)?;
+        slot.client()
             .query(
                 "SELECT config FROM remu_cluster_ingress WHERE cluster=$1 ORDER BY name",
                 &[&controller.0.name],

@@ -83,6 +83,12 @@ pub(super) async fn resources(
             memory_available_mib: 0,
             disk_free_bytes: 0,
             guests: Vec::new(),
+            dxg_proxy_available: false,
+            gpu_devices: crate::gpu::inventory().into_iter().map(|mut device| {
+                device.available = false;
+                device.reason = "VM hosting is disabled on this networkonly node".into();
+                device
+            }).collect(),
             forwards: app.0.lans.forward_loads(),
         }));
     }
@@ -102,7 +108,7 @@ pub(super) async fn resources(
         memory_mib: memory_mib("MemTotal:").map_err(internal)?,
         disk_bytes,
     };
-    let guests = app
+    let guests: Vec<crate::api::Guest> = app
         .0
         .guests
         .lock()
@@ -110,6 +116,17 @@ pub(super) async fn resources(
         .values()
         .map(|entry| entry.state.lock().unwrap().guest())
         .collect();
+    let mut gpu_devices = crate::gpu::inventory();
+    let occupied: std::collections::BTreeSet<_> = gpu_devices.iter()
+        .filter(|device| guests.iter().any(|guest| !guest.state.finished() && guest.gpu_devices.contains(&device.address)))
+        .filter_map(|device| device.iommu_group.clone()).collect();
+    for device in &mut gpu_devices {
+        if device.iommu_group.as_ref().is_some_and(|group| occupied.contains(group)) {
+            device.available = false;
+            device.reason = "IOMMU group is assigned to an active VM".into();
+        }
+    }
+    let dxg_proxy_available = crate::dxg::available().is_ok();
     Ok(Json(NodeSample {
         instance: app.0.instance.clone(),
         network_only: false,
@@ -118,6 +135,8 @@ pub(super) async fn resources(
         memory_available_mib: memory_mib("MemAvailable:").map_err(internal)?,
         disk_free_bytes,
         guests,
+        gpu_devices,
+        dxg_proxy_available,
         forwards: app.0.lans.forward_loads(),
     }))
 }
@@ -154,6 +173,10 @@ pub(super) async fn inspect(
 ) -> Http<Json<DiskDemand>> {
     app.auth(&headers)?;
     boot::validate(&boot).map_err(bad)?;
+    crate::gpu::available(&boot.gpu_devices).map_err(|error| conflict(&format!("{error:#}")))?;
+    if boot.dxg_proxy {
+        crate::dxg::available().map_err(|error| conflict(&format!("{error:#}")))?;
+    }
     if !boot.shared_folder.is_empty() {
         crate::virtiofs::available().map_err(|error| {
             conflict(&format!(

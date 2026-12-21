@@ -7,16 +7,14 @@
 이 패키지는 Ubuntu 24.04 ARM64 기준으로 빌드했습니다. 호스트에는 systemd, Linux 브리지·VXLAN·TUN/TAP 지원과 아래 런타임 패키지가 필요합니다. ARM64 노드에서 `uname -m`은 `aarch64`를 출력해야 합니다.
 
 ```sh
-sudo apt-get update
-sudo apt-get install iproute2 libcephfs2 librados2 librbd1 libseccomp2 libcap-ng0
-test -c /dev/net/tun || sudo modprobe tun
-
 tar -xzf remu-networkonly-linux-arm64.tar.gz
 cd remu-networkonly-linux-arm64
 sha256sum -c SHA256SUMS
-sudo sh ./install.sh
+sudo sh ./install.sh --install-deps
 sudo systemctl status remud-networkonly.service --no-pager
 ```
+
+`--install-deps` 옵션은 `apt-get`으로 `iproute2`, `kmod`, `libcephfs2`, `librados2`, `librbd1`, `libseccomp2`, `libcap-ng0`을 설치합니다. 필요한 패키지가 이미 설치된 환경에서는 `sudo sh ./install.sh`만 실행하면 됩니다. 설치 스크립트는 `/dev/net/tun`이 없으면 `modprobe tun`으로 TUN/TAP 드라이버를 활성화합니다.
 
 설치 스크립트는 `/usr/local/bin/remud-networkonly`와 `remud-networkonly.service`를 설치하고 부팅 시 서비스가 시작되도록 등록합니다. API는 기본적으로 `127.0.0.1:8080`에서 수신합니다. 첫 실행 시 `/var/lib/remu-networkonly/api.token`을 생성합니다. 같은 설치 스크립트를 다시 실행하면 바이너리를 교체하고 기존 토큰으로 서비스를 재시작합니다.
 

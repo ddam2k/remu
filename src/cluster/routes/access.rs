@@ -206,8 +206,8 @@ async fn context(controller: &Controller, headers: &HeaderMap) -> Http<Context> 
     if !matches!(visibility.as_str(), "private" | "group" | "public") {
         return Err(bad("invalid visibility"));
     }
-    let slot = controller.db().await.map_err(internal)?;
-    let client = slot.as_ref().unwrap();
+    let slot = controller.read_db().await.map_err(internal)?;
+    let client = slot.client();
     let enabled = client
         .query_opt(
             "SELECT 1 FROM remu_access_enabled WHERE cluster=$1",
@@ -556,6 +556,7 @@ async fn artifact_register(
         group: body.group_id,
         owner: body.owner_id,
         visibility,
+        public_use: false,
         description: String::new(),
         name: body.name,
         node: Some(body.node),
@@ -658,17 +659,18 @@ async fn abandon_artifact(controller: &Controller, item: &Resource) -> Http<()> 
 
 async fn artifact_list(State(controller): State<Controller>) -> Http<Json<Value>> {
     let context = ctx()?;
-    let slot = controller.db().await.map_err(internal)?;
-    let client = slot.as_ref().unwrap();
+    let slot = controller.read_db().await.map_err(internal)?;
+    let client = slot.client();
+    let records: Vec<_> = client.query(&format!("{RECORD} WHERE cluster=$1 AND kind='artifact' AND NOT pending ORDER BY display_name"), &[&controller.0.name]).await.map_err(internal)?.into_iter().map(Resource::from_row).collect();
+    let access = ListAccess::load(client, &controller.0.name, &context, &records).await?;
     let mut items = Vec::new();
-    for row in client.query(&format!("{RECORD} WHERE cluster=$1 AND kind='artifact' AND NOT pending ORDER BY display_name"), &[&controller.0.name]).await.map_err(internal)? {
-        let item = Resource::from_row(row);
-        let permission = rights(client,&controller.0.name,&context,&item).await.map_err(internal)?;
-        if permission.view && visible_in_group(client,&controller.0.name,&context,&item).await.map_err(internal)? {
+    for item in records {
+        let permission = access.rights(&item);
+        if permission.view && access.visible(&item) {
             let mut value = json!({"id":item.key,"name":item.key,"path":item.reference,"node":item.node,"size_bytes":item.amount.disk_bytes});
-            decorate(&mut value,&item,permission,!context.actor.admin);
+            decorate(&mut value, &item, permission, !context.actor.admin);
             if let Some(group) = &context.view_group {
-                value["group_use"] = json!(group_can_use(client,&controller.0.name,&item,group,&context).await.is_ok());
+                value["group_use"] = json!(access.group_use(&item, group, permission));
             }
             items.push(value);
         }
@@ -879,8 +881,8 @@ async fn audit_list(State(controller): State<Controller>) -> Http<Json<Value>> {
         .filter(|(_, role)| *role == "group_admin")
         .map(|(group, _)| group.clone())
         .collect();
-    let slot = controller.db().await.map_err(internal)?;
-    let rows=slot.as_ref().unwrap().query("SELECT id,at::text,actor_id,group_id,target_group_id,action,resource,result,request_id,before_value,after_value,previous_group_id,service_id FROM remu_access_audit WHERE cluster=$1 AND ($2 OR actor_id=$3 OR group_id=ANY($4) OR target_group_id=ANY($4) OR previous_group_id=ANY($4)) ORDER BY id DESC LIMIT 300",&[&controller.0.name,&context.actor.admin,&context.actor.id,&admins]).await.map_err(internal)?;
+    let slot = controller.read_db().await.map_err(internal)?;
+    let rows=slot.client().query("SELECT id,at::text,actor_id,group_id,target_group_id,action,resource,result,request_id,before_value,after_value,previous_group_id,service_id FROM remu_access_audit WHERE cluster=$1 AND ($2 OR actor_id=$3 OR group_id=ANY($4) OR target_group_id=ANY($4) OR previous_group_id=ANY($4)) ORDER BY id DESC LIMIT 300",&[&controller.0.name,&context.actor.admin,&context.actor.id,&admins]).await.map_err(internal)?;
     let records = rows.into_iter().map(|row| {
         let actor: String = row.get(2);
         let group: Option<String> = row.get(3);
@@ -904,10 +906,9 @@ async fn audit_list(State(controller): State<Controller>) -> Http<Json<Value>> {
 
 async fn groups(State(controller): State<Controller>) -> Http<Json<Value>> {
     let context = ctx()?;
-    let slot = controller.db().await.map_err(internal)?;
+    let slot = controller.read_db().await.map_err(internal)?;
     let rows = slot
-        .as_ref()
-        .unwrap()
+        .client()
         .query(
             "SELECT id,name FROM remu_access_group WHERE cluster=$1 ORDER BY name,id",
             &[&controller.0.name],
@@ -981,10 +982,9 @@ async fn group_show(
 ) -> Http<Json<Group>> {
     let context = ctx()?;
     context.require_group(&group)?;
-    let slot = controller.db().await.map_err(internal)?;
+    let slot = controller.read_db().await.map_err(internal)?;
     let row = slot
-        .as_ref()
-        .unwrap()
+        .client()
         .query_opt(
             "SELECT name FROM remu_access_group WHERE cluster=$1 AND id=$2",
             &[&controller.0.name, &group],
@@ -1010,27 +1010,48 @@ async fn group_resources(
 ) -> Http<Json<Value>> {
     let context = ctx()?;
     context.require_group_admin(&group)?;
-    let slot = controller.db().await.map_err(internal)?;
-    let client = slot.as_ref().unwrap();
-    let rows = client
+    let slot = controller.read_db().await.map_err(internal)?;
+    let client = slot.client();
+    let items: Vec<_> = client
         .query(
             &format!("{RECORD} WHERE cluster=$1 AND group_id=$2 ORDER BY kind,display_name"),
             &[&controller.0.name, &group],
         )
         .await
-        .map_err(internal)?;
+        .map_err(internal)?
+        .into_iter()
+        .map(Resource::from_row)
+        .collect();
+    let parent_keys: Vec<_> = items
+        .iter()
+        .filter(|item| item.kind == "snapshot")
+        .filter_map(|item| item.reference.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let parents: HashMap<_, _> = client
+        .query(
+            &format!("{RECORD} WHERE cluster=$1 AND kind='vm' AND resource_key=ANY($2)"),
+            &[&controller.0.name, &parent_keys],
+        )
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .map(Resource::from_row)
+        .map(|item| (item.key.clone(), item))
+        .collect();
+    let access = ListAccess::load(
+        client,
+        &controller.0.name,
+        &context,
+        items.iter().chain(parents.values()),
+    )
+    .await?;
+    let allowed = allowed_nodes(client, &controller.0.name, &group).await?;
     let mut result = vec![];
-    for row in rows {
-        let mut item = Resource::from_row(row);
+    for mut item in items {
         let parent = if item.kind == "snapshot" {
-            resource(
-                client,
-                &controller.0.name,
-                "vm",
-                item.reference.as_deref().unwrap_or_default(),
-            )
-            .await
-            .map_err(internal)?
+            parents.get(item.reference.as_deref().unwrap_or_default())
         } else {
             None
         };
@@ -1040,14 +1061,7 @@ async fn group_resources(
         } else if item.kind == "snapshot" && !context.actor.admin {
             continue;
         }
-        let permission = rights(
-            client,
-            &controller.0.name,
-            &context,
-            parent.as_ref().unwrap_or(&item),
-        )
-        .await
-        .map_err(internal)?;
+        let permission = access.rights(parent.unwrap_or(&item));
         let Some(row) = client.query_opt("SELECT deleting FROM remu_access_resource WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&controller.0.name,&item.kind,&item.key]).await.map_err(internal)? else { continue };
         let deleting: bool = row.get(0);
         let state = if deleting {
@@ -1091,9 +1105,7 @@ async fn group_resources(
             None
         };
         let placement_allowed = match &item.node {
-            Some(node) => allowed_nodes(client, &controller.0.name, &group)
-                .await?
-                .is_none_or(|nodes| nodes.contains(node)),
+            Some(node) => allowed.as_ref().is_none_or(|nodes| nodes.contains(node)),
             None => true,
         };
         let parent_vm = if item.kind == "snapshot" && context.actor.admin {
@@ -1106,7 +1118,7 @@ async fn group_resources(
         } else {
             None
         };
-        result.push(json!({"id":id,"kind":item.kind,"name":if permission.view{Some(item.name)}else{None},"group_id":item.group,"owner_id":if permission.view{Some(item.owner)}else{None},"state":state,"permissions":permission,"dependent":dependent,"dependencies":dependencies,"snapshot_count":snapshot_count,"placement_allowed":placement_allowed,"node":if permission.view{item.node}else{None},"visibility":if permission.view{Some(item.visibility)}else{None},"description":if permission.view{Some(item.description)}else{None},"parent_vm":parent_vm,"service_group":service_group,"amount":item.amount}));
+        result.push(json!({"id":id,"kind":item.kind,"name":if permission.view{Some(item.name)}else{None},"group_id":item.group,"owner_id":if permission.view{Some(item.owner)}else{None},"state":state,"permissions":permission,"dependent":dependent,"dependencies":dependencies,"snapshot_count":snapshot_count,"placement_allowed":placement_allowed,"node":if permission.view{item.node}else{None},"visibility":if permission.view{Some(item.visibility)}else{None},"public_use":permission.view && item.public_use,"description":if permission.view{Some(item.description)}else{None},"parent_vm":parent_vm,"service_group":service_group,"amount":item.amount}));
     }
     Ok(Json(json!(result)))
 }
@@ -1166,8 +1178,8 @@ async fn group_deletion_blockers(
     Path(group): Path<String>,
 ) -> Http<Json<Value>> {
     ctx()?.require_admin()?;
-    let slot = controller.db().await.map_err(internal)?;
-    let client = slot.as_ref().unwrap();
+    let slot = controller.read_db().await.map_err(internal)?;
+    let client = slot.client();
     if client
         .query_opt(
             "SELECT 1 FROM remu_access_group WHERE cluster=$1 AND id=$2",
@@ -1231,8 +1243,8 @@ async fn member_list(
     Path(group): Path<String>,
 ) -> Http<Json<Value>> {
     ctx()?.require_group_admin(&group)?;
-    let slot = controller.db().await.map_err(internal)?;
-    let rows = slot.as_ref().unwrap().query("SELECT user_id,role FROM remu_access_member WHERE cluster=$1 AND group_id=$2 ORDER BY user_id", &[&controller.0.name, &group]).await.map_err(internal)?;
+    let slot = controller.read_db().await.map_err(internal)?;
+    let rows = slot.client().query("SELECT user_id,role FROM remu_access_member WHERE cluster=$1 AND group_id=$2 ORDER BY user_id", &[&controller.0.name, &group]).await.map_err(internal)?;
     Ok(Json(json!(
         rows.into_iter()
             .map(|r| json!({"user_id": r.get::<_,String>(0), "role": r.get::<_,String>(1)}))
@@ -1357,9 +1369,9 @@ async fn quota_show(
     Path(group): Path<String>,
 ) -> Http<Json<Value>> {
     ctx()?.require_group(&group)?;
-    let slot = controller.db().await.map_err(internal)?;
+    let slot = controller.read_db().await.map_err(internal)?;
     Ok(Json(quota_response(
-        quota(slot.as_ref().unwrap(), &controller.0.name, &group).await?,
+        quota(slot.client(), &controller.0.name, &group).await?,
     )))
 }
 
@@ -1427,9 +1439,9 @@ async fn node_policy_show(
     Path(group): Path<String>,
 ) -> Http<Json<NodePolicy>> {
     ctx()?.require_group(&group)?;
-    let slot = controller.db().await.map_err(internal)?;
+    let slot = controller.read_db().await.map_err(internal)?;
     Ok(Json(
-        match allowed_nodes(slot.as_ref().unwrap(), &controller.0.name, &group).await? {
+        match allowed_nodes(slot.client(), &controller.0.name, &group).await? {
             None => NodePolicy {
                 mode: "all".into(),
                 node_ids: vec![],
@@ -1516,6 +1528,7 @@ pub(in crate::cluster) struct Resource {
     pub group: String,
     pub owner: String,
     pub visibility: String,
+    pub public_use: bool,
     pub name: String,
     pub description: String,
     pub node: Option<String>,
@@ -1524,7 +1537,7 @@ pub(in crate::cluster) struct Resource {
     pub pending: bool,
 }
 
-const RECORD: &str = "SELECT kind,resource_key,group_id,owner_id,visibility,display_name,node,reference,cpus,memory_mib,disk_bytes,vms,pending,description FROM remu_access_resource";
+const RECORD: &str = "SELECT kind,resource_key,group_id,owner_id,visibility,display_name,node,reference,cpus,memory_mib,disk_bytes,vms,pending,description,public_use FROM remu_access_resource";
 
 impl Resource {
     fn from_row(r: tokio_postgres::Row) -> Self {
@@ -1534,6 +1547,7 @@ impl Resource {
             group: r.get(2),
             owner: r.get(3),
             visibility: r.get(4),
+            public_use: r.get(14),
             name: r.get(5),
             node: r.get(6),
             reference: r.get(7),
@@ -1546,6 +1560,10 @@ impl Resource {
             pending: r.get(12),
             description: r.get(13),
         }
+    }
+
+    fn supports_public_use(&self) -> bool {
+        self.kind == "raw" || (self.kind == "network" && self.key == "default")
     }
 }
 
@@ -1599,6 +1617,24 @@ async fn rights(
         return Ok(Rights::admin());
     }
     let members = memberships(client, cluster, &context.actor).await?;
+    let shares = if item.visibility != "private" {
+        client.query("SELECT recipient_group_id,permission FROM remu_access_share WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&cluster,&item.kind,&item.key]).await?
+            .into_iter().map(|row| (row.get(0), row.get(1))).collect()
+    } else {
+        Vec::new()
+    };
+    Ok(resource_rights(context, item, &members, &shares))
+}
+
+fn resource_rights(
+    context: &Context,
+    item: &Resource,
+    members: &HashMap<String, String>,
+    shares: &[(String, String)],
+) -> Rights {
+    if context.actor.admin {
+        return Rights::admin();
+    }
     let member = members.contains_key(&item.group);
     let owner = context.actor.id == item.owner
         && member
@@ -1607,20 +1643,18 @@ async fn rights(
         .get(&item.group)
         .is_some_and(|role| role == "group_admin");
     let shared = item.visibility != "private";
-    let mut view = owner || (shared && member);
-    let mut use_resource = owner;
+    let mut view = item.public_use || owner || (shared && member);
+    let mut use_resource = item.public_use || owner;
     if shared {
-        let rows = client.query("SELECT recipient_group_id,permission FROM remu_access_share WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&cluster,&item.kind,&item.key]).await?;
-        for row in rows {
-            let group: String = row.get(0);
-            if members.contains_key(&group) {
+        for (group, permission) in shares {
+            if members.contains_key(group) {
                 view = true;
-                use_resource |= row.get::<_, String>(1) == "use";
+                use_resource |= permission == "use";
             }
         }
     }
     if item.kind == "network" && item.key == "default" {
-        return Ok(Rights {
+        return Rights {
             view,
             use_resource: use_resource && shared,
             manage: false,
@@ -1628,9 +1662,9 @@ async fn rights(
             control: false,
             stop: false,
             share: false,
-        });
+        };
     }
-    Ok(Rights {
+    Rights {
         view,
         use_resource,
         manage: owner,
@@ -1638,25 +1672,7 @@ async fn rights(
         control: use_resource || (shared && group_admin),
         stop: use_resource || group_admin,
         share: shared && (owner || group_admin),
-    })
-}
-
-async fn visible_in_group(
-    client: &impl GenericClient,
-    cluster: &str,
-    context: &Context,
-    item: &Resource,
-) -> anyhow::Result<bool> {
-    let Some(group) = &context.view_group else {
-        return Ok(true);
-    };
-    if &item.group == group {
-        return Ok(true);
     }
-    if item.visibility == "private" {
-        return Ok(false);
-    }
-    Ok(client.query_opt("SELECT 1 FROM remu_access_share WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND recipient_group_id=$4", &[&cluster,&item.kind,&item.key,group]).await?.is_some())
 }
 
 #[derive(Clone, Copy)]
@@ -1791,7 +1807,7 @@ pub(in crate::cluster) async fn reserve_resource(
 ) -> Http<()> {
     let (limits, allocated, pending) = quota(client, cluster, &item.group).await?;
     limits.check(allocated, pending, item.amount)?;
-    let n = client.execute("INSERT INTO remu_access_resource(cluster,kind,resource_key,group_id,owner_id,visibility,display_name,node,reference,cpus,memory_mib,disk_bytes,vms,pending) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT DO NOTHING", &[&cluster,&item.kind,&item.key,&item.group,&item.owner,&item.visibility,&item.name,&item.node,&item.reference,&item.amount.cpus,&item.amount.memory_mib,&item.amount.disk_bytes,&item.amount.vms,&item.pending]).await.map_err(internal)?;
+    let n = client.execute("INSERT INTO remu_access_resource(cluster,kind,resource_key,group_id,owner_id,visibility,display_name,node,reference,cpus,memory_mib,disk_bytes,vms,pending,public_use) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT DO NOTHING", &[&cluster,&item.kind,&item.key,&item.group,&item.owner,&item.visibility,&item.name,&item.node,&item.reference,&item.amount.cpus,&item.amount.memory_mib,&item.amount.disk_bytes,&item.amount.vms,&item.pending,&item.public_use]).await.map_err(internal)?;
     if n == 0 {
         return Err(conflict("resource name already exists"));
     }
@@ -1866,6 +1882,7 @@ fn resource_from(
             .ok_or_else(|| bad("group_id required"))?,
         owner: context.actor.id.clone(),
         visibility: context.visibility.clone(),
+        public_use: false,
         description: String::new(),
         name,
         node,
@@ -1881,6 +1898,8 @@ struct Visibility {
     visibility: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    public_use: Option<bool>,
 }
 
 fn route_key(kind: &str, id: &str) -> Http<String> {
@@ -1929,8 +1948,20 @@ async fn visibility_update(
     if item.pending {
         return Err(conflict("resource operation pending"));
     }
+    if body.public_use == Some(true) && (body.visibility != "public" || !item.supports_public_use())
+    {
+        return Err(bad(
+            "public use requires a public RAW image or default network",
+        ));
+    }
+    let public_use = body.visibility == "public" && body.public_use.unwrap_or(item.public_use);
     if body.visibility == "private" {
-        if shared_dependencies(&tx, &controller.0.name, &item, None).await? {
+        if shared_dependencies(&tx, &controller.0.name, &item, None).await?
+            || (item.public_use
+                && item.kind == "network"
+                && item.key == "default"
+                && has_dependents(&tx, &controller.0.name, &item).await?)
+        {
             return Err(conflict("share_in_use"));
         }
         tx.execute(
@@ -1939,8 +1970,13 @@ async fn visibility_update(
         )
         .await
         .map_err(internal)?;
+    } else if item.public_use
+        && !public_use
+        && public_dependencies_without_share(&tx, &controller.0.name, &item).await?
+    {
+        return Err(conflict("share_in_use"));
     }
-    tx.execute("UPDATE remu_access_resource SET visibility=$4,description=$5 WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&controller.0.name,&kind,&key,&body.visibility,&body.description]).await.map_err(internal)?;
+    tx.execute("UPDATE remu_access_resource SET visibility=$4,description=$5,public_use=$6 WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&controller.0.name,&kind,&key,&body.visibility,&body.description,&public_use]).await.map_err(internal)?;
     if kind == "vm" {
         tx.execute("UPDATE remu_access_resource SET visibility=$3,description=$4 WHERE cluster=$1 AND kind='snapshot' AND reference=$2", &[&controller.0.name,&key,&body.visibility,&body.description]).await.map_err(internal)?;
     }
@@ -2068,7 +2104,8 @@ async fn change_share(
     if item.visibility == "private" {
         return Err(conflict("change visibility before sharing"));
     }
-    if permission != Some("use")
+    if !item.public_use
+        && permission != Some("use")
         && shared_dependencies(&tx, &controller.0.name, &item, Some(group)).await?
     {
         return Err(conflict("share_in_use"));
@@ -2102,6 +2139,38 @@ async fn shared_dependencies(
     Ok(client.query_opt("SELECT 1 FROM remu_access_dependency d JOIN remu_access_resource r ON r.cluster=d.cluster AND r.kind=d.consumer_kind AND r.resource_key=d.consumer_key WHERE d.cluster=$1 AND ((d.target_kind=$2 AND d.target_key=$3) OR ($2='vm' AND d.target_kind='snapshot' AND EXISTS(SELECT 1 FROM remu_access_resource s WHERE s.cluster=d.cluster AND s.kind='snapshot' AND s.resource_key=d.target_key AND s.reference=$3))) AND ($4::text IS NULL OR r.group_id=$4) AND (r.group_id<>$5 OR r.owner_id<>$6) LIMIT 1",&[&cluster,&item.kind,&item.key,&recipient,&item.group,&item.owner]).await.map_err(internal)?.is_some())
 }
 
+// Revoking public use may leave existing consumers authorized by their owner
+// relationship or an explicit use share. Reject only revocations that would
+// invalidate a recorded dependency.
+async fn public_dependencies_without_share(
+    client: &impl GenericClient,
+    cluster: &str,
+    item: &Resource,
+) -> Http<bool> {
+    let default_network = item.kind == "network" && item.key == "default";
+    Ok(client
+        .query_opt(
+            "SELECT 1 FROM remu_access_dependency d JOIN remu_access_resource r
+         ON r.cluster=d.cluster AND r.kind=d.consumer_kind AND r.resource_key=d.consumer_key
+         WHERE d.cluster=$1 AND d.target_kind=$2 AND d.target_key=$3
+           AND ($4 OR r.group_id<>$5 OR r.owner_id<>$6)
+           AND NOT EXISTS (SELECT 1 FROM remu_access_share s
+               WHERE s.cluster=d.cluster AND s.kind=d.target_kind AND s.resource_key=d.target_key
+                 AND s.recipient_group_id=r.group_id AND s.permission='use') LIMIT 1",
+            &[
+                &cluster,
+                &item.kind,
+                &item.key,
+                &default_network,
+                &item.group,
+                &item.owner,
+            ],
+        )
+        .await
+        .map_err(internal)?
+        .is_some())
+}
+
 pub(super) async fn has_dependents(
     client: &impl GenericClient,
     cluster: &str,
@@ -2126,18 +2195,14 @@ async fn set_dependencies(
 
 async fn catalog(State(controller): State<Controller>) -> Http<Json<Value>> {
     let context = ctx()?;
-    let slot = controller.db().await.map_err(internal)?;
-    let client = slot.as_ref().unwrap();
-    let rows = client.query(&format!("{RECORD} WHERE cluster=$1 AND visibility='public' AND NOT pending AND (kind<>'vm' OR vms>0) AND kind<>'snapshot' ORDER BY display_name"), &[&controller.0.name]).await.map_err(internal)?;
+    let slot = controller.read_db().await.map_err(internal)?;
+    let client = slot.client();
+    let items: Vec<_> = client.query(&format!("{RECORD} WHERE cluster=$1 AND visibility='public' AND NOT pending AND (kind<>'vm' OR vms>0) AND kind<>'snapshot' ORDER BY display_name"), &[&controller.0.name]).await.map_err(internal)?.into_iter().map(Resource::from_row).collect();
+    let access = ListAccess::load(client, &controller.0.name, &context, &items).await?;
     let mut records = Vec::new();
-    for row in rows {
-        let item = Resource::from_row(row);
-        let mut value = json!({"kind":item.kind,"name":item.name,"description":item.description});
-        if rights(client, &controller.0.name, &context, &item)
-            .await
-            .map_err(internal)?
-            .view
-        {
+    for item in items {
+        let mut value = json!({"kind":item.kind,"name":item.name,"description":item.description,"public_use":item.public_use});
+        if access.rights(&item).view {
             let page = match item.kind.as_str() {
                 "vm" => Some("vms"),
                 "network" => Some("networks"),
@@ -2218,6 +2283,7 @@ async fn adopt_resource(
         group: body.group_id.clone(),
         owner: body.owner_id.clone(),
         visibility: "private".into(),
+        public_use: false,
         description: String::new(),
         name: body.display_name.unwrap_or_else(|| id.clone()),
         node: None,
@@ -2527,6 +2593,7 @@ async fn adopt_resource(
                 group: item.group.clone(),
                 owner: item.owner.clone(),
                 visibility: item.visibility.clone(),
+                public_use: false,
                 description: String::new(),
                 name: snapshot.id,
                 node: Some(snapshot.node),
@@ -2624,6 +2691,7 @@ async fn adopt_legacy_snapshots(
             group: body.group_id,
             owner: body.owner_id,
             visibility: "private".into(),
+            public_use: false,
             description: String::new(),
             name,
             node: Some(selected.node.clone()),
@@ -2664,6 +2732,7 @@ async fn adopt_legacy_snapshots(
                 group: parent.group.clone(),
                 owner: parent.owner.clone(),
                 visibility: parent.visibility.clone(),
+                public_use: false,
                 description: parent.description.clone(),
                 name: snapshot.id.clone(),
                 node: Some(snapshot.node.clone()),
@@ -2843,7 +2912,7 @@ async fn transfer_resources(
                 if consumer_group == target_group && consumer_owner == target_owner {
                     continue;
                 }
-                let shared = current_target.visibility != "private"
+                let shared = current_target.public_use || current_target.visibility != "private"
                     && tx.query_opt("SELECT 1 FROM remu_access_share WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND recipient_group_id=$4 AND permission='use'",&[cluster,&current_target.kind,&current_target.key,consumer_group]).await.map_err(internal)?.is_some();
                 if !shared || current_consumer.pending || current_target.pending {
                     return Err(conflict(
@@ -2917,6 +2986,7 @@ fn decorate(value: &mut Value, item: &Resource, rights: Rights, restricted: bool
         object.insert("group_id".into(), json!(item.group));
         object.insert("owner_id".into(), json!(item.owner));
         object.insert("visibility".into(), json!(item.visibility));
+        object.insert("public_use".into(), json!(item.public_use));
         object.insert("description".into(), json!(item.description));
         object.insert("permissions".into(), json!(rights));
     }
@@ -2990,53 +3060,60 @@ async fn filter_list(
     let Some(items) = value.as_array_mut() else {
         return Err(internal("expected a resource list"));
     };
-    let slot = controller.db().await.map_err(internal)?;
-    let client = slot.as_ref().unwrap();
-    let mut filtered = Vec::new();
-    for mut entry in items.drain(..) {
+    let key_for = |entry: &Value| {
+        if kind == "snapshot" {
+            return entry
+                .get("vm_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+        }
         let id = entry
             .get("id")
             .or_else(|| entry.get("name"))
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let key = if kind == "raw" {
+        if kind == "raw" {
             format!("{}/{id}", node.unwrap_or_default())
         } else {
             id.to_owned()
-        };
-        let item = if kind == "snapshot" {
-            let vm = entry
-                .get("vm_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            resource(client, &controller.0.name, "vm", vm)
-                .await
-                .map_err(internal)?
-        } else {
-            resource(client, &controller.0.name, kind, &key)
-                .await
-                .map_err(internal)?
-        };
-        if let Some(item) = item {
-            let rights = rights(client, &controller.0.name, context, &item)
-                .await
-                .map_err(internal)?;
-            if rights.view
-                && visible_in_group(client, &controller.0.name, context, &item)
-                    .await
-                    .map_err(internal)?
-            {
+        }
+    };
+    let keys: Vec<_> = items
+        .iter()
+        .map(key_for)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let lookup_kind = if kind == "snapshot" { "vm" } else { kind };
+    let slot = controller.read_db().await.map_err(internal)?;
+    let client = slot.client();
+    let cluster = &controller.0.name;
+    let records = client
+        .query(
+            &format!("{RECORD} WHERE cluster=$1 AND kind=$2 AND resource_key=ANY($3)"),
+            &[cluster, &lookup_kind, &keys],
+        )
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .map(Resource::from_row)
+        .map(|item| (item.key.clone(), item))
+        .collect::<HashMap<_, _>>();
+    let access = ListAccess::load(client, cluster, context, records.values()).await?;
+    let mut filtered = Vec::new();
+    for mut entry in items.drain(..) {
+        let key = key_for(&entry);
+        if let Some(item) = records.get(&key) {
+            let rights = access.rights(item);
+            if rights.view && access.visible(item) {
                 if kind == "snapshot" {
-                    decorate_snapshot(&mut entry, &item, rights, !context.actor.admin);
+                    decorate_snapshot(&mut entry, item, rights, !context.actor.admin);
                 } else {
-                    decorate(&mut entry, &item, rights, !context.actor.admin);
+                    decorate(&mut entry, item, rights, !context.actor.admin);
                 }
                 if let Some(group) = &context.view_group {
-                    entry["group_use"] = json!(
-                        group_can_use(client, &controller.0.name, &item, group, context)
-                            .await
-                            .is_ok()
-                    );
+                    entry["group_use"] = json!(access.group_use(item, group, rights));
                 }
                 filtered.push(entry);
             }
@@ -3046,6 +3123,81 @@ async fn filter_list(
     }
     *items = filtered;
     Ok(())
+}
+
+struct ListAccess<'a> {
+    context: &'a Context,
+    members: HashMap<String, String>,
+    shares: HashMap<String, HashMap<String, Vec<(String, String)>>>,
+}
+
+impl<'a> ListAccess<'a> {
+    async fn load<'b>(
+        client: &impl GenericClient,
+        cluster: &str,
+        context: &'a Context,
+        items: impl IntoIterator<Item = &'b Resource>,
+    ) -> Http<Self> {
+        let members = if context.actor.admin {
+            HashMap::new()
+        } else {
+            memberships(client, cluster, &context.actor)
+                .await
+                .map_err(internal)?
+        };
+        let mut shares: HashMap<String, HashMap<String, Vec<(String, String)>>> = HashMap::new();
+        if !context.actor.admin || context.view_group.is_some() {
+            let (kinds, keys): (Vec<_>, Vec<_>) = items
+                .into_iter()
+                .map(|item| (item.kind.clone(), item.key.clone()))
+                .unzip();
+            for row in client.query("SELECT kind,resource_key,recipient_group_id,permission FROM remu_access_share
+                WHERE cluster=$1 AND (kind,resource_key) IN (SELECT * FROM unnest($2::text[],$3::text[]))", &[&cluster,&kinds,&keys]).await.map_err(internal)? {
+                shares.entry(row.get(0)).or_default().entry(row.get(1)).or_default().push((row.get(2),row.get(3)));
+            }
+        }
+        Ok(Self {
+            context,
+            members,
+            shares,
+        })
+    }
+
+    fn shares(&self, item: &Resource) -> &[(String, String)] {
+        self.shares
+            .get(&item.kind)
+            .and_then(|shares| shares.get(&item.key))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn rights(&self, item: &Resource) -> Rights {
+        resource_rights(self.context, item, &self.members, self.shares(item))
+    }
+
+    fn visible(&self, item: &Resource) -> bool {
+        self.context.view_group.as_ref().is_none_or(|group| {
+            item.public_use
+                || item.group == *group
+                || (item.visibility != "private"
+                    && self
+                        .shares(item)
+                        .iter()
+                        .any(|(recipient, _)| recipient == group))
+        })
+    }
+
+    fn group_use(&self, item: &Resource, group: &str, rights: Rights) -> bool {
+        let own_group = !(item.kind == "network" && item.key == "default")
+            && item.group == group
+            && (self.context.actor.admin || self.context.actor.id == item.owner);
+        let share = item.visibility != "private"
+            && self
+                .shares(item)
+                .iter()
+                .any(|(recipient, permission)| recipient == group && permission == "use");
+        !item.pending && rights.use_resource && (item.public_use || own_group || share)
+    }
 }
 
 fn resource_route(parts: &[&str]) -> Option<(&'static str, Option<String>, bool)> {
@@ -3176,29 +3328,24 @@ async fn guard(
         let allowed = eligible_for_context(controller, context).await?;
         let mut visible = allowed.clone();
         if let Some(visible) = visible.as_mut() {
-            let slot = controller.db().await.map_err(internal)?;
-            let client = slot.as_ref().unwrap();
-            for row in client
+            let slot = controller.read_db().await.map_err(internal)?;
+            let client = slot.client();
+            let items: Vec<_> = client
                 .query(
                     &format!("{RECORD} WHERE cluster=$1 AND node IS NOT NULL"),
                     &[&controller.0.name],
                 )
                 .await
                 .map_err(internal)?
-            {
-                let item = Resource::from_row(row);
-                if rights(client, &controller.0.name, context, &item)
-                    .await
-                    .map_err(internal)?
-                    .use_resource
-                    && visible_in_group(client, &controller.0.name, context, &item)
-                        .await
-                        .map_err(internal)?
-                {
+                .into_iter()
+                .map(Resource::from_row)
+                .collect();
+            let access = ListAccess::load(client, &controller.0.name, context, &items).await?;
+            for item in items {
+                let permission = access.rights(&item);
+                if permission.use_resource && access.visible(&item) {
                     if let Some(group) = &context.view_group
-                        && group_can_use(client, &controller.0.name, &item, group, context)
-                            .await
-                            .is_err()
+                        && !access.group_use(&item, group, permission)
                     {
                         continue;
                     }
@@ -3277,17 +3424,16 @@ async fn guard(
         && method == Method::GET
         && (!context.actor.admin || context.view_group.is_some())
     {
-        let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+        let (all_nodes, tracked) = controller.inventory().await.map_err(internal)?;
         let eligible = eligible_for_context(controller, context).await?;
-        let nodes = nodes
-            .into_iter()
+        let nodes = all_nodes
+            .iter()
             .filter(|node| {
                 eligible
                     .as_ref()
                     .is_none_or(|allowed| allowed.contains(&node.endpoint.name))
             })
             .collect::<Vec<_>>();
-        let (all_nodes, _) = controller.inventory().await.map_err(internal)?;
         let mut visible = serde_json::to_value(guests(&all_nodes, &tracked)).map_err(internal)?;
         filter_list(controller, context, "vm", None, &mut visible).await?;
         let vms = visible.as_array().unwrap();
@@ -3301,33 +3447,37 @@ async fn guard(
         && (!context.actor.admin || context.view_group.is_some())
     {
         return rewrite_response(next.run(request).await, async |value| {
-            let slot = controller.db().await.map_err(internal)?;
-            let client = slot.as_ref().unwrap();
-            let mut visible = Vec::new();
-            for mut entry in value
+            let slot = controller.read_db().await.map_err(internal)?;
+            let client = slot.client();
+            let entries = value
                 .as_array_mut()
-                .ok_or_else(|| internal("expected attachments"))?
-                .drain(..)
-            {
-                let Some(item) = resource(
-                    client,
-                    &controller.0.name,
-                    "vm",
-                    entry["vm_id"].as_str().unwrap_or_default(),
+                .ok_or_else(|| internal("expected attachments"))?;
+            let keys: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| entry["vm_id"].as_str().map(str::to_owned))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let records: HashMap<_, _> = client
+                .query(
+                    &format!("{RECORD} WHERE cluster=$1 AND kind='vm' AND resource_key=ANY($2)"),
+                    &[&controller.0.name, &keys],
                 )
                 .await
                 .map_err(internal)?
-                else {
+                .into_iter()
+                .map(Resource::from_row)
+                .map(|item| (item.key.clone(), item))
+                .collect();
+            let access =
+                ListAccess::load(client, &controller.0.name, context, records.values()).await?;
+            let mut visible = Vec::new();
+            for mut entry in entries.drain(..) {
+                let Some(item) = records.get(entry["vm_id"].as_str().unwrap_or_default()) else {
                     continue;
                 };
-                let permission = rights(client, &controller.0.name, context, &item)
-                    .await
-                    .map_err(internal)?;
-                if permission.use_resource
-                    && visible_in_group(client, &controller.0.name, context, &item)
-                        .await
-                        .map_err(internal)?
-                {
+                let permission = access.rights(item);
+                if permission.use_resource && access.visible(item) {
                     entry["vm_name"] = json!(item.name);
                     visible.push(entry);
                 }
@@ -4351,6 +4501,8 @@ fn redact_node(value: &mut Value) {
                     | "network_ready"
                     | "network_only"
                     | "container_vms"
+                    | "gpu_devices"
+                    | "dxg_proxy_available"
             )
         });
     }
@@ -4363,8 +4515,8 @@ async fn eligible_for_context(
     if context.actor.admin && context.view_group.is_none() {
         return Ok(None);
     }
-    let slot = controller.db().await.map_err(internal)?;
-    let client = slot.as_ref().unwrap();
+    let slot = controller.read_db().await.map_err(internal)?;
+    let client = slot.client();
     let groups: Vec<_> = context
         .view_group
         .iter()
@@ -4655,9 +4807,9 @@ async fn network_policy_show(
     Path(group): Path<String>,
 ) -> Http<Json<GroupNetworkPolicy>> {
     ctx()?.require_group(&group)?;
-    let slot = controller.db().await.map_err(internal)?;
+    let slot = controller.read_db().await.map_err(internal)?;
     Ok(Json(
-        network_policy(slot.as_ref().unwrap(), &controller.0.name, &group).await?,
+        network_policy(slot.client(), &controller.0.name, &group).await?,
     ))
 }
 async fn network_policy_update(
@@ -5160,6 +5312,9 @@ async fn group_can_use(
     let actor_rights = rights(client, cluster, context, item)
         .await
         .map_err(internal)?;
+    if item.public_use && actor_rights.use_resource {
+        return Ok(());
+    }
     if !(item.kind == "network" && item.key == "default")
         && item.group == group
         && actor_rights.use_resource
@@ -5545,6 +5700,7 @@ pub(in crate::cluster) async fn reserve_vm(
             group: admission.group.clone(),
             owner: admission.owner.clone(),
             visibility: admission.visibility.clone(),
+            public_use: false,
             description: String::new(),
             name: admission.display_name.clone(),
             node: guest.node.clone(),
@@ -5579,6 +5735,7 @@ pub(in crate::cluster) async fn reserve_vm(
                 group: admission.group.clone(),
                 owner: admission.owner.clone(),
                 visibility: "private".into(),
+                public_use: false,
                 description: String::new(),
                 name: name.clone(),
                 node: Some(node.into()),
@@ -6040,6 +6197,7 @@ pub(super) async fn reserve_snapshot(
         group: parent.group,
         owner: parent.owner,
         visibility: parent.visibility,
+        public_use: false,
         description: String::new(),
         name: key.clone(),
         node: Some(row.get(1)),
@@ -6278,6 +6436,8 @@ mod tests {
             token: "test".into(),
             database: database.parse()?,
             client: tokio::sync::Mutex::new(None),
+            read_pool: crate::cluster::db::ReadPool::new(),
+            gpu_observations: Default::default(),
             local_iso_node: None,
             ingress: crate::cluster::ingress::Ingress::new(Ipv4Addr::LOCALHOST.into())?,
             agent: ureq::Agent::config_builder()
@@ -6301,6 +6461,7 @@ mod tests {
             group: "a".into(),
             owner: "owner".into(),
             visibility: "group".into(),
+            public_use: false,
             description: String::new(),
             name: "vm".into(),
             node: None,
@@ -6372,6 +6533,83 @@ mod tests {
         tx.execute("UPDATE remu_access_operation SET started_at=started_at+interval '1 microsecond',detail='{\"replacement\":true}'::jsonb WHERE cluster=$1 AND kind='artifact' AND resource_key=$2", &[&cluster,&artifact.key]).await?;
         tx.commit().await?;
         drop(slot);
+        let mut view = context.clone();
+        view.view_group = Some("b".into());
+        let mut entries = json!([{"id":"vm-test","name":"vm","node":"one"},{"id":"unregistered"}]);
+        filter_list(&controller, &view, "vm", None, &mut entries)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.1))?;
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["permissions"]["use_resource"], true);
+        assert_eq!(entries[0]["group_use"], true);
+        let mut snapshots = json!([{"id":"snapshot-one","vm_id":"vm-test"},{"id":"snapshot-two","vm_id":"vm-test"}]);
+        filter_list(&controller, &view, "snapshot", None, &mut snapshots)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.1))?;
+        assert_eq!(snapshots.as_array().unwrap().len(), 2);
+        assert_eq!(snapshots[1]["group_id"], "a");
+        let mut admin_context = context.clone();
+        admin_context.actor.admin = true;
+        let Json(resources) = CONTEXT
+            .scope(
+                admin_context,
+                group_resources(State(controller.clone()), Path("a".into())),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!(error.1))?;
+        assert!(resources.as_array().unwrap().iter().any(
+            |resource| resource["id"] == "vm-test" && resource["permissions"]["manage"] == true
+        ));
+        let started = inventory_cache::started_at(&controller)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.1))?;
+        inventory_cache::store(&controller, "snapshots", snapshots.clone(), started)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.1))?;
+        inventory_cache::store(&controller, "snapshots", json!([]), started - 1.0)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.1))?;
+        let mut headers = HeaderMap::new();
+        assert!(
+            inventory_cache::read(&controller, &headers, "snapshots")
+                .await
+                .map_err(|error| anyhow::anyhow!(error.1))?
+                .is_none()
+        );
+        headers.insert("x-remu-inventory-cache", "true".parse()?);
+        assert_eq!(
+            inventory_cache::read(&controller, &headers, "snapshots")
+                .await
+                .map_err(|error| anyhow::anyhow!(error.1))?,
+            Some(snapshots)
+        );
+        inventory_cache::store(&controller, "expired", json!([]), started - 31.0)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.1))?;
+        assert!(
+            inventory_cache::read(&controller, &headers, "expired")
+                .await
+                .map_err(|error| anyhow::anyhow!(error.1))?
+                .is_none()
+        );
+        headers.insert(header::AUTHORIZATION, "Bearer test".parse()?);
+        let held_writer = controller.db().await?;
+        let Json(networks) = tokio::time::timeout(
+            Duration::from_secs(2),
+            network_list(State(controller.clone()), headers.clone()),
+        )
+        .await?
+        .map_err(|error| anyhow::anyhow!(error.1))?;
+        assert_eq!(networks[0].name, "default");
+        let Json(forwards) = forward_list(State(controller.clone()), headers.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!(error.1))?;
+        assert!(forwards.is_empty());
+        let Json(groups) = service_group_list(State(controller.clone()), headers)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.1))?;
+        assert!(groups.is_empty());
+        drop(held_writer);
         let _operation = operations::lock(&controller, "artifact", &artifact.key)
             .await
             .map_err(|error| anyhow::anyhow!(error.1))?;
@@ -6390,6 +6628,216 @@ mod tests {
         let slot = controller.db().await?;
         let row = slot.as_ref().unwrap().query_one("SELECT detail FROM remu_access_operation WHERE cluster=$1 AND kind='artifact' AND resource_key=$2", &[&cluster,&artifact.key]).await?;
         assert_eq!(row.get::<_, Value>(0), json!({"replacement":true}));
+        drop(slot);
+        verify_public_use(&controller, &context).await?;
+        Ok(())
+    }
+
+    async fn set_public_use(
+        controller: &Controller,
+        context: &Context,
+        kind: &str,
+        id: &str,
+        visibility: &str,
+        public_use: Option<bool>,
+    ) -> Http<StatusCode> {
+        CONTEXT
+            .scope(
+                context.clone(),
+                visibility_update(
+                    State(controller.clone()),
+                    Path((kind.into(), id.into())),
+                    Json(Visibility {
+                        visibility: visibility.into(),
+                        description: String::new(),
+                        public_use,
+                    }),
+                ),
+            )
+            .await
+    }
+
+    async fn verify_public_use(controller: &Controller, viewer: &Context) -> anyhow::Result<()> {
+        let cluster = &controller.0.name;
+        let mut admin = viewer.clone();
+        admin.actor.admin = true;
+        let slot = controller.db().await?;
+        slot.as_ref().unwrap().execute(
+            "INSERT INTO remu_access_resource(cluster,kind,resource_key,group_id,owner_id,visibility,display_name,node,reference)
+             VALUES($1,'raw','node-a/base','a','owner','public','base','node-a','/raw/base.raw'),
+                   ($1,'network','default','a','system','public','default',NULL,NULL),
+                   ($1,'vm','consumer','b','viewer','private','consumer',NULL,NULL)",
+            &[cluster],
+        ).await?;
+        drop(slot);
+
+        // Legacy public resources are catalog-only for an unrelated group.
+        let slot = controller.read_db().await?;
+        for (kind, key) in [("raw", "node-a/base"), ("network", "default")] {
+            let item = resource(slot.client(), cluster, kind, key).await?.unwrap();
+            assert!(!item.public_use);
+            assert!(
+                !rights(slot.client(), cluster, viewer, &item)
+                    .await?
+                    .use_resource
+            );
+        }
+        drop(slot);
+        assert_eq!(
+            set_public_use(
+                controller,
+                viewer,
+                "raw",
+                "node-a:base",
+                "public",
+                Some(true)
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            set_public_use(controller, &admin, "vm", "vm-test", "public", Some(true))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        for (kind, id) in [("raw", "node-a:base"), ("network", "default")] {
+            set_public_use(controller, &admin, kind, id, "public", Some(true))
+                .await
+                .map_err(|e| anyhow::anyhow!(e.1))?;
+        }
+
+        // The permission is also effective in a group created after publication.
+        let slot = controller.db().await?;
+        let client = slot.as_ref().unwrap();
+        client
+            .execute(
+                "INSERT INTO remu_access_group(cluster,id,name) VALUES($1,'c','C')",
+                &[cluster],
+            )
+            .await?;
+        client.execute("INSERT INTO remu_access_member(cluster,group_id,user_id,role) VALUES($1,'c','new-user','member')", &[cluster]).await?;
+        let mut newcomer = viewer.clone();
+        newcomer.actor.id = "new-user".into();
+        newcomer.view_group = Some("c".into());
+        newcomer.members = memberships(client, cluster, &newcomer.actor).await?;
+        let mut unaffiliated = newcomer.clone();
+        unaffiliated.actor.id = "unaffiliated".into();
+        unaffiliated.view_group = None;
+        unaffiliated.members.clear();
+        for (kind, key) in [("raw", "node-a/base"), ("network", "default")] {
+            let item = resource(client, cluster, kind, key).await?.unwrap();
+            let permission = rights(client, cluster, &newcomer, &item).await?;
+            assert!(permission.view && permission.use_resource);
+            assert!(!permission.manage && !permission.delete && !permission.share);
+            let permission = rights(client, cluster, &unaffiliated, &item).await?;
+            assert!(permission.view && permission.use_resource && !permission.manage);
+            group_can_use(client, cluster, &item, "c", &newcomer)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.1))?;
+        }
+        let raw = authorized_reference(
+            client,
+            cluster,
+            &["raw"],
+            "/raw/base.raw",
+            Some("node-a"),
+            "c",
+            &newcomer,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e.1))?;
+        assert_eq!(raw.key, "node-a/base");
+        set_dependencies(
+            client,
+            cluster,
+            "vm",
+            "consumer",
+            &[
+                ("raw".into(), "node-a/base".into()),
+                ("network".into(), "default".into()),
+            ],
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e.1))?;
+        drop(slot);
+
+        let mut raw_list = json!([{"name":"base","path":"/raw/base.raw"}]);
+        filter_list(controller, &newcomer, "raw", Some("node-a"), &mut raw_list)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.1))?;
+        assert_eq!(raw_list[0]["group_use"], true);
+        assert_eq!(raw_list[0]["public_use"], true);
+        assert_eq!(raw_list[0]["path"], "/raw/base.raw");
+        let mut networks = json!([{"name":"default","cidr":"10.42.0.0/24"}]);
+        filter_list(controller, &newcomer, "network", None, &mut networks)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.1))?;
+        assert_eq!(networks[0]["group_use"], true);
+        assert_eq!(networks[0]["permissions"]["manage"], false);
+
+        for (kind, id) in [("raw", "node-a:base"), ("network", "default")] {
+            assert_eq!(
+                set_public_use(controller, &admin, kind, id, "public", Some(false))
+                    .await
+                    .unwrap_err()
+                    .1,
+                "share_in_use"
+            );
+            assert_eq!(
+                set_public_use(controller, &admin, kind, id, "group", None)
+                    .await
+                    .unwrap_err()
+                    .1,
+                "share_in_use"
+            );
+            CONTEXT
+                .scope(
+                    admin.clone(),
+                    change_share(controller, kind, id, "b", Some("use")),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!(e.1))?;
+            CONTEXT
+                .scope(admin.clone(), change_share(controller, kind, id, "b", None))
+                .await
+                .map_err(|e| anyhow::anyhow!(e.1))?;
+            assert_eq!(
+                set_public_use(controller, &admin, kind, id, "public", Some(false))
+                    .await
+                    .unwrap_err()
+                    .1,
+                "share_in_use"
+            );
+            CONTEXT
+                .scope(
+                    admin.clone(),
+                    change_share(controller, kind, id, "b", Some("use")),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!(e.1))?;
+            set_public_use(controller, &admin, kind, id, "public", Some(false))
+                .await
+                .map_err(|e| anyhow::anyhow!(e.1))?;
+        }
+        let slot = controller.read_db().await?;
+        for (kind, key) in [("raw", "node-a/base"), ("network", "default")] {
+            let item = resource(slot.client(), cluster, kind, key).await?.unwrap();
+            assert!(!item.public_use);
+            assert!(
+                !rights(slot.client(), cluster, &newcomer, &item)
+                    .await?
+                    .use_resource
+            );
+            assert!(
+                rights(slot.client(), cluster, viewer, &item)
+                    .await?
+                    .use_resource
+            );
+        }
         Ok(())
     }
 }

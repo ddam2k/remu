@@ -1,8 +1,9 @@
 <script setup>
 import { computed, ref, watch, onMounted } from 'vue'
 import { auth, groupAccess, remu } from '../api'
+import GpuFields from './GpuFields.vue'
 
-const props = defineProps({ id: String, stopped: Boolean, unreachable: Boolean, busy: Boolean })
+const props = defineProps({ id: String, node: String, stopped: Boolean, unreachable: Boolean, busy: Boolean })
 const emit = defineEmits(['busy', 'saved'])
 const path = computed(() => `vms/${encodeURIComponent(props.id)}/settings`)
 const response = ref(null)
@@ -11,6 +12,8 @@ const error = ref('')
 const loading = ref(false)
 const shares = ref([])
 const networks = ref([])
+const nodeGpus = ref([])
+const nodeDxg = ref(false)
 const diskUris = ref('')
 const shareGroupUsers = ref('')
 const resolution = ref('')
@@ -79,6 +82,30 @@ async function save() {
 }
 
 watch(() => [props.id, props.stopped], load, { immediate: true })
+watch(() => [props.node, props.stopped], async ([node], _, onCleanup) => {
+  nodeGpus.value = []
+  nodeDxg.value = false
+  if (!node) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  try {
+    const result = await remu(`nodes/${encodeURIComponent(node)}`, {signal: controller.signal})
+    if (!controller.signal.aborted) {
+      nodeGpus.value = result.gpu_devices ?? []
+      nodeDxg.value = result.dxg_proxy_available === true
+    }
+  } catch { /* Node inventory may be unavailable. Existing assignments remain editable. */ }
+}, {immediate: true})
+watch(() => form.value?.hardware.gpu_devices, devices => {
+  if (devices?.length) form.value.hardware.free_page_reporting = false
+})
+watch(() => form.value?.hardware.dxg_proxy, enabled => {
+  if (enabled) form.value.hardware.free_page_reporting = false
+  else if (enabled === false && form.value) {
+    form.value.hardware.dxg_vram_max_mib = 0
+    form.value.hardware.dxg_vram_fixed_mib = 0
+  }
+})
 watch(() => form.value?.hardware.vram_mib, () => {
   if (!availableResolutions.value.some(([value]) => value === resolution.value)) resolution.value = '1920x1080'
 })
@@ -107,7 +134,7 @@ onMounted(async () => {
         </div>
         <div class="checks">
           <label><input v-model="form.hardware.memory_stats" type="checkbox"> 게스트 메모리 사용량 계측</label>
-          <label><input v-model="form.hardware.free_page_reporting" type="checkbox"> 빈 페이지 회수</label>
+          <label><input v-model="form.hardware.free_page_reporting" type="checkbox" :disabled="form.hardware.gpu_devices?.length || form.hardware.dxg_proxy"> 빈 페이지 회수</label>
           <label v-if="form.hardware.serial_log!==undefined"><input v-model="form.hardware.serial_log" type="checkbox"> 추가 시리얼 로그 포트 (ttyS1)</label>
         </div>
       </fieldset>
@@ -116,6 +143,9 @@ onMounted(async () => {
       <h2>그래픽 및 네트워크</h2>
       <fieldset :disabled="disabled">
         <label class="inline-check"><input v-model="form.hardware.graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label>
+        <GpuFields v-if="form.hardware.gpu_devices!==undefined" v-model="form.hardware.gpu_devices"
+          v-model:dxg-proxy="form.hardware.dxg_proxy" v-model:dxg-vram-max-mib="form.hardware.dxg_vram_max_mib"
+          v-model:dxg-vram-fixed-mib="form.hardware.dxg_vram_fixed_mib" :dxg-available="nodeDxg" :devices="nodeGpus" :node="node" />
         <div class="field-grid">
           <label v-if="form.hardware.graphics">VRAM (MiB)
             <select v-model.number="form.hardware.vram_mib"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select>

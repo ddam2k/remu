@@ -27,7 +27,7 @@ const fieldComponent = computed(() => forms[props.resource])
 const editing = computed(() => Boolean(props.initial))
 const ownerGroup = ref(props.initial?.group_id || groupAccess.selected), visibility = ref('private')
 const requested = computed(()=> {
-  if (props.resource!=='service-groups') return {cpus:0,memory_mib:0,disk_bytes:0,vms:0}
+  if (props.resource!=='service-groups') return null
   return fields.value?.requested || {cpus:null,memory_mib:null,disk_bytes:null,vms:null}
 })
 const headers=()=>ownershipHeaders(ownerGroup.value,visibility.value)

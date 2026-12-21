@@ -13,6 +13,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
+use std::collections::HashMap;
 use subtle::ConstantTimeEq;
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -28,6 +29,7 @@ mod boot_settings;
 mod container_env;
 pub(super) mod container_jobs;
 mod ingress;
+pub(super) mod inventory_cache;
 mod raw_qcow2;
 mod storage_attachments;
 mod transfer;
@@ -269,6 +271,10 @@ pub(super) fn router(controller: Controller) -> Router {
         )
         .route("/v1/vms/{vm}/snapshots/{id}", get(proxy_snapshot))
         .route(
+            "/v1/vms/{vm}/snapshots/{id}/restore",
+            axum::routing::post(vm_restore),
+        )
+        .route(
             "/v1/vms/{vm}/cdrom",
             axum::routing::put(proxy_cdrom).delete(proxy_cdrom),
         )
@@ -283,37 +289,44 @@ pub(super) fn router(controller: Controller) -> Router {
 
 async fn all_snapshots(controller: &Controller) -> Http<Vec<api::Snapshot>> {
     let (nodes, _) = controller.inventory().await.map_err(internal)?;
-    let mut snapshots = Vec::new();
-    for node in nodes.into_iter().filter(|node| !node.network_only()) {
-        if !node.fresh {
-            return Err(unavailable(format!(
-                "node {} is unreachable; snapshot list would be incomplete",
-                node.endpoint.name
-            )));
-        }
-        let reply = controller
-            .node_request(
-                node.endpoint.clone(),
-                Method::GET,
-                "/v1/node/snapshots".into(),
-                Bytes::new(),
-                None,
-            )
-            .await
-            .map_err(internal)?;
-        if !reply.status.is_success() {
-            return Err(unavailable(format!(
-                "node {} could not list snapshots",
-                node.endpoint.name
-            )));
-        }
-        let mut items: Vec<api::Snapshot> =
-            serde_json::from_slice(&reply.body).map_err(internal)?;
-        for item in &mut items {
-            item.node = node.endpoint.name.clone();
-        }
-        snapshots.extend(items);
-    }
+    let requests = nodes
+        .into_iter()
+        .filter(|node| !node.network_only())
+        .map(|node| async move {
+            if !node.fresh {
+                return Err(unavailable(format!(
+                    "node {} is unreachable; snapshot list would be incomplete",
+                    node.endpoint.name
+                )));
+            }
+            let reply = controller
+                .node_request(
+                    node.endpoint.clone(),
+                    Method::GET,
+                    "/v1/node/snapshots".into(),
+                    Bytes::new(),
+                    None,
+                )
+                .await
+                .map_err(internal)?;
+            if !reply.status.is_success() {
+                return Err(unavailable(format!(
+                    "node {} could not list snapshots",
+                    node.endpoint.name
+                )));
+            }
+            let mut items: Vec<api::Snapshot> =
+                serde_json::from_slice(&reply.body).map_err(internal)?;
+            for item in &mut items {
+                item.node = node.endpoint.name.clone();
+            }
+            Ok(items)
+        });
+    let mut snapshots: Vec<_> = futures_util::future::try_join_all(requests)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
     snapshots.sort_by(|a, b| {
         b.created_at_unix_ms
             .cmp(&a.created_at_unix_ms)
@@ -368,12 +381,12 @@ async fn find_snapshot(controller: &Controller, id: &str) -> Http<api::Snapshot>
     Ok(snapshot)
 }
 
-async fn snapshot_list(
-    State(controller): State<Controller>,
-    headers: HeaderMap,
-) -> Http<Json<Vec<api::Snapshot>>> {
+async fn snapshot_list(State(controller): State<Controller>, headers: HeaderMap) -> Http<Response> {
     auth(&controller, &headers)?;
-    Ok(Json(all_snapshots(&controller).await?))
+    if let Some(sample) = inventory_cache::read(&controller, &headers, "snapshots").await? {
+        return Ok(Json(sample).into_response());
+    }
+    Ok(Json(all_snapshots(&controller).await?).into_response())
 }
 
 async fn snapshot_show(
@@ -399,6 +412,17 @@ async fn snapshot_delete(
     if !api::valid_snapshot_id(&id) {
         return Err(bad("invalid snapshot ID"));
     }
+    // Group mode already holds this lock in the access middleware.
+    let _operation = if access::current().is_some_and(|context| !context.enabled) {
+        Some(
+            access::operations::try_lock(&controller, "snapshot", &id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| conflict("snapshot operation in progress"))?,
+        )
+    } else {
+        None
+    };
     let item = find_snapshot(&controller, &id).await?;
     access::check_resource(&controller, "vm", &item.vm_id, "delete").await?;
     let slot = controller.db().await.map_err(internal)?;
@@ -430,15 +454,16 @@ async fn snapshot_delete(
         .unwrap()
         .query_opt(
             "SELECT 1 FROM remu_cluster_vm
-             WHERE cluster=$1 AND desired='running' AND NOT observed
-               AND request->>'snapshot_template_id'=$2 LIMIT 1",
+             WHERE cluster=$1 AND desired='running'
+               AND ((NOT observed AND request->>'snapshot_template_id'=$2)
+                    OR (request->>'snapshot_id'=$2 AND (NOT observed OR guest->>'state'='starting'))) LIMIT 1",
             &[&controller.0.name, &id],
         )
         .await
         .map_err(internal)?
         .is_some();
     if in_clone {
-        return Err(conflict("snapshot is being copied to a new VM"));
+        return Err(conflict("snapshot is being copied or restored"));
     }
     drop(slot);
     let (nodes, _) = controller.inventory().await.map_err(internal)?;
@@ -500,16 +525,16 @@ fn managed_rbd_name(name: &str) -> Http<String> {
     Ok(uri)
 }
 
-async fn rbd_list(
-    State(controller): State<Controller>,
-    headers: HeaderMap,
-) -> Http<Json<Vec<crate::rbd::ManagedImage>>> {
+async fn rbd_list(State(controller): State<Controller>, headers: HeaderMap) -> Http<Response> {
     auth(&controller, &headers)?;
+    if let Some(sample) = inventory_cache::read(&controller, &headers, "storage/rbd").await? {
+        return Ok(Json(sample).into_response());
+    }
     let images = tokio::task::spawn_blocking(crate::rbd::list_managed)
         .await
         .map_err(internal)?
         .map_err(internal)?;
-    Ok(Json(images))
+    Ok(Json(images).into_response())
 }
 
 async fn rbd_show(
@@ -596,6 +621,13 @@ async fn raw_collection(
     auth(&controller, &headers)?;
     if !matches!(method, Method::GET | Method::POST) {
         return Err(missing("unsupported storage action"));
+    }
+    if method == Method::GET && valid_name(&node) {
+        if let Some(sample) =
+            inventory_cache::read(&controller, &headers, &format!("storage/raw/{node}")).await?
+        {
+            return Ok(Json(sample).into_response());
+        }
     }
     raw_proxy(&controller, &node, None, method, body).await
 }
@@ -784,6 +816,12 @@ async fn cephfs_collection(
     body: Bytes,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
+    if method == Method::GET {
+        if let Some(sample) = inventory_cache::read(&controller, &headers, "storage/cephfs").await?
+        {
+            return Ok(Json(sample).into_response());
+        }
+    }
     let body = match method {
         Method::GET => body,
         Method::POST => {
@@ -883,6 +921,9 @@ async fn iso_collection(
     headers: HeaderMap,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
+    if let Some(sample) = inventory_cache::read(&controller, &headers, "storage/iso").await? {
+        return Ok(Json(sample).into_response());
+    }
     iso_proxy(&controller, None, "", Method::GET, Bytes::new()).await
 }
 
@@ -1287,10 +1328,8 @@ async fn router_list(
     headers: HeaderMap,
 ) -> Http<Json<Vec<api::RouterConfig>>> {
     auth(&controller, &headers)?;
-    let slot = controller.db().await.map_err(internal)?;
-    let rows = slot
-        .as_ref()
-        .unwrap()
+    let slot = controller.read_db().await.map_err(internal)?;
+    let rows = slot.client()
         .query(
             "SELECT config FROM remu_cluster_router WHERE cluster=$1 AND NOT deleting ORDER BY name",
             &[&controller.0.name],
@@ -1488,8 +1527,8 @@ async fn forward_list(
     headers: HeaderMap,
 ) -> Http<Json<Vec<NetworkForwardStatus>>> {
     auth(&controller, &headers)?;
-    let slot = controller.db().await.map_err(internal)?;
-    let client = slot.as_ref().unwrap();
+    let slot = controller.read_db().await.map_err(internal)?;
+    let client = slot.client();
     let rows = client
         .query(
             "SELECT config,generation,deleting FROM remu_cluster_forward
@@ -1498,23 +1537,27 @@ async fn forward_list(
         )
         .await
         .map_err(internal)?;
+    let mut peers_by_forward = HashMap::<String, Vec<_>>::new();
+    for peer in client
+        .query(
+            "SELECT nf.node,nf.applied_generation,nf.ready,host(nf.bind_ip),nf.targets,nf.error,
+            COALESCE(n.observed_at>clock_timestamp()-interval '15 seconds'
+                AND nf.instance=n.sample->>'instance',false),nf.forward
+         FROM remu_cluster_node_forward nf
+         JOIN remu_cluster_node n ON n.cluster=nf.cluster AND n.name=nf.node
+         WHERE nf.cluster=$1 ORDER BY nf.forward,nf.node",
+            &[&controller.0.name],
+        )
+        .await
+        .map_err(internal)?
+    {
+        peers_by_forward.entry(peer.get(7)).or_default().push(peer);
+    }
     let mut forwards = Vec::with_capacity(rows.len());
     for row in rows {
         let config: NetworkForwardConfig = serde_json::from_value(row.get(0)).map_err(internal)?;
         let generation: i64 = row.get(1);
-        let peers = client
-            .query(
-                "SELECT nf.node,nf.applied_generation,nf.ready,
-                    host(nf.bind_ip),nf.targets,nf.error,
-                    COALESCE(n.observed_at>clock_timestamp()-interval '15 seconds'
-                        AND nf.instance=n.sample->>'instance',false)
-                 FROM remu_cluster_node_forward nf
-                 JOIN remu_cluster_node n ON n.cluster=nf.cluster AND n.name=nf.node
-                 WHERE nf.cluster=$1 AND nf.forward=$2 ORDER BY nf.node",
-                &[&controller.0.name, &config.name],
-            )
-            .await
-            .map_err(internal)?;
+        let peers = peers_by_forward.remove(&config.name).unwrap_or_default();
         let mut nodes = Vec::with_capacity(peers.len());
         for peer in peers {
             nodes.push(NetworkForwardNodeStatus {
@@ -1885,8 +1928,8 @@ async fn service_group_list(
     headers: HeaderMap,
 ) -> Http<Json<Vec<ServiceGroupStatus>>> {
     auth(&controller, &headers)?;
-    let slot = controller.db().await.map_err(internal)?;
-    let client = slot.as_ref().unwrap();
+    let slot = controller.read_db().await.map_err(internal)?;
+    let client = slot.client();
     let rows = client
         .query(
             "SELECT config,error,deleting FROM remu_cluster_service_group
@@ -1895,19 +1938,27 @@ async fn service_group_list(
         )
         .await
         .map_err(internal)?;
+    let mut members_by_group = HashMap::<String, Vec<_>>::new();
+    for member in client
+        .query(
+            "SELECT m.vm_id,vm.node,vm.guest->>'state',m.ready,m.draining,
+            vm.guest->'lan'->>'address',m.group_name FROM remu_cluster_service_member m
+         JOIN remu_cluster_vm vm ON vm.cluster=m.cluster AND vm.id=m.vm_id
+         WHERE m.cluster=$1 ORDER BY m.group_name,m.member_index",
+            &[&controller.0.name],
+        )
+        .await
+        .map_err(internal)?
+    {
+        members_by_group
+            .entry(member.get(6))
+            .or_default()
+            .push(member);
+    }
     let mut groups = Vec::with_capacity(rows.len());
     for row in rows {
         let config: ServiceGroupConfig = serde_json::from_value(row.get(0)).map_err(internal)?;
-        let members = client
-            .query(
-                "SELECT m.vm_id,vm.node,vm.guest->>'state',m.ready,m.draining,
-            vm.guest->'lan'->>'address' FROM remu_cluster_service_member m
-            JOIN remu_cluster_vm vm ON vm.cluster=m.cluster AND vm.id=m.vm_id
-            WHERE m.cluster=$1 AND m.group_name=$2 ORDER BY m.member_index",
-                &[&controller.0.name, &config.name],
-            )
-            .await
-            .map_err(internal)?;
+        let members = members_by_group.remove(&config.name).unwrap_or_default();
         groups.push(ServiceGroupStatus {
             config,
             members: members
@@ -1973,6 +2024,9 @@ async fn service_group_create(
     if let Some(boot) = &mut config.boot {
         if boot.cloud_init.is_some() {
             return Err(bad("cloud-init is supported for individual VM creation"));
+        }
+        if !boot.gpu_devices.is_empty() || boot.dxg_proxy {
+            return Err(bad("GPU assignment requires an individually managed VM on a fixed node"));
         }
         boot.memory_stats |= config.autoscale.memory_target_percent != 0;
         boot::validate(boot).map_err(|error| bad(error.to_string()))?;
@@ -2145,22 +2199,26 @@ async fn network_list(
     headers: HeaderMap,
 ) -> Http<Json<Vec<NetworkStatus>>> {
     auth(&controller, &headers)?;
-    let slot = controller.db().await.map_err(internal)?;
-    let rows = slot.as_ref().unwrap().query(
+    let slot = controller.read_db().await.map_err(internal)?;
+    let rows = slot.client().query(
         "SELECT name,vni,mtu,generation,cidr,kind,nat_enabled,host(gateway_ip),gateway_node FROM remu_cluster_network WHERE cluster=$1 ORDER BY name",
         &[&controller.0.name],
     ).await.map_err(internal)?;
+    let mut peers_by_network = HashMap::<String, Vec<_>>::new();
+    for peer in slot.client().query(
+        "SELECT nn.node,host(n.underlay_ip),nn.applied_generation,nn.ready,nn.error,
+            COALESCE(n.observed_at > clock_timestamp()-interval '15 seconds'
+                 AND nn.instance=n.sample->>'instance',false),nn.network
+         FROM remu_cluster_node_network nn JOIN remu_cluster_node n ON n.cluster=nn.cluster AND n.name=nn.node
+         WHERE nn.cluster=$1 ORDER BY nn.network,nn.node",
+        &[&controller.0.name],
+    ).await.map_err(internal)? {
+        peers_by_network.entry(peer.get(6)).or_default().push(peer);
+    }
     let mut networks = Vec::with_capacity(rows.len());
     for row in rows {
         let name: String = row.get(0);
-        let peers = slot.as_ref().unwrap().query(
-            "SELECT nn.node,host(n.underlay_ip),nn.applied_generation,nn.ready,nn.error,
-                COALESCE(n.observed_at > clock_timestamp()-interval '15 seconds'
-                    AND nn.instance=n.sample->>'instance',false)
-             FROM remu_cluster_node_network nn JOIN remu_cluster_node n ON n.cluster=nn.cluster AND n.name=nn.node
-             WHERE nn.cluster=$1 AND nn.network=$2 ORDER BY nn.node",
-            &[&controller.0.name, &name],
-        ).await.map_err(internal)?;
+        let peers = peers_by_network.remove(&name).unwrap_or_default();
         let owner: Option<String> = row.get(8);
         let generation: i64 = row.get(3);
         let gateway_ready = row.get::<_, bool>(6)
@@ -2881,16 +2939,10 @@ async fn cluster_status(
         .map(|node| node.status(&tracked))
         .collect::<Vec<_>>();
     let guests = guests(&nodes, &tracked);
-    let ceph = tokio::task::spawn_blocking(|| {
-        let pool = crate::rbd::Pool::open("remu-vm").ok()?;
-        let (total_bytes, available_bytes) = pool.space().ok()?;
-        Some(crate::cluster::CephSpace {
-            total_bytes,
-            available_bytes,
-        })
-    })
-    .await
-    .map_err(internal)?;
+    let ceph = match inventory_cache::read(&controller, &headers, "ceph-space").await? {
+        Some(sample) => serde_json::from_value(sample).map_err(internal)?,
+        None => inventory_cache::ceph_space().await?,
+    };
     Ok(Json(ClusterStatus {
         name: controller.0.name.clone(),
         nodes: nodes.len(),
@@ -3107,10 +3159,40 @@ async fn vm_restart(
     headers: HeaderMap,
     Path(vm): Path<String>,
 ) -> Http<(StatusCode, Json<Guest>)> {
+    restart_vm(controller, headers, vm, None).await
+}
+
+async fn vm_restore(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path((vm, snapshot)): Path<(String, String)>,
+) -> Http<(StatusCode, Json<Guest>)> {
+    if !api::valid_snapshot_id(&snapshot) {
+        return Err(bad("invalid snapshot ID"));
+    }
+    restart_vm(controller, headers, vm, Some(snapshot)).await
+}
+
+async fn restart_vm(
+    controller: Controller,
+    headers: HeaderMap,
+    vm: String,
+    restore: Option<String>,
+) -> Http<(StatusCode, Json<Guest>)> {
     auth(&controller, &headers)?;
     let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
     let guest = lookup(guests(&nodes, &tracked), &vm)?;
     let _operation = access::lock_vm_operation(&controller, &guest.id).await?;
+    let _snapshot_operation = if let Some(id) = &restore {
+        Some(
+            access::operations::try_lock(&controller, "snapshot", id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| conflict("snapshot operation in progress"))?,
+        )
+    } else {
+        None
+    };
     if !guest.state.finished() {
         return Err(conflict("stop the VM before starting it again"));
     }
@@ -3153,11 +3235,33 @@ async fn vm_restart(
     }
     let stored_request: serde_json::Value = row.get(0);
     let mut request: Request = serde_json::from_value(stored_request.clone()).map_err(internal)?;
+    if let Some(id) = &restore {
+        access::require_vm_manage(slot.as_ref().unwrap(), &controller.0.name, &guest.id).await?;
+        if let Some(item) =
+            access::resource(slot.as_ref().unwrap(), &controller.0.name, "snapshot", id)
+                .await
+                .map_err(internal)?
+        {
+            if item.pending
+                || item.reference.as_deref() != Some(&guest.id)
+                || item.node.as_deref() != Some(&node.endpoint.name)
+            {
+                return Err(conflict(
+                    "snapshot does not belong to this VM or is unavailable",
+                ));
+            }
+        }
+    }
     drop(slot);
+    request.snapshot_id = restore.clone().unwrap_or_default();
+    request.restore_clock = None;
     let boot = request
         .boot
         .as_mut()
         .ok_or_else(|| conflict("snapshot VM cannot cold start from its saved state"))?;
+    if restore.is_some() && (!boot.gpu_devices.is_empty() || boot.dxg_proxy) {
+        return Err(conflict("GPU assignment does not support memory snapshot restore"));
+    }
     if boot.graphics && old.max_height.is_none() {
         boot.max_height = 1200; // preserved limit of VMs created before display settings existed
     }
@@ -3187,6 +3291,34 @@ async fn vm_restart(
     let mut demand: DiskDemand = serde_json::from_slice(&inspected.body).map_err(internal)?;
     if crate::server::artifacts::disk_artifact(&boot.disk).is_some() {
         demand.reserve_bytes = demand.bytes;
+    }
+    if let Some(id) = &restore {
+        let reply = controller
+            .node_request(
+                node.endpoint.clone(),
+                Method::POST,
+                format!("/v1/node/snapshots/{id}/restore-info"),
+                Bytes::from(
+                    serde_json::to_vec(&json!({"vm_id":guest.id,"request":request}))
+                        .map_err(internal)?,
+                ),
+                None,
+            )
+            .await
+            .map_err(|_| unavailable("snapshot node is unavailable"))?;
+        if !reply.status.is_success() {
+            let message = serde_json::from_slice::<serde_json::Value>(&reply.body)
+                .ok()
+                .and_then(|body| body["error"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "snapshot cannot be restored".into());
+            return Err(conflict(message));
+        }
+        let info: serde_json::Value = serde_json::from_slice(&reply.body).map_err(internal)?;
+        if info["disk_bytes"].as_u64() != Some(demand.bytes) {
+            return Err(conflict("snapshot disk size differs from current disk"));
+        }
+        request.cluster_leases =
+            serde_json::from_value(info["leases"].clone()).map_err(internal)?;
     }
     let instance = node
         .sample
@@ -3677,6 +3809,9 @@ async fn vm_start(
         .transpose()?;
     if target.is_some_and(|name| !valid_name(name)) {
         return Err(bad("invalid node name"));
+    }
+    if request.boot.as_ref().is_some_and(|boot| !boot.gpu_devices.is_empty() || boot.dxg_proxy) && target.is_none() {
+        return Err(bad("GPU devices are node-local; select a target node"));
     }
     let original = request.clone();
     let requested_target = target;

@@ -1,13 +1,14 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { remu, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
+import { remu, cachedRemu, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
 import ResourceShare from '../components/ResourceShare.vue'
 
 const route = useRoute()
-const snapshots = ref([]), search = ref(''), selected = ref(null)
-const error = ref(''), notice = ref(''), loading = ref(true), busy = ref(false)
-let timer
+const cached = cachedRemu('snapshots')
+const snapshots = ref(cached ?? []), search = ref(''), selected = ref(null)
+const error = ref(''), notice = ref(''), loading = ref(cached === undefined), busy = ref(false)
+let timer, loadRound=0
 const vmFilter = computed(() => String(route.query.vm || ''))
 const filtered = computed(() => snapshots.value.filter(item => {
   if (!matchesOwnership(item)) return false
@@ -19,13 +20,16 @@ const used = computed(() => snapshots.value.reduce((sum, item) => sum + (item.st
 function bytes(value) { return value == null ? '—' : (value / 1073741824).toFixed(2) + ' GiB' }
 function date(value) { return value ? new Date(value).toLocaleString('ko-KR') : '기록 없음' }
 function stateLabel(state) { return ({ saving: '저장 중', complete: '완료', failed: '실패' })[state] || state }
-async function load() {
+async function load(fresh = false) {
+  const round=++loadRound
   try {
-    snapshots.value = await remu('snapshots')
+    const items = await remu('snapshots', { inventory: !fresh })
+    if(round!==loadRound)return
+    snapshots.value = items
     if (selected.value) selected.value = snapshots.value.find(item => item.id === selected.value.id) || null
     error.value = ''
-  } catch (e) { error.value = e.message }
-  finally { loading.value = false }
+  } catch (e) { if(round===loadRound){if([403,404].includes(e.status))snapshots.value=[];error.value=e.message} }
+  finally { if(round===loadRound)loading.value = false }
 }
 async function remove(item) {
   if (!window.confirm(`${item.id} 스냅샷을 삭제할까요? 저장된 상태는 복구할 수 없습니다.`)) return
@@ -33,7 +37,7 @@ async function remove(item) {
   try {
     await remu('snapshots/' + encodeURIComponent(item.id), { method: 'DELETE' })
     selected.value = null
-    await load()
+    await load(true)
     notice.value = '스냅샷을 삭제했습니다.'
   } catch (e) { error.value = e.message }
   finally { busy.value = false }
@@ -43,7 +47,7 @@ onUnmounted(() => clearInterval(timer))
 </script>
 
 <template>
-  <div class="page-head"><div><div class="eyebrow">SNAPSHOTS</div><h1>스냅샷 관리</h1><p>클러스터 전체 스냅샷의 상태, 저장 용량, 의존 관계를 확인합니다.</p></div><button class="button" @click="load">↻ 새로고침</button></div>
+  <div class="page-head"><div><div class="eyebrow">SNAPSHOTS</div><h1>스냅샷 관리</h1><p>클러스터 전체 스냅샷의 상태, 저장 용량, 의존 관계를 확인합니다.</p></div><button class="button" @click="load(true)">↻ 새로고침</button></div>
   <p v-if="error" class="error-banner">{{ error }}</p><p v-if="notice" class="success-banner">{{ notice }}</p>
   <div class="metrics storage-metrics">
     <div class="metric"><span>전체 스냅샷</span><strong>{{ snapshots.length }}</strong><small>두 노드의 저장 목록과 진행 중 작업</small></div>

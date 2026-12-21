@@ -1,16 +1,18 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { remu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
+import { remu, cachedRemu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
 import ResourceShare from '../components/ResourceShare.vue'
 import IngressForm from '../components/IngressForm.vue'
 import { useRoute } from 'vue-router'
 
-const rules = ref([]), certificates = ref([])
+const cachedRules=cachedRemu('ingresses'),cachedCertificates=cachedRemu('ingress-certificates')
+const rules = ref(cachedRules??[]), certificates = ref(cachedCertificates??[])
 const route = useRoute()
 const tab = ref(route.query.kind==='certificate'?'certificates':'rules'), editor = ref(null)
 const visibleRules=computed(()=>rules.value.filter(item=>matchesOwnership(item)&&(!route.query.resource||item.name===route.query.resource)))
 const visibleCertificates=computed(()=>certificates.value.filter(item=>matchesOwnership(item)&&(!route.query.resource||item.name===route.query.resource)))
-const loading = ref(true), refreshing = ref(false), removing = ref(false)
+const ready=ref({rules:cachedRules!==undefined,certificates:cachedCertificates!==undefined})
+const loading = computed(()=>!ready.value[tab.value]), refreshing = ref(false), removing = ref(false)
 const loadError = ref(''), actionError = ref('')
 const canEdit = computed(() => canCreate())
 const protocols = {
@@ -41,17 +43,15 @@ async function load() {
   if (refreshing.value) return
   refreshing.value = true
   try {
-    const [nextRules, nextCertificates] = await Promise.all([
-      remu(resources.rules), remu(resources.certificates),
+    const results = await Promise.allSettled([
+      remu(resources.rules).then(value=>{rules.value=value}).finally(()=>{ready.value.rules=true}),
+      remu(resources.certificates).then(value=>{certificates.value=value}).finally(()=>{ready.value.certificates=true}),
     ])
-    rules.value = nextRules
-    certificates.value = nextCertificates
-    loadError.value = ''
+    loadError.value = results.find(result=>result.status==='rejected')?.reason.message||''
   } catch (error) {
     loadError.value = error.message
   } finally {
     refreshing.value = false
-    loading.value = false
   }
 }
 

@@ -14,7 +14,7 @@ export function useSnapshotDemand(snapshot, group) {
       })
       if (!controller.signal.aborted) demand.value = result
     } catch {
-      // The quota table displays an unknown estimate until the node responds.
+      // The quota summary displays an unknown estimate until the node responds.
     }
   }, { immediate: true })
   return demand

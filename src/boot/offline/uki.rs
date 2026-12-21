@@ -108,6 +108,7 @@ impl Image {
             container_env,
             container_autostart,
             false,
+            false,
         )
     }
 
@@ -118,21 +119,23 @@ impl Image {
         container_env: Option<&[u8]>,
         container_autostart: Option<&[u8]>,
         transfer: bool,
+        dxg: bool,
     ) -> Result<bool> {
         let Some(init) = &self.oci_init else {
             ensure!(
-                container_env.is_none() && container_autostart.is_none(),
+                container_env.is_none() && container_autostart.is_none() && !dxg,
                 "Docker image has no REmu container initramfs"
             );
             return Ok(false);
         };
         ensure!(
-            (container_env.is_none() && container_autostart.is_none()) || init.container,
+            (container_env.is_none() && container_autostart.is_none() && !dxg) || init.container,
             "Docker image has no REmu workload runner"
         );
         let mount_share = !mount_path.is_empty();
         if !mount_share
             && !transfer
+            && !dxg
             && !init.needs_console
             && !init.needs_log
             && container_env.is_none()
@@ -152,6 +155,9 @@ impl Image {
         if transfer {
             hooks.push_str("/bin/remu-transfer-agent &\n");
         }
+        if dxg {
+            hooks.push_str("/bin/remu-mount-dxg\n");
+        }
         if init.needs_console {
             hooks.push_str(container::PREPARE_CONSOLE);
         }
@@ -159,8 +165,10 @@ impl Image {
         let script = init.script.replace(START, &hooks);
         let mut extra = Vec::new();
         cpio_entry(&mut extra, DIRECT_INIT, 0o100755, script.as_bytes());
-        if init.needs_console {
+        if init.needs_console || dxg {
             cpio_entry(&mut extra, "bin/remu-console", 0o100755, container::CONSOLE);
+        }
+        if init.needs_console {
             cpio_entry(&mut extra, "etc/inittab", 0o100644, container::INITTAB);
         }
         if init.needs_console || init.needs_log {
@@ -169,6 +177,7 @@ impl Image {
         if (mount_share && init.container)
             || container_env.is_some()
             || container_autostart.is_some()
+            || dxg
         {
             cpio_entry(
                 &mut extra,
@@ -221,6 +230,14 @@ impl Image {
                 include_bytes!("../../disk/container/transfer-agent.sh"),
             );
         }
+        if dxg {
+            cpio_entry(
+                &mut extra,
+                "bin/remu-mount-dxg",
+                0o100755,
+                include_bytes!("../../disk/container/mount-dxg.sh"),
+            );
+        }
         if (mount_share || transfer) && !init.has_virtiofs {
             let module = virtiofs_module(
                 init.release
@@ -231,6 +248,16 @@ impl Image {
         }
         cpio_entry(&mut extra, "TRAILER!!!", 0, &[]);
         self.legacy_init = compress(&extra)?;
+        if dxg {
+            let runtime = dxg_container_runtime(
+                init.release.as_deref().context("REMu UKI has no kernel release")?,
+            )?;
+            self.legacy_init.extend_from_slice(&runtime);
+            ensure!(
+                self.initrd.len() as u64 + self.microcode.len() as u64 + self.legacy_init.len() as u64 <= MAX_INITRD,
+                "REMu container GPU runtime exceeds the initramfs size limit"
+            );
+        }
         set_direct_init(&mut self.args)?;
         Ok(true)
     }
@@ -471,6 +498,28 @@ fn virtiofs_module(release: &str) -> Result<Vec<u8>> {
         "virtio-fs module for REmu UKI {release} is missing under {}; install linux-modules-{release} on the node",
         root.display()
     )
+}
+
+fn dxg_container_runtime(release: &str) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=128).contains(&release.len())
+            && release.as_bytes()[0].is_ascii_digit()
+            && release.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b)),
+        "invalid REmu UKI kernel release"
+    );
+    let root = std::env::var_os("REMU_DXG_CONTAINER_RUNTIME_DIR")
+        .map_or_else(|| PathBuf::from("/var/lib/remu/dxg-container-runtime"), PathBuf::from);
+    let path = root.join(format!("{release}.cpio.gz"));
+    let mut runtime = Vec::new();
+    File::open(&path)
+        .with_context(|| format!("GPU-P container runtime for {release} is missing at {}; prepare it with tools/dxg-proxy/prepare-container-runtime.sh", path.display()))?
+        .take(MAX_INITRD + 1)
+        .read_to_end(&mut runtime)?;
+    ensure!(
+        runtime.starts_with(b"\x1f\x8b") && runtime.len() as u64 <= MAX_INITRD,
+        "invalid GPU-P container runtime archive"
+    );
+    Ok(runtime)
 }
 
 fn cpio_range(archive: &[u8], wanted: &str) -> Result<Option<Range<usize>>> {

@@ -4,13 +4,22 @@ import { groupAccess, ownershipHeaders, remu, request } from '../api'
 import { submitContainerJob } from '../containerJobs'
 import AutostartFields from './AutostartFields.vue'
 import ContainerEnvironment from './ContainerEnvironment.vue'
-import QuotaTable from './QuotaTable.vue'
+import QuotaSummary from './QuotaSummary.vue'
+import GpuFields from './GpuFields.vue'
 
 const emit = defineEmits(['submitted'])
 const dialog = ref(null), group = ref(''), visibility = ref('private')
 const nodes = ref([]), networks = ref([]), shares = ref([]), quota = ref(null)
 const node = ref(''), name = ref(''), image = ref(''), size = ref(8)
 const cpus = ref(2), memory = ref(1024), lan = ref(''), fileTransfer = ref(true)
+const gpuDevices = ref([])
+const dxgProxy = ref(false), dxgVramMaxMib = ref(0), dxgVramFixedMib = ref(0)
+const nodeGpus = computed(() => nodes.value.find(item => item.name === node.value)?.gpu_devices ?? [])
+const nodeDxg = computed(() => nodes.value.find(item => item.name === node.value)?.dxg_proxy_available === true)
+watch(node, () => { gpuDevices.value = []; dxgProxy.value = false })
+watch(dxgProxy, enabled => {
+  if (!enabled) { dxgVramMaxMib.value = 0; dxgVramFixedMib.value = 0 }
+})
 const envRows = ref([]), startup = ref({ enabled: true, container: true, entrypoint: [], command: [] })
 const loadedImage = ref(''), overrideEnv = ref(false), overrideStartup = ref(false)
 const ports = ref([]), volume = ref('none'), exportName = ref(''), mountPath = ref('/data'), volumeGiB = ref(1)
@@ -45,6 +54,8 @@ watch([image,node], () => { loadedImage.value=''; overrideEnv.value=false; overr
 async function open() {
   name.value=''; image.value=''; size.value=8; fileTransfer.value=true; cpus.value=2; memory.value=1024; group.value=groupAccess.selected || groupAccess.groups[0]?.id || ''; visibility.value='private'
   node.value=''; lan.value=''; ports.value=[]; volume.value='none'; mountPath.value='/data'; volumeGiB.value=1
+  gpuDevices.value=[]
+  dxgProxy.value=false; dxgVramMaxMib.value=0; dxgVramFixedMib.value=0
   loadedImage.value=''; overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value={enabled:true,container:true,entrypoint:[],command:[]}
   dialog.value.showModal()
   await loadChoices()
@@ -69,6 +80,14 @@ async function submit() {
     if(overrideEnv.value && (vars.some(row=>!row.name||row.name.includes('=')) || new Set(vars.map(row=>row.name)).size!==vars.length)) throw new Error('환경변수 이름을 입력하고 중복을 제거하세요.')
     const env=Object.fromEntries(vars.map(row=>[row.name,row.value]))
     const body={kind:'vm',name:name.value,node:node.value,image:{image:image.value,size_bytes:Number(size.value)*gib},cpus:cpus.value,memory_mib:memory.value,file_transfer:fileTransfer.value,lan:lan.value,ports:ports.value}
+    if (gpuDevices.value.length) body.gpu_devices = gpuDevices.value
+    if (dxgProxy.value) {
+      if (!nodeDxg.value) throw new Error('선택한 노드에서 GPU-P를 사용할 수 없습니다.')
+      if (dxgVramMaxMib.value && dxgVramFixedMib.value > dxgVramMaxMib.value) throw new Error('고정 GPU VRAM은 최대 GPU VRAM을 초과할 수 없습니다.')
+      body.dxg_proxy = true
+      body.dxg_vram_max_mib = dxgVramMaxMib.value
+      body.dxg_vram_fixed_mib = dxgVramFixedMib.value
+    }
     if(overrideEnv.value) {
       if(loadedImage.value===image.value) body.env=env
       else body.image.env=env
@@ -117,7 +136,8 @@ defineExpose({open})
           <h3>컴퓨팅</h3>
           <div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" max="16" required></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536" required></label></div>
           <label class="inline-check"><input v-model="fileTransfer" type="checkbox"> 로컬 파일 전송 장치 (스냅샷 제한)</label>
-          <QuotaTable v-if="quota" :quota="quota" :requested="demand" />
+          <GpuFields v-model="gpuDevices" v-model:dxg-proxy="dxgProxy" v-model:dxg-vram-max-mib="dxgVramMaxMib"
+            v-model:dxg-vram-fixed-mib="dxgVramFixedMib" :dxg-available="nodeDxg" :devices="nodeGpus" :node="node" />
         </section>
         <section>
           <h3>네트워크 및 포트 포워딩</h3>
@@ -140,6 +160,7 @@ defineExpose({open})
           </div>
         </section>
       </fieldset>
+      <QuotaSummary :quota="quota" :requested="demand" />
       <p v-if="error" class="error-banner" role="alert">{{error}}</p>
       <div class="actions end"><button type="button" class="button" :disabled="busy||inspecting" @click="dialog.close()">취소</button><button type="submit" class="primary" :disabled="busy||inspecting||loading||!node||(groupAccess.enabled&&!group)">{{busy?'작업 등록 중…':'생성'}}</button></div>
     </form>

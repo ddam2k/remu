@@ -1,10 +1,11 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { auth, request } from '../api'
+import { auth, request, cachedRequest } from '../api'
 
 const endpoint = '/ssh-keys'
-const keys = ref([])
-const loading = ref(true), busy = ref(false), loadFailed = ref(false)
+const cached = cachedRequest(endpoint)
+const keys = ref(cached??[])
+const loading = ref(cached===undefined), busy = ref(false), loadFailed = ref(false)
 const error = ref(''), notice = ref('')
 const editor = ref(null), formError = ref('')
 const viewing = ref(null), keyField = ref(null), copyStatus = ref('')
@@ -17,7 +18,7 @@ const editorLabels = {
 }
 
 async function load() {
-  loading.value = true
+  if (!keys.value.length && cached === undefined) loading.value = true
   loadFailed.value = false
   error.value = ''
   try {

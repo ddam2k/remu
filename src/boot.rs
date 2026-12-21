@@ -24,7 +24,32 @@ const CMDLINE: usize = 0x20000;
 pub(crate) const FW_CFG_CONSOLE_SIZE: u16 = 0x100;
 const FW_CFG_CONSOLE_RESIZE: u16 = 0x101;
 
+pub(crate) fn validate_gpu_config(
+    gpu_devices: &[String],
+    dxg_proxy: bool,
+    dxg_vram_max_mib: u32,
+    dxg_vram_fixed_mib: u32,
+    free_page_reporting: bool,
+) -> Result<()> {
+    crate::gpu::validate(gpu_devices)?;
+    if dxg_proxy {
+        ensure!(gpu_devices.is_empty() && !free_page_reporting,
+            "DXG proxy is incompatible with VFIO GPUs and free page reporting");
+    }
+    ensure!(dxg_proxy || (dxg_vram_max_mib == 0 && dxg_vram_fixed_mib == 0),
+        "GPU VRAM limits require the DXG proxy");
+    ensure!(dxg_vram_max_mib == 0 || dxg_vram_fixed_mib <= dxg_vram_max_mib,
+        "fixed GPU VRAM must not exceed maximum GPU VRAM");
+    ensure!(gpu_devices.is_empty() || !free_page_reporting,
+        "GPU DMA requires pinned guest memory; disable free page reporting");
+    Ok(())
+}
+
 pub fn validate(b: &Boot) -> Result<()> {
+    validate_gpu_config(
+        &b.gpu_devices, b.dxg_proxy, b.dxg_vram_max_mib, b.dxg_vram_fixed_mib,
+        b.free_page_reporting,
+    )?;
     if let Some(startup) = &b.autostart {
         startup.validate()?;
         ensure!(
@@ -227,7 +252,9 @@ pub fn validate(b: &Boot) -> Result<()> {
 }
 
 pub fn can_snapshot(b: &Boot) -> bool {
-    b.shared_folder.is_empty()
+    b.gpu_devices.is_empty()
+        && !b.dxg_proxy
+        && b.shared_folder.is_empty()
         && !b.file_transfer
         && !b.kernel.is_empty()
         && !crate::rbd::is_uri(&b.disk)
@@ -630,6 +657,15 @@ fn devices(b: &Boot, extra_nics: usize) -> Vec<u8> {
             raw.extend(v.to_le_bytes());
         }
     }
+    if !b.gpu_devices.is_empty() {
+        let lo = crate::gpu::MMIO64_START;
+        let hi = crate::gpu::MMIO64_END - 1;
+        // QWordMemory, producer, fixed bounds, prefetchable memory.
+        raw.extend([0x8a, 43, 0, 0, 0x0c, 0x07]);
+        for value in [0, lo, hi, 0, hi - lo + 1] {
+            raw.extend(value.to_le_bytes());
+        }
+    }
     body.extend(resources(raw));
     let mut routes = vec![0];
     for (enabled, slot, irq) in [
@@ -659,7 +695,8 @@ fn devices(b: &Boot, extra_nics: usize) -> Vec<u8> {
         b.file_transfer,
         u32::from(TRANSFER_SLOT),
         10,
-    ))) {
+    )))
+    .chain(std::iter::once((b.dxg_proxy, u32::from(crate::dxg::PCI_ID >> 3), 10))) {
         if enabled {
             routes[0] += 1;
             routes.extend(package(
@@ -946,6 +983,26 @@ pub fn write_rbd_vars(b: &Boot, vars: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod rbd_tests {
     use super::*;
+
+    #[test]
+    fn dxg_vram_limits_require_gpu_and_valid_reservation() {
+        let mut boot = Boot {
+            disk: "test.raw".into(),
+            dxg_proxy: true,
+            no_network: true,
+            ..Boot::default()
+        };
+        assert!(validate(&boot).is_ok());
+        assert!(serde_json::to_value(&boot).unwrap().get("dxg_vram_max_mib").is_none());
+        boot.dxg_vram_fixed_mib = 1024;
+        assert!(validate(&boot).is_ok());
+        boot.dxg_vram_max_mib = 512;
+        assert!(validate(&boot).is_err());
+        boot.dxg_vram_max_mib = 2048;
+        assert!(validate(&boot).is_ok());
+        boot.dxg_proxy = false;
+        assert!(validate(&boot).is_err());
+    }
 
     #[test]
     fn multi_disk_boot_requires_distinct_rbd_images_and_virtio() {

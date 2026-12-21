@@ -1,36 +1,44 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { auth, remu, request, groupAccess, canCreate, canResource, resourceLabel, matchesOwnership } from '../api'
+import { auth, remu, request, cachedRemu, cachedRequest, groupAccess, canCreate, canResource, resourceLabel, matchesOwnership } from '../api'
 import { isoUpload, isoUploadBusy, uploadIso } from '../isoUpload'
 import { qcow2Import, qcow2ImportBusy, startQCOW2Import, qcow2ImportBytes } from '../qcow2Import'
 import { bytes } from '../vmMetrics'
 import { containerJobs, submitContainerJob } from '../containerJobs'
 import StorageVMs from '../components/StorageVMs.vue'
 import ResourceShare from '../components/ResourceShare.vue'
-import QuotaTable from '../components/QuotaTable.vue'
+import QuotaSummary from '../components/QuotaSummary.vue'
 import PublicationPreview from '../components/PublicationPreview.vue'
 import { useSnapshotDemand } from '../snapshotDemand'
 import { useRoute } from 'vue-router'
 
 const route = useRoute()
-const nodes = ref([]), status = ref(null), node = ref(String(route.query.node||qcow2Import.value?.node||''))
-const raw = ref([]), rbd = ref([]), shares = ref([]), iso = ref([])
-const error = ref(''), notice = ref(''), busy = ref(false), loading = ref(true)
+const cachedNodes=cachedRemu('nodes'), nodesReady=ref(cachedNodes!==undefined)
+const nodes = ref(cachedNodes??[]), status = ref(cachedRemu('cluster/status')??null), node = ref(String(route.query.node||qcow2Import.value?.node||nodes.value[0]?.name||''))
+const cachedRaw = node.value ? cachedRemu(`storage/raw/${encodeURIComponent(node.value)}`) : undefined
+const cachedRbd = cachedRemu('storage/rbd'), cachedShares = cachedRemu('storage/cephfs'), cachedIso = cachedRemu('storage/iso')
+const raw = ref(cachedRaw??[]), rbd = ref(cachedRbd??[]), shares = ref(cachedShares??[]), iso = ref(cachedIso??[])
+const error = ref(''), loadError=ref(''), notice = ref(''), busy = ref(false)
+const listReady = ref({raw:cachedRaw!==undefined,rbd:cachedRbd!==undefined,cephfs:cachedShares!==undefined,iso:cachedIso!==undefined})
 const listErrors = ref({})
-const attachments = ref([]), attachmentError = ref('')
+const attachments = ref(cachedRemu('storage/attachments')??[]), attachmentError = ref('')
 let attachmentTimer, attachmentRequest
+let inventoryRound=0,rawRound=0
+const listRounds={}
 const tab = ref(['raw','rbd','cephfs','iso','artifact'].includes(route.query.kind)?route.query.kind:'raw')
 const visibleItems=items=>items.filter(item=>matchesOwnership(item)&&(!route.query.resource||item.id===route.query.resource||item.name===route.query.resource||`${node.value}/${item.name}`===route.query.resource))
 const storageTabs = computed(()=>[['raw', 'RAW'], ['rbd', 'RBD'], ['cephfs', 'CephFS'], ['iso', 'ISO'], ...(groupAccess.enabled?[['artifact','부팅 아티팩트']]:[])])
-const artifacts=ref([]), artifactMembers=ref([]), artifactQuota=ref(null), artifactDraft=ref({name:'',node:'',path:'',size_bytes:0,group_id:groupAccess.selected,owner_id:'',visibility:'private'})
+const artifacts=ref(cachedRequest('/resources/artifacts',{headers:groupAccess.selected?{'X-Remu-View-Group':groupAccess.selected}:{}})??[]), artifactMembers=ref([]), artifactQuota=ref(null), artifactDraft=ref({name:'',node:'',path:'',size_bytes:0,group_id:groupAccess.selected,owner_id:'',visibility:'private'})
 async function loadArtifacts(){if(!groupAccess.enabled)return;try{artifacts.value=await request('/resources/artifacts',{headers:groupAccess.selected?{'X-Remu-View-Group':groupAccess.selected}:{}});listErrors.value.artifact=''}catch(e){listErrors.value.artifact=e.message}}
 async function loadArtifactMembers(){
   artifactDraft.value.owner_id='';artifactMembers.value=[];artifactQuota.value=null
-  if(!artifactDraft.value.group_id)return
+  const group=artifactDraft.value.group_id
+  if(!group)return
   try{
-    const path=`/groups/${encodeURIComponent(artifactDraft.value.group_id)}`
-    ;[artifactMembers.value,artifactQuota.value]=await Promise.all([request(path+'/members'),request(path+'/quota')])
-  }catch(e){error.value=e.message}
+    const path=`/groups/${encodeURIComponent(group)}`
+    const [members,quota]=await Promise.all([request(path+'/members'),request(path+'/quota')])
+    if(artifactDraft.value.group_id===group){artifactMembers.value=members;artifactQuota.value=quota}
+  }catch(e){if(artifactDraft.value.group_id===group)error.value=e.message}
 }
 async function registerArtifact(){busy.value=true;error.value='';try{await request('/resources/artifacts',{method:'POST',body:artifactDraft.value});await loadArtifacts();artifactDraft.value.name='';artifactDraft.value.path='';notice.value='부팅 아티팩트를 등록했습니다.'}catch(e){error.value=e.message}finally{busy.value=false}}
 async function deleteArtifact(item){if(!confirm(`${item.display_name} 부팅 아티팩트를 삭제할까요?`))return;busy.value=true;try{await request(`/resources/artifacts/${item.id}`,{method:'DELETE'});await loadArtifacts()}catch(e){error.value=e.message}finally{busy.value=false}}
@@ -136,34 +144,44 @@ function loadAttachments() {
   return attachmentRequest
 }
 
-async function load() {
-  try {
-    const [s, n] = await Promise.all([remu('cluster/status'), remu('nodes')])
-    status.value = s; nodes.value = n
-    if (!n.some(item => item.name === node.value)) node.value = n[0]?.name || ''
-    const results = await Promise.allSettled([remu('storage/rbd'), remu('storage/cephfs')])
-    rbd.value = results[0].status === 'fulfilled' ? results[0].value : []
-    shares.value = results[1].status === 'fulfilled' ? results[1].value : []
-    listErrors.value.rbd = results[0].status === 'rejected' ? results[0].reason.message : ''
-    listErrors.value.cephfs = results[1].status === 'rejected' ? results[1].reason.message : ''
-  } catch (e) { error.value = e.message }
-  finally { loading.value = false }
+async function load(fresh = false) {
+  const round=++inventoryRound
+  const inventory = !fresh
+  const tasks = [
+    remu('cluster/status', {inventory}).then(value=>{if(round===inventoryRound)status.value=value}),
+    remu('nodes').then(value=>{
+      if(round!==inventoryRound)return
+      nodes.value=value
+      nodesReady.value=true
+      if (!value.some(item=>item.name===node.value)) node.value=value[0]?.name||''
+      if (!node.value) listReady.value.raw=true
+    }).catch(e=>{if(round===inventoryRound){nodesReady.value=true;if(!node.value)listReady.value.raw=true}throw e}),
+    loadStorageList('rbd', rbd, inventory),
+    loadStorageList('cephfs', shares, inventory),
+  ]
+  const results=await Promise.allSettled(tasks)
+  if(round===inventoryRound)loadError.value=results.find(result=>result.status==='rejected')?.reason.message||''
 }
-async function loadRaw() {
+async function loadStorageList(kind, target, inventory) {
+  const round=listRounds[kind]=(listRounds[kind]||0)+1
+  try { const items=await remu(`storage/${kind}`, {inventory}); if(round===listRounds[kind]){target.value=items;listErrors.value[kind]=''} }
+  catch (e) { if(round===listRounds[kind]){target.value=[];listErrors.value[kind]=e.message} }
+  finally { if(round===listRounds[kind])listReady.value[kind]=true }
+}
+async function loadRaw(fresh = false) {
+  const round=++rawRound
   const selected = node.value
   listErrors.value.raw = ''
-  if (!selected) { raw.value = []; return }
+  if (!selected) { raw.value = []; listReady.value.raw=nodesReady.value; return }
   try {
-    const images = await remu(`storage/raw/${encodeURIComponent(selected)}`)
-    if (node.value === selected) raw.value = images
+    const images = await remu(`storage/raw/${encodeURIComponent(selected)}`, {inventory: !fresh})
+    if (round===rawRound && node.value === selected) raw.value = images
   } catch (e) {
-    if (node.value === selected) { raw.value = []; listErrors.value.raw = e.message }
-  }
+    if (round===rawRound && node.value === selected) { raw.value = []; listErrors.value.raw = e.message }
+  } finally { if (round===rawRound && node.value === selected) listReady.value.raw=true }
 }
-async function loadIso() {
-  listErrors.value.iso = ''
-  try { iso.value = await remu('storage/iso') }
-  catch (e) { iso.value = []; listErrors.value.iso = e.message }
+function loadIso(fresh = false) {
+  return loadStorageList('iso', iso, !fresh)
 }
 async function loadQCOW2Support() {
   const selected = node.value
@@ -177,11 +195,11 @@ async function loadQCOW2Support() {
     if (node.value === selected) qcow2CheckError.value = e.message
   }
 }
-watch(node, () => { raw.value = []; loadRaw(); loadQCOW2Support() }, { immediate: true })
-watch(() => containerJobs.value.filter(job => job.node === node.value && ['complete','deleted'].includes(job.state)).map(job => job.id + job.state).join(','), () => { loadRaw(); load(); loadAttachments() })
-watch(() => isoUpload.value?.phase, phase => { if (phase === 'complete') loadIso() })
+watch(node, selected => { const cached=selected?cachedRemu(`storage/raw/${encodeURIComponent(selected)}`):undefined; raw.value=cached??[]; listReady.value.raw=cached!==undefined; loadRaw(); loadQCOW2Support() }, { immediate: true })
+watch(() => containerJobs.value.filter(job => job.node === node.value && ['complete','deleted'].includes(job.state)).map(job => job.id + job.state).join(','), () => { loadRaw(true); load(true); loadAttachments() })
+watch(() => isoUpload.value?.phase, phase => { if (phase === 'complete') loadIso(true) })
 watch(() => qcow2Import.value?.phase, phase => {
-  if (phase === 'complete' && qcow2Import.value.node === node.value) loadRaw()
+  if (phase === 'complete' && qcow2Import.value.node === node.value) loadRaw(true)
 })
 watch([creation, overlayType], ([kind, type]) => {
   if (kind === 'overlay' && type === 'snapshot' && !snapshots.value.length) loadSnapshots()
@@ -192,7 +210,7 @@ onMounted(() => {
   load()
   loadIso()
   loadAttachments()
-  attachmentTimer = setInterval(loadAttachments, 10000)
+  attachmentTimer = setInterval(()=>{if(!busy.value){load();loadRaw();loadIso();loadAttachments()}}, 10000)
 })
 onUnmounted(() => clearInterval(attachmentTimer))
 async function change(action, success, closeDialog = false) {
@@ -200,7 +218,7 @@ async function change(action, success, closeDialog = false) {
   try {
     await action()
     if (closeDialog) createDialog.value?.close()
-    await load(); await Promise.all([loadRaw(), loadIso(), loadAttachments()]); notice.value = success
+    await Promise.all([load(true), loadRaw(true), loadIso(true), loadAttachments()]); notice.value = success
   } catch (e) {
     (closeDialog ? createError : error).value = e.message
   }
@@ -309,81 +327,79 @@ function removeIso(item) {
 </script>
 
 <template>
-  <div class="page-head"><div><div class="eyebrow">STORAGE</div><h1>디스크 및 공유 스토리지</h1><p>RAW, RBD, CephFS, ISO 자원을 만들고 VM에 할당합니다.</p></div><button class="button" :disabled="busy" @click="load();loadRaw();loadIso();loadQCOW2Support();loadAttachments()">↻ 새로고침</button></div>
-  <RouterLink v-if="route.query.resource" class="button small" to="/storage">전체 스토리지 보기</RouterLink><p v-if="error" class="error-banner">{{ error }}</p><p v-if="notice" class="success-banner">{{ notice }}</p>
-  <div v-if="loading" class="empty">불러오는 중…</div>
-  <template v-else>
-    <div class="metrics storage-metrics">
-      <div class="metric"><span>VM 배치 가능 용량</span><strong>{{ gib(status?.available?.disk_bytes) }}</strong><small>준비된 노드의 디스크 예약 반영</small></div>
-      <div class="metric"><span>Ceph 가용량</span><strong>{{ gib(status?.ceph?.available_bytes) }}</strong><small>RBD와 CephFS가 공유하는 공간</small></div>
-      <div class="metric"><span>관리형 이미지</span><strong>{{ raw.length + rbd.length }}</strong><small>선택한 노드의 RAW와 클러스터 RBD</small></div>
-    </div>
+  <div class="page-head"><div><div class="eyebrow">STORAGE</div><h1>디스크 및 공유 스토리지</h1><p>RAW, RBD, CephFS, ISO 자원을 만들고 VM에 할당합니다.</p></div><button class="button" :disabled="busy" @click="load(true);loadRaw(true);loadIso(true);loadQCOW2Support();loadAttachments()">↻ 새로고침</button></div>
+  <RouterLink v-if="route.query.resource" class="button small" to="/storage">전체 스토리지 보기</RouterLink><p v-if="error || loadError" class="error-banner">{{ error || loadError }}</p><p v-if="notice" class="success-banner">{{ notice }}</p>
+  <div class="metrics storage-metrics">
+    <div class="metric"><span>VM 배치 가능 용량</span><strong>{{ gib(status?.available?.disk_bytes) }}</strong><small>준비된 노드의 디스크 예약 반영</small></div>
+    <div class="metric"><span>Ceph 가용량</span><strong>{{ gib(status?.ceph?.available_bytes) }}</strong><small>RBD와 CephFS가 공유하는 공간</small></div>
+    <div class="metric"><span>관리형 이미지</span><strong>{{ listReady.raw && listReady.rbd ? raw.length + rbd.length : '—' }}</strong><small>선택한 노드의 RAW와 클러스터 RBD</small></div>
+  </div>
 
-    <div class="tabs" role="group" aria-label="스토리지 종류">
-      <button v-for="[kind, label] in storageTabs" :key="kind" type="button"
-        :class="{ active: tab === kind }" :aria-pressed="tab === kind" @click="tab = kind">{{ label }}</button>
-    </div>
-    <p v-if="listErrors[tab]" class="error-banner" role="alert">{{ listErrors[tab] }}</p>
-    <p v-if="attachmentError" class="error-banner" role="alert">VM 연결 정보를 불러오지 못했습니다. {{ attachmentError }}</p>
+  <div class="tabs" role="group" aria-label="스토리지 종류">
+    <button v-for="[kind, label] in storageTabs" :key="kind" type="button"
+      :class="{ active: tab === kind }" :aria-pressed="tab === kind" @click="tab = kind">{{ label }}</button>
+  </div>
+  <p v-if="listErrors[tab]" class="error-banner" role="alert">{{ listErrors[tab] }}</p>
+  <p v-if="attachmentError" class="error-banner" role="alert">VM 연결 정보를 불러오지 못했습니다. {{ attachmentError }}</p>
+  <div v-if="tab !== 'artifact' && !listReady[tab]" class="empty">불러오는 중…</div>
 
-    <section v-show="tab === 'raw'" class="panel">
-      <div class="panel-head storage-panel-head">
-        <div><div class="eyebrow">HOST STORAGE</div><h2>RAW 호스트 디스크</h2></div>
-        <div class="actions">
-          <label class="storage-node">노드<select v-model="node" :disabled="busy"><option v-for="n in nodes" :key="n.name" :value="n.name">{{ n.name }} · {{ n.state }}</option></select></label>
-          <template v-if="canEdit">
-            <button v-if="qcow2Supported" class="button" type="button" :disabled="busy || !node || qcow2ImportBusy" @click="openCreate('qcow2')">QCOW2 가져오기</button>
-            <button class="button" type="button" :disabled="busy || !node" @click="openCreate('docker')">Docker 이미지 가져오기</button>
-            <button class="button" type="button" :disabled="busy || !node" @click="openCreate('overlay')">오버레이 생성</button>
-            <button class="primary" type="button" :disabled="busy || !node" @click="openCreate('raw')">RAW 생성</button>
-          </template>
-        </div>
+  <section v-show="tab === 'raw' && listReady.raw" class="panel">
+    <div class="panel-head storage-panel-head">
+      <div><div class="eyebrow">HOST STORAGE</div><h2>RAW 호스트 디스크</h2></div>
+      <div class="actions">
+        <label class="storage-node">노드<select v-model="node" :disabled="busy"><option v-for="n in nodes" :key="n.name" :value="n.name">{{ n.name }} · {{ n.state }}</option></select></label>
+        <template v-if="canEdit">
+          <button v-if="qcow2Supported" class="button" type="button" :disabled="busy || !node || qcow2ImportBusy" @click="openCreate('qcow2')">QCOW2 가져오기</button>
+          <button class="button" type="button" :disabled="busy || !node" @click="openCreate('docker')">Docker 이미지 가져오기</button>
+          <button class="button" type="button" :disabled="busy || !node" @click="openCreate('overlay')">오버레이 생성</button>
+          <button class="primary" type="button" :disabled="busy || !node" @click="openCreate('raw')">RAW 생성</button>
+        </template>
       </div>
-      <p class="storage-description">선택한 노드의 관리 디렉터리에 희소 RAW 이미지를 만듭니다. VM은 해당 노드에 배치됩니다.</p>
-      <p v-if="canEdit && node && !qcow2Supported" class="storage-description" role="status">
-        <template v-if="qcow2CheckError">QCOW2 지원 여부를 확인할 수 없습니다. {{ qcow2CheckError }}</template>
-        <template v-else-if="qcow2Supported === false">{{ node }}에서는 QCOW2를 사용할 수 없습니다. 다른 노드를 선택하세요.</template>
-        <template v-else>QCOW2 지원 여부를 확인하는 중…</template>
-      </p>
-      <div v-if="!visibleItems(raw).length" class="empty">관리형 RAW 이미지가 없습니다.</div>
-      <div v-else class="table-scroll">
-        <table>
-          <thead><tr><th>이름</th><th>가상 용량</th><th>호스트 할당량</th><th>경로</th><th>연결된 VM</th><th>작업</th></tr></thead>
-          <tbody>
-            <tr v-for="item in visibleItems(raw)" :key="item.name">
-              <td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small><small v-if="item.overlay_base">오버레이 · {{ item.snapshot_base ? '스냅샷 ' : '' }}{{ item.overlay_base }}</small></td><td>{{ gib(item.size_bytes) }}</td>
-              <td>{{ bytes(item.allocated_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td>
-              <td><StorageVMs :items="attachedVMs('raw', item.path)" /></td>
-              <td><div class="actions">
-                <ResourceShare kind="raw" :node="node" :item="item" @changed="loadRaw" />
-                <RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node,rawOverlay:item.overlay_base?'1':undefined})">VM 부트로 사용</RouterLink>
-                <a v-if="qcow2Supported&&canResource(item,'manage')" class="button small" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
-                  target="_blank" rel="noopener" title="VM에서 사용 중이지 않은 RAW 디스크를 다운로드합니다.">QCOW2 내보내기</a>
-                <button v-if="canResource(item,'manage')" class="button small" :disabled="busy || Boolean(item.overlay_base && minimumResizeSize(item) > maxSizeGiB)" @click="beginResize('raw',item)">확장</button>
-                <button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('raw',item)">삭제</button>
-              </div></td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+    </div>
+    <p class="storage-description">선택한 노드의 관리 디렉터리에 희소 RAW 이미지를 만듭니다. VM은 해당 노드에 배치됩니다.</p>
+    <p v-if="canEdit && node && !qcow2Supported" class="storage-description" role="status">
+      <template v-if="qcow2CheckError">QCOW2 지원 여부를 확인할 수 없습니다. {{ qcow2CheckError }}</template>
+      <template v-else-if="qcow2Supported === false">{{ node }}에서는 QCOW2를 사용할 수 없습니다. 다른 노드를 선택하세요.</template>
+      <template v-else>QCOW2 지원 여부를 확인하는 중…</template>
+    </p>
+    <div v-if="!visibleItems(raw).length" class="empty">관리형 RAW 이미지가 없습니다.</div>
+    <div v-else class="table-scroll">
+      <table>
+        <thead><tr><th>이름</th><th>가상 용량</th><th>호스트 할당량</th><th>경로</th><th>연결된 VM</th><th>작업</th></tr></thead>
+        <tbody>
+          <tr v-for="item in visibleItems(raw)" :key="item.name">
+            <td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small><small v-if="item.overlay_base">오버레이 · {{ item.snapshot_base ? '스냅샷 ' : '' }}{{ item.overlay_base }}</small></td><td>{{ gib(item.size_bytes) }}</td>
+            <td>{{ bytes(item.allocated_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td>
+            <td><StorageVMs :items="attachedVMs('raw', item.path)" /></td>
+            <td><div class="actions">
+              <ResourceShare kind="raw" :node="node" :item="item" @changed="loadRaw" />
+              <RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node,rawOverlay:item.overlay_base?'1':undefined})">VM 부트로 사용</RouterLink>
+              <a v-if="qcow2Supported&&canResource(item,'manage')" class="button small" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
+                target="_blank" rel="noopener" title="VM에서 사용 중이지 않은 RAW 디스크를 다운로드합니다.">QCOW2 내보내기</a>
+              <button v-if="canResource(item,'manage')" class="button small" :disabled="busy || Boolean(item.overlay_base && minimumResizeSize(item) > maxSizeGiB)" @click="beginResize('raw',item)">확장</button>
+              <button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('raw',item)">삭제</button>
+            </div></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
 
-    <section v-show="tab === 'iso'" class="panel"><div class="panel-head storage-panel-head"><div><div class="eyebrow">INSTALL MEDIA</div><h2>공유 ISO 이미지</h2></div><button v-if="canEdit" class="primary" type="button" :disabled="busy || isoUploadBusy" @click="openCreate('iso')">ISO 업로드</button></div>
-      <p class="storage-description">CephFS에 ISO 파일을 한 번 올리면 모든 노드의 VM에서 사용할 수 있습니다. VM 생성 시 부팅 미디어로 지정하거나 실행 중인 VM에 연결할 수 있습니다.</p>
-      <div v-if="!visibleItems(iso).length" class="empty">등록된 ISO가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>크기</th><th>경로</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(iso)" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td>{{ gib(item.size_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td><td><StorageVMs :items="attachedVMs('iso', item.path)" /></td><td><div class="actions"><ResourceShare kind="iso" :item="item" @changed="loadIso" /><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({isoPath:item.path})">VM 부팅에 사용</RouterLink><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="removeIso(item)">삭제</button></div></td></tr></tbody></table></div>
-    </section>
+  <section v-show="tab === 'iso' && listReady.iso" class="panel"><div class="panel-head storage-panel-head"><div><div class="eyebrow">INSTALL MEDIA</div><h2>공유 ISO 이미지</h2></div><button v-if="canEdit" class="primary" type="button" :disabled="busy || isoUploadBusy" @click="openCreate('iso')">ISO 업로드</button></div>
+    <p class="storage-description">CephFS에 ISO 파일을 한 번 올리면 모든 노드의 VM에서 사용할 수 있습니다. VM 생성 시 부팅 미디어로 지정하거나 실행 중인 VM에 연결할 수 있습니다.</p>
+    <div v-if="!visibleItems(iso).length" class="empty">등록된 ISO가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>크기</th><th>경로</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(iso)" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td>{{ gib(item.size_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td><td><StorageVMs :items="attachedVMs('iso', item.path)" /></td><td><div class="actions"><ResourceShare kind="iso" :item="item" @changed="loadIso" /><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({isoPath:item.path})">VM 부팅에 사용</RouterLink><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="removeIso(item)">삭제</button></div></td></tr></tbody></table></div>
+  </section>
 
-    <section v-show="tab === 'rbd'" class="panel"><div class="panel-head storage-panel-head"><div><div class="eyebrow">CEPH BLOCK</div><h2>RBD 이미지</h2></div><div v-if="canEdit" class="actions"><RouterLink class="button" :to="vmLink({storage:'rbd'})">RBD VM 생성</RouterLink><button class="primary" type="button" :disabled="busy" @click="openCreate('rbd')">RBD 생성</button></div></div>
-      <p class="storage-description"><code>remu-vm</code> 풀의 이미지를 생성하고 VM 부트 또는 데이터 디스크로 할당합니다.</p>
-      <div v-if="!visibleItems(rbd).length" class="empty">관리형 RBD 이미지가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>크기</th><th>URI</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(rbd)" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td>{{ gib(item.size_bytes) }}</td><td class="mono">{{ item.uri }}</td><td><StorageVMs :items="attachedVMs('rbd', item.uri)" /></td><td><div class="actions"><ResourceShare kind="rbd" :item="item" @changed="load" /><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'rbd',bootRbd:item.uri})">부트로 사용</RouterLink><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'rbd',dataRbd:item.uri})">데이터로 사용</RouterLink><button v-if="canResource(item,'manage')" class="button small" :disabled="busy" @click="beginResize('rbd',item)">확장</button><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('rbd',item)">삭제</button></div></td></tr></tbody></table></div>
-    </section>
+  <section v-show="tab === 'rbd' && listReady.rbd" class="panel"><div class="panel-head storage-panel-head"><div><div class="eyebrow">CEPH BLOCK</div><h2>RBD 이미지</h2></div><div v-if="canEdit" class="actions"><RouterLink class="button" :to="vmLink({storage:'rbd'})">RBD VM 생성</RouterLink><button class="primary" type="button" :disabled="busy" @click="openCreate('rbd')">RBD 생성</button></div></div>
+    <p class="storage-description"><code>remu-vm</code> 풀의 이미지를 생성하고 VM 부트 또는 데이터 디스크로 할당합니다.</p>
+    <div v-if="!visibleItems(rbd).length" class="empty">관리형 RBD 이미지가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>크기</th><th>URI</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(rbd)" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td>{{ gib(item.size_bytes) }}</td><td class="mono">{{ item.uri }}</td><td><StorageVMs :items="attachedVMs('rbd', item.uri)" /></td><td><div class="actions"><ResourceShare kind="rbd" :item="item" @changed="load" /><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'rbd',bootRbd:item.uri})">부트로 사용</RouterLink><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'rbd',dataRbd:item.uri})">데이터로 사용</RouterLink><button v-if="canResource(item,'manage')" class="button small" :disabled="busy" @click="beginResize('rbd',item)">확장</button><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('rbd',item)">삭제</button></div></td></tr></tbody></table></div>
+  </section>
 
-    <section v-show="tab === 'cephfs'" class="panel"><div class="panel-head storage-panel-head"><div><div class="eyebrow">CEPH FILESYSTEM</div><h2>CephFS 공유 폴더</h2></div><div v-if="canEdit" class="actions"><RouterLink class="button" :to="vmLink({storage:'cephfs'})">CephFS VM 생성</RouterLink><button class="primary" type="button" :disabled="busy" @click="openCreate('cephfs')">폴더 생성</button></div></div>
-      <p class="storage-description"><code>remu-share</code> 파일시스템에 VM용 하위 폴더를 만듭니다. VM 내부의 VirtIO-fs 태그는 <code>remu-share</code>입니다.</p>
-      <div v-if="!visibleItems(shares).length" class="empty">관리형 공유 폴더가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>VM 할당 값</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(shares)" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td class="mono">{{ item.export }}</td><td><StorageVMs :items="attachedVMs('cephfs', item.export)" /></td><td><div class="actions"><ResourceShare kind="cephfs" :item="item" @changed="load" /><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'cephfs',share:item.export})">VM에 연결</RouterLink><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('cephfs',item)">삭제</button></div></td></tr></tbody></table></div>
-    </section>
-    <section v-if="groupAccess.enabled" v-show="tab==='artifact'" class="panel padded"><h2>부팅 아티팩트</h2><form v-if="auth.user?.role==='admin'" class="field-grid" @submit.prevent="registerArtifact"><label>이름<input v-model="artifactDraft.name" required></label><label>노드<select v-model="artifactDraft.node" required><option value="">노드 선택</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label>원본 파일 경로<input v-model="artifactDraft.path" required placeholder="/srv/remu/vmlinuz"></label><label>용량 (바이트)<input v-model.number="artifactDraft.size_bytes" type="number" min="1" required></label><label>소유 그룹<select v-model="artifactDraft.group_id" :disabled="!!groupAccess.selected" required @change="loadArtifactMembers"><option value="">그룹 선택</option><option v-for="g in groupAccess.groups" :key="g.id" :value="g.id">{{g.name}}</option></select></label><label>공개 범위<select v-model="artifactDraft.visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label><label>소유자<select v-model="artifactDraft.owner_id" required><option value="">멤버 선택</option><option v-for="m in artifactMembers" :key="m.user_id" :value="m.user_id">{{m.user_id}}</option></select></label><QuotaTable :quota="artifactQuota" :requested="{cpus:0,memory_mib:0,disk_bytes:artifactDraft.size_bytes,vms:0}"/><PublicationPreview :name="artifactDraft.name" :visibility="artifactDraft.visibility"/><button class="primary" :disabled="busy">등록</button></form><div class="table-scroll"><table><thead><tr><th>이름</th><th>경로</th><th>노드</th><th>용량</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(artifacts)" :key="item.id"><td>{{item.display_name}}<small>{{resourceLabel(item)}}</small></td><td class="mono">{{item.path||'—'}}</td><td>{{item.node||'—'}}</td><td>{{item.size_bytes}}</td><td><div class="actions"><ResourceShare kind="artifact" :item="item" @changed="loadArtifacts"/><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="deleteArtifact(item)">삭제</button></div></td></tr></tbody></table></div></section>
-  </template>
+  <section v-show="tab === 'cephfs' && listReady.cephfs" class="panel"><div class="panel-head storage-panel-head"><div><div class="eyebrow">CEPH FILESYSTEM</div><h2>CephFS 공유 폴더</h2></div><div v-if="canEdit" class="actions"><RouterLink class="button" :to="vmLink({storage:'cephfs'})">CephFS VM 생성</RouterLink><button class="primary" type="button" :disabled="busy" @click="openCreate('cephfs')">폴더 생성</button></div></div>
+    <p class="storage-description"><code>remu-share</code> 파일시스템에 VM용 하위 폴더를 만듭니다. VM 내부의 VirtIO-fs 태그는 <code>remu-share</code>입니다.</p>
+    <div v-if="!visibleItems(shares).length" class="empty">관리형 공유 폴더가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>VM 할당 값</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(shares)" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td class="mono">{{ item.export }}</td><td><StorageVMs :items="attachedVMs('cephfs', item.export)" /></td><td><div class="actions"><ResourceShare kind="cephfs" :item="item" @changed="load" /><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'cephfs',share:item.export})">VM에 연결</RouterLink><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('cephfs',item)">삭제</button></div></td></tr></tbody></table></div>
+  </section>
+  <section v-if="groupAccess.enabled" v-show="tab==='artifact'" class="panel padded"><h2>부팅 아티팩트</h2><form v-if="auth.user?.role==='admin'" class="field-grid" @submit.prevent="registerArtifact"><label>이름<input v-model="artifactDraft.name" required></label><label>노드<select v-model="artifactDraft.node" required><option value="">노드 선택</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label>원본 파일 경로<input v-model="artifactDraft.path" required placeholder="/srv/remu/vmlinuz"></label><label>용량 (바이트)<input v-model.number="artifactDraft.size_bytes" type="number" min="1" required></label><label>소유 그룹<select v-model="artifactDraft.group_id" :disabled="!!groupAccess.selected" required @change="loadArtifactMembers"><option value="">그룹 선택</option><option v-for="g in groupAccess.groups" :key="g.id" :value="g.id">{{g.name}}</option></select></label><label>공개 범위<select v-model="artifactDraft.visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label><label>소유자<select v-model="artifactDraft.owner_id" required><option value="">멤버 선택</option><option v-for="m in artifactMembers" :key="m.user_id" :value="m.user_id">{{m.user_id}}</option></select></label><QuotaSummary class="wide" :quota="artifactQuota" :requested="{cpus:0,memory_mib:0,disk_bytes:artifactDraft.size_bytes,vms:0}"/><PublicationPreview :name="artifactDraft.name" :visibility="artifactDraft.visibility"/><button class="primary" :disabled="busy">등록</button></form><div class="table-scroll"><table><thead><tr><th>이름</th><th>경로</th><th>노드</th><th>용량</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(artifacts)" :key="item.id"><td>{{item.display_name}}<small>{{resourceLabel(item)}}</small></td><td class="mono">{{item.path||'—'}}</td><td>{{item.node||'—'}}</td><td>{{item.size_bytes}}</td><td><div class="actions"><ResourceShare kind="artifact" :item="item" @changed="loadArtifacts"/><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="deleteArtifact(item)">삭제</button></div></td></tr></tbody></table></div></section>
   <dialog ref="createDialog" class="modal storage-create-dialog" aria-labelledby="storage-create-title" @cancel.prevent="closeCreate" @click.self="closeCreate" @close="creation = '';nodeOptionsVersion++;rawOptionsVersion++;snapshotOptionsVersion++">
     <form v-if="creation" @submit.prevent="submitCreate">
       <div v-if="groupAccess.enabled" class="field-grid">
@@ -391,7 +407,7 @@ function removeIso(item) {
         <label>공개 범위<select v-model="createVisibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label>
       </div>
       <label v-if="localCreation">생성 노드<select v-model="createNode" required><option value="">허용된 노드 선택</option><option v-for="n in createNodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label>
-      <QuotaTable v-if="groupAccess.enabled" :quota="createQuota" :requested="creationRequest"/>
+      <QuotaSummary v-if="groupAccess.enabled" :quota="createQuota" :requested="creationRequest"/>
       <PublicationPreview v-if="groupAccess.enabled" :name="createName" :visibility="createVisibility"/>
 
       <div class="panel-head">

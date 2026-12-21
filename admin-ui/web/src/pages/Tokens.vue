@@ -1,7 +1,7 @@
 <script setup>
 import { onMounted, ref } from 'vue'
-import { request } from '../api'
-const tokens=ref([]),name=ref(''),days=ref(30),secret=ref(''),error=ref('')
+import { request, cachedRequest } from '../api'
+const tokens=ref(cachedRequest('/auth/tokens')??[]),name=ref(''),days=ref(30),secret=ref(''),error=ref('')
 async function load(){try{tokens.value=await request('/auth/tokens')}catch(e){error.value=e.message}}
 async function create(){try{const token=await request('/auth/tokens',{method:'POST',body:{name:name.value,days:days.value}});secret.value=token.token;name.value='';await load()}catch(e){error.value=e.message}}
 async function revoke(id){try{await request('/auth/tokens/'+id,{method:'DELETE'});await load()}catch(e){error.value=e.message}}

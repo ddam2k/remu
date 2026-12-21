@@ -151,6 +151,7 @@ static void set_default_environment(const char *home) {
 
 int main(void) {
     char config[65536], environment[65536], startup[65536];
+    int dxg = access("/remu_dxg.ko", F_OK) == 0;
     gid_t share_gid = read_share_gid();
     int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
     int env_fd = open("/remu-container-env", flags);
@@ -203,6 +204,16 @@ int main(void) {
         }
     } else {
         set_default_environment(home);
+    }
+    if (dxg) {
+        const char *existing = getenv("LD_LIBRARY_PATH");
+        char *library_path;
+        if (asprintf(&library_path, "/usr/lib/wsl/lib%s%s",
+                    existing && *existing ? ":" : "", existing ? existing : "") < 0)
+            fail("allocate GPU library path");
+        if (setenv("LD_LIBRARY_PATH", library_path, 1))
+            fail("set GPU library path");
+        free(library_path);
     }
 
     if (startup_size) {

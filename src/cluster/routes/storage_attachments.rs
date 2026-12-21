@@ -18,8 +18,8 @@ pub(super) async fn list(
     headers: HeaderMap,
 ) -> Http<Json<Vec<Attachment>>> {
     auth(&controller, &headers)?;
-    let slot = controller.db().await.map_err(internal)?;
-    let client = slot.as_ref().unwrap();
+    let slot = controller.read_db().await.map_err(internal)?;
+    let client = slot.client();
     let nodes = controller.nodes(client).await.map_err(internal)?;
     let tracked = controller.tracked(client).await.map_err(internal)?;
     let boots: HashMap<String, serde_json::Value> = client

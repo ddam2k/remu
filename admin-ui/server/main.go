@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -894,6 +895,9 @@ func allowedRemu(method string, p []string) bool {
 		if len(p) == 4 && p[2] == "console" && p[3] == "size" {
 			return method == "GET" || method == "PUT"
 		}
+		if len(p) == 5 && p[2] == "snapshots" && validName(p[3]) && p[4] == "restore" {
+			return method == "POST"
+		}
 		return len(p) == 4 && p[2] == "snapshots" && validName(p[3]) && method == "GET"
 	case "nodes":
 		if len(p) == 1 {
@@ -1097,6 +1101,9 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	actorHeaders(req.Header, s)
+	if r.Method == "GET" && r.Header.Get("X-Remu-Inventory-Cache") == "true" {
+		req.Header.Set("X-Remu-Inventory-Cache", "true")
+	}
 	for _, name := range []string{"X-Remu-Group", "X-Remu-View-Group", "X-Remu-Visibility"} {
 		if value := r.Header.Get(name); value != "" {
 			if !validName(value) {
@@ -1203,6 +1210,9 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, limit))
 }
+
+var versionedWebAsset = regexp.MustCompile(`-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$`)
+
 func (a *App) web(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" && r.Method != "HEAD" {
 		fail(w, 405, "method not allowed")
@@ -1218,9 +1228,32 @@ func (a *App) web(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "not found")
 		return
 	}
-	if info, err := os.Stat(path); err == nil && !info.IsDir() {
+	// HTML and other unversioned resources must be fetched after every deployment.
+	w.Header().Set("Cache-Control", "no-store")
+	if strings.HasPrefix(rel, "assets"+string(filepath.Separator)) {
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		if versionedWebAsset.MatchString(filepath.Base(path)) {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
 		http.ServeFile(w, r, path)
 		return
 	}
-	http.ServeFile(w, r, filepath.Join(a.cfg.WebDir, "index.html"))
+	if rel != "index.html" {
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			http.ServeFile(w, r, path)
+			return
+		}
+	}
+	index, err := os.Open(filepath.Join(a.cfg.WebDir, "index.html"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer index.Close()
+	// Avoid an old HTML Last-Modified validator returning 304 after a deployment.
+	http.ServeContent(w, r, "index.html", time.Time{}, index)
 }

@@ -258,6 +258,62 @@ impl Store {
         );
         Ok(manifest)
     }
+    pub(super) fn restore_manifest(
+        &self,
+        id: &str,
+        vm: &str,
+        request: &crate::api::Request,
+    ) -> Result<Manifest> {
+        let saved = self.saved(id)?;
+        ensure!(
+            saved.vm_id == vm && saved.state == SnapshotState::Complete,
+            "only a completed snapshot of the same VM can be restored"
+        );
+        let manifest = self.manifest(id)?;
+        let current = request.boot.as_ref().context("missing VM boot settings")?;
+        let boot = &manifest.boot;
+        ensure!(
+            crate::boot::can_snapshot(boot)
+                && !request.template_disk
+                && boot.disk == current.disk
+                && boot.cpus == current.cpus
+                && boot.memory_mib == current.memory_mib
+                && boot.disk_controller == current.disk_controller
+                && boot.no_network == current.no_network
+                && boot.nic == current.nic
+                && boot.graphics == current.graphics
+                && (!boot.graphics
+                    || (boot.vram_mib == current.vram_mib
+                        && boot.max_width == current.max_width
+                        && boot.max_height == current.max_height))
+                && boot.serial_log == current.serial_log
+                && boot.cdrom == current.cdrom
+                && current.data_disks.is_empty()
+                && current.shared_folder.is_empty()
+                && !current.file_transfer,
+            "VM disk, CPU, memory or device settings differ from the snapshot"
+        );
+        ensure!(
+            manifest.network == crate::net::mode(request),
+            "VM network differs from snapshot"
+        );
+        let requested = if current.no_network {
+            Vec::new()
+        } else {
+            crate::net::lan_requests(request)?
+        };
+        ensure!(
+            requested.len() == manifest.lan_leases().len()
+                && requested
+                    .iter()
+                    .zip(manifest.lan_leases())
+                    .all(|(entry, lease)| entry.name == lease.name
+                        && (entry.cidr.is_empty() || entry.cidr == lease.cidr)),
+            "VM LAN attachments differ from snapshot"
+        );
+        Ok(manifest)
+    }
+
     pub fn images(&self, id: &str, last: &Manifest) -> Result<Arc<Images>> {
         let mut cache = self.cache.lock().unwrap();
         cache.retain(|_, image| image.strong_count() != 0);

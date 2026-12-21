@@ -227,6 +227,17 @@ impl Autostart {
 #[serde(default, deny_unknown_fields)]
 pub struct Boot {
     pub disk: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gpu_devices: Vec<String>,
+    /// Experimental WSL DXG protocol proxy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dxg_proxy: bool,
+    /// Maximum GPU memory mapped by the DXG guest, in MiB (0 = unrestricted).
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub dxg_vram_max_mib: u32,
+    /// Requested WDDM local video-memory reservation, in MiB (0 = none).
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub dxg_vram_fixed_mib: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub autostart: Option<Autostart>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,6 +290,10 @@ impl Default for Boot {
     fn default() -> Self {
         Self {
             disk: String::new(),
+            gpu_devices: Vec::new(),
+            dxg_proxy: false,
+            dxg_vram_max_mib: 0,
+            dxg_vram_fixed_mib: 0,
             autostart: None,
             container_env: None,
             overlay_base: String::new(),
@@ -546,6 +561,14 @@ impl NetworkStats {
 pub struct Guest {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_devices: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dxg_proxy: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub dxg_vram_max_mib: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub dxg_vram_fixed_mib: u32,
     #[serde(default, skip_serializing_if = "VmType::is_vm")]
     pub vm_type: VmType,
     pub state: State,
@@ -648,6 +671,10 @@ pub struct Delta {
 }
 
 fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 

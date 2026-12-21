@@ -2,11 +2,87 @@ use super::*;
 use crate::api::{self, Request, State};
 use crate::server::artifacts::{DiskCopy, WritableDisk, disk_artifact};
 use serde_json::Value;
-use std::collections::HashSet;
-use tokio::sync::MutexGuard;
+use std::{collections::HashSet, time::Instant};
+use tokio::sync::{MutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::{NoTls, Row, Transaction};
 
 const FRESH: &str = "observed_at > clock_timestamp() - interval '15 seconds'";
+
+// During a rolling controller upgrade, an older controller can replace the
+// shared node sample with JSON that omits GPU capabilities. Keep the latest
+// direct observation locally until that controller is upgraded.
+pub(super) struct GpuObservation {
+    endpoint: Endpoint,
+    instance: String,
+    observed_at: Instant,
+    devices: Vec<crate::gpu::Device>,
+    dxg_proxy_available: bool,
+}
+
+impl GpuObservation {
+    fn new(endpoint: &Endpoint, sample: &NodeSample) -> Self {
+        Self {
+            endpoint: endpoint.clone(),
+            instance: sample.instance.clone(),
+            observed_at: Instant::now(),
+            devices: sample.gpu_devices.clone(),
+            dxg_proxy_available: sample.dxg_proxy_available,
+        }
+    }
+
+    fn apply(&self, endpoint: &Endpoint, sample: &mut Value) -> Result<()> {
+        if self.observed_at.elapsed() >= Duration::from_secs(15)
+            || self.endpoint.url != endpoint.url
+            || self.endpoint.token != endpoint.token
+            || sample.get("instance").and_then(Value::as_str) != Some(self.instance.as_str())
+        {
+            return Ok(());
+        }
+        if sample.get("gpu_devices").is_none() {
+            sample["gpu_devices"] = serde_json::to_value(&self.devices)?;
+        }
+        if sample.get("dxg_proxy_available").is_none() {
+            sample["dxg_proxy_available"] = Value::Bool(self.dxg_proxy_available);
+        }
+        Ok(())
+    }
+}
+
+// Read-only requests use independent connections. Mutation paths retain their
+// existing serialized connection and cluster transaction locks.
+pub(super) struct ReadPool {
+    permits: Arc<Semaphore>,
+    idle: std::sync::Mutex<Vec<Client>>,
+}
+
+impl ReadPool {
+    pub(super) fn new() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(8)),
+            idle: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+pub(super) struct ReadConnection<'a> {
+    pool: &'a ReadPool,
+    client: Option<Client>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl ReadConnection<'_> {
+    pub(super) fn client(&self) -> &Client {
+        self.client.as_ref().unwrap()
+    }
+}
+
+impl Drop for ReadConnection<'_> {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take().filter(|client| !client.is_closed()) {
+            self.pool.idle.lock().unwrap().push(client);
+        }
+    }
+}
 
 pub(super) struct StoredNode {
     pub endpoint: Endpoint,
@@ -51,21 +127,23 @@ impl StoredNode {
         self.fresh && !self.network_only()
     }
 
-    fn from_row(row: Row) -> Result<Self> {
-        Ok(Self {
-            endpoint: Endpoint {
-                name: row.get(0),
-                url: row.get(1),
-                token: row.get(2),
-                underlay_ip: row
-                    .get::<_, Option<String>>(6)
-                    .map(|ip| ip.parse())
-                    .transpose()?,
-            },
-            sample: row
-                .get::<_, Option<Value>>(3)
-                .map(serde_json::from_value)
+    fn from_row(row: Row, gpu_observation: Option<&GpuObservation>) -> Result<Self> {
+        let endpoint = Endpoint {
+            name: row.get(0),
+            url: row.get(1),
+            token: row.get(2),
+            underlay_ip: row
+                .get::<_, Option<String>>(6)
+                .map(|ip| ip.parse())
                 .transpose()?,
+        };
+        let mut sample = row.get::<_, Option<Value>>(3);
+        if let (Some(observation), Some(sample)) = (gpu_observation, sample.as_mut()) {
+            observation.apply(&endpoint, sample)?;
+        }
+        Ok(Self {
+            endpoint,
+            sample: sample.map(serde_json::from_value).transpose()?,
             fresh: row.get::<_, Option<bool>>(4).unwrap_or(false),
             seen: row.get(5),
             network_ready: row.get(7),
@@ -111,6 +189,21 @@ impl StoredNode {
         }
         NodeStatus {
             name: self.endpoint.name.clone(),
+            dxg_proxy_available: self.ready_for_vms()
+                && self.sample.as_ref().is_some_and(|sample| sample.dxg_proxy_available),
+            gpu_devices: self.sample.as_ref().map_or_else(Vec::new, |sample| {
+                let mut devices = sample.gpu_devices.clone();
+                let assigned: std::collections::BTreeSet<_> = devices.iter().filter(|device| {
+                    tracked.iter().any(|vm| vm.node == self.endpoint.name && !vm.guest.state.finished() && vm.guest.gpu_devices.contains(&device.address))
+                }).filter_map(|device| device.iommu_group.clone()).collect();
+                for device in &mut devices {
+                    if !self.fresh || device.iommu_group.as_ref().is_some_and(|group| assigned.contains(group)) {
+                        device.available = false;
+                        device.reason = if self.fresh { "IOMMU group is assigned to an active VM" } else { "node is unavailable" }.into();
+                    }
+                }
+                devices
+            }),
             url: self.endpoint.url.clone(),
             underlay_ip: self.endpoint.underlay_ip,
             ingress_bind_ip: self.ingress_bind_ip,
@@ -143,6 +236,38 @@ fn allocation(guest: &Guest) -> Resources {
 }
 
 impl Controller {
+    pub(super) async fn read_db(&self) -> Result<ReadConnection<'_>> {
+        let pool = &self.0.read_pool;
+        let permit = pool.permits.clone().acquire_owned().await?;
+        let existing = {
+            let mut idle = pool.idle.lock().unwrap();
+            while idle.last().is_some_and(Client::is_closed) {
+                idle.pop();
+            }
+            idle.pop()
+        };
+        let client = match existing {
+            Some(client) => client,
+            None => {
+                let (client, connection) =
+                    tokio::time::timeout(Duration::from_secs(5), self.0.database.connect(NoTls))
+                        .await
+                        .context("PostgreSQL read connection timed out")??;
+                tokio::spawn(async move {
+                    if let Err(error) = connection.await {
+                        eprintln!("cluster read connection closed: {error}");
+                    }
+                });
+                client
+            }
+        };
+        Ok(ReadConnection {
+            pool,
+            client: Some(client),
+            _permit: permit,
+        })
+    }
+
     pub(super) async fn db(&self) -> Result<MutexGuard<'_, Option<Client>>> {
         let mut slot = self.0.client.lock().await;
         if slot.as_ref().is_none_or(Client::is_closed) {
@@ -278,6 +403,23 @@ impl Controller {
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(25)", &[])
                 .await?;
         }
+        if version < 26 {
+            tx.batch_execute(
+                "CREATE TABLE remu_cluster_inventory_cache (
+                cluster text NOT NULL REFERENCES remu_cluster(name) ON DELETE CASCADE,
+                resource text NOT NULL, observed_at timestamptz NOT NULL, sample jsonb NOT NULL,
+                PRIMARY KEY(cluster, resource))",
+            )
+            .await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(26)", &[])
+                .await?;
+        }
+        if version < 27 {
+            tx.batch_execute("ALTER TABLE remu_access_resource ADD COLUMN public_use boolean NOT NULL DEFAULT false
+                CHECK (NOT public_use OR (visibility='public' AND (kind='raw' OR (kind='network' AND resource_key='default'))))").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(27)", &[])
+                .await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],
@@ -331,11 +473,14 @@ impl Controller {
                COALESCE(host(ingress_bind_ip),'0.0.0.0')
              FROM remu_cluster_node n WHERE cluster=$1 ORDER BY name"
         );
-        client
-            .query(&sql, &[&self.0.name])
-            .await?
+        let rows = client.query(&sql, &[&self.0.name]).await?;
+        let gpu_observations = self.0.gpu_observations.lock().unwrap();
+        rows
             .into_iter()
-            .map(StoredNode::from_row)
+            .map(|row| {
+                let name: String = row.get(0);
+                StoredNode::from_row(row, gpu_observations.get(&name))
+            })
             .collect()
     }
 
@@ -345,14 +490,41 @@ impl Controller {
     ) -> Result<Vec<TrackedVm>> {
         client
             .query(
-                "SELECT guest,node,observed,reserve_bytes FROM remu_cluster_vm WHERE cluster=$1",
+                "SELECT guest,node,observed,reserve_bytes,request->'boot' FROM remu_cluster_vm WHERE cluster=$1",
                 &[&self.0.name],
             )
             .await?
             .into_iter()
             .map(|row| {
+                let mut guest: Guest = serde_json::from_value(row.get(0))?;
+                if let Some(boot) = row.get::<_, Option<Value>>(4).filter(Value::is_object) {
+                    // GPU assignment is part of the saved boot configuration.
+                    // Older controllers may omit it when recording guest state.
+                    guest.dxg_proxy = boot
+                        .get("dxg_proxy")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    guest.dxg_vram_max_mib = boot
+                        .get("dxg_vram_max_mib")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()?
+                        .unwrap_or_default();
+                    guest.dxg_vram_fixed_mib = boot
+                        .get("dxg_vram_fixed_mib")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()?
+                        .unwrap_or_default();
+                    guest.gpu_devices = boot
+                        .get("gpu_devices")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()?
+                        .unwrap_or_default();
+                }
                 Ok(TrackedVm {
-                    guest: serde_json::from_value(row.get(0))?,
+                    guest,
                     node: row.get(1),
                     observed: row.get(2),
                     reserve_bytes: row.get::<_, i64>(3) as u64,
@@ -362,9 +534,9 @@ impl Controller {
     }
 
     pub(super) async fn inventory(&self) -> Result<(Vec<StoredNode>, Vec<TrackedVm>)> {
-        let slot = self.db().await?;
-        let client = slot.as_ref().unwrap();
-        Ok((self.nodes(client).await?, self.tracked(client).await?))
+        let slot = self.read_db().await?;
+        let client = slot.client();
+        tokio::try_join!(self.nodes(client), self.tracked(client))
     }
 
     pub(super) async fn iso_node(&self, exclude: Option<&str>) -> Result<Option<Endpoint>> {
@@ -569,6 +741,16 @@ impl Controller {
         }
         while let Some(result) = tasks.join_next().await {
             if let Some((endpoint, sample)) = result? {
+                {
+                    let mut observations = self.0.gpu_observations.lock().unwrap();
+                    observations.retain(|_, observation| {
+                        observation.observed_at.elapsed() < Duration::from_secs(15)
+                    });
+                    observations.insert(
+                        endpoint.name.clone(),
+                        GpuObservation::new(&endpoint, &sample),
+                    );
+                }
                 self.record_sample(&endpoint, &sample, started).await?;
             }
         }
@@ -838,8 +1020,13 @@ impl Controller {
                 let (_, _, disk) = candidates.iter().find(|(name, instance, _)| {
                     name == &node.endpoint.name && instance == &sample.instance
                 })?;
-                let available = node.status(&tracked).available;
+                let status = node.status(&tracked);
+                let available = status.available;
                 if !node.ready_for_vms()
+                    || boot.dxg_proxy && !status.dxg_proxy_available
+                    || boot.gpu_devices.iter().any(|address| {
+                        !status.gpu_devices.iter().any(|device| device.address == *address && device.available)
+                    })
                     || placement_nodes
                         .as_ref()
                         .is_some_and(|nodes| !nodes.contains(&node.endpoint.name))
@@ -892,6 +1079,10 @@ impl Controller {
             None
         };
         let mut guest = Guest {
+            gpu_devices: boot.gpu_devices.clone(),
+            dxg_proxy: boot.dxg_proxy,
+            dxg_vram_max_mib: boot.dxg_vram_max_mib,
+            dxg_vram_fixed_mib: boot.dxg_vram_fixed_mib,
             id: match restart_id {
                 Some(id) => id.to_owned(),
                 None => format!("vm-{}", api::random_id()?),
@@ -960,7 +1151,28 @@ impl Controller {
         dispatch_request.lans.clear();
         dispatch_request.cluster_leases.clear();
         dispatch_request.source_node.clear();
+        let restoring = !request.snapshot_id.is_empty();
+        if restoring && (restart_id.is_none() || request.cluster_leases.len() != networks.len()) {
+            return Ok(Reservation::InvalidNetwork(
+                "snapshot LAN attachments differ from VM".into(),
+            ));
+        }
         for (index, (name, cidr, nat, mtu)) in networks.iter().enumerate() {
+            let saved = if restoring {
+                let lease = &request.cluster_leases[index];
+                if &lease.name != name
+                    || &lease.cidr != cidr
+                    || lease.nat != *nat
+                    || lease.mtu.is_some_and(|saved| saved != *mtu)
+                {
+                    return Ok(Reservation::InvalidNetwork(
+                        "snapshot LAN configuration differs from current network".into(),
+                    ));
+                }
+                Some(lease.address)
+            } else {
+                None
+            };
             if restart_id.is_some() {
                 if let Some(row) = tx.query_opt(
                     "SELECT network,host(address) FROM remu_cluster_network_lease WHERE cluster=$1 AND vm_id=$2 AND nic_index=$3 FOR UPDATE",
@@ -970,6 +1182,9 @@ impl Controller {
                         return Ok(Reservation::InvalidNetwork("held LAN lease does not match VM network".into()));
                     }
                     let address: Ipv4Addr = row.get::<_, String>(1).parse()?;
+                    if saved.is_some_and(|saved| saved != address) {
+                        return Ok(Reservation::NetworkUnavailable(format!("LAN {name} holds a different address for this VM")));
+                    }
                     tx.execute(
                         "UPDATE remu_cluster_network_lease SET state='reserved' WHERE cluster=$1 AND vm_id=$2 AND nic_index=$3",
                         &[&self.0.name, &guest.id, &(index as i32)],
@@ -995,10 +1210,22 @@ impl Controller {
                     ip.parse::<Ipv4Addr>().map(u32::from)
                 })
                 .collect::<Result<_, _>>()?;
-            let Some(address) = (u32::from(first)..u32::from(end))
-                .find(|address| !used.contains(address))
-                .map(Ipv4Addr::from)
-            else {
+            let range = u32::from(first)..u32::from(end);
+            let address = if let Some(saved) = saved {
+                let ip = u32::from(saved);
+                if !range.contains(&ip) || used.contains(&ip) {
+                    return Ok(Reservation::NetworkUnavailable(format!(
+                        "snapshot address {saved} on LAN {name} is unavailable"
+                    )));
+                }
+                Some(saved)
+            } else {
+                range
+                    .into_iter()
+                    .find(|address| !used.contains(address))
+                    .map(Ipv4Addr::from)
+            };
+            let Some(address) = address else {
                 return Ok(Reservation::NetworkUnavailable(format!(
                     "LAN {name} has no free IPv4 addresses"
                 )));
@@ -1284,6 +1511,101 @@ impl Controller {
 mod tests {
     use super::*;
 
+    #[test]
+    fn gpu_observation_survives_legacy_controller_sample() -> Result<()> {
+        let endpoint = Endpoint {
+            name: "node-b".into(),
+            url: "http://127.0.0.1:18081".into(),
+            token: "test".into(),
+            underlay_ip: None,
+        };
+        let mut observation = GpuObservation {
+            endpoint: endpoint.clone(),
+            instance: "instance".into(),
+            observed_at: Instant::now(),
+            devices: Vec::new(),
+            dxg_proxy_available: true,
+        };
+        let mut legacy = serde_json::json!({"instance": "instance"});
+        observation.apply(&endpoint, &mut legacy)?;
+        assert_eq!(legacy["dxg_proxy_available"], true);
+        assert_eq!(legacy["gpu_devices"], serde_json::json!([]));
+
+        let mut updated = serde_json::json!({"instance": "instance", "dxg_proxy_available": false});
+        observation.apply(&endpoint, &mut updated)?;
+        assert_eq!(updated["dxg_proxy_available"], false);
+
+        let mut restarted = serde_json::json!({"instance": "new-instance"});
+        observation.apply(&endpoint, &mut restarted)?;
+        assert!(restarted.get("dxg_proxy_available").is_none());
+
+        let mut changed_endpoint = endpoint.clone();
+        changed_endpoint.token = "new-token".into();
+        let mut legacy = serde_json::json!({"instance": "instance"});
+        observation.apply(&changed_endpoint, &mut legacy)?;
+        assert!(legacy.get("dxg_proxy_available").is_none());
+
+        observation.observed_at -= Duration::from_secs(15);
+        observation.apply(&endpoint, &mut legacy)?;
+        assert!(legacy.get("dxg_proxy_available").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dxg_remains_available_with_running_gpu_vms() -> Result<()> {
+        let guest: Guest = serde_json::from_value(serde_json::json!({
+            "id": "vm-sharing",
+            "name": "gpu-sharing",
+            "state": "running",
+            "dxg_proxy": true,
+            "cpus": 2,
+            "memory_mib": 4096
+        }))?;
+        let tracked = [TrackedVm {
+            guest: guest.clone(),
+            node: "node-b".into(),
+            observed: true,
+            reserve_bytes: 0,
+        }];
+        let mut node = StoredNode {
+            endpoint: Endpoint {
+                name: "node-b".into(),
+                url: "http://127.0.0.1:8081".into(),
+                token: "test".into(),
+                underlay_ip: None,
+            },
+            sample: Some(NodeSample {
+                instance: "instance".into(),
+                container_vms: true,
+                network_only: false,
+                total: Resources {
+                    cpus: 8,
+                    memory_mib: 16384,
+                    disk_bytes: 1 << 30,
+                },
+                memory_available_mib: 12288,
+                disk_free_bytes: 1 << 30,
+                guests: vec![guest],
+                gpu_devices: Vec::new(),
+                dxg_proxy_available: true,
+                forwards: Vec::new(),
+            }),
+            fresh: true,
+            seen: Some(0),
+            network_ready: true,
+            ingress_bind_ip: Ipv4Addr::LOCALHOST,
+        };
+        let status = node.status(&tracked);
+        assert!(status.dxg_proxy_available);
+        assert_eq!(status.available.memory_mib, 12288);
+        node.fresh = false;
+        assert!(!node.status(&tracked).dxg_proxy_available);
+        node.fresh = true;
+        node.sample.as_mut().unwrap().dxg_proxy_available = false;
+        assert!(!node.status(&tracked).dxg_proxy_available);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn cluster_ipam_reserves_unique_addresses_and_retries() -> Result<()> {
         let Ok(database) = std::env::var("REMU_DATABASE_URL") else {
@@ -1296,6 +1618,8 @@ mod tests {
             token: "test".into(),
             database: database.parse()?,
             client: Mutex::new(None),
+            read_pool: ReadPool::new(),
+            gpu_observations: Default::default(),
             local_iso_node: None,
             ingress: crate::cluster::ingress::Ingress::new(Ipv4Addr::LOCALHOST.into())?,
             agent: ureq::Agent::config_builder()
@@ -1312,6 +1636,8 @@ mod tests {
             let slot = controller.db().await?;
             let client = slot.as_ref().unwrap();
             let sample = NodeSample {
+                gpu_devices: Vec::new(),
+                dxg_proxy_available: false,
                 instance: "instance".into(),
                 container_vms: true,
                 network_only: false,

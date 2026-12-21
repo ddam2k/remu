@@ -93,10 +93,10 @@ impl Vm {
     ) -> Result<Self> {
         setup_signal()?;
         let backend = open()?;
-        if !config.shared_folder.is_empty() || config.file_transfer {
+        if !config.shared_folder.is_empty() || config.file_transfer || !config.gpu_devices.is_empty() {
             ensure!(
                 backend.check_extension(Cap::SignalMsi),
-                "KVM SIGNAL_MSI is required for VirtIO-fs MSI-X"
+                "KVM SIGNAL_MSI is required for assigned devices"
             );
         }
         let vm = Arc::new(backend.create_vm().context("KVM_CREATE_VM")?);
@@ -117,6 +117,7 @@ impl Vm {
             board.memory.prefer_huge_pages();
         }
         register_memory(&vm, &board.memory, dirty_logging)?;
+        board.attach_gpus(Arc::clone(&vm))?;
         board.sync_video_mapping(&vm)?;
         if dirty_logging {
             board.memory.start_tracking();
@@ -319,6 +320,9 @@ impl Vm {
                         break Ok(machine.event);
                     }
                     machine.poll();
+                    if let Err(error) = machine.poll_gpu_interrupts(vm) {
+                        break Err(error);
+                    }
                     match tick(&mut machine, vm, cpu_sample(&clocks, &mut previous)) {
                         Ok(true) => break Ok(None),
                         Ok(false) => {}
@@ -461,7 +465,7 @@ fn cpu_sample(clocks: &[AtomicI32], previous: &mut Option<(Instant, u64)>) -> Op
 
 pub fn ram(config: &Boot, rom: &[u8], backing: Option<&File>) -> Result<Memory> {
     let len = (config.memory_mib as usize) << 20;
-    if config.shared_folder.is_empty() && !config.file_transfer {
+    if config.shared_folder.is_empty() && !config.file_transfer && !config.dxg_proxy {
         Memory::new(len, rom, backing)
     } else {
         ensure!(backing.is_none(), "VirtIO-fs snapshots are unsupported");
@@ -797,7 +801,7 @@ fn run_cpu(
                                 std::ptr::copy_nonoverlapping(bytes, value.as_mut_ptr(), width);
                             }
                         }
-                        let result = machine.io(port, width, u32::from_le_bytes(value), output);
+                        let result = machine.io(port, width, u32::from_le_bytes(value), output)?;
                         if !output {
                             unsafe {
                                 std::ptr::copy_nonoverlapping(

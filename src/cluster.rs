@@ -73,6 +73,10 @@ pub(crate) struct NodeSample {
     pub disk_free_bytes: u64,
     pub guests: Vec<Guest>,
     #[serde(default)]
+    pub gpu_devices: Vec<crate::gpu::Device>,
+    #[serde(default)]
+    pub dxg_proxy_available: bool,
+    #[serde(default)]
     pub forwards: Vec<crate::net::ForwardLoad>,
 }
 
@@ -258,6 +262,10 @@ pub struct NetworkForwardStatus {
 pub struct NodeStatus {
     pub name: String,
     #[serde(default)]
+    pub gpu_devices: Vec<crate::gpu::Device>,
+    #[serde(default)]
+    pub dxg_proxy_available: bool,
+    #[serde(default)]
     pub container_vms: bool,
     pub url: String,
     pub underlay_ip: Option<Ipv4Addr>,
@@ -390,6 +398,8 @@ struct Inner {
     token: String,
     database: Config,
     client: Mutex<Option<Client>>,
+    read_pool: db::ReadPool,
+    gpu_observations: std::sync::Mutex<std::collections::HashMap<String, db::GpuObservation>>,
     local_iso_node: Option<Endpoint>,
     agent: ureq::Agent,
     artifact_agent: ureq::Agent,
@@ -523,6 +533,8 @@ pub async fn serve(
         name,
         default_network_mtu,
         client: Mutex::new(None),
+        read_pool: db::ReadPool::new(),
+        gpu_observations: Default::default(),
         local_iso_node,
         ingress: ingress::Ingress::new(ingress_bind)?,
         agent: ureq::Agent::config_builder()
@@ -549,6 +561,7 @@ pub async fn serve(
         routes::register_local(&controller, local.registration, local.listen).await?;
     }
     let monitor = tokio::spawn(controller.clone().monitor());
+    let inventory_cache = tokio::spawn(routes::inventory_cache::refresh_loop(controller.clone()));
     let dispatch = tokio::spawn(controller.clone().dispatch());
     let groups = tokio::spawn(controller.clone().reconcile_groups_loop());
     let forwards = tokio::spawn(controller.clone().reconcile_forwards_loop());
@@ -580,6 +593,7 @@ pub async fn serve(
         })
         .await;
     monitor.abort();
+    inventory_cache.abort();
     dispatch.abort();
     groups.abort();
     forwards.abort();

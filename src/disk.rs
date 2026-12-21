@@ -47,6 +47,103 @@ pub struct Disk {
     pub len: u64,
 }
 
+/// A replacement disk is prepared on the same filesystem while the old disk
+/// remains exclusively locked. The caller commits only after restoring KVM.
+pub(crate) struct RestoreDisk {
+    _old: Disk,
+    stage: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+
+impl RestoreDisk {
+    pub(crate) fn prepare(volumes: &Path, path: &Path, image: &File) -> Result<(Self, Disk)> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let stage = tempfile::Builder::new()
+            .prefix(".restoring-")
+            .tempdir_in(parent)?;
+        let next = stage.path().join("image.raw");
+        let (old, disk) = if overlay::is_overlay(volumes, path) {
+            overlay::prepare_restore(volumes, path, &next, image)?
+        } else {
+            let metadata = std::fs::symlink_metadata(path)?;
+            ensure!(metadata.is_file(), "restore requires a persistent RAW disk");
+            let old = Disk::open(path, 0)?;
+            old.protect_writable_base(volumes)?;
+            let locked = old.base.as_ref().unwrap().metadata()?;
+            ensure!(
+                locked.nlink() == 1
+                    && (locked.dev(), locked.ino()) == (metadata.dev(), metadata.ino()),
+                "RAW disk is linked or was replaced"
+            );
+            ensure!(
+                old.len == image.metadata()?.len(),
+                "snapshot disk size differs from current disk"
+            );
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&next)?;
+            sparse_copy(image, &file)?;
+            file.set_permissions(metadata.permissions())?;
+            file.sync_all()?;
+            let disk = Disk::open(&next, 0)?;
+            (old, disk)
+        };
+        File::open(stage.path())?.sync_all()?;
+        Ok((
+            Self {
+                _old: old,
+                stage,
+                path: path.to_owned(),
+            },
+            disk,
+        ))
+    }
+
+    pub(crate) fn commit(self) -> Result<()> {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let parent = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let from = CString::new(self.stage.path().join("image.raw").as_os_str().as_bytes())?;
+        let to = CString::new(self.path.as_os_str().as_bytes())?;
+        let directory = File::open(parent)?;
+        let exchange = || -> io::Result<()> {
+            if unsafe {
+                libc::renameat2(
+                    libc::AT_FDCWD,
+                    from.as_ptr(),
+                    libc::AT_FDCWD,
+                    to.as_ptr(),
+                    libc::RENAME_EXCHANGE,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        exchange()?;
+        if let Err(error) = directory
+            .sync_all()
+            .and_then(|()| File::open(self.stage.path())?.sync_all())
+        {
+            if exchange().is_err() {
+                // Preserve both copies if the filesystem cannot roll back the exchange.
+                let _ = self.stage.keep();
+            }
+            return Err(error).context("sync restored disk");
+        }
+        Ok(())
+    }
+}
+
 impl Disk {
     pub fn open_rbd(uri: &str) -> Result<Self> {
         let image = crate::rbd::Image::open(uri)?;
@@ -466,6 +563,29 @@ fn punch_hole(file: &File, offset: u64, len: usize) -> io::Result<()> {
 mod template_tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn restore_raw_disk_commits_only_after_preparation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("vm.raw");
+        std::fs::write(&path, [0x11; BLOCK])?;
+        let image = tempfile::tempfile()?;
+        image.set_len(BLOCK as u64)?;
+        image.write_all_at(b"saved", 0)?;
+        let (pending, disk) = RestoreDisk::prepare(directory.path(), &path, &image)?;
+        drop(disk);
+        drop(pending);
+        assert_eq!(std::fs::read(&path)?, [0x11; BLOCK]);
+        let (pending, mut disk) = RestoreDisk::prepare(directory.path(), &path, &image)?;
+        pending.commit()?;
+        assert_eq!(&std::fs::read(&path)?[..5], b"saved");
+        assert!(Disk::open(&path, 0).is_err());
+        disk.write(0, b"after")?;
+        disk.flush()?;
+        drop(disk);
+        assert_eq!(&std::fs::read(&path)?[..5], b"after");
+        Ok(())
+    }
 
     #[test]
     fn allocated_bytes_tracks_sparse_raw_blocks() -> Result<()> {

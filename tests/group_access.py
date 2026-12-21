@@ -319,6 +319,7 @@ def main():
                     assert demand == {"cpus":1,"memory_mib":256,"disk_bytes":1<<30}, demand
                     assert safe["stored_bytes"] > 0 and safe["type"]=="full" and "error" not in safe and "node" not in safe
                     assert call("GET", f"vms/{vm_id}/snapshots", actor="bob")[0]["id"] == snap_id
+                    call("POST", f"vms/{vm_id}/snapshots/{snap_id}/restore", {}, actor="bob", status=403)
                     call("PATCH", f"resources/vm/{vm_id}/visibility", {"visibility":"private"}, actor="alice", status=204)
                     call("GET", f"vms/{vm_id}/snapshots/{snap_id}", actor="bob", status=404)
                     print("PASS inherited snapshot visibility and detail redaction")
@@ -348,6 +349,24 @@ def main():
                     raise RuntimeError("test VM did not stop")
                 transfer(private_bundle, a, "alice")
                 print("PASS private resource group administrator stop with restricted response and retry")
+                if args.kernel:
+                    restored = call("POST", f"vms/{vm_id}/snapshots/{snap_id}/restore", {}, actor="alice", status=202)
+                    assert restored["id"] == vm_id
+                    for _ in range(180):
+                        guest = call("GET", "vms/" + vm_id, actor="alice")
+                        if guest["state"] == "running":
+                            assert guest["snapshot_base"] == snap_id
+                            break
+                        assert guest["state"] != "failed", guest
+                        time.sleep(.5)
+                    else:
+                        raise RuntimeError("snapshot restore did not finish")
+                    call("POST", f"vms/{vm_id}/stop", actor="alice", status=(200,202))
+                    for _ in range(120):
+                        if call("GET", "vms/" + vm_id, actor="alice")["state"] == "stopped": break
+                        time.sleep(.25)
+                    else: raise RuntimeError("restored VM did not stop")
+                    print("PASS snapshot restore requires VM management rights and preserves group VM identity")
                 if args.psql:
                     settings=call("GET",f"vms/{vm_id}/settings",actor="alice")["settings"]
                     assert settings["name"]=="vm"

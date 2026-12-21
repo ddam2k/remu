@@ -337,6 +337,13 @@ enum VmCommand {
         vm: String,
         id: String,
     },
+    /// Restore a stopped VM to one of its completed snapshots.
+    SnapshotRestore {
+        #[arg(long)]
+        no_wait: bool,
+        vm: String,
+        id: String,
+    },
 }
 #[derive(Args)]
 struct Network {
@@ -421,6 +428,18 @@ struct Start {
     /// Attach an RBD data image; repeat up to seven times.
     #[arg(long = "data-disk")]
     data_disk: Vec<String>,
+    /// Pass through an available PCI GPU on --node (repeat for multiple GPUs).
+    #[arg(long = "gpu", requires = "node", conflicts_with = "snapshot_template")]
+    gpu_devices: Vec<String>,
+    /// Enable the experimental WSL DXG proxy for a Linux guest.
+    #[arg(long, requires = "node", conflicts_with = "snapshot_template")]
+    dxg_proxy: bool,
+    /// Maximum GPU memory in MiB (0 = unrestricted).
+    #[arg(long, requires = "dxg_proxy", default_value_t = 0)]
+    dxg_vram_max_mib: u32,
+    /// WDDM local GPU memory reservation in MiB (0 = none).
+    #[arg(long, requires = "dxg_proxy", default_value_t = 0)]
+    dxg_vram_fixed_mib: u32,
     /// Attach the CephFS-backed VirtIO-fs shared folder (remu-share).
     #[arg(long, default_value = "")]
     shared_folder: String,
@@ -1077,6 +1096,10 @@ impl Client {
                         })
                         .transpose()?,
                     data_disks: start.data_disk,
+                    gpu_devices: start.gpu_devices,
+                    dxg_proxy: start.dxg_proxy,
+                    dxg_vram_max_mib: start.dxg_vram_max_mib,
+                    dxg_vram_fixed_mib: start.dxg_vram_fixed_mib,
                     shared_folder: start.shared_folder,
                     shared_mount_path: start.shared_mount_path,
                     shared_group_users: Vec::new(),
@@ -1225,6 +1248,31 @@ impl Client {
                     "{}",
                     snapshot["error"].as_str().unwrap_or("snapshot failed")
                 );
+                Ok(())
+            }
+            VmCommand::SnapshotRestore { no_wait, vm, id } => {
+                ensure!(api::valid_snapshot_id(&id), "invalid snapshot ID");
+                let vm = self.find(&vm)?.id;
+                let _: Guest = self.post(
+                    &format!("/v1/vms/{vm}/snapshots/{id}/restore"),
+                    &serde_json::json!({}),
+                )?;
+                if !no_wait {
+                    let start = Instant::now();
+                    loop {
+                        let guest: Guest = self.get(&format!("/v1/vms/{vm}"))?;
+                        if guest.state == State::Running && guest.snapshot_base == id {
+                            break;
+                        }
+                        ensure!(
+                            !guest.state.finished(),
+                            "snapshot restore failed: {}",
+                            guest.error
+                        );
+                        wait(start, Duration::from_secs(900))?;
+                    }
+                }
+                println!("{vm}");
                 Ok(())
             }
         }

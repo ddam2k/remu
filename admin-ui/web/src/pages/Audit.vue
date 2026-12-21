@@ -1,7 +1,7 @@
 <script setup>
 import { computed,onMounted,ref } from 'vue'
-import { groupAccess, request } from '../api'
-const events=ref([]),error=ref(''),search=ref('')
+import { groupAccess, request, cachedRequest } from '../api'
+const events=ref(cachedRequest('/audit')??[]),error=ref(''),search=ref('')
 const filtered=computed(()=>events.value.filter(e=>(!groupAccess.selected||[e.group_id,e.target_group_id,e.previous_group_id].includes(groupAccess.selected))&&[e.username,e.action,e.resource,e.request_id,e.result].some(v=>String(v||'').toLowerCase().includes(search.value.toLowerCase()))))
 async function load(){try{events.value=await request('/audit');error.value=''}catch(e){error.value=e.message}}
 onMounted(load)

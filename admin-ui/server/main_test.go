@@ -16,6 +16,46 @@ import (
 	"time"
 )
 
+func TestWebDeploymentCache(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "assets"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"index.html":               "<html>latest</html>",
+		"assets/index-AbCd1234.js": "new app",
+		"assets/logo.svg":          "<svg/>",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := &App{cfg: Config{WebDir: dir}}
+	for _, tc := range []struct {
+		path, cache, body string
+		status            int
+	}{
+		{"/", "no-store", "<html>latest</html>", 200},
+		{"/vms/new", "no-store", "<html>latest</html>", 200},
+		{"/index.html", "no-store", "<html>latest</html>", 200},
+		{"/assets/index-AbCd1234.js", "public, max-age=31536000, immutable", "new app", 200},
+		{"/assets/logo.svg", "no-store", "<svg/>", 200},
+		{"/assets/index-Old12345.js", "no-store", "404 page not found\n", 404},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			if strings.Contains(tc.body, "<html>") {
+				req.Header.Set("If-Modified-Since", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat))
+			}
+			w := httptest.NewRecorder()
+			a.web(w, req)
+			if w.Code != tc.status || w.Header().Get("Cache-Control") != tc.cache || w.Body.String() != tc.body {
+				t.Fatalf("got status %d, cache %q, body %q", w.Code, w.Header().Get("Cache-Control"), w.Body.String())
+			}
+		})
+	}
+}
+
 func testApp(t *testing.T) (*App, *int) {
 	t.Helper()
 	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "test.db"))
@@ -175,6 +215,35 @@ func TestAccessControlAndProxy(t *testing.T) {
 	}
 }
 
+func TestInventoryCacheProxy(t *testing.T) {
+	a, _ := testApp(t)
+	cookie, csrf := loginTest(t, a, "admin", "admin-password-123")
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		want := ""
+		if r.Method == "GET" {
+			want = "true"
+		}
+		if got := r.Header.Get("X-Remu-Inventory-Cache"); got != want {
+			t.Errorf("%s inventory header = %q, want %q", r.Method, got, want)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	t.Cleanup(up.Close)
+	a.upstream, _ = url.Parse(up.URL)
+	for _, method := range []string{"GET", "POST"} {
+		r := httptest.NewRequest(method, "/api/remu/storage/rbd", strings.NewReader(`{}`))
+		r.AddCookie(cookie)
+		r.Header.Set("X-CSRF-Token", csrf)
+		r.Header.Set("X-Remu-Inventory-Cache", "true")
+		w := httptest.NewRecorder()
+		a.api(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s inventory proxy: %d %s", method, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestUserAPITokenRevocation(t *testing.T) {
 	a, _ := testApp(t)
 	cookie, csrf := loginTest(t, a, "viewer", "viewer-password-123")
@@ -316,6 +385,9 @@ func TestSnapshotAllowlist(t *testing.T) {
 		{"PUT", []string{"snapshots", id}, false},
 		{"DELETE", []string{"snapshots", "snap-bad"}, false},
 		{"DELETE", []string{"snapshots", "../token"}, false},
+		{"POST", []string{"vms", "vm-0123456789abcdef0123456789abcdef", "snapshots", id, "restore"}, true},
+		{"GET", []string{"vms", "vm-0123456789abcdef0123456789abcdef", "snapshots", id, "restore"}, false},
+		{"POST", []string{"vms", "vm-0123456789abcdef0123456789abcdef", "snapshots", "../token", "restore"}, false},
 	} {
 		if got := allowedRemu(tc.method, tc.parts); got != tc.want {
 			t.Fatalf("%s %v = %v, want %v", tc.method, tc.parts, got, tc.want)

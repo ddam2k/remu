@@ -692,8 +692,18 @@ fn open_chain(
     writable: bool,
     layers: usize,
 ) -> Result<(Disk, Manifest)> {
+    open_chain_at(volumes, volumes, path, writable, layers)
+}
+
+fn open_chain_at(
+    volumes: &Path,
+    location: &Path,
+    path: &Path,
+    writable: bool,
+    layers: usize,
+) -> Result<(Disk, Manifest)> {
     ensure!(layers > 0, "RAW overlay chain exceeds {MAX_LAYERS} layers");
-    let (data, data_metadata) = lock_data(volumes, path, writable)?;
+    let (data, data_metadata) = lock_data(location, path, writable)?;
     let info = manifest(path)?;
     let map = file(&path.join(MAP), writable)?;
     validate_extents(info.size, &data_metadata, &map.metadata()?)?;
@@ -728,6 +738,69 @@ fn open_chain(
         disk.parent = Some(Box::new(parent));
     }
     Ok((disk, info))
+}
+
+pub(super) fn prepare_restore(
+    volumes: &Path,
+    path: &Path,
+    next: &Path,
+    image: &File,
+) -> Result<(Disk, Disk)> {
+    let (old, info) = open_chain(volumes, path, true, MAX_LAYERS)?;
+    ensure!(
+        old.len == image.metadata()?.len(),
+        "snapshot disk size differs from current disk"
+    );
+    fs::create_dir(next)?;
+    fs::hard_link(path.join(BASE), next.join(BASE))?;
+    if info.parent.is_some() {
+        fs::hard_link(path.join(PARENT_DELTA), next.join(PARENT_DELTA))?;
+    }
+    let manifest = create_file(&next.join(MANIFEST))?;
+    serde_json::to_writer(&manifest, &info)?;
+    manifest.sync_all()?;
+    let data = create_file(&next.join(DATA))?;
+    data.set_len(info.size)?;
+    let map = create_file(&next.join(MAP))?;
+    map.set_len(map_bytes(info.size))?;
+    map.sync_all()?;
+    data.sync_all()?;
+    let (mut disk, _) = open_chain_at(volumes, next.parent().unwrap(), next, true, MAX_LAYERS)?;
+    if info.parent.is_none() {
+        let base = disk.base.as_ref().unwrap().try_clone()?;
+        seed(&mut disk, &base, image)?;
+    } else {
+        // Compare the effective parent chain, including pages masking its base.
+        let mut saved = vec![0; 1 << 20];
+        let mut current = vec![0; saved.len()];
+        let mut offset = 0;
+        while offset < disk.len {
+            let count = (disk.len - offset).min(saved.len() as u64) as usize;
+            image.read_exact_at(&mut saved[..count], offset)?;
+            disk.read(offset, &mut current[..count])?;
+            for (i, (new, old)) in saved[..count]
+                .chunks(BLOCK)
+                .zip(current[..count].chunks(BLOCK))
+                .enumerate()
+            {
+                if new != old {
+                    let position = offset + (i * BLOCK) as u64;
+                    if new.iter().all(|&byte| byte == 0) {
+                        disk.persistent_map
+                            .as_mut()
+                            .unwrap()
+                            .allocate(position / BLOCK as u64);
+                    } else {
+                        disk.write(position, new)?;
+                    }
+                }
+            }
+            offset += count as u64;
+        }
+    }
+    disk.flush()?;
+    File::open(next)?.sync_all()?;
+    Ok((old, disk))
 }
 
 pub(crate) fn resize(volumes: &Path, path: &Path, size: u64) -> Result<()> {
@@ -830,6 +903,46 @@ mod tests {
 
     const FIRST: &str = "vm-11111111111111111111111111111111";
     const SECOND: &str = "vm-22222222222222222222222222222222";
+
+    #[test]
+    fn restore_nested_overlay_preserves_parent_and_persistent_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let volumes = dir.path();
+        let base = volumes.join("base.raw");
+        let parent = volumes.join("parent.raw");
+        let child = volumes.join("child.raw");
+        fs::write(&base, [0x55; 3 * BLOCK])?;
+        create_from_raw(volumes, &parent, "base", None)?;
+        let mut disk = open(volumes, &parent, "", None, FIRST)?;
+        disk.write(0, &[0x77; BLOCK])?;
+        disk.flush()?;
+        drop(disk);
+        let mut disk = open(volumes, &child, "parent", None, SECOND)?;
+        disk.write(0, &[0x88; BLOCK])?;
+        disk.flush()?;
+        drop(disk);
+        let image = tempfile::tempfile()?;
+        image.set_len((3 * BLOCK) as u64)?;
+        image.write_all_at(&[0x55; BLOCK], BLOCK as u64)?;
+        image.write_all_at(&[0x99; BLOCK], (2 * BLOCK) as u64)?;
+        let (pending, mut disk) = crate::disk::RestoreDisk::prepare(volumes, &child, &image)?;
+        pending.commit()?;
+        let mut actual = [0; 3 * BLOCK];
+        let mut saved = [0; 3 * BLOCK];
+        image.read_exact_at(&mut saved, 0)?;
+        disk.read(0, &mut actual)?;
+        assert_eq!(actual, saved);
+        disk.write(0, b"after")?;
+        disk.flush()?;
+        drop(disk);
+        open_read_only(volumes, &child)?.read(0, &mut actual)?;
+        assert_eq!(&actual[..5], b"after");
+        assert_eq!(&actual[5..], &saved[5..]);
+        open_read_only(volumes, &parent)?.read(0, &mut actual)?;
+        assert_eq!(&actual[..BLOCK], &[0x77; BLOCK]);
+        assert_eq!(fs::read(base)?, [0x55; 3 * BLOCK]);
+        Ok(())
+    }
 
     #[test]
     fn populated_overlay_stores_changes_and_masks_base_data_with_holes() -> Result<()> {

@@ -9,6 +9,10 @@ Vue 3·Go 관리 UI의 실행 방법은 [관리 UI README](admin-ui/README.md), 
 Ceph RBD 서버 구성은 [Ceph RBD 설치 문서](docs/ceph-rbd-install.md), 모든 KVM 노드에서 RBD 부트·데이터 디스크를 사용하는 방법은 [remu–Ceph 연결 문서](docs/ceph-rbd-remu.md)에 있습니다.
 VM에서 CephFS 공유 폴더를 선택하면 `remud`의 전용 스레드가 `libcephfs`로 파일을 처리하고 VirtIO-fs 장치로 제공합니다. VM별 설정과 게스트 마운트는 [CephFS 공유 폴더 문서](docs/cephfs-shared-folder.md)에 있습니다.
 
+물리 PCI GPU는 노드별로 자동 감지하며, VFIO로 준비된 GPU를 개별 VM에 전용 할당할 수 있습니다. [GPU 패스스루 설정 및 사용 방법](docs/gpu-passthrough.md)을 참고하세요.
+
+WSL2 노드에서는 실험적인 VirtIO DXG 프록시로 Windows GPU-P를 Linux REMu 게스트에 연결할 수 있습니다. [WSL GPU-P 설정 및 CUDA 검증](docs/gpu-p-wsl.md)을 참고하세요.
+
 ## 빌드 및 실행
 
 VM 실행에는 Linux x86-64와 KVM 접근 권한이 필요합니다. Linux ARM64에서는 `networkonly` 역할로 클러스터 네트워크에 참여할 수 있습니다. 소스 빌드에는 Rust 1.88 이상이 필요합니다. SeaBIOS 부팅에는 배포판의 독립 SeaBIOS ROM을 설치하거나 `--bios`를 지정합니다. 직접 부팅에는 펌웨어 파일이 필요 없으며, UEFI 부팅에는 바이너리에 포함된 OVMF를 사용합니다.

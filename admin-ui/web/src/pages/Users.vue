@@ -1,7 +1,7 @@
 <script setup>
 import { onMounted,ref } from 'vue'
-import { auth,groupAccess,request } from '../api'
-const users=ref([]),error=ref(''),notice=ref(''),busy=ref(false),show=ref(false),form=ref({username:'',display_name:'',role:'viewer',password:''})
+import { auth,groupAccess,request,cachedRequest } from '../api'
+const users=ref(cachedRequest('/users')??[]),error=ref(''),notice=ref(''),busy=ref(false),show=ref(false),form=ref({username:'',display_name:'',role:'viewer',password:''})
 async function load(){try{users.value=await request('/users');error.value=''}catch(e){error.value=e.message}}
 onMounted(load)
 async function create(){busy.value=true;try{await request('/users',{method:'POST',body:form.value});show.value=false;form.value={username:'',display_name:'',role:'viewer',password:''};notice.value='사용자를 생성했습니다.';await load()}catch(e){error.value=e.message}finally{busy.value=false}}

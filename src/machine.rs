@@ -46,6 +46,7 @@ pub enum Event {
 pub(crate) enum Seed<'a> {
     Boot(&'a str),
     Uki(&'a str),
+    Snapshot(&'a [u8]),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -143,6 +144,9 @@ impl Devices {
 }
 
 pub struct Machine {
+    // VFIO must release DMA mappings before guest RAM is unmapped.
+    gpus: Vec<crate::gpu::Passthrough>,
+    dxg: Option<crate::dxg::Device>,
     pub memory: Memory,
     pub disk: Option<Disk>,
     pub extra_disks: Vec<Disk>,
@@ -180,6 +184,17 @@ pub struct Machine {
 }
 
 impl Machine {
+    pub(crate) fn restore_optical(&mut self, optical: Channel) {
+        self.ide[1] = optical;
+    }
+
+    pub(crate) fn load_video(&mut self, file: &std::fs::File) -> Result<()> {
+        self.video
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("snapshot has unexpected video memory"))?
+            .load(file)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_networks(
         cfg: Boot,
@@ -197,6 +212,7 @@ impl Machine {
             .as_ref()
             .filter(|startup| startup.enabled && !startup.container && cfg.seed.is_empty());
         let seed = match seed {
+            Seed::Snapshot(image) => Some(Cd::from_image(image.to_vec())),
             Seed::Boot(vm_id)
                 if cfg.cloud_init.is_some()
                     || !cfg.shared_mount_path.is_empty()
@@ -420,6 +436,10 @@ impl Machine {
             Channel::new(false, ide_disk, &cd),
         ];
         Ok(Self {
+            gpus: Vec::new(),
+            dxg: cfg.dxg_proxy
+                .then(|| crate::dxg::Device::open(cfg.dxg_vram_max_mib, cfg.dxg_vram_fixed_mib))
+                .transpose()?,
             memory,
             disk,
             extra_block_pending: vec![false; extra_disks.len()],
@@ -466,6 +486,24 @@ impl Machine {
 
     pub(crate) fn extra_nic_count(&self) -> usize {
         self.extra_networks.len()
+    }
+
+    pub(crate) fn attach_gpus(&mut self, vm: std::sync::Arc<kvm_ioctls::VmFd>) -> Result<()> {
+        if let Some(dxg) = self.dxg.as_mut() {
+            dxg.attach_vm(vm.clone());
+        }
+        let devices = crate::gpu::available(&self.cfg.gpu_devices)?;
+        if devices.is_empty() { return Ok(()); }
+        let kvm_vfio = std::sync::Arc::new(vm.create_device(&mut kvm_bindings::kvm_create_device {
+            type_: kvm_bindings::kvm_device_type_KVM_DEV_TYPE_VFIO,
+            fd: 0,
+            flags: 0,
+        })?);
+        for (index, device) in devices.into_iter().enumerate() {
+            self.gpus.push(crate::gpu::Passthrough::open(&device, &self.memory, vm.clone(), kvm_vfio.clone(), 16 + index as u32 * 6)
+                .map_err(|error| anyhow::anyhow!("GPU {}: {error:#}", device.address))?);
+        }
+        Ok(())
     }
 
     pub(crate) fn frame(&self) -> Option<video::Frame> {
@@ -752,8 +790,7 @@ impl Machine {
             .chain(self.serial_at.into_iter().flatten())
             .chain(self.cfg.memory_stats.then_some(self.next_memory_sample))
             .chain(
-                self.network
-                    .is_some()
+                (self.network.is_some() || !self.gpus.is_empty())
                     .then(|| now.saturating_add(1_000_000)),
             )
             .min()
@@ -811,6 +848,13 @@ impl Machine {
         Ok(())
     }
 
+    pub(crate) fn poll_gpu_interrupts(&mut self, vm: &kvm_ioctls::VmFd) -> Result<()> {
+        for gpu in &mut self.gpus {
+            gpu.poll_interrupts(vm)?;
+        }
+        Ok(())
+    }
+
     fn refresh_irq(&mut self) {
         let d = &mut self.devices;
         let primary_nic = self
@@ -848,7 +892,7 @@ impl Machine {
             | (u16::from(d.uart.irq()) << 4)
             | (u16::from(rtc) << 8)
             | (u16::from(nic) << NIC_IRQ)
-            | (u16::from(block || virtiofs) << 10)
+            | (u16::from(block || virtiofs || self.dxg.as_ref().is_some_and(crate::dxg::Device::interrupt)) << 10)
             | (u16::from(d.balloon.interrupt != 0 && d.pci[6][5] & 4 == 0) << 5)
             | (u16::from(self.ide[0].irq()) << 14)
             | (u16::from(self.ide[1].irq()) << 15);
@@ -939,7 +983,43 @@ impl Machine {
         self.refresh_irq();
     }
 
-    pub fn io(&mut self, port: u16, width: usize, value: u32, write: bool) -> u32 {
+    pub fn io(&mut self, port: u16, width: usize, value: u32, write: bool) -> Result<u32> {
+        let mut data = value.to_le_bytes();
+        let pci = self.devices.pci_addr;
+        if (0xcfc..=0xcff).contains(&port) && pci & 0x80ff0000 == 0x80000000 {
+            let id = (pci >> 8) as u8;
+            if id == crate::dxg::PCI_ID
+                && let Some(dxg) = self.dxg.as_mut()
+            {
+                let offset = (pci & 0xfc) as usize + usize::from(port - 0xcfc);
+                dxg.config(offset, &mut data[..width], write);
+                self.refresh_irq();
+                return Ok(u32::from_le_bytes(data));
+            }
+            if id & 7 == 0 && id >> 3 >= crate::gpu::FIRST_SLOT {
+                let index = usize::from((id >> 3) - crate::gpu::FIRST_SLOT);
+                if let Some(gpu) = self.gpus.get_mut(index) {
+                    let offset = (pci & 0xfc) as usize + usize::from(port - 0xcfc);
+                    gpu.config(offset, &mut data[..width], write)?;
+                    if write { gpu.sync_mappings()?; }
+                    return Ok(u32::from_le_bytes(data));
+                }
+            }
+        }
+        // The ordinary PC devices occupy fixed legacy and VirtIO ports.
+        if port >= 0x1000 {
+            for gpu in &mut self.gpus {
+                if gpu.access(u64::from(port), &mut data[..width], write, true)? {
+                    return Ok(u32::from_le_bytes(data));
+                }
+            }
+        }
+        if let Some(dxg) = self.dxg.as_mut()
+            && let Some(result) = dxg.io(&mut self.memory, port, width, value, write)
+        {
+            self.refresh_irq();
+            return Ok(result);
+        }
         let result = self.port(port, width, value, write);
         let share = self.devices.share_index();
         for (fs, index) in [
@@ -951,7 +1031,7 @@ impl Machine {
             }
         }
         self.refresh_irq();
-        result
+        Ok(result)
     }
 
     fn port(&mut self, port: u16, width: usize, value: u32, write: bool) -> u32 {
@@ -1079,6 +1159,7 @@ impl Machine {
                 Kind::Block => &mut d.block,
                 Kind::Network => &mut d.nic,
                 Kind::Balloon { .. } => &mut d.balloon,
+                Kind::Dxg => unreachable!("DXG has its own PCI configuration"),
             };
             if slot == 4
                 && offset == 16
@@ -1364,6 +1445,11 @@ impl Machine {
         if fs_access {
             self.refresh_irq();
             return Ok(());
+        }
+        for gpu in &mut self.gpus {
+            if gpu.access(address, data, write, false)? {
+                return Ok(());
+            }
         }
         if let Some(flash) = &mut self.flash
             && address >= boot::UEFI_VAR_BASE

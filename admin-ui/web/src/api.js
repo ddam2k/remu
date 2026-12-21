@@ -3,6 +3,35 @@ import { reactive } from 'vue'
 export const auth = reactive({ user: null, csrf: '', ready: false })
 export const groupAccess = reactive({ enabled: false, groups: [], selected: '', ownership:'all', pending: null })
 const retryKeys = new Map()
+const listCache = new Map(), pendingReads = new Map()
+const cacheLifetime = 30000
+let cacheGeneration = 0, readSequence = 0, inventoryBlockedUntil = 0
+const cacheableRemu = /^\/remu\/(?:cluster\/status|vms(?:\/[^/]+)?|nodes(?:\/[^/]+)?|networks(?:\/[^/]+)?|routers(?:\/[^/]+(?:\/nodes)?)?|service-groups(?:\/[^/]+)?|network-forwards(?:\/[^/]+)?|ingresses|ingress-certificates|snapshots|storage\/(?:rbd|cephfs|iso|attachments|raw\/[^/]+))$/
+const cacheableSettings = /^(?:\/groups(?:\/[^/]+(?:\/(?:quota|nodes|network-policy|members|resources|deletion-blockers))?)?|\/operations|\/resources\/artifacts|\/catalog\/resources|\/users|\/audit|\/ssh-keys|\/auth\/tokens)$/
+
+function cacheKey(path, headers = {}) {
+  if (!auth.user || (!cacheableRemu.test(path) && !cacheableSettings.test(path))) return null
+  const scope = [auth.user.principal, auth.user.role, auth.csrf, groupAccess.enabled, groupAccess.selected,
+    groupAccess.groups.map(group => [group.id, group.role]).sort()]
+  const viewHeaders = Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'x-remu-inventory-cache').sort()
+  return JSON.stringify([scope, path, viewHeaders])
+}
+
+export function cachedRequest(path, {headers} = {}) {
+  const key = cacheKey(path, headers)
+  const entry = listCache.get(key)
+  if (!entry || Date.now() - entry.at > cacheLifetime) {
+    listCache.delete(key)
+    return undefined
+  }
+  return structuredClone(entry.data)
+}
+
+function invalidateReads() {
+  cacheGeneration++
+  listCache.clear()
+  pendingReads.clear()
+}
 
 export async function loadGroups() {
   try {
@@ -47,7 +76,7 @@ export function ownershipHeaders(group, visibility) {
 
 export function resourceLabel(item) {
   if (!item?.group_id) return '미등록'
-  const visibility = { private:'개인 전용', group:'그룹 공유', public:'공개' }[item.visibility]
+  const visibility = item.visibility==='public'&&item.public_use?'공개 (조회 + 사용)':{ private:'개인 전용', group:'그룹 공유', public:'공개' }[item.visibility]
   return [groupName(item.group_id), item.owner_id === auth.user?.principal ? '내 리소스' : '그룹 리소스', visibility].filter(Boolean).join(' · ')
 }
 
@@ -68,7 +97,43 @@ export function canResource(resource, permission) {
   return resource.permissions[permission] === true
 }
 
-export async function request(path, { responseType, ...options } = {}) {
+export async function request(path, options = {}) {
+  const method = options.method || 'GET'
+  if (method !== 'GET') {
+    const transferOrInput = /^\/remu\/vms\/[^/]+\/(?:console|screen|input|transfer)(?:\/|$)/.test(path)
+      || /^\/remu\/storage\/iso\/[^/]+\/chunks(?:\/|$)/.test(path)
+    const readsDiskConfig = method === 'POST' && /^\/remu\/storage\/(?:autostart|container-env)\/[^/]+$/.test(path)
+    if (transferOrInput || readsDiskConfig) return fetchRequest(path, options)
+    const affectsInventory = /^\/(remu|groups|resources)(?:\/|$)/.test(path)
+    invalidateReads()
+    if (affectsInventory) inventoryBlockedUntil = Date.now() + 30000
+    try { return await fetchRequest(path, options) }
+    finally { invalidateReads(); if (affectsInventory) inventoryBlockedUntil = Date.now() + 30000 }
+  }
+  const key = cacheKey(path, options.headers)
+  if (!key || options.signal || options.responseType) return fetchRequest(path, options)
+  const generation = cacheGeneration
+  const pendingKey = JSON.stringify([key, options.headers?.['X-Remu-Inventory-Cache']])
+  if (!pendingReads.has(pendingKey)) {
+    const sequence = ++readSequence
+    const read = fetchRequest(path, options).then(data => {
+      if (cacheGeneration === generation && cacheKey(path, options.headers) === key && (listCache.get(key)?.sequence??0) <= sequence) {
+        if (listCache.size >= 100) listCache.delete(listCache.keys().next().value)
+        listCache.set(key, {data, at: Date.now(), sequence})
+      }
+      return data
+    }).catch(error => {
+      if (cacheGeneration === generation && (listCache.get(key)?.sequence??0) <= sequence) listCache.delete(key)
+      throw error
+    }).finally(() => {
+      if (pendingReads.get(pendingKey) === read) pendingReads.delete(pendingKey)
+    })
+    pendingReads.set(pendingKey, read)
+  }
+  return structuredClone(await pendingReads.get(pendingKey))
+}
+
+async function fetchRequest(path, { responseType, ...options } = {}) {
   const headers = { ...(options.headers || {}) }
   if (options.body !== undefined && typeof options.body !== 'string' && !(options.body instanceof Blob) && !(options.body instanceof ArrayBuffer)) {
     options.body = JSON.stringify(options.body)
@@ -96,8 +161,9 @@ export async function request(path, { responseType, ...options } = {}) {
   const type = response.headers.get('content-type') || ''
   const data = type.includes('application/json') ? await response.json() : await response.text()
   if (!response.ok) {
-    if (response.status === 401 && path !== '/auth/login') { auth.user = null; auth.csrf = '' }
+    if (response.status === 401 && path !== '/auth/login') { invalidateReads(); auth.user = null; auth.csrf = '' }
     let message=data?.error || `${response.status} ${response.statusText}`
+    if(message==='share_in_use')message='다른 사용자 또는 그룹이 이 리소스를 사용 중입니다. 필요한 그룹에 조회 + 사용 권한을 부여하거나 연결을 해제한 후 권한을 변경하세요.'
     if(message==='quota_exceeded'&&data.details){
       const labels={cpus:['vCPU',1],memory_mib:['메모리 (GiB)',1024],disk_bytes:['디스크 (GiB)',2**30],vms:['VM 대수',1]}
       const deficits=Object.entries(data.details).filter(([key])=>labels[key]).map(([key,field])=>{
@@ -145,11 +211,23 @@ function createsResource(path, method) {
   return /^(container-jobs|vms|networks|routers|network-forwards|ingresses|ingress-certificates|service-groups|storage\/(rbd|cephfs)|storage\/raw\/[^/]+(?:\/[^/]+\/(?:overlay|docker|qcow2))?)$/.test(path)
 }
 
-export async function remu(path, options = {}) {
+function remuHeaders(options = {}) {
   const headers = { ...options.headers }
   if (groupAccess.enabled) {
     headers['X-Remu-Group-Mode'] = 'true'
     if (groupAccess.selected && !headers['X-Remu-View-Group']) headers['X-Remu-View-Group'] = groupAccess.selected
+  }
+  return headers
+}
+
+export function cachedRemu(path, options = {}) {
+  return cachedRequest('/remu/' + path, {headers: remuHeaders(options)})
+}
+
+export async function remu(path, { inventory, ...options } = {}) {
+  const headers = remuHeaders(options)
+  if (inventory && Date.now() >= inventoryBlockedUntil && (!options.method || options.method === 'GET')) headers['X-Remu-Inventory-Cache'] = 'true'
+  if (groupAccess.enabled) {
     if (createsResource(path, options.method) && !headers['X-Remu-Group']) {
       const selection = await chooseCreation(options.body?.name || '')
       headers['X-Remu-Group'] = selection.group

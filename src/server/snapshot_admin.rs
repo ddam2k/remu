@@ -12,6 +12,40 @@ pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/v1/node/snapshots", get(list))
         .route("/v1/node/snapshots/{id}", axum::routing::delete(remove))
+        .route(
+            "/v1/node/snapshots/{id}/restore-info",
+            axum::routing::post(restore_info),
+        )
+}
+
+#[derive(serde::Deserialize)]
+struct RestoreInfo {
+    vm_id: String,
+    request: api::Request,
+}
+
+async fn restore_info(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(info): Json<RestoreInfo>,
+) -> Http<Json<serde_json::Value>> {
+    app.auth(&headers)?;
+    tokio::task::spawn_blocking(move || {
+        let store = &app.0.store;
+        let _management = store.management.lock().unwrap();
+        let manifest = store
+            .restore_manifest(&id, &info.vm_id, &info.request)
+            .map_err(|error| conflict(&format!("{error:#}")))?;
+        let disk_bytes = store
+            .template_disk_size(&id, &manifest)
+            .map_err(|error| conflict(&format!("{error:#}")))?;
+        Ok(Json(
+            serde_json::json!({"leases":manifest.lan_leases(), "disk_bytes":disk_bytes}),
+        ))
+    })
+    .await
+    .map_err(internal)?
 }
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Http<Json<Vec<Snapshot>>> {

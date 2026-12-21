@@ -161,6 +161,7 @@ pub enum Kind {
     Block,
     Network,
     Balloon { reporting: bool, stats: bool },
+    Dxg,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -213,6 +214,7 @@ impl Virtio {
                 }
                 Kind::Network => &mut mac[..],
                 Kind::Balloon { .. } => &mut self.balloon[..],
+                Kind::Dxg => &mut config[..0],
             };
             let mut output = [0; 4];
             for (i, out) in output[..width].iter_mut().enumerate() {
@@ -241,6 +243,7 @@ impl Virtio {
                 (if reporting { POISON | REPORTING } else { 0 })
                     | (if stats { BALLOON_STATS } else { 0 })
             }
+            Kind::Dxg => 0,
         };
         let nr = match kind {
             Kind::Block => 1,
@@ -249,6 +252,7 @@ impl Virtio {
                 2 + u16::from(self.features & REPORTING != 0)
                     + u16::from(self.features & BALLOON_STATS != 0)
             }
+            Kind::Dxg => 1,
         };
         match (offset, width) {
             (0, 4) => features,
@@ -304,6 +308,7 @@ impl Virtio {
                                 self.report(memory, (value as usize).min(2));
                             }
                         }
+                        Kind::Dxg => {}
                     }
                 }
                 0
@@ -328,6 +333,38 @@ impl Virtio {
 
     fn ready(&self, command: u8) -> bool {
         self.status & 0xc4 == 4 && command & 4 != 0
+    }
+
+    pub(crate) fn dxg_requests(
+        &mut self,
+        memory: &mut Memory,
+        command: u8,
+        proxy: &mut crate::dxg::Proxy,
+    ) {
+        if !self.ready(command) {
+            return;
+        }
+        let queue = &mut self.queues[0];
+        for _ in 0..queue.available(memory) {
+            let head = queue.head(memory);
+            let mut written = 0;
+            if let Some(chain) = queue.descriptors(memory, head, 2)
+                && let [request, response] = chain.as_slice()
+                && !request.write
+                && response.write
+                && (crate::dxg::HEADER..=crate::dxg::MAX_MESSAGE).contains(&request.len)
+                && response.len >= request.len
+            {
+                let mut packet = vec![0; request.len];
+                if memory.read(request.addr, &mut packet) {
+                    proxy.request(&mut packet, memory);
+                    if memory.write(response.addr, &packet) {
+                        written = packet.len() as u32;
+                    }
+                }
+            }
+            self.interrupt |= u8::from(queue.complete(memory, head, written));
+        }
     }
 
     pub(crate) fn can_defer_block(&self, command: u8) -> bool {

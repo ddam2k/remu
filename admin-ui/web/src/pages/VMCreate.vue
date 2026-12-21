@@ -5,8 +5,9 @@ import { useRoute } from 'vue-router'
 import { groupAccess, remu, request } from '../api'
 import ContainerEnvironment from '../components/ContainerEnvironment.vue'
 import AutostartFields from '../components/AutostartFields.vue'
-import QuotaTable from '../components/QuotaTable.vue'
+import QuotaSummary from '../components/QuotaSummary.vue'
 import PublicationPreview from '../components/PublicationPreview.vue'
+import GpuFields from '../components/GpuFields.vue'
 import { useSnapshotDemand } from '../snapshotDemand'
 import { environmentRows, environmentValues } from '../containerEnv'
 const router=useRouter(),route=useRoute(),nodes=ref([]),networks=ref([]),rbdImages=ref([]),shares=ref([]),isoImages=ref([]),error=ref(''),busy=ref(false),advanced=ref(false),raw=ref('')
@@ -18,6 +19,14 @@ const source=ref(linkedSnapshot ? 'snapshot' : 'disk'),targetNode=ref(''),source
 const snapshots = ref([]), snapshotChoice = ref('')
 const ownerGroup = ref(groupAccess.selected), visibility = ref('private')
 const groupQuota=ref(null), targetNodes=computed(()=>nodes.value.filter(node=>node.placement_allowed!==false&&node.state==='ready'&&!node.network_only))
+const gpuDevices = ref([])
+const dxgProxy = ref(false)
+const dxgVramMaxMib = ref(0), dxgVramFixedMib = ref(0)
+const nodeGpus = computed(() => targetNodes.value.find(node => node.name === targetNode.value)?.gpu_devices ?? [])
+const nodeDxg = computed(() => targetNodes.value.find(node => node.name === targetNode.value)?.dxg_proxy_available === true)
+watch([targetNode, source], () => { gpuDevices.value = []; dxgProxy.value = false })
+watch(gpuDevices, devices => { if (devices.length) freePages.value = false })
+watch(dxgProxy, enabled => { if (enabled) freePages.value = false; else { dxgVramMaxMib.value=0; dxgVramFixedMib.value=0 } })
 const groupHeaders=()=>ownerGroup.value?{'X-Remu-View-Group':ownerGroup.value}:{}
 const availableToGroup=item=>!groupAccess.enabled||(ownerGroup.value?item.group_use===true:item.permissions?.use_resource===true)
 const artifacts = ref([])
@@ -167,6 +176,7 @@ watch([overlayEnabled,targetNode,ownerGroup],async ([enabled,node])=>{
 let choiceRequest=0
 async function loadChoices(){
   const generation=++choiceRequest, headers=groupHeaders()
+  groupQuota.value=null
   const [nodeList,lanList,storage,registered,quota]=await Promise.all([
     remu('nodes',{headers}),remu('networks',{headers}),Promise.allSettled(['storage/rbd','storage/cephfs','storage/iso'].map(path=>remu(path,{headers}))),
     groupAccess.enabled?request('/resources/artifacts',{headers}):[],ownerGroup.value?request(`/groups/${encodeURIComponent(ownerGroup.value)}/quota`):null
@@ -226,6 +236,12 @@ const payload=computed(()=>{
   if(sourceNode.value&&!creatingDisk.value&&!usingOverlay.value)request.source_node=sourceNode.value
   request.boot={disk:bootDisk.value,data_disks:usingOverlay.value?[]:dataDisks.value.split('\n').map(s=>s.trim()).filter(Boolean),shared_folder:shared.value?shareExport.value:'',disk_controller:diskController.value,create_disk_gib:creatingDisk.value?Number(createDisk.value):0,cdrom:cdrom.value,seed:seed.value,order:order.value,firmware:firmware.value,bios:'',kernel:kernel.value,initrd:initrd.value,append:append.value,fast_boot:fastBoot.value&&!usingOverlay.value,memory_mib:Number(memory.value),cpus:Number(cpus.value),nic:nic.value,no_network:noNetwork.value,free_page_reporting:freePages.value,memory_stats:memoryStats.value,debug_firmware:debugFirmware.value,graphics:graphics.value,...(serialLog.value?{serial_log:true}:{}),vram_mib:Number(vram.value),max_width:Number(maxResolution.value.split('x')[0]),max_height:Number(maxResolution.value.split('x')[1])}
   if (fileTransfer.value) request.boot.file_transfer=true
+  if (gpuDevices.value.length) request.boot.gpu_devices = gpuDevices.value
+  if (dxgProxy.value) {
+    request.boot.dxg_proxy = true
+    if (dxgVramMaxMib.value) request.boot.dxg_vram_max_mib = dxgVramMaxMib.value
+    if (dxgVramFixedMib.value) request.boot.dxg_vram_fixed_mib = dxgVramFixedMib.value
+  }
   if (shared.value && shareMountPath.value) {
     request.boot.shared_mount_path = shareMountPath.value
     const users = [...new Set(shareGroupUsers.value.split(/[,\s]+/).filter(Boolean))]
@@ -250,6 +266,7 @@ async function submit(){busy.value=true;error.value='';try{
       throw new Error('가상 디스크 용량은 원본 용량부터 128 GiB까지 입력하세요.')
   }
   if(body.snapshot_template_id&&!body.source_node)throw new Error('스냅샷 템플릿에는 원본 노드가 필요합니다.')
+  if((body.boot?.gpu_devices?.length || body.boot?.dxg_proxy) && !targetNode.value)throw new Error('GPU 할당에는 배치 노드가 필요합니다.')
   if((body.boot?.initrd||body.boot?.append)&&!body.boot?.kernel)throw new Error('initrd와 커널 인수는 직접 부팅 커널을 지정한 경우에만 사용할 수 있습니다. ISO 부팅 인수는 여기서 전달되지 않습니다.')
   if(body.boot?.create_disk_gib){
     if(!Number.isInteger(body.boot.create_disk_gib)||body.boot.create_disk_gib<1||body.boot.create_disk_gib>128)throw new Error('새 RAW 디스크 용량은 1–128 GiB로 입력하세요.')
@@ -292,7 +309,7 @@ async function submit(){busy.value=true;error.value='';try{
   <p v-if="error" class="error-banner">{{error}}</p>
   <form class="form-layout" @submit.prevent="submit"><datalist id="boot-artifacts"><option v-for="item in artifacts" :key="item.id" :value="item.path">{{item.display_name}} ({{item.node}})</option></datalist>
     <div class="form-main">
-      <section v-if="groupAccess.enabled" class="panel padded"><h2>소유권 및 공개 범위</h2><div class="field-grid"><label>소유 그룹<select v-model="ownerGroup" required :disabled="!!groupAccess.selected"><option value="">그룹 선택</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label><label>공개 범위<select v-model="visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label></div><QuotaTable :quota="groupQuota" :requested="requestedQuota"/><PublicationPreview :name="previewName" :visibility="visibility"/></section>
+      <section v-if="groupAccess.enabled" class="panel padded"><h2>소유권 및 공개 범위</h2><div class="field-grid"><label>소유 그룹<select v-model="ownerGroup" required :disabled="!!groupAccess.selected"><option value="">그룹 선택</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label><label>공개 범위<select v-model="visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label></div><QuotaSummary :quota="groupQuota" :requested="requestedQuota"/><PublicationPreview :name="previewName" :visibility="visibility"/></section>
       <section class="panel padded"><div class="eyebrow">01 / SOURCE</div><h2>부팅 원본</h2><div class="field-grid"><label>VM 이름<input v-model="name" required placeholder="web-01"></label><label>원본 종류<select v-model="source"><option value="disk">디스크 / 미디어</option><option value="snapshot">스냅샷 디스크 템플릿</option></select></label></div>
         <div v-if="source==='disk'" class="field-grid">
           <label class="wide"><input v-model="overlayEnabled" type="checkbox"> 영구 RAW 오버레이 만들기</label>
@@ -380,7 +397,7 @@ async function submit(){busy.value=true;error.value='';try{
           </div>
         </template>
       </section>
-      <section v-if="source==='disk'" class="panel padded"><div class="eyebrow">02 / COMPUTE</div><h2>컴퓨팅과 부팅</h2><div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" max="16"></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536"></label><label v-if="graphics">VRAM (MiB)<select v-model.number="vram"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select></label><label v-if="graphics">최대 해상도<select v-model="maxResolution"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select></label><label>펌웨어<select v-model="firmware"><option value="uefi">UEFI</option><option value="bios">BIOS</option></select></label><label>디스크 컨트롤러<select v-model="diskController"><option value="virtio-blk">VirtIO 블록</option><option value="ide">IDE</option></select></label><label>부팅 순서<select v-model="order"><option value="disk">디스크</option><option value="cdrom">CD-ROM</option></select></label><label>NIC<select v-model="nic"><option value="virtio-net">VirtIO 네트워크</option><option value="rtl8139">RTL8139</option></select></label><label>직접 부팅 커널<input v-model="kernel" list="boot-artifacts" placeholder="선택 사항"></label><label>initrd<input v-model="initrd" list="boot-artifacts" placeholder="선택 사항"></label><label class="wide">커널 인수<input v-model="append" placeholder="직접 커널 부팅에서만 사용"></label></div><div class="checks"><label><input v-model="graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label><label><input v-model="serialLog" type="checkbox"> 추가 시리얼 로그 포트 (ttyS1)</label><label v-if="!usingOverlay"><input v-model="fastBoot" type="checkbox"> 빠른 부팅</label><label><input v-model="freePages" type="checkbox"> 빈 페이지 회수</label><label><input v-model="memoryStats" type="checkbox"> 메모리 통계</label><label><input v-model="debugFirmware" type="checkbox"> 펌웨어 디버그</label><label><input v-model="shared" type="checkbox"> CephFS 공유 폴더</label><label><input v-model="fileTransfer" type="checkbox"> 로컬 파일 전송 장치 (스냅샷 제한)</label></div><p v-if="graphics" class="muted">최대 해상도는 VM이 사용할 수 있는 상한입니다. 실제 화면 크기는 게스트 OS가 선택합니다.</p><label v-if="shared" class="storage-share-label">CephFS 공유 폴더<select v-model="shareExport"><option v-if="!groupAccess.enabled" value="remu-share">기존 공용 루트 (remu-share)</option><option v-for="item in shares" :key="item.export" :value="item.export">{{item.name}}</option></select></label>
+      <section v-if="source==='disk'" class="panel padded"><div class="eyebrow">02 / COMPUTE</div><h2>컴퓨팅과 부팅</h2><div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" max="16"></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536"></label><label v-if="graphics">VRAM (MiB)<select v-model.number="vram"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select></label><label v-if="graphics">최대 해상도<select v-model="maxResolution"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select></label><label>펌웨어<select v-model="firmware"><option value="uefi">UEFI</option><option value="bios">BIOS</option></select></label><label>디스크 컨트롤러<select v-model="diskController"><option value="virtio-blk">VirtIO 블록</option><option value="ide">IDE</option></select></label><label>부팅 순서<select v-model="order"><option value="disk">디스크</option><option value="cdrom">CD-ROM</option></select></label><label>NIC<select v-model="nic"><option value="virtio-net">VirtIO 네트워크</option><option value="rtl8139">RTL8139</option></select></label><label>직접 부팅 커널<input v-model="kernel" list="boot-artifacts" placeholder="선택 사항"></label><label>initrd<input v-model="initrd" list="boot-artifacts" placeholder="선택 사항"></label><label class="wide">커널 인수<input v-model="append" placeholder="직접 커널 부팅에서만 사용"></label></div><div class="checks"><label><input v-model="graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label><label><input v-model="serialLog" type="checkbox"> 추가 시리얼 로그 포트 (ttyS1)</label><label v-if="!usingOverlay"><input v-model="fastBoot" type="checkbox"> 빠른 부팅</label><label><input v-model="freePages" type="checkbox" :disabled="gpuDevices.length || dxgProxy"> 빈 페이지 회수</label><label><input v-model="memoryStats" type="checkbox"> 메모리 통계</label><label><input v-model="debugFirmware" type="checkbox"> 펌웨어 디버그</label><label><input v-model="shared" type="checkbox"> CephFS 공유 폴더</label><label><input v-model="fileTransfer" type="checkbox"> 로컬 파일 전송 장치 (스냅샷 제한)</label></div><p v-if="graphics" class="muted">최대 해상도는 VM이 사용할 수 있는 상한입니다. 실제 화면 크기는 게스트 OS가 선택합니다.</p><label v-if="shared" class="storage-share-label">CephFS 공유 폴더<select v-model="shareExport"><option v-if="!groupAccess.enabled" value="remu-share">기존 공용 루트 (remu-share)</option><option v-for="item in shares" :key="item.export" :value="item.export">{{item.name}}</option></select></label>
         <label v-if="shared" class="storage-share-label">게스트 마운트 경로
           <input v-model.trim="shareMountPath" maxlength="1024" placeholder="/mnt/remu-share">
           <small>부팅 시 자동으로 마운트합니다. 일반 Linux에서는 cloud-init이 필요합니다. 수동으로 마운트하려면 비워 두세요.</small>
@@ -390,7 +407,7 @@ async function submit(){busy.value=true;error.value='';try{
           <small>쉼표나 줄바꿈으로 구분하세요. 게스트에 없는 계정은 건너뜁니다.</small>
         </label>
       </section>
-      <section class="panel padded"><div class="eyebrow">03 / NETWORK & PLACEMENT</div><h2>네트워크와 배치</h2><div class="field-grid"><label>LAN<select v-model="lan" :disabled="noNetwork"><option v-for="n in networks" :key="n.name" :value="n.name">{{n.name}} ({{n.cidr}})</option></select></label><label v-if="!usingOverlay">배치 노드<select v-model="targetNode"><option value="">자동 배치</option><option v-for="n in targetNodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label v-if="source==='disk'&&!creatingDisk&&!usingOverlay">부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label></div><div class="checks"><label><input v-model="noNetwork" type="checkbox"> 네트워크 없음</label></div><p class="muted">외부 포트는 VM 생성 후 포트 포워딩 메뉴에서 설정합니다.</p></section>
+      <section class="panel padded"><div class="eyebrow">03 / NETWORK & PLACEMENT</div><h2>네트워크와 배치</h2><div class="field-grid"><label>LAN<select v-model="lan" :disabled="noNetwork"><option v-for="n in networks" :key="n.name" :value="n.name">{{n.name}} ({{n.cidr}})</option></select></label><label v-if="!usingOverlay">배치 노드<select v-model="targetNode"><option value="">자동 배치</option><option v-for="n in targetNodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label v-if="source==='disk'&&!creatingDisk&&!usingOverlay">부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label></div><div class="checks"><label><input v-model="noNetwork" type="checkbox"> 네트워크 없음</label></div><GpuFields v-if="source==='disk'" v-model="gpuDevices" v-model:dxg-proxy="dxgProxy" v-model:dxg-vram-max-mib="dxgVramMaxMib" v-model:dxg-vram-fixed-mib="dxgVramFixedMib" :dxg-available="nodeDxg" :devices="nodeGpus" :node="targetNode" /><p class="muted">외부 포트는 VM 생성 후 포트 포워딩 메뉴에서 설정합니다.</p></section>
       <section class="panel padded"><div class="panel-head"><div><div class="eyebrow">04 / REVIEW</div><h2>요청 확인</h2></div><label class="inline-check"><input v-model="advanced" type="checkbox"> JSON 직접 편집</label></div><p class="muted">생성 요청은 멱등 키와 함께 전송됩니다. 파일 복사가 오래 걸릴 수 있습니다.</p><textarea v-if="advanced" v-model="raw" class="code-input" rows="18" spellcheck="false"></textarea><pre v-else class="json-view">{{JSON.stringify(payload,null,2)}}</pre></section>
     </div><aside class="form-side"><div class="panel padded sticky"><div class="eyebrow">READY TO CREATE</div><h2>{{name||'새 가상 머신'}}</h2><p class="muted">{{targetNode||'자동 배치'}} · {{source==='snapshot'?'스냅샷 템플릿':bootDisk||'부트 원본 입력 필요'}}</p><button class="primary full" :disabled="busy">{{busy?'생성 중…':'VM 생성'}}</button></div></aside>
   </form>

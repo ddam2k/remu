@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { remu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
+import { remu, cachedRemu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
 import ResourceShare from '../components/ResourceShare.vue'
 import PortForwardForm from '../components/PortForwardForm.vue'
 
@@ -10,9 +10,10 @@ const router = useRouter()
 const basePath = '/network-forwards'
 const id = computed(() => route.params.id)
 const canEdit = computed(() => canCreate())
-const items = ref([])
-const detail = ref(null)
-const loading = ref(true), refreshing = ref(false), removing = ref(false)
+const cached = cachedRemu(id.value?`network-forwards/${encodeURIComponent(id.value)}`:'network-forwards')
+const items = ref(id.value?[]:cached??[])
+const detail = ref(id.value?cached??null:null)
+const loading = ref(cached===undefined), refreshing = ref(false), removing = ref(false)
 const editor = ref(false), search = ref('')
 const error = ref(''), notice = ref('')
 let timer

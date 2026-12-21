@@ -1,12 +1,13 @@
 <script setup>
 import { computed,onMounted,onUnmounted,ref } from 'vue'
-import { auth,remu,groupAccess,canCreate,canResource,matchesOwnership,resourceLabel } from '../api'
+import { auth,remu,cachedRemu,groupAccess,canCreate,canResource,matchesOwnership,resourceLabel } from '../api'
 import { bytes,percent,guestMemory,rawDisk } from '../vmMetrics'
 import VMDeleteDialog from '../components/VMDeleteDialog.vue'
 import ContainerVMCreate from '../components/ContainerVMCreate.vue'
-const vms=ref([]),error=ref(''),loading=ref(true),search=ref(''),state=ref(''),node=ref(''),deleteDialog=ref(null),containerDialog=ref(null)
-let timer
-async function load(){try{vms.value=await remu('vms');error.value=''}catch(e){error.value=e.message}finally{loading.value=false}}
+const cached=cachedRemu('vms')
+const vms=ref(cached??[]),error=ref(''),loading=ref(cached===undefined),search=ref(''),state=ref(''),node=ref(''),deleteDialog=ref(null),containerDialog=ref(null)
+let timer, loadRound=0
+async function load(){const round=++loadRound;try{const items=await remu('vms');if(round===loadRound){vms.value=items;error.value=''}}catch(e){if(round===loadRound){if([403,404].includes(e.status))vms.value=[];error.value=e.message}}finally{if(round===loadRound)loading.value=false}}
 onMounted(()=>{load();timer=setInterval(load,10000)})
 onUnmounted(()=>clearInterval(timer))
 const nodes=computed(()=>[...new Set(vms.value.map(v=>v.node).filter(Boolean))].sort())

@@ -622,6 +622,7 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
     let mut prepared = None;
     let regions = partition_table::read(&disk, len).unwrap_or_default();
     let docker_root = container_root(&disk, &regions);
+    let container_dxg = docker_root && config.dxg_proxy;
     let container_autostart = if let Some(startup) = &config.autostart {
         ensure!(
             startup.container == docker_root,
@@ -663,6 +664,7 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
             container_env.as_deref(),
             container_autostart.as_deref(),
             config.file_transfer,
+            container_dxg,
         )?;
         // Older container disks need the extracted kernel to apply a new command line.
         let direct = patch || (image.needs_quiet && config.kernel.is_empty());
@@ -706,7 +708,7 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
         }
     }
     ensure!(
-        (container_env.is_none() && container_autostart.is_none()) || prepared.is_some(),
+        (container_env.is_none() && container_autostart.is_none() && !container_dxg) || prepared.is_some(),
         "Docker image has no supported REmu container UKI"
     );
     let DiskImage::Overlay(disk) =

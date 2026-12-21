@@ -3,7 +3,6 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { auth, request, groupAccess, loadGroups, finishGroupChoice } from './api'
 import AccountMenu from './components/AccountMenu.vue'
-import QuotaTable from './components/QuotaTable.vue'
 import PublicationPreview from './components/PublicationPreview.vue'
 import { cancelIsoUpload, dismissIsoUpload, isoUpload, isoUploadBusy } from './isoUpload'
 import { displayedContainerJobs, refreshContainerJobs, resetContainerJobs, dismissContainerJob, containerJobTerminal, containerJobText } from './containerJobs'
@@ -17,19 +16,11 @@ const narrowScreen = window.matchMedia('(max-width: 700px)')
 const compactLayout = ref(narrowScreen.matches)
 const sidebar = ref(null)
 const menuOpen = ref(false)
-const groupChoice = ref(null), choiceQuota = ref(null)
+const groupChoice = ref(null)
 watch(() => groupAccess.pending, pending => {
   if (pending) groupChoice.value?.showModal()
   else groupChoice.value?.close()
 }, {flush:'post'})
-watch(() => groupAccess.pending?.group, async (id, _, onCleanup) => {
-  choiceQuota.value = null
-  if (!id) return
-  const controller = new AbortController()
-  onCleanup(() => controller.abort())
-  try { choiceQuota.value = await request(`/groups/${encodeURIComponent(id)}/quota`, {signal:controller.signal}) }
-  catch { if (!controller.signal.aborted) choiceQuota.value = null }
-})
 const uploadMessage = computed(() => {
   const upload = isoUpload.value
   if (!upload) return ''
@@ -202,7 +193,6 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
       <h2>리소스 소유권</h2>
       <label>그룹 선택<select v-model="groupAccess.pending.group" required :disabled="!!groupAccess.selected"><option value="" disabled>그룹을 선택하세요</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label>
       <label>공개 범위<select v-model="groupAccess.pending.visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label>
-      <QuotaTable :quota="choiceQuota"/>
       <PublicationPreview :name="groupAccess.pending.name" :visibility="groupAccess.pending.visibility"/>
       <div class="actions end"><button class="button" type="button" @click="finishGroupChoice(false)">취소</button><button class="primary" :disabled="!groupAccess.pending.group">생성</button></div>
     </form></dialog>

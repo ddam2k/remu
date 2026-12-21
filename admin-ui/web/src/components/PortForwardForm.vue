@@ -186,7 +186,7 @@ async function save() {
         <button type="button" class="icon-button" aria-label="닫기" :disabled="saving" @click="close">×</button>
       </div>
 
-      <CreationOwnership v-if="!rule" v-model:group="ownerGroup" v-model:visibility="visibility" :requested="{cpus:0,memory_mib:0,disk_bytes:0,vms:0}" :name="name"/>
+      <CreationOwnership v-if="!rule" v-model:group="ownerGroup" v-model:visibility="visibility" :name="name"/>
       <fieldset :disabled="saving">
         <legend>수신 설정</legend>
         <div class="field-grid">

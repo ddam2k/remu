@@ -1,16 +1,16 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { auth, groupAccess, loadGroups, remu, request } from '../api'
+import { auth, groupAccess, loadGroups, remu, request, cachedRequest } from '../api'
 import VMDeleteDialog from '../components/VMDeleteDialog.vue'
 import ResourceShare from '../components/ResourceShare.vue'
 import QuotaTable from '../components/QuotaTable.vue'
 
 const selected = ref(''), name = ref(''), creating = ref(false), error = ref(''), notice = ref(''), busy = ref(false)
-const quota = ref(null), members = ref([]), users = ref([]), nodes = ref([]), policy = ref({mode:'all',node_ids:[]})
+const quota = ref(null), members = ref([]), users = ref(cachedRequest('/users')??[]), nodes = ref(cachedRequest('/remu/nodes')??[]), policy = ref({mode:'all',node_ids:[]})
 const networkPolicy = ref({nat_allowed:false,external_ports:[],ingress_domains:[]}), ports = ref(''), domains = ref('')
 const principal = ref(''), memberRole = ref('member'), search = ref(''), eligible = ref([])
 const resources=ref([]), transferSelected=ref([]), transferGroup=ref(''), transferOwner=ref(''), transferMembers=ref([])
-const deleteDialog=ref(null), operations=ref([]), blockers=ref(null)
+const deleteDialog=ref(null), operations=ref(cachedRequest('/operations')??[]), blockers=ref(null)
 const limits = ref({cpus:null,memory_mib:null,disk_bytes:null,vms:null})
 const fields = [['cpus','vCPU',1],['memory_mib','메모리 (GiB)',1024],['disk_bytes','디스크 (GiB)',2**30],['vms','VM 대수',1]]
 const admin = computed(() => auth.user?.role === 'admin')
@@ -20,20 +20,41 @@ const base = () => `/groups/${encodeURIComponent(selected.value)}`
 const readable = (key, value) => value==null ? '무제한' : `${Number((value / fields.find(f=>f[0]===key)[2]).toFixed(3))}`
 function editValue(key, value) { limits.value[key] = value === '' ? null : Number(value)*fields.find(f=>f[0]===key)[2] }
 function setLimit(key,event) { limits.value[key]=event.target.checked?null:0 }
-async function run(task,message) {busy.value=true;error.value='';notice.value='';try{await task();notice.value=message||''}catch(e){error.value=e.message}finally{busy.value=false}}
+let activeRuns=0
+async function run(task,message) {activeRuns++;busy.value=true;error.value='';notice.value='';try{await task();notice.value=message||''}catch(e){error.value=e.message}finally{busy.value=--activeRuns>0}}
 async function select(id) {
   selected.value=id;creating.value=false;quota.value=null;blockers.value=null;members.value=[];resources.value=[];transferSelected.value=[];eligible.value=[];principal.value='';memberRole.value='member'
   if (!id) return
+  const path=base()
+  name.value=cachedRequest(path)?.name??group.value?.name??''
+  quota.value=cachedRequest(path+'/quota')??null
+  limits.value=Object.fromEntries(fields.map(([key])=>[key,quota.value?.[key]?.limit??null]))
+  policy.value=cachedRequest(path+'/nodes')??{mode:'all',node_ids:[]}
+  networkPolicy.value=cachedRequest(path+'/network-policy')??{nat_allowed:false,external_ports:[],ingress_domains:[]}
+  ports.value=networkPolicy.value.external_ports.join(', ');domains.value=networkPolicy.value.ingress_domains.join(', ')
+  if(manages.value){members.value=cachedRequest(path+'/members')??[];resources.value=cachedRequest(path+'/resources')??[]}
+  if(admin.value)blockers.value=cachedRequest(path+'/deletion-blockers')??null
   await run(async()=>{
-    const [details,q,n,network]=await Promise.all([request(base()),request(base()+'/quota'),request(base()+'/nodes'),request(base()+'/network-policy')])
-    name.value=details.name;quota.value=q;policy.value=n
-    networkPolicy.value=network;ports.value=network.external_ports.join(', ');domains.value=network.ingress_domains.join(', ')
-    limits.value=Object.fromEntries(fields.map(([key])=>[key,q[key].limit]))
-    if (manages.value) [members.value,resources.value]=await Promise.all([request(base()+'/members'),request(base()+'/resources')])
-    if(admin.value) blockers.value=await request(base()+'/deletion-blockers')
+    const tasks=[
+      request(path).then(details=>{if(selected.value===id)name.value=details.name}),
+      request(path+'/quota').then(q=>{if(selected.value===id){quota.value=q;limits.value=Object.fromEntries(fields.map(([key])=>[key,q[key].limit]))}}),
+      request(path+'/nodes').then(n=>{if(selected.value===id)policy.value=n}),
+      request(path+'/network-policy').then(network=>{if(selected.value===id){networkPolicy.value=network;ports.value=network.external_ports.join(', ');domains.value=network.ingress_domains.join(', ')}}),
+    ]
+    if (manages.value) tasks.push(request(path+'/members').then(value=>{if(selected.value===id)members.value=value}),request(path+'/resources').then(value=>{if(selected.value===id)resources.value=value}))
+    if(admin.value) tasks.push(request(path+'/deletion-blockers').then(value=>{if(selected.value===id)blockers.value=value}))
+    const results=await Promise.allSettled(tasks)
+    const failed=results.find(result=>result.status==='rejected')
+    if(failed)throw failed.reason
   })
 }
-async function refresh(){await loadGroups();if(admin.value){users.value=await request('/users');nodes.value=await request('/remu/nodes');operations.value=await request('/operations')};await select(selected.value||groupAccess.selected||groupAccess.groups[0]?.id||'')}
+async function refresh(){
+  const initial=selected.value||groupAccess.selected||groupAccess.groups[0]?.id||''
+  const tasks=[select(initial),loadGroups().then(()=>{if(!groupAccess.groups.some(group=>group.id===selected.value))return select(groupAccess.selected||groupAccess.groups[0]?.id||'')})]
+  if(admin.value)tasks.push(request('/users').then(value=>{users.value=value}),request('/remu/nodes').then(value=>{nodes.value=value}),request('/operations').then(value=>{operations.value=value}))
+  const results=await Promise.allSettled(tasks),failed=results.find(result=>result.status==='rejected')
+  if(failed)throw failed.reason
+}
 onMounted(()=>run(refresh))
 function begin(){creating.value=true;selected.value='';name.value='';quota.value=null;limits.value={cpus:null,memory_mib:null,disk_bytes:null,vms:null}}
 async function saveGroup(){await run(async()=>{

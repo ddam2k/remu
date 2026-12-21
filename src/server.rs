@@ -637,8 +637,7 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         .boot
         .as_ref()
         .ok_or_else(|| bad("boot settings required"))?;
-    if !request.snapshot_id.is_empty()
-        || request.restore_clock.is_some()
+    if (request.snapshot_id.is_empty() && request.restore_clock.is_some())
         || !request.snapshot_template_id.is_empty()
     {
         return Err(bad(
@@ -666,6 +665,31 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         )
             .into_response());
     }
+    let _snapshot_guard = if !request.snapshot_id.is_empty() {
+        let guard = app.0.store.management.lock().unwrap();
+        let manifest = app
+            .0
+            .store
+            .restore_manifest(&request.snapshot_id, id, &request)
+            .map_err(|error| conflict(&format!("{error:#}")))?;
+        if !manifest
+            .lan_leases()
+            .iter()
+            .zip(&request.cluster_leases)
+            .all(|(saved, lease)| {
+                saved.name == lease.name
+                    && saved.cidr == lease.cidr
+                    && saved.nat == lease.nat
+                    && saved.address == lease.address
+            })
+            || manifest.lan_leases().len() != request.cluster_leases.len()
+        {
+            return Err(conflict("snapshot LAN addresses are unavailable"));
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let overlays = app.0.overlays.lock().unwrap();
     if request.cluster_leases.iter().any(|lease| {
         !overlays.values().any(|network| {
@@ -721,6 +745,10 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
     let guest = Guest {
         id: id.clone(),
         name: request.name.clone(),
+        gpu_devices: config.map_or_else(Vec::new, |boot| boot.gpu_devices.clone()),
+        dxg_proxy: config.is_some_and(|boot| boot.dxg_proxy),
+        dxg_vram_max_mib: config.map_or(0, |boot| boot.dxg_vram_max_mib),
+        dxg_vram_fixed_mib: config.map_or(0, |boot| boot.dxg_vram_fixed_mib),
         vm_type: request.vm_type,
         state: State::Starting,
         can_snapshot: false,
@@ -753,7 +781,7 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
         lans: lans.iter().map(|port| port.lease.clone()).collect(),
         network_stats: NetworkStats::default(),
         reported_pages: 0,
-        snapshot_base: String::new(),
+        snapshot_base: request.snapshot_id.clone(),
         error: String::new(),
     };
     let entry = Arc::new(Entry {
@@ -796,6 +824,27 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
     }
     if app.0.shutdown.load(Ordering::Acquire) {
         return Err(conflict("server is shutting down"));
+    }
+    if !guest.gpu_devices.is_empty() {
+        if !request.snapshot_id.is_empty() {
+            return Err(conflict("GPU passthrough does not support memory snapshot restore"));
+        }
+        let devices = crate::gpu::available(&guest.gpu_devices)
+            .map_err(|error| conflict(&format!("{error:#}")))?;
+        if guests.values().any(|entry| {
+            let other = entry.state.lock().unwrap();
+            !other.info.state.finished() && devices.iter().any(|device| {
+                device.group_devices.iter().any(|address| other.info.gpu_devices.contains(address))
+            })
+        }) {
+            return Err(conflict("GPU IOMMU group is assigned to another VM"));
+        }
+    }
+    if guest.dxg_proxy {
+        if !request.snapshot_id.is_empty() {
+            return Err(conflict("DXG proxy does not support memory snapshot restore"));
+        }
+        crate::dxg::available().map_err(|error| conflict(&format!("{error:#}")))?;
     }
     if !guest.name.is_empty()
         && guests.values().any(|entry| {
@@ -1310,7 +1359,18 @@ fn work(
     let mac = lans.first().map_or(DEFAULT_MAC, |port| port.mac());
     let mut reboot_clear_base = false;
     let original = request.boot.clone().context("missing boot config")?;
-    let mut active = if original.fast_boot {
+    let mut restore = if request.snapshot_id.is_empty() {
+        None
+    } else {
+        Some(
+            inner
+                .store
+                .restore_manifest(&request.snapshot_id, &vm_id, &request)?,
+        )
+    };
+    let mut active = if let Some(manifest) = &restore {
+        manifest.boot.clone()
+    } else if original.fast_boot {
         match boot::profile(&original) {
             Ok(config) => config,
             Err(error) => fallback(entry, &original, &error),
@@ -1319,10 +1379,11 @@ fn work(
         original.clone()
     };
     loop {
+        let restoring = restore.is_some();
         if let Some(transfer) = &entry.transfer {
             transfer.stopped();
         }
-        let mut boot_slot = if !active.kernel.is_empty() {
+        let mut boot_slot = if !restoring && !active.kernel.is_empty() {
             let Some(slot) = reserve_boot(inner, entry, active.cpus, runtime) else {
                 return Ok(());
             };
@@ -1335,8 +1396,21 @@ fn work(
         }
         let mut uki_share = false;
         let mut start = || -> Result<(Vm, bool)> {
+            let manifest = restore.take();
+            let images = manifest
+                .as_ref()
+                .map(|manifest| inner.store.images(&request.snapshot_id, manifest))
+                .transpose()?;
+            let (replacement, restored_disk) = if let Some(images) = &images {
+                let (replacement, disk) =
+                    disk::RestoreDisk::prepare(&volumes, Path::new(&original.disk), &images.disk)?;
+                (Some(replacement), Some(disk))
+            } else {
+                (None, None)
+            };
             let disk = match disk.take() {
                 Some(disk) => Some(disk),
+                None if restored_disk.is_some() => restored_disk,
                 None if active.disk.is_empty() => None,
                 None if crate::rbd::is_uri(&active.disk) => Some(Disk::open_rbd(&active.disk)?),
                 None if !active.overlay_base.is_empty()
@@ -1363,7 +1437,8 @@ fn work(
             };
             let (disk, runtime_uki) = match disk {
                 Some(disk)
-                    if original.kernel.is_empty()
+                    if !restoring
+                        && original.kernel.is_empty()
                         && !disk.is_rbd()
                         && (!active.shared_mount_path.is_empty()
                             || (active.order == "disk"
@@ -1387,7 +1462,7 @@ fn work(
             }
             let active = runtime_uki.as_ref().map_or(&active, |uki| &uki.config);
             let rom = boot::rom(active)?;
-            let memory = kvm::ram(active, &rom, None)?;
+            let memory = kvm::ram(active, &rom, images.as_ref().map(|images| &images.ram))?;
             let mut ports = lans.iter();
             let network = if active.no_network {
                 None
@@ -1400,7 +1475,13 @@ fn work(
             let extra_networks = ports
                 .map(|port| Ok((net::Network::lan(port.clone())?, port.mac())))
                 .collect::<Result<Vec<_>>>()?;
-            let seed = if uki_share {
+            let (devices, saved_cpu, saved_seed) = match manifest {
+                Some(manifest) => (Some(manifest.devices), Some(manifest.kvm), manifest.seed),
+                None => (None, None, None),
+            };
+            let seed = if let Some(seed) = &saved_seed {
+                Seed::Snapshot(&seed.image)
+            } else if uki_share {
                 Seed::Uki(&vm_id)
             } else {
                 Seed::Boot(&vm_id)
@@ -1412,18 +1493,38 @@ fn work(
                 network,
                 mac,
                 extra_networks,
-                None,
+                devices,
                 seed,
                 entry.transfer.clone(),
             )?;
+            if let Some(seed) = saved_seed {
+                board.restore_optical(seed.optical);
+            }
+            if let Some(video) = images.as_ref().and_then(|images| images.video.as_ref()) {
+                board.load_video(video)?;
+            }
             board.monitor_network(&mut entry.state.lock().unwrap().network_monitors);
-            Vm::new(board, active, rom.len(), None, Default::default())
-                .map(|vm| (vm, active.serial_log))
+            let vm = Vm::new(
+                board,
+                active,
+                rom.len(),
+                saved_cpu,
+                request.restore_clock.unwrap_or_default(),
+            )?;
+            if let Some(replacement) = replacement {
+                let state = entry.state.lock().unwrap();
+                ensure!(
+                    state.info.state != State::Stopping,
+                    "VM stopped before restoring snapshot"
+                );
+                replacement.commit()?;
+            }
+            Ok((vm, active.serial_log))
         };
         let (mut vm, serial_log) = match start() {
             Ok(started) => started,
             Err(_) if entry.state.lock().unwrap().info.state == State::Stopping => return Ok(()),
-            Err(error) if active.fast_boot => {
+            Err(error) if !restoring && active.fast_boot => {
                 active = fallback(entry, &original, &error);
                 continue;
             }
@@ -1686,9 +1787,17 @@ fn work(
             Ok(Some(Event::Reset)) if commanded_reset || !request.exit_on_reboot => {
                 disk = board.disk.take();
                 reboot_clear_base = true;
+                if restoring {
+                    active = if original.fast_boot {
+                        boot::profile(&original)
+                            .unwrap_or_else(|error| fallback(entry, &original, &error))
+                    } else {
+                        original.clone()
+                    };
+                }
             }
             Ok(_) if !failure => return Ok(()),
-            result if active.fast_boot => {
+            result if !restoring && active.fast_boot => {
                 disk = board.disk.take();
                 reboot_clear_base = true;
                 let error = result.err().unwrap_or_else(|| {

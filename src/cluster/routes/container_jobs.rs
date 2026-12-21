@@ -22,6 +22,14 @@ pub(super) enum Spec {
         image: api::CreateDockerRaw,
         cpus: u8,
         memory_mib: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gpu_devices: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dxg_proxy: bool,
+        #[serde(default, skip_serializing_if = "is_zero_vram")]
+        dxg_vram_max_mib: u32,
+        #[serde(default, skip_serializing_if = "is_zero_vram")]
+        dxg_vram_fixed_mib: u32,
         #[serde(default)]
         file_transfer: bool,
         #[serde(default)]
@@ -54,6 +62,10 @@ pub(super) enum Volume {
         mount_path: String,
     },
 }
+fn is_zero_vram(value: &u32) -> bool {
+    *value == 0
+}
+
 impl Spec {
     fn fields(&self) -> (&str, &str, &api::CreateDockerRaw) {
         match self {
@@ -86,6 +98,10 @@ impl Spec {
         if let Self::Vm {
             cpus,
             memory_mib,
+            gpu_devices,
+            dxg_proxy,
+            dxg_vram_max_mib,
+            dxg_vram_fixed_mib,
             lan,
             env,
             autostart,
@@ -94,6 +110,9 @@ impl Spec {
             ..
         } = self
         {
+            crate::boot::validate_gpu_config(
+                gpu_devices, *dxg_proxy, *dxg_vram_max_mib, *dxg_vram_fixed_mib, false,
+            ).map_err(|error| bad(error.to_string()))?;
             if !(1..=16).contains(cpus)
                 || !(256..=65536).contains(memory_mib)
                 || (!lan.is_empty() && !valid_name(lan))
@@ -150,6 +169,42 @@ impl Spec {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_job_vram_policy_round_trips_and_validates() {
+        let mut request = json!({
+            "kind": "vm", "node": "node-b", "name": "cuda",
+            "image": {"image": "ubuntu:24.04", "size_bytes": 4u64 << 30},
+            "cpus": 2, "memory_mib": 2048
+        });
+        let original: Spec = serde_json::from_value(request.clone()).unwrap();
+        assert!(original.validate().is_ok());
+        assert!(serde_json::to_value(&original).unwrap().get("dxg_proxy").is_none());
+
+        request["dxg_vram_max_mib"] = json!(1024);
+        request["dxg_vram_fixed_mib"] = json!(512);
+        assert!(serde_json::from_value::<Spec>(request.clone()).unwrap().validate().is_err());
+        request["dxg_proxy"] = json!(true);
+        let spec: Spec = serde_json::from_value(request.clone()).unwrap();
+        assert!(spec.validate().is_ok());
+        let persisted = serde_json::to_value(&spec).unwrap();
+        assert_eq!(persisted["dxg_proxy"], true);
+        assert_eq!(persisted["dxg_vram_max_mib"], 1024);
+        assert_eq!(persisted["dxg_vram_fixed_mib"], 512);
+
+        request["dxg_vram_fixed_mib"] = json!(2048);
+        assert!(serde_json::from_value::<Spec>(request.clone()).unwrap().validate().is_err());
+        request["dxg_vram_max_mib"] = json!(0);
+        assert!(serde_json::from_value::<Spec>(request.clone()).unwrap().validate().is_ok());
+        request["gpu_devices"] = json!(["0000:01:00.0"]);
+        assert!(serde_json::from_value::<Spec>(request).unwrap().validate().is_err());
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Resources {
     raw: Option<Value>,
@@ -505,6 +560,22 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
     let spec = job.spec.clone();
     let (node, name, image) = spec.fields();
     if job.resources.raw.is_none() {
+        if let Spec::Vm { gpu_devices, dxg_proxy, .. } = &spec && (!gpu_devices.is_empty() || *dxg_proxy) {
+            let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+            let status = nodes.iter().find(|candidate| candidate.endpoint.name == node)
+                .ok_or_else(|| missing("container node not found"))?.status(&tracked);
+            if *dxg_proxy && !status.dxg_proxy_available {
+                return Err(conflict(&format!("DXG proxy is unavailable on node {node}")));
+            }
+            let mut groups = std::collections::BTreeSet::new();
+            for address in gpu_devices {
+                let device = status.gpu_devices.iter().find(|device| device.address == *address && device.available)
+                    .ok_or_else(|| conflict(&format!("GPU {address} is unavailable on node {node}")))?;
+                if !groups.insert(device.iommu_group.clone()) {
+                    return Err(bad("select at most one GPU per IOMMU group"));
+                }
+            }
+        }
         let name = if spec.kind() == "vm" {
             job.generated("root")
         } else {
@@ -536,6 +607,10 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
     let Spec::Vm {
         cpus,
         memory_mib,
+        gpu_devices,
+        dxg_proxy,
+        dxg_vram_max_mib,
+        dxg_vram_fixed_mib,
         file_transfer,
         lan,
         env,
@@ -554,6 +629,10 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
             .into(),
         cpus,
         memory_mib,
+        gpu_devices,
+        dxg_proxy,
+        dxg_vram_max_mib,
+        dxg_vram_fixed_mib,
         file_transfer,
         autostart,
         container_env: env,
