@@ -229,7 +229,7 @@ pub struct Boot {
     pub disk: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gpu_devices: Vec<String>,
-    /// Experimental WSL DXG protocol proxy.
+    /// Experimental VirtIO GPU proxy (DXG or node-configured CUDA API backend).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dxg_proxy: bool,
     /// Maximum GPU memory mapped by the DXG guest, in MiB (0 = unrestricted).
@@ -376,6 +376,13 @@ pub struct Request {
     pub snapshot_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub snapshot_template_id: String,
+    /// Restore full CUDA execution state into a new, isolated VM from a local
+    /// snapshot template. The controller passes the source snapshot ID to the node.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_memory_clone: bool,
+    /// Internal service-group restore of a shared, local execution snapshot.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub service_snapshot_clone: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub source_node: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -402,6 +409,10 @@ pub struct Request {
 }
 
 pub const ROUTERS_PATH: &str = "/v1/routers";
+
+pub(crate) fn valid_health_path(path: &str) -> bool {
+    path.starts_with('/') && path.len() <= 2048 && path.bytes().all(|byte| byte.is_ascii_graphic())
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -613,6 +624,10 @@ pub struct Guest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_resident_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cow_ram_private_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cow_ram_pss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan: Option<LanLease>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lans: Vec<LanLease>,
@@ -663,6 +678,10 @@ pub struct Snapshot {
     pub created_at_unix_ms: u64,
     #[serde(default)]
     pub stored_bytes: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cuda_memory_clone_available: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_managed: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Delta {

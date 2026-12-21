@@ -1,0 +1,1113 @@
+{
+  "vm": {
+    "memory_mib": 2048,
+    "cpus": 2,
+    "kernel": "/var/lib/remu/volumes/rocky-oci-10-uki-root.raw.direct-boot-28286b1d3a4ee001c521dafbbc26c7a31a774eb6fe01c4f44aaa65a8aaaa239d/vmlinuz"
+  },
+  "host_kernel": "6.6.87.2-microsoft-standard-WSL2",
+  "driver": "/usr/lib/wsl/lib/libcuda.so.1",
+  "dxg_runtime": "/var/lib/remu/dxg-container-runtime/6.8.0-155-generic.cpio.gz",
+  "order": [
+    "dxg",
+    "cuda",
+    "cuda",
+    "dxg",
+    "dxg",
+    "cuda"
+  ],
+  "runs": [
+    {
+      "mode": "dxg",
+      "started_utc": "2026-12-21T04:38:59.439042+00:00",
+      "gpu_before": "NVIDIA GeForce RTX 4060 Laptop GPU, 610.91, P8, 22 %, 661 MiB, 50, 210 MHz, 405 MHz",
+      "gpu_after": "NVIDIA GeForce RTX 4060 Laptop GPU, 610.91, P5, 0 %, 675 MiB, 50, 720 MHz, 810 MHz",
+      "measurements": [
+        {
+          "name": "launch_sync_params",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.079954537
+        },
+        {
+          "name": "launch_batch_params",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.080335669
+        },
+        {
+          "name": "launch_sync_packed",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.085244528
+        },
+        {
+          "name": "launch_batch_packed",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.084417682
+        },
+        {
+          "name": "h2d",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.121915259
+        },
+        {
+          "name": "d2h",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.123229176
+        },
+        {
+          "name": "d2d",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.103035446
+        },
+        {
+          "name": "h2d",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.053054256
+        },
+        {
+          "name": "d2h",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.052284967
+        },
+        {
+          "name": "d2d",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.045535907
+        },
+        {
+          "name": "h2d",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.038453364
+        },
+        {
+          "name": "d2h",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.04120926
+        },
+        {
+          "name": "d2d",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.007047658
+        },
+        {
+          "name": "h2d",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.046305036
+        },
+        {
+          "name": "d2h",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.044181715
+        },
+        {
+          "name": "d2d",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.002642411
+        },
+        {
+          "name": "fp32_fma",
+          "amount": 1073741824,
+          "iterations": 30,
+          "elapsed_s": 0.007567711
+        }
+      ],
+      "log": "/tmp/remu-cuda-compare-6miw5lhj/1-dxg/console.log"
+    },
+    {
+      "mode": "cuda",
+      "started_utc": "2026-12-21T04:39:09.536166+00:00",
+      "gpu_before": "NVIDIA GeForce RTX 4060 Laptop GPU, 610.91, P8, 1 %, 674 MiB, 50, 270 MHz, 405 MHz",
+      "gpu_after": "NVIDIA GeForce RTX 4060 Laptop GPU, 610.91, P8, 27 %, 703 MiB, 51, 330 MHz, 405 MHz",
+      "measurements": [
+        {
+          "name": "launch_sync_params",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.340635022
+        },
+        {
+          "name": "launch_batch_params",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.263043713
+        },
+        {
+          "name": "launch_sync_packed",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.14319505
+        },
+        {
+          "name": "launch_batch_packed",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.094102182
+        },
+        {
+          "name": "h2d",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.119821103
+        },
+        {
+          "name": "d2h",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.122528385
+        },
+        {
+          "name": "d2d",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.101376144
+        },
+        {
+          "name": "h2d",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.186161138
+        },
+        {
+          "name": "d2h",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.192320643
+        },
+        {
+          "name": "d2d",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.041014193
+        },
+        {
+          "name": "h2d",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.214772522
+        },
+        {
+          "name": "d2h",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.258577202
+        },
+        {
+          "name": "d2d",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.008022431
+        },
+        {
+          "name": "h2d",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.204344502
+        },
+        {
+          "name": "d2h",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.244202223
+        },
+        {
+          "name": "d2d",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.002497209
+        },
+        {
+          "name": "fp32_fma",
+          "amount": 1073741824,
+          "iterations": 30,
+          "elapsed_s": 0.006288538
+        }
+      ],
+      "log": "/tmp/remu-cuda-compare-6miw5lhj/2-cuda/console.log"
+    },
+    {
+      "mode": "cuda",
+      "started_utc": "2026-12-21T04:39:21.929650+00:00",
+      "gpu_before": "NVIDIA GeForce RTX 4060 Laptop GPU, 610.91, P8, 0 %, 703 MiB, 50, 210 MHz, 405 MHz",
+      "gpu_after": "NVIDIA GeForce RTX 4060 Laptop GPU, 610.91, P8, 1 %, 759 MiB, 51, 375 MHz, 405 MHz",
+      "measurements": [
+        {
+          "name": "launch_sync_params",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.33456979
+        },
+        {
+          "name": "launch_batch_params",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.272239509
+        },
+        {
+          "name": "launch_sync_packed",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.139477067
+        },
+        {
+          "name": "launch_batch_packed",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.082899583
+        },
+        {
+          "name": "h2d",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.104903297
+        },
+        {
+          "name": "d2h",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.126927591
+        },
+        {
+          "name": "d2d",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.104242983
+        },
+        {
+          "name": "h2d",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.179838859
+        },
+        {
+          "name": "d2h",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.195302927
+        },
+        {
+          "name": "d2d",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.04159063
+        },
+        {
+          "name": "h2d",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.20925788
+        },
+        {
+          "name": "d2h",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.243538922
+        },
+        {
+          "name": "d2d",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.008217326
+        },
+        {
+          "name": "h2d",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.210139549
+        },
+        {
+          "name": "d2h",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.241870302
+        },
+        {
+          "name": "d2d",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.002841443
+        },
+        {
+          "name": "fp32_fma",
+          "amount": 1073741824,
+          "iterations": 30,
+          "elapsed_s": 0.006546461
+        }
+      ],
+      "log": "/tmp/remu-cuda-compare-6miw5lhj/3-cuda/console.log"
+    },
+    {
+      "mode": "dxg",
+      "started_utc": "2026-12-21T04:39:35.071295+00:00",
+      "gpu_before": "NVIDIA GeForce RTX 4060 Laptop GPU, 610.91, P8, 1 %, 759 MiB, 51, 210 MHz, 405 MHz",
+      "gpu_after": "NVIDIA GeForce RTX 4060 Laptop GPU, 610.91, P5, 0 %, 759 MiB, 51, 495 MHz, 810 MHz",
+      "measurements": [
+        {
+          "name": "launch_sync_params",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.585464817
+        },
+        {
+          "name": "launch_batch_params",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.581462243
+        },
+        {
+          "name": "launch_sync_packed",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.35335184
+        },
+        {
+          "name": "launch_batch_packed",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.094920761
+        },
+        {
+          "name": "h2d",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.107899622
+        },
+        {
+          "name": "d2h",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.101026238
+        },
+        {
+          "name": "d2d",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.097330728
+        },
+        {
+          "name": "h2d",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.043378102
+        },
+        {
+          "name": "d2h",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.047709842
+        },
+        {
+          "name": "d2d",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.041629232
+        },
+        {
+          "name": "h2d",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.03296462
+        },
+        {
+          "name": "d2h",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.045186584
+        },
+        {
+          "name": "d2d",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.007123661
+        },
+        {
+          "name": "h2d",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.03571355
+        },
+        {
+          "name": "d2h",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.031924756
+        },
+        {
+          "name": "d2d",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.001817699
+        },
+        {
+          "name": "fp32_fma",
+          "amount": 1073741824,
+          "iterations": 30,
+          "elapsed_s": 0.005706431
+        }
+      ],
+      "log": "/tmp/remu-cuda-compare-6miw5lhj/4-dxg/console.log"
+    },
+    {
+      "mode": "dxg",
+      "started_utc": "2026-12-21T04:39:46.668325+00:00",
+      "gpu_before": "NVIDIA GeForce RTX 4060 Laptop GPU, 610.91, P8, 1 %, 759 MiB, 51, 210 MHz, 405 MHz",
+      "gpu_after": "NVIDIA GeForce RTX 4060 Laptop GPU, 610.91, P5, 1 %, 759 MiB, 52, 570 MHz, 810 MHz",
+      "measurements": [
+        {
+          "name": "launch_sync_params",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.085818251
+        },
+        {
+          "name": "launch_batch_params",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.082481692
+        },
+        {
+          "name": "launch_sync_packed",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.087264665
+        },
+        {
+          "name": "launch_batch_packed",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.080508242
+        },
+        {
+          "name": "h2d",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.113182469
+        },
+        {
+          "name": "d2h",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.118661995
+        },
+        {
+          "name": "d2d",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.105109684
+        },
+        {
+          "name": "h2d",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.047647786
+        },
+        {
+          "name": "d2h",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.051083624
+        },
+        {
+          "name": "d2d",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.040501453
+        },
+        {
+          "name": "h2d",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.038402899
+        },
+        {
+          "name": "d2h",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.037556787
+        },
+        {
+          "name": "d2d",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.007477466
+        },
+        {
+          "name": "h2d",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.041498517
+        },
+        {
+          "name": "d2h",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.043321757
+        },
+        {
+          "name": "d2d",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.002301284
+        },
+        {
+          "name": "fp32_fma",
+          "amount": 1073741824,
+          "iterations": 30,
+          "elapsed_s": 0.006410536
+        }
+      ],
+      "log": "/tmp/remu-cuda-compare-6miw5lhj/5-dxg/console.log"
+    },
+    {
+      "mode": "cuda",
+      "started_utc": "2026-12-21T04:39:58.251574+00:00",
+      "gpu_before": "NVIDIA GeForce RTX 4060 Laptop GPU, 610.91, P8, 1 %, 768 MiB, 52, 270 MHz, 405 MHz",
+      "gpu_after": "NVIDIA GeForce RTX 4060 Laptop GPU, 610.91, P8, 2 %, 795 MiB, 52, 285 MHz, 405 MHz",
+      "measurements": [
+        {
+          "name": "launch_sync_params",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.3583465
+        },
+        {
+          "name": "launch_batch_params",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.278295152
+        },
+        {
+          "name": "launch_sync_packed",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.14214163
+        },
+        {
+          "name": "launch_batch_packed",
+          "amount": 0,
+          "iterations": 400,
+          "elapsed_s": 0.082301615
+        },
+        {
+          "name": "h2d",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.111130923
+        },
+        {
+          "name": "d2h",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.126785386
+        },
+        {
+          "name": "d2d",
+          "amount": 4096,
+          "iterations": 500,
+          "elapsed_s": 0.105734182
+        },
+        {
+          "name": "h2d",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.198074228
+        },
+        {
+          "name": "d2h",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.213330114
+        },
+        {
+          "name": "d2d",
+          "amount": 262144,
+          "iterations": 200,
+          "elapsed_s": 0.044174833
+        },
+        {
+          "name": "h2d",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.217571847
+        },
+        {
+          "name": "d2h",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.267907809
+        },
+        {
+          "name": "d2d",
+          "amount": 4194304,
+          "iterations": 32,
+          "elapsed_s": 0.009237333
+        },
+        {
+          "name": "h2d",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.22537064
+        },
+        {
+          "name": "d2h",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.267005683
+        },
+        {
+          "name": "d2d",
+          "amount": 16777216,
+          "iterations": 8,
+          "elapsed_s": 0.002869376
+        },
+        {
+          "name": "fp32_fma",
+          "amount": 1073741824,
+          "iterations": 30,
+          "elapsed_s": 0.006051085
+        }
+      ],
+      "log": "/tmp/remu-cuda-compare-6miw5lhj/6-cuda/console.log"
+    }
+  ],
+  "summary": [
+    {
+      "name": "launch_sync_params",
+      "amount": 0,
+      "unit": "us/launch",
+      "dxg": {
+        "median": 214.54562750000002,
+        "min": 199.88634250000004,
+        "max": 1463.6620424999999,
+        "samples": [
+          199.88634250000004,
+          1463.6620424999999,
+          214.54562750000002
+        ]
+      },
+      "cuda": {
+        "median": 851.587555,
+        "min": 836.4244749999999,
+        "max": 895.86625,
+        "samples": [
+          851.587555,
+          836.4244749999999,
+          895.86625
+        ]
+      }
+    },
+    {
+      "name": "launch_batch_params",
+      "amount": 0,
+      "unit": "us/launch",
+      "dxg": {
+        "median": 206.20423,
+        "min": 200.8391725,
+        "max": 1453.6556075,
+        "samples": [
+          200.8391725,
+          1453.6556075,
+          206.20423
+        ]
+      },
+      "cuda": {
+        "median": 680.5987724999999,
+        "min": 657.6092825,
+        "max": 695.73788,
+        "samples": [
+          657.6092825,
+          680.5987724999999,
+          695.73788
+        ]
+      }
+    },
+    {
+      "name": "launch_sync_packed",
+      "amount": 0,
+      "unit": "us/launch",
+      "dxg": {
+        "median": 218.16166250000003,
+        "min": 213.11132,
+        "max": 883.3795999999999,
+        "samples": [
+          213.11132,
+          883.3795999999999,
+          218.16166250000003
+        ]
+      },
+      "cuda": {
+        "median": 355.354075,
+        "min": 348.6926675,
+        "max": 357.987625,
+        "samples": [
+          357.987625,
+          348.6926675,
+          355.354075
+        ]
+      }
+    },
+    {
+      "name": "launch_batch_packed",
+      "amount": 0,
+      "unit": "us/launch",
+      "dxg": {
+        "median": 211.044205,
+        "min": 201.270605,
+        "max": 237.30190250000004,
+        "samples": [
+          211.044205,
+          237.30190250000004,
+          201.270605
+        ]
+      },
+      "cuda": {
+        "median": 207.2489575,
+        "min": 205.75403749999998,
+        "max": 235.255455,
+        "samples": [
+          235.255455,
+          207.2489575,
+          205.75403749999998
+        ]
+      }
+    },
+    {
+      "name": "h2d",
+      "amount": 4096,
+      "unit": "MiB/s",
+      "dxg": {
+        "median": 17.256426876497986,
+        "min": 16.020349019641586,
+        "max": 18.10131457179711,
+        "samples": [
+          16.020349019641586,
+          18.10131457179711,
+          17.256426876497986
+        ]
+      },
+      "cuda": {
+        "median": 17.57499125603411,
+        "min": 16.30034235288253,
+        "max": 18.618337610494738,
+        "samples": [
+          16.30034235288253,
+          18.618337610494738,
+          17.57499125603411
+        ]
+      }
+    },
+    {
+      "name": "d2h",
+      "amount": 4096,
+      "unit": "MiB/s",
+      "dxg": {
+        "median": 16.45956651917069,
+        "min": 15.849533879866243,
+        "max": 19.332848957515374,
+        "samples": [
+          15.849533879866243,
+          19.332848957515374,
+          16.45956651917069
+        ]
+      },
+      "cuda": {
+        "median": 15.404969465487135,
+        "min": 15.38771030484617,
+        "max": 15.940183982674707,
+        "samples": [
+          15.940183982674707,
+          15.38771030484617,
+          15.404969465487135
+        ]
+      }
+    },
+    {
+      "name": "d2d",
+      "amount": 4096,
+      "unit": "MiB/s",
+      "dxg": {
+        "median": 18.955855250046667,
+        "min": 18.58177977207124,
+        "max": 20.066889872641248,
+        "samples": [
+          18.955855250046667,
+          20.066889872641248,
+          18.58177977207124
+        ]
+      },
+      "cuda": {
+        "median": 18.736273116819767,
+        "min": 18.472030170905377,
+        "max": 19.26612043953852,
+        "samples": [
+          19.26612043953852,
+          18.736273116819767,
+          18.472030170905377
+        ]
+      }
+    },
+    {
+      "name": "h2d",
+      "amount": 262144,
+      "unit": "MiB/s",
+      "dxg": {
+        "median": 1049.3667008998068,
+        "min": 942.4314611065321,
+        "max": 1152.6553190363193,
+        "samples": [
+          942.4314611065321,
+          1152.6553190363193,
+          1049.3667008998068
+        ]
+      },
+      "cuda": {
+        "median": 268.58452057808114,
+        "min": 252.43061909094,
+        "max": 278.02667498018326,
+        "samples": [
+          268.58452057808114,
+          278.02667498018326,
+          252.43061909094
+        ]
+      }
+    },
+    {
+      "name": "d2h",
+      "amount": 262144,
+      "unit": "MiB/s",
+      "dxg": {
+        "median": 978.7872528386005,
+        "min": 956.2978207483616,
+        "max": 1048.0017938437104,
+        "samples": [
+          956.2978207483616,
+          1048.0017938437104,
+          978.7872528386005
+        ]
+      },
+      "cuda": {
+        "median": 256.0125481375914,
+        "min": 234.3785369186087,
+        "max": 259.9824918430623,
+        "samples": [
+          259.9824918430623,
+          256.0125481375914,
+          234.3785369186087
+        ]
+      }
+    },
+    {
+      "name": "d2d",
+      "amount": 262144,
+      "unit": "MiB/s",
+      "dxg": {
+        "median": 1201.0790878870885,
+        "min": 1098.0345686317394,
+        "max": 1234.5236107949015,
+        "samples": [
+          1098.0345686317394,
+          1201.0790878870885,
+          1234.5236107949015
+        ]
+      },
+      "cuda": {
+        "median": 1202.1938595303798,
+        "min": 1131.8661917748507,
+        "max": 1219.0901817817066,
+        "samples": [
+          1219.0901817817066,
+          1202.1938595303798,
+          1131.8661917748507
+        ]
+      }
+    },
+    {
+      "name": "h2d",
+      "amount": 4194304,
+      "unit": "MiB/s",
+      "dxg": {
+        "median": 3333.0817030245557,
+        "min": 3328.7074701708807,
+        "max": 3882.9508727842153,
+        "samples": [
+          3328.7074701708807,
+          3882.9508727842153,
+          3333.0817030245557
+        ]
+      },
+      "cuda": {
+        "median": 595.9794055964012,
+        "min": 588.3114096099023,
+        "max": 611.6854476400124,
+        "samples": [
+          595.9794055964012,
+          611.6854476400124,
+          588.3114096099023
+        ]
+      }
+    },
+    {
+      "name": "d2h",
+      "amount": 4194304,
+      "unit": "MiB/s",
+      "dxg": {
+        "median": 3106.0979983625043,
+        "min": 2832.699192308938,
+        "max": 3408.172269901576,
+        "samples": [
+          3106.0979983625043,
+          2832.699192308938,
+          3408.172269901576
+        ]
+      },
+      "cuda": {
+        "median": 495.01657149186724,
+        "min": 477.776293560745,
+        "max": 525.5833398162122,
+        "samples": [
+          495.01657149186724,
+          525.5833398162122,
+          477.776293560745
+        ]
+      }
+    },
+    {
+      "name": "d2d",
+      "amount": 4194304,
+      "unit": "MiB/s",
+      "dxg": {
+        "median": 17968.289058112114,
+        "min": 17118.09856440671,
+        "max": 18162.06177995584,
+        "samples": [
+          18162.06177995584,
+          17968.289058112114,
+          17118.09856440671
+        ]
+      },
+      "cuda": {
+        "median": 15576.843367294907,
+        "min": 13856.813433054756,
+        "max": 15955.26343573413,
+        "samples": [
+          15955.26343573413,
+          15576.843367294907,
+          13856.813433054756
+        ]
+      }
+    },
+    {
+      "name": "h2d",
+      "amount": 16777216,
+      "unit": "MiB/s",
+      "dxg": {
+        "median": 3084.4475719457637,
+        "min": 2764.278166202052,
+        "max": 3584.073831920938,
+        "samples": [
+          2764.278166202052,
+          3584.073831920938,
+          3084.4475719457637
+        ]
+      },
+      "cuda": {
+        "median": 609.119038320578,
+        "min": 567.9533057189703,
+        "max": 626.3931681411227,
+        "samples": [
+          626.3931681411227,
+          609.119038320578,
+          567.9533057189703
+        ]
+      }
+    },
+    {
+      "name": "d2h",
+      "amount": 16777216,
+      "unit": "MiB/s",
+      "dxg": {
+        "median": 2954.635473348876,
+        "min": 2897.126107485868,
+        "max": 4009.427667982803,
+        "samples": [
+          2897.126107485868,
+          4009.427667982803,
+          2954.635473348876
+        ]
+      },
+      "cuda": {
+        "median": 524.1557526689674,
+        "min": 479.3905454064811,
+        "max": 529.2092453748207,
+        "samples": [
+          524.1557526689674,
+          529.2092453748207,
+          479.3905454064811
+        ]
+      }
+    },
+    {
+      "name": "d2d",
+      "amount": 16777216,
+      "unit": "MiB/s",
+      "dxg": {
+        "median": 55621.12281665367,
+        "min": 48440.6097310373,
+        "max": 70418.69968570153,
+        "samples": [
+          48440.6097310373,
+          70418.69968570153,
+          55621.12281665367
+        ]
+      },
+      "cuda": {
+        "median": 45047.5339466602,
+        "min": 44609.0020966231,
+        "max": 51257.223564387285,
+        "samples": [
+          51257.223564387285,
+          45047.5339466602,
+          44609.0020966231
+        ]
+      }
+    },
+    {
+      "name": "fp32_fma",
+      "amount": 1073741824,
+      "unit": "GFLOP/s",
+      "dxg": {
+        "median": 5024.892570605641,
+        "min": 4256.538697104052,
+        "max": 5644.903919805567,
+        "samples": [
+          4256.538697104052,
+          5644.903919805567,
+          5024.892570605641
+        ]
+      },
+      "cuda": {
+        "median": 5122.375776372824,
+        "min": 4920.560088878556,
+        "max": 5323.384933445819,
+        "samples": [
+          5122.375776372824,
+          4920.560088878556,
+          5323.384933445819
+        ]
+      }
+    }
+  ]
+}

@@ -421,7 +421,9 @@ CephFS 공유 폴더는 `boot.shared_folder: "remu-share"` 또는 관리 API에�
 
 선택 필드 `boot.shared_group_users`는 공유 GID의 보조 그룹에 추가할 게스트 계정 이름 배열이다. 중지된 VM의 설정에서는 같은 필드를 `share.shared_group_users`에 지정한다. 자동 마운트가 필요하며, 최대 32개 이름을 지정할 수 있다. 부팅 시 찾을 수 없는 계정은 로그에 남기고 다음 계정을 처리한다.
 
-`snapshot_template_id`와 `source_node`를 함께 지정하면 배치 노드의 읽기 전용 스냅샷 디스크에서 VM 전용 영구 RAW 오버레이를 만든다. 같은 노드에서 같은 디스크 이미지를 재사용하고 VM별 변경 블록만 저장한다. 아티팩트와 볼륨이 서로 다른 파일시스템에 있어 하드 링크를 만들 수 없으면 VM 전용 RAW 복사본을 사용한다. RAW 목록에서 스냅샷 오버레이의 `overlay_base`는 스냅샷 ID이고 `snapshot_base`는 `true`다. VM을 다시 시작해도 같은 볼륨을 사용한다. 이 방식은 **콜드 부팅**이며 스냅샷의 RAM·CPU 실행 상태를 복원하지 않는다. 새 VM에는 대상 LAN의 새 IP를 예약한다. `boot`와 `snapshot_template_id`는 함께 지정할 수 없다. CLI에서는 `remu vm start --name clone --source-node node-a --snapshot-template snap-... --lan app`을 사용한다. 메모리 상태를 포함하는 클러스터 스냅샷 복원은 아직 지원하지 않는다.
+`snapshot_template_id`와 `source_node`를 함께 지정하면 배치 노드의 읽기 전용 스냅샷 디스크에서 VM 전용 영구 RAW 오버레이를 만든다. 같은 노드에서 같은 디스크 이미지를 재사용하고 VM별 변경 블록만 저장한다. 아티팩트와 볼륨이 서로 다른 파일시스템에 있어 하드 링크를 만들 수 없으면 VM 전용 RAW 복사본을 사용한다. RAW 목록에서 스냅샷 오버레이의 `overlay_base`는 스냅샷 ID이고 `snapshot_base`는 `true`다. VM을 다시 시작해도 같은 볼륨을 사용한다. 이 방식은 **콜드 부팅**이며 스냅샷의 RAM·CPU 실행 상태를 복원하지 않는다. 새 VM에는 대상 LAN의 새 IP를 예약한다. `boot`와 `snapshot_template_id`는 함께 지정할 수 없다. CLI에서는 `remu vm start --name clone --source-node node-a --snapshot-template snap-... --lan app`을 사용한다. CUDA 실행 상태 복제 옵션은 다음 절에서 설명한다.
+
+CUDA 전체 스냅샷의 경우 `snapshot_memory_clone: true`를 함께 지정하면 동일 소스 노드에서 RAM·CPU·CUDA 컨텍스트와 VRAM 상태를 새 VM으로 복원한다. 소스 스냅샷의 `cuda_memory_clone_available`이 참이어야 하며, LAN을 연결하거나 다른 노드를 대상으로 지정할 수 없다. `snapshot_memory_clone`을 생략한 기존 템플릿 요청은 디스크 콜드 부팅 동작을 유지한다. [CUDA 스냅샷 복제](cuda-proxy.md#cuda-스냅샷-복제)를 참고한다.
 
 ```http
 POST /v1/vms HTTP/1.1
@@ -821,7 +823,7 @@ HTTP/1.1 202 Accepted
 
 ## 서비스 그룹 API
 
-그룹 조정기는 TCP 준비 확인 후 노드별 최근 연결·대기 연결·세션 수와 VM의 CPU·메모리 표본으로 목표 대수를 조정한다. 축소 후보는 `draining=true`로 표시해 새 연결을 막고 기존 연결이 끝나면 정지한다. `scale_in_delay_secs` 기본값은 120초다. 스냅샷 원본은 RAM 상태를 복원하지 않고 디스크 템플릿으로 펼친 뒤 새 IP를 가진 VM으로 부팅한다. 소스 노드와 실행 노드가 다르면 필요한 부팅 파일을 SHA-256으로 확인한 뒤 전송하며, 실행 중인 쓰기 가능 RAW 디스크는 `409`로 거절한다.
+그룹 조정기는 TCP 연결 또는 HTTP GET 준비 확인 후 노드별 최근 연결·대기 연결·세션 수와 VM의 CPU·메모리 표본으로 목표 대수를 조정한다. 축소 후보는 `draining=true`로 표시해 새 연결을 막고 기존 연결이 끝나면 정지한다. `scale_in_delay_secs` 기본값은 120초다. 기본 스냅샷 원본은 RAM 상태를 복원하지 않고 디스크 템플릿으로 펼친 뒤 새 IP를 가진 VM으로 부팅한다. 소스 노드와 실행 노드가 다르면 필요한 부팅 파일을 SHA-256으로 확인한 뒤 전송하며, 실행 중인 쓰기 가능 RAW 디스크는 `409`로 거절한다.
 
 ### POST /v1/service-groups
 
@@ -850,6 +852,27 @@ Content-Type: application/json
 
 `snapshot_id` 대신 완전한 `boot` 객체를 지정할 수 있다. 이름, LAN, 소스 노드, 부팅 원본과 정책을 검증한다. 원본 파일 복사 또는 VM 기동 오류는 이후 `error`에 기록된다.
 
+### 실행 상태 CoW 복제
+
+`live_snapshot: true`를 지정하면 소스 노드에서 최초 VM 한 대를 콜드 부팅한다. 준비 확인 성공 후 전체 스냅샷을 자동 생성하고 최초 VM을 같은 ID와 LAN 예약 주소로 정지·복원한다. 복원된 최초 VM이 다시 준비 확인을 통과하면 추가 멤버를 동일 스냅샷에서 복원한다. 모든 멤버는 같은 노드의 RAM 파일을 `MAP_PRIVATE`로 매핑하고 읽기 전용 스냅샷 디스크와 개별 임시 CoW 오버레이를 사용한다. 리플리카 수가 줄거나 VM이 교체되어도 자동 스냅샷을 유지한다. 그룹 삭제 시 마지막 멤버가 종료된 후 자동 스냅샷과 VM 자원을 삭제한다. 자동 스냅샷은 `system_managed: true`이고 별도 삭제·템플릿 사용이 제한된다.
+
+이 모드는 최솟값 1 이상, 직접 커널 부팅, VirtIO 블록 디스크와 단일 VirtIO LAN을 요구한다. CUDA, GPU 패스스루, 공유 폴더, 파일 전송, CD-ROM, RBD 등의 실행 상태는 복제 대상에서 제외된다. 복제본은 게스트 내부의 스냅샷 IPv4 주소를 유지하고 LAN 경계에서 자체 예약 IP/MAC으로 변환한다. TCP/UDP와 IPv4 주소 기반 서비스가 지원되며 게스트 내 애플리케이션 식별자와 열린 세션 등은 캡처 시점의 상태를 이어받는다. 그룹 멤버의 변경 디스크는 VM 종료 시 회수되는 임시 서비스 저장소다.
+
+```
+{"name":"inference","lan":"app","source_node":"node-a","guest_port":8000,
+ "snapshot_id":"snap-0123456789abcdef0123456789abcdef","live_snapshot":true,
+ "readiness":{"type":"http_get","port":8000,"path":"/health"},
+ "autoscale":{"min":1,"max":3,"cpu_target_percent":65}}
+```
+
+`readiness.type`의 기본값은 `tcp_connect`이며 `port`는 게스트 서비스 포트를 기본으로 사용한다. `http_get`은 지정 경로의 HTTP 2xx 응답을 요구한다. `snapshot_phase`는 `warming`, `capturing`, `stopping`, `restoring`, `ready` 순서로 바뀌며 `automatic_snapshot_id`로 공유 베이스를 확인할 수 있다. 멤버의 `cow_ram_private_bytes`, `cow_ram_pss_bytes`, `disk_allocated_bytes`는 실제 표본이 있을 때 제공한다. 자원 예약과 그룹 쿼터는 VM별 전체 설정 용량을 기준으로 검증한다.
+
+CLI에서는 `remu service-group create inference --lan app --source-node node-a --guest-port 8000 --snapshot snap-... --live-snapshot --health-path /health --min 1 --max 3`을 사용한다.
+
+### PUT /v1/service-groups/{name}/scale
+
+`{"replicas":3}`을 보내면 목표 대수를 고정하고 `202 Accepted`를 반환한다. 기존 조정기가 리플리카를 생성하거나 연결을 배수한 뒤 축소한다. 실행 상태 CoW 그룹의 목표 대수는 1~128이다. CLI는 `remu service-group scale inference 3`을 사용한다.
+
 ### GET /v1/service-groups 및 GET /v1/service-groups/{name}
 
 ```http
@@ -870,7 +893,7 @@ Content-Type: application/json
  "error":null,"deleting":false}
 ```
 
-목록 경로는 이 객체들의 JSON 배열을 반환한다. `ready`는 노드의 게스트 TCP 연결 확인 결과다.
+목록 경로는 이 객체들의 JSON 배열을 반환한다. `ready`는 설정된 게스트 헬스체크 결과다.
 
 ### DELETE /v1/service-groups/{name}
 
@@ -881,7 +904,7 @@ Authorization: Bearer <cluster-token>
 HTTP/1.1 202 Accepted
 ```
 
-멤버가 있으면 `deleting=true`로 바꾸고 멤버 VM 정지와 자원 정리 후 그룹을 삭제한다. 멤버가 없으면 즉시 `204 No Content`를 반환한다. 삭제 완료 후 조회는 `404`다.
+멤버 또는 자동 스냅샷이 있으면 `deleting=true`로 바꾸고 멤버 VM 정지와 자원 정리 후 그룹을 삭제한다. 둘 다 없으면 즉시 `204 No Content`를 반환한다. 삭제 완료 후 조회는 `404`다.
 
 ### POST /v1/network-forwards
 

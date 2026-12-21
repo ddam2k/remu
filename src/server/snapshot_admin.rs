@@ -109,17 +109,20 @@ async fn remove(
                 return Err(conflict("snapshot is in use by a VM or capture"));
             }
         }
+        let staged = store.delete_staged(&id).map_err(internal)?;
         if saved.iter().any(|item| item.id == id) {
             store.delete_saved(&id).map_err(internal)?;
-        } else if !guests.values().any(|entry| {
-            entry
-                .state
-                .lock()
-                .unwrap()
-                .snapshots
-                .get(&id)
-                .is_some_and(|job| job.state == SnapshotState::Failed)
-        }) {
+        } else if !staged
+            && !guests.values().any(|entry| {
+                entry
+                    .state
+                    .lock()
+                    .unwrap()
+                    .snapshots
+                    .get(&id)
+                    .is_some_and(|job| job.state == SnapshotState::Failed)
+            })
+        {
             return Err(missing("snapshot not found"));
         }
         for entry in guests.values() {

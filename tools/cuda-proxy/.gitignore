@@ -1,0 +1,6 @@
+remu-cuda-service
+remu-cuda-worker
+remu-cuda-worker-compat
+libremu-cuda-compat.so
+libcuda-compat.so.1
+libcuda.so*

@@ -221,6 +221,8 @@ impl Entry {
         state.info.error = error.unwrap_or_default();
         state.info.can_snapshot = false;
         state.info.host_memory_resident_bytes = None;
+        state.info.cow_ram_private_bytes = None;
+        state.info.cow_ram_pss_bytes = None;
         state.fail_pending("VM stopped before capture");
         if let Some(change) = state.media_change.take() {
             let _ = change
@@ -637,7 +639,7 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         .boot
         .as_ref()
         .ok_or_else(|| bad("boot settings required"))?;
-    if (request.snapshot_id.is_empty() && request.restore_clock.is_some())
+    if (request.snapshot_id.is_empty() && (request.restore_clock.is_some() || request.snapshot_memory_clone || request.service_snapshot_clone))
         || !request.snapshot_template_id.is_empty()
     {
         return Err(bad(
@@ -680,7 +682,7 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
                 saved.name == lease.name
                     && saved.cidr == lease.cidr
                     && saved.nat == lease.nat
-                    && saved.address == lease.address
+                    && (request.service_snapshot_clone || saved.address == lease.address)
             })
             || manifest.lan_leases().len() != request.cluster_leases.len()
         {
@@ -777,11 +779,13 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
         memory_used_bytes: None,
         memory_total_bytes: None,
         host_memory_resident_bytes: None,
+        cow_ram_private_bytes: None,
+        cow_ram_pss_bytes: None,
         lan: lans.first().map(|port| port.lease.clone()),
         lans: lans.iter().map(|port| port.lease.clone()).collect(),
         network_stats: NetworkStats::default(),
         reported_pages: 0,
-        snapshot_base: request.snapshot_id.clone(),
+        snapshot_base: if request.snapshot_memory_clone { String::new() } else { request.snapshot_id.clone() },
         error: String::new(),
     };
     let entry = Arc::new(Entry {
@@ -841,7 +845,7 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
         }
     }
     if guest.dxg_proxy {
-        if !request.snapshot_id.is_empty() {
+        if !request.snapshot_id.is_empty() && !crate::dxg::snapshot_available() {
             return Err(conflict("DXG proxy does not support memory snapshot restore"));
         }
         crate::dxg::available().map_err(|error| conflict(&format!("{error:#}")))?;
@@ -963,6 +967,8 @@ async fn reboot(
     state.info.state = State::Starting;
     state.info.can_snapshot = false;
     state.info.host_memory_resident_bytes = None;
+    state.info.cow_ram_private_bytes = None;
+    state.info.cow_ram_pss_bytes = None;
     state.cpu = None;
     state.memory = None;
     state.input.clear();
@@ -1206,6 +1212,9 @@ fn queue_snapshot_with_id(
         return Err(conflict("VM is busy or does not support snapshots"));
     }
     let parent = if kind == SnapshotKind::Incremental {
+        if state.info.dxg_proxy {
+            return Err(conflict("CUDA requires a full VM snapshot"));
+        }
         if state.info.snapshot_base.is_empty() {
             return Err(conflict("take a full snapshot first"));
         }
@@ -1229,6 +1238,8 @@ fn queue_snapshot_with_id(
             .map_err(internal)?
             .as_millis() as u64,
         stored_bytes: 0,
+        cuda_memory_clone_available: false,
+        system_managed: false,
     };
     state.snapshots.insert(job.id.clone(), job.clone());
     state.pending = Some(job.id.clone());
@@ -1402,9 +1413,13 @@ fn work(
                 .map(|manifest| inner.store.images(&request.snapshot_id, manifest))
                 .transpose()?;
             let (replacement, restored_disk) = if let Some(images) = &images {
+                if request.service_snapshot_clone {
+                    (None, Some(Disk::private_in(images.disk.try_clone()?, &inner.store.root)?))
+                } else {
                 let (replacement, disk) =
                     disk::RestoreDisk::prepare(&volumes, Path::new(&original.disk), &images.disk)?;
                 (Some(replacement), Some(disk))
+                }
             } else {
                 (None, None)
             };
@@ -1468,7 +1483,12 @@ fn work(
                 None
             } else if network == "lan" {
                 let port = ports.next().context("missing primary LAN attachment")?;
-                Some(net::Network::lan(port.clone())?)
+                let mut network = net::Network::lan(port.clone())?;
+                if request.service_snapshot_clone {
+                    let saved = manifest.as_ref().context("missing service snapshot")?.lan_leases().first().context("missing service snapshot LAN")?;
+                    network.use_clone_address(saved.address);
+                }
+                Some(network)
             } else {
                 anyhow::bail!("network configuration is managed by the cluster")
             };
@@ -1502,6 +1522,9 @@ fn work(
             }
             if let Some(video) = images.as_ref().and_then(|images| images.video.as_ref()) {
                 board.load_video(video)?;
+            }
+            if restoring && active.dxg_proxy {
+                board.restore_cuda(&inner.store.root.join(&request.snapshot_id).join("cuda.raw"))?;
             }
             board.monitor_network(&mut entry.state.lock().unwrap().network_monitors);
             let vm = Vm::new(
@@ -1539,7 +1562,7 @@ fn work(
             }
             state.info.state = State::Running;
             state.info.serial_log = serial_log;
-            state.info.can_snapshot = boot::can_snapshot(&active);
+            state.info.can_snapshot = !request.service_snapshot_clone && boot::can_snapshot(&active);
             state.info.disk_bytes = board.disk.as_ref().map(|disk| {
                 board
                     .extra_disks
@@ -1577,7 +1600,7 @@ fn work(
                     Ok(()) => {
                         active.cdrom = change.path;
                         state.info.cdrom = active.cdrom.clone();
-                        state.info.can_snapshot = boot::can_snapshot(&active);
+                        state.info.can_snapshot = !request.service_snapshot_clone && boot::can_snapshot(&active);
                         Ok(state.guest())
                     }
                     Err(error) => Err(format!("{error:#}")),
@@ -1600,6 +1623,8 @@ fn work(
                         job.state = SnapshotState::Complete;
                         job.delta = delta;
                         job.stored_bytes = stored_bytes;
+                        job.cuda_memory_clone_available = active.dxg_proxy && active.no_network
+                            && job.kind == SnapshotKind::Full && crate::dxg::snapshot_available();
                     }
                     Err(error) => {
                         job.state = SnapshotState::Failed;
@@ -1699,6 +1724,11 @@ fn work(
                 state.info.reported_pages = board.devices.reported_pages();
                 if Instant::now() >= next_host_sample {
                     state.info.host_memory_resident_bytes = board.memory.resident_bytes().ok();
+                    if request.service_snapshot_clone {
+                        let usage = board.memory.cow_usage();
+                        state.info.cow_ram_private_bytes = usage.map(|usage| usage.0);
+                        state.info.cow_ram_pss_bytes = usage.map(|usage| usage.1);
+                    }
                     state.info.disk_allocated_bytes = allocated_disk_bytes(board);
                     next_host_sample = Instant::now() + Duration::from_secs(10);
                 }

@@ -1,0 +1,15 @@
+libcudart.so.13 {
+    global: cuda*; __cudaRegisterFatBinary; __cudaRegisterFatBinaryEnd; __cudaUnregisterFatBinary;
+        __cudaRegisterFunction; __cudaGetKernel; __cudaLaunchKernel; __cudaLaunchKernel_ptsz;
+        __cudaPushCallConfiguration; __cudaPopCallConfiguration;
+};
+libcublas.so.13 {
+    global: cublasSgemm_v2; cublasGemmEx; cublasCreate_v2; cublasDestroy_v2;
+        cublasSetStream_v2; cublasGetStream_v2; cublasSetWorkspace_v2;
+        cublasSetMathMode; cublasGetMathMode; cublasSetPointerMode_v2;
+        cublasGetPointerMode_v2; cublasSetSmCountTarget; cublasGetVersion_v2;
+};
+libcublasLt.so.13 {
+    global: cublasLtGetVersion;
+    local: *;
+};

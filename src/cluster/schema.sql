@@ -139,6 +139,10 @@ ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS next_attempt tim
 ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS deleting boolean NOT NULL DEFAULT false;
 ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS low_since timestamptz;
 ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS last_scale_at timestamptz;
+ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS automatic_snapshot_id text;
+ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS automatic_snapshot_vm text;
+ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS automatic_snapshot_boot jsonb;
+ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS snapshot_phase text;
 
 CREATE TABLE IF NOT EXISTS remu_cluster_forward (
     cluster text NOT NULL REFERENCES remu_cluster(name),

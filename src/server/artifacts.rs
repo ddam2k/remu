@@ -43,6 +43,8 @@ pub(crate) struct SnapshotDemand {
     pub cpus: u8,
     pub memory_mib: u32,
     pub disk_bytes: u64,
+    #[serde(default)]
+    pub cuda_memory_clone_available: bool,
 }
 
 #[derive(Deserialize)]
@@ -391,6 +393,7 @@ async fn snapshot_info(
             cpus: manifest.boot.cpus,
             memory_mib: manifest.boot.memory_mib,
             disk_bytes,
+            cuda_memory_clone_available: app.0.store.saved(&id)?.cuda_memory_clone_available,
         })
     })
     .await
@@ -400,6 +403,16 @@ async fn snapshot_info(
 }
 
 fn snapshot_disk(root: &Path, id: &str, image: impl FnOnce() -> Result<File>) -> Result<Artifact> {
+    ensure!(crate::api::valid_snapshot_id(id), "invalid snapshot ID");
+    // A batch of clones can request the same multi-GiB image concurrently.
+    // Serialize the first materialization and let later callers reuse it.
+    let guard = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW).open(root.join(format!("{id}.template.lock")))?;
+    loop {
+        if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX) } == 0 { break; }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted { return Err(error.into()); }
+    }
     let reference = root.join(format!("{id}.template"));
     if let Ok(hash) = fs::read_to_string(&reference)
         && let Ok(path) = artifact(root, &hash)

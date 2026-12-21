@@ -105,7 +105,9 @@ impl<T> VirtualTcp<T> {
             sockets: SocketSet::new(Vec::new()),
             flows: HashMap::new(),
             epoch: Instant::now(),
-            next_port: 49152,
+            // A restored guest can still have sockets from its original health
+            // check. Start at a fresh ephemeral port for the new proxy stack.
+            next_port: 49152 + (u16::from_le_bytes([seed[0], seed[1]]) % 16384),
         })
     }
 

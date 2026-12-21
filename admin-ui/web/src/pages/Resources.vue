@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { auth, remu, cachedRemu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
 import ResourceShare from '../components/ResourceShare.vue'
 import ResourceRegistration from '../components/ResourceRegistration.vue'
+import { bytes } from '../vmMetrics'
 
 const route=useRoute(),router=useRouter()
 const config={
@@ -31,6 +32,25 @@ const vmCounts=computed(()=>{
   }
   return counts
 })
+const replicaDraft=ref(null)
+const replicaTarget=computed({get:()=>replicaDraft.value??detail.value?.autoscale?.min??1,set:value=>replicaDraft.value=value})
+const readyMembers=item=>(item.members??[]).filter(member=>member.ready&&!member.draining).length
+const replicaRange=item=>item.autoscale?.min===item.autoscale?.max?String(item.autoscale?.min??0):`${item.autoscale?.min??0}–${item.autoscale?.max??0}`
+const phaseLabel=item=>({warming:'최초 VM 헬스체크 대기',capturing:'자동 스냅샷 생성 중',stopping:'최초 VM 정지 중',restoring:'스냅샷 복원 및 헬스체크',ready:'복제 준비 완료'})[item.snapshot_phase]||(item.live_snapshot?'최초 VM 준비 중':'콜드 부팅')
+const cowTotals=computed(()=>{
+  const members=detail.value?.members?.filter(member=>member.state==='running')??[]
+  if(!members.length||members.some(member=>member.cow_ram_pss_bytes==null||member.cow_ram_private_bytes==null))return null
+  const ram=members.reduce((sum,member)=>sum+member.cow_ram_pss_bytes,0)
+  const privateRam=members.reduce((sum,member)=>sum+member.cow_ram_private_bytes,0)
+  return {ram,privateRam,sharedRam:Math.max(0,ram-privateRam),disk:members.reduce((sum,member)=>sum+(member.disk_allocated_bytes??0),0)}
+})
+async function scaleGroup(){
+  busy.value=true;error.value='';notice.value=''
+  try{
+    await remu(`service-groups/${encodeURIComponent(id.value)}/scale`,{method:'PUT',body:{replicas:Number(replicaTarget.value)}})
+    replicaDraft.value=null;notice.value='목표 리플리카 수를 변경했습니다.';await load()
+  }catch(e){error.value=e.message}finally{busy.value=false}
+}
 const resourceValue=(value,key)=>{
   if(value==null)return '—'
   if(key==='cpus')return `${value} vCPU`
@@ -96,12 +116,23 @@ onUnmounted(()=>clearInterval(timer))
   <div v-if="loading" class="empty">불러오는 중…</div>
   <template v-else-if="id">
     <div class="detail-actions"><RouterLink class="button" :to="'/'+resource">← 목록</RouterLink><div class="actions"><ResourceShare v-if="detail&&kinds[resource]" :kind="kinds[resource]" :item="detail" @changed="load"/><button v-if="detail&&c.edit&&(resource==='nodes'?auth.user.role==='admin':canResource(detail,'manage'))" class="button" @click="open('edit')">설정 수정</button><button v-if="detail&&c.remove&&(resource==='nodes'?auth.user.role==='admin':canResource(detail,'delete'))" class="danger" :disabled="busy" @click="remove">삭제</button></div></div>
-    <section class="panel"><div class="panel-head"><h2>상세 정보</h2><span v-if="detail?.state" :class="['badge',detail.state==='ready'?'good':'neutral']">{{detail.state}}</span></div><div class="kv"><template v-for="(value,key) in detail" :key="key"><div v-if="typeof value!=='object'" class="kv-row"><span>{{key}}</span><strong>{{value??'—'}}</strong></div></template></div><pre class="json-view">{{JSON.stringify(detail,null,2)}}</pre></section>
+    <template v-if="resource==='service-groups'&&detail">
+      <section class="panel padded">
+        <div class="panel-head"><div><h2>리플리카 {{readyMembers(detail)}} / {{detail.members?.length??0}}</h2><p class="muted">목표 {{replicaRange(detail)}}대 · {{phaseLabel(detail)}}</p></div><span :class="['badge',detail.error?'bad':detail.snapshot_phase==='ready'?'good':'neutral']">{{detail.deleting?'삭제 중':detail.error?'오류':detail.live_snapshot?'실행 상태 CoW':'콜드 부팅'}}</span></div>
+        <form v-if="canResource(detail,'manage')&&!detail.deleting" class="field-grid" @submit.prevent="scaleGroup"><label>목표 리플리카 수<input v-model.number="replicaTarget" type="number" min="1" max="128" required></label><div class="actions"><button class="primary" :disabled="busy">적용</button></div><p class="muted">목표 대수를 적용하면 고정 대수로 조정합니다.</p></form>
+        <p v-if="detail.error" class="error-banner">{{detail.error}}</p>
+        <div class="kv"><div class="kv-row"><span>노드</span><strong>{{detail.source_node}}</strong></div><div class="kv-row"><span>헬스체크</span><strong>{{detail.readiness?.type==='http_get'?'HTTP GET '+detail.readiness.path:'TCP 연결'}} · {{detail.readiness?.port||detail.guest_port}}</strong></div><div v-if="detail.live_snapshot" class="kv-row"><span>자동 스냅샷</span><strong>{{detail.automatic_snapshot_id||'생성 대기'}}</strong></div><div v-if="detail.live_snapshot" class="kv-row"><span>RAM / Disk CoW</span><strong>{{detail.snapshot_phase==='ready'?'활성':'준비 중'}}</strong></div></div>
+      </section>
+      <section v-if="detail.live_snapshot&&cowTotals" class="panel padded"><h2>CoW 자원 사용량</h2><div class="kv"><div class="kv-row"><span>물리 RAM (PSS 합계)</span><strong>{{bytes(cowTotals.ram)}}</strong></div><div class="kv-row"><span>공유 RAM 추정</span><strong>{{bytes(cowTotals.sharedRam)}}</strong></div><div class="kv-row"><span>개별 RAM</span><strong>{{bytes(cowTotals.privateRam)}}</strong></div><div class="kv-row"><span>개별 디스크 변경분</span><strong>{{bytes(cowTotals.disk)}}</strong></div></div></section>
+      <section class="panel"><div class="panel-head"><h2>멤버 VM</h2></div><div v-if="!detail.members?.length" class="empty">VM 생성 대기 중입니다.</div><div v-else class="table-scroll"><table><thead><tr><th>VM</th><th v-if="detail.live_snapshot">역할</th><th>노드</th><th>IP</th><th>실행 상태</th><th>헬스체크</th></tr></thead><tbody><tr v-for="member in detail.members" :key="member.vm_id"><td><RouterLink :to="'/vms/'+member.vm_id">{{member.vm_id}}</RouterLink></td><td v-if="detail.live_snapshot">{{member.vm_id===(detail.original_vm_id||detail.members[0]?.vm_id)?'원본':'복제본'}}</td><td>{{member.node}}</td><td>{{member.address||'—'}}</td><td>{{member.state}}</td><td><span :class="['badge',member.ready?'good':'neutral']">{{member.draining?'축소 중':member.ready?'준비 완료':'대기'}}</span></td></tr></tbody></table></div></section>
+    </template>
+    <section v-else class="panel"><div class="panel-head"><h2>상세 정보</h2><span v-if="detail?.state" :class="['badge',detail.state==='ready'?'good':'neutral']">{{detail.state}}</span></div><div class="kv"><template v-for="(value,key) in detail" :key="key"><div v-if="typeof value!=='object'" class="kv-row"><span>{{key}}</span><strong>{{value??'—'}}</strong></div></template></div><pre class="json-view">{{JSON.stringify(detail,null,2)}}</pre></section>
     <section v-if="resource==='nodes' && detail" class="panel"><div class="panel-head"><h2>PCI GPU 장치</h2></div><div v-if="!detail.gpu_devices?.length" class="empty">감지된 GPU가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>PCI 주소</th><th>장치 ID</th><th>드라이버</th><th>IOMMU 그룹</th><th>할당 상태</th></tr></thead><tbody><tr v-for="gpu in detail.gpu_devices" :key="gpu.address"><td>{{gpu.address}}</td><td><strong v-if="gpu.name">{{gpu.name}}</strong><small>{{gpu.vendor}}:{{gpu.device}}</small></td><td>{{gpu.driver||'—'}}</td><td>{{gpu.iommu_group||'—'}}</td><td><span :class="['badge',gpu.available?'good':'neutral']">{{gpu.available?'할당 가능':'할당 불가'}}</span><small v-if="!gpu.available">{{gpu.reason}}</small></td></tr></tbody></table></div></section>
     <section v-if="nodes" class="panel"><div class="panel-head"><h2>노드별 적용 상태</h2></div><pre class="json-view">{{JSON.stringify(nodes,null,2)}}</pre></section>
   </template>
   <section v-else class="panel"><div class="toolbar"><input v-model="search" placeholder="이름 또는 상태 검색"><span class="muted">{{filtered.length}}개 항목</span></div><div v-if="!filtered.length" class="empty">표시할 항목이 없습니다.</div>
     <div v-else-if="resource==='nodes'" class="table-scroll"><table class="node-list-table"><thead><tr><th>노드</th><th>상태</th><th>CPU</th><th>메모리</th><th>호스트 디스크</th><th>GPU</th><th>VM</th><th>비정상 VM</th></tr></thead><tbody><tr v-for="item in filtered" :key="item.name" @click="$router.push('/nodes/'+encodeURIComponent(item.name))"><td><strong>{{item.name}}</strong><small>{{item.url}}</small></td><td><span :class="['badge',item.state==='ready'?'good':item.state==='unreachable'?'bad':'warn']">{{item.state}}</span></td><td v-for="key in ['cpus','memory_mib','disk_bytes']" :key="key"><div v-if="item.state==='ready'" class="node-resource"><span>사용·예약 {{resourceValue(used(item,key),key)}}</span><strong>가용 {{resourceValue(item.available?.[key],key)}}</strong><small>전체 {{resourceValue(item.total?.[key],key)}}</small></div><span v-else class="muted">상태 확인 불가</span></td><td><strong>{{item.gpu_devices?.filter(gpu=>gpu.available).length||0}} / {{item.gpu_devices?.length||0}}</strong><small>가용 / 전체</small></td><td><strong>{{vmsKnown?(vmCounts.get(item.name)?.total||0):'—'}}</strong><small>실행 중 {{item.active_vms}}</small></td><td><span :class="['badge',(vmCounts.get(item.name)?.abnormal||0)>0?'bad':'good']">{{vmsKnown?(vmCounts.get(item.name)?.abnormal||0):'—'}}</span></td></tr></tbody></table><p class="node-list-note">사용·예약 = 전체 − VM 배치 가능량입니다. VM 수에는 중지된 VM 기록도 포함합니다. 비정상 VM은 실패 상태 또는 실행 중 노드 연결이 끊긴 VM입니다.</p></div>
+    <div v-else-if="resource==='service-groups'" class="table-scroll"><table><thead><tr><th>이름</th><th>노드</th><th>리플리카 (준비 / 목표)</th><th>복제 방식</th><th>상태</th></tr></thead><tbody><tr v-for="item in filtered" :key="item.name" @click="router.push('/service-groups/'+encodeURIComponent(item.name))"><td><strong>{{item.display_name||item.name}}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td>{{item.source_node}}</td><td>{{readyMembers(item)}} / {{replicaRange(item)}}</td><td>{{item.live_snapshot?'실행 상태 CoW':'콜드 부팅'}}</td><td><span :class="['badge',item.error?'bad':readyMembers(item)>0?'good':'neutral']">{{item.deleting?'삭제 중':item.error?'오류':phaseLabel(item)}}</span></td></tr></tbody></table></div>
     <RouterLink v-else v-for="item in filtered" :key="item[c.id]" class="list-row" :to="'/'+resource+'/'+item[c.id]"><span class="row-title">{{item.display_name||item[c.id]}}<small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small><small>{{item.url||item.cidr||item.protocol||item.lan||item.owner_node||''}}</small></span><span :class="['badge',item.state==='ready'||item.gateway_ready?'good':item.error?'bad':'neutral']">{{item.state|| (item.deleting?'deleting':item.error?'error':'상세 보기')}}</span></RouterLink></section>
   <ResourceRegistration v-if="dialog && resource !== 'nodes'" :resource="resource" :title="c.title"
     :initial="dialog === 'edit' ? detail : null" @close="dialog = ''" @saved="saved" />

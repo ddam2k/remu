@@ -6351,7 +6351,7 @@ pub(super) async fn reconcile_snapshots(
     Ok(())
 }
 
-pub(super) async fn remove_snapshot_record(
+pub(in crate::cluster) async fn remove_snapshot_record(
     controller: &Controller,
     id: &str,
     vm: &str,

@@ -17,6 +17,8 @@ const linkedSnapshot = route.query.snapshot
   : null
 const source=ref(linkedSnapshot ? 'snapshot' : 'disk'),targetNode=ref(''),sourceNode=ref(''),name=ref(''),disk=ref(''),newDiskPath=ref(''),lan=ref('default'),cpus=ref(1),memory=ref(2048),firmware=ref('uefi'),cdrom=ref(''),seed=ref(''),kernel=ref(''),initrd=ref(''),append=ref(''),graphics=ref(true),serialLog=ref(false),vram=ref(16),maxResolution=ref('1920x1080'),shared=ref(false),shareExport=ref('remu-share'),dataDisks=ref(''),noNetwork=ref(false),fastBoot=ref(false),freePages=ref(false),memoryStats=ref(true),debugFirmware=ref(false),diskController=ref('virtio-blk'),nic=ref('virtio-net'),order=ref('disk'),createDisk=ref(0)
 const snapshots = ref([]), snapshotChoice = ref('')
+const snapshotMemoryClone = ref(false)
+const cloneCount = ref(1)
 const ownerGroup = ref(groupAccess.selected), visibility = ref('private')
 const groupQuota=ref(null), targetNodes=computed(()=>nodes.value.filter(node=>node.placement_allowed!==false&&node.state==='ready'&&!node.network_only))
 const gpuDevices = ref([])
@@ -35,6 +37,16 @@ const shareMountPath = ref('/mnt/remu-share')
 const shareGroupUsers = ref('')
 const snapshotKey = item => `${item.node}/${item.id}`
 const selectedSnapshot = computed(() => snapshots.value.find(item => snapshotKey(item) === snapshotChoice.value))
+const usingMemoryClone = computed(() => source.value === 'snapshot' && snapshotMemoryClone.value && selectedSnapshot.value?.cuda_memory_clone_available === true)
+watch([snapshotChoice, () => selectedSnapshot.value?.cuda_memory_clone_available], ([, available]) => {
+  snapshotMemoryClone.value = available === true
+})
+watch(usingMemoryClone, enabled => {
+  if (enabled && selectedSnapshot.value) {
+    targetNode.value = selectedSnapshot.value.node
+    noNetwork.value = true
+  }
+})
 const advancedBody = computed(() => {
   if (!advanced.value) return null
   try { return JSON.parse(raw.value) } catch { return null }
@@ -65,7 +77,7 @@ async function loadSnapshots() {
   try {
     const items = await remu('snapshots',{headers:groupHeaders()})
     if(generation!==snapshotRequest)return
-    snapshots.value = items.filter(item => item.state === 'complete' && item.node && availableToGroup(item))
+    snapshots.value = items.filter(item => item.state === 'complete' && !item.system_managed && item.node && availableToGroup(item))
     if(!snapshots.value.some(item=>snapshotKey(item)===snapshotChoice.value))snapshotChoice.value=''
     if (linkedSnapshot) {
       const match = snapshots.value.find(item => item.id === linkedSnapshot.id &&
@@ -214,8 +226,10 @@ watch([sourceNode, targetNode, disk, ownerGroup, usingOverlay], async ([source, 
     if (!controller.signal.aborted) copiedDiskSize.value = images.find(image => image.path === path)?.size_bytes ?? artifacts.value.find(item => item.path === path)?.size_bytes ?? null
   } catch { /* The node may be unavailable during preview. */ }
 })
+const requestedInstances = computed(() => !advanced.value && usingMemoryClone.value ? (Number(cloneCount.value) || 1) : 1)
+const snapshotQuota = key => snapshotDemand.value?.[key] == null ? null : snapshotDemand.value[key] * requestedInstances.value
 const requestedQuota=computed(()=>previewSnapshot.value||(!advanced.value&&source.value==='snapshot')
-  ? { cpus:snapshotDemand.value?.cpus, memory_mib:snapshotDemand.value?.memory_mib, disk_bytes:snapshotDemand.value?.disk_bytes, vms:1 }
+  ? { cpus:snapshotQuota('cpus'), memory_mib:snapshotQuota('memory_mib'), disk_bytes:snapshotQuota('disk_bytes'), vms:requestedInstances.value }
   : advanced.value
   ? { cpus:advancedBody.value?.boot?.cpus??null, memory_mib:advancedBody.value?.boot?.memory_mib??null,
     disk_bytes:advancedBody.value?.boot?.create_disk_gib?advancedBody.value.boot.create_disk_gib*bytesPerGiB
@@ -230,6 +244,11 @@ const payload=computed(()=>{
     if (selectedSnapshot.value) {
       request.snapshot_template_id = selectedSnapshot.value.id
       request.source_node = selectedSnapshot.value.node
+      if (usingMemoryClone.value) {
+        request.snapshot_memory_clone = true
+        request.network = ''
+        request.lan = ''
+      }
     }
     return request
   }
@@ -266,6 +285,7 @@ async function submit(){busy.value=true;error.value='';try{
       throw new Error('가상 디스크 용량은 원본 용량부터 128 GiB까지 입력하세요.')
   }
   if(body.snapshot_template_id&&!body.source_node)throw new Error('스냅샷 템플릿에는 원본 노드가 필요합니다.')
+  if(body.snapshot_memory_clone && (!body.snapshot_template_id || !body.source_node || (targetNode.value && targetNode.value !== body.source_node)))throw new Error('CUDA 상태 복제는 스냅샷의 원본 노드에서 실행해야 합니다.')
   if((body.boot?.gpu_devices?.length || body.boot?.dxg_proxy) && !targetNode.value)throw new Error('GPU 할당에는 배치 노드가 필요합니다.')
   if((body.boot?.initrd||body.boot?.append)&&!body.boot?.kernel)throw new Error('initrd와 커널 인수는 직접 부팅 커널을 지정한 경우에만 사용할 수 있습니다. ISO 부팅 인수는 여기서 전달되지 않습니다.')
   if(body.boot?.create_disk_gib){
@@ -292,13 +312,26 @@ async function submit(){busy.value=true;error.value='';try{
       body.boot = { ...body.boot, container_env: env }
     }
   }
-  const encoded=new TextEncoder().encode(JSON.stringify(body)+'|'+targetNode.value)
+  const count = requestedInstances.value
+  if (!Number.isInteger(count) || count < 1 || count > 32) throw new Error('복제 대수는 1~32대 사이의 정수여야 합니다.')
+  const names = count === 1 ? [body.name] : Array.from({length:count}, (_, index) => `${body.name}-${String(index + 1).padStart(2, '0')}`)
+  if(names.some(value=>!value||value.length>128))throw new Error('생성할 VM 이름은 128자 이하여야 합니다.')
+  const encoded=new TextEncoder().encode(JSON.stringify([body, targetNode.value, ownerGroup.value, visibility.value, count]))
   const fingerprint=String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256',encoded)))
   if(submittedPayload&&submittedPayload!==fingerprint)requestKey=crypto.randomUUID().replaceAll('-','')
   submittedPayload=fingerprint
   const headers={'Idempotency-Key':requestKey}
   if(groupAccess.enabled){if(!ownerGroup.value)throw new Error('소유 그룹을 선택하세요.');headers['X-Remu-Group']=ownerGroup.value;headers['X-Remu-Visibility']=visibility.value}
   if(targetNode.value)headers['X-Remu-Target-Node']=targetNode.value
+  if (count > 1) {
+    const results = await Promise.allSettled(names.map((vmName, index) => remu('vms', {
+      method:'POST', body:{...body,name:vmName}, headers:{...headers,'Idempotency-Key':`${requestKey}-${index+1}`}
+    })))
+    const failed = results.flatMap((result,index)=> result.status === 'rejected' ? [`${names[index]}: ${result.reason?.message || String(result.reason)}`] : [])
+    if (failed.length) throw new Error(`${count-failed.length}/${count}대 생성 요청 접수. ${failed.join(' / ')}. 같은 설정으로 다시 시도하면 이미 접수된 VM은 중복 생성되지 않습니다.`)
+    router.push('/vms')
+    return
+  }
   const result=await remu('vms',{method:'POST',body,headers})
   cloudPassword.value=''
   router.push('/vms/'+result.id)
@@ -310,7 +343,7 @@ async function submit(){busy.value=true;error.value='';try{
   <form class="form-layout" @submit.prevent="submit"><datalist id="boot-artifacts"><option v-for="item in artifacts" :key="item.id" :value="item.path">{{item.display_name}} ({{item.node}})</option></datalist>
     <div class="form-main">
       <section v-if="groupAccess.enabled" class="panel padded"><h2>소유권 및 공개 범위</h2><div class="field-grid"><label>소유 그룹<select v-model="ownerGroup" required :disabled="!!groupAccess.selected"><option value="">그룹 선택</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label><label>공개 범위<select v-model="visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label></div><QuotaSummary :quota="groupQuota" :requested="requestedQuota"/><PublicationPreview :name="previewName" :visibility="visibility"/></section>
-      <section class="panel padded"><div class="eyebrow">01 / SOURCE</div><h2>부팅 원본</h2><div class="field-grid"><label>VM 이름<input v-model="name" required placeholder="web-01"></label><label>원본 종류<select v-model="source"><option value="disk">디스크 / 미디어</option><option value="snapshot">스냅샷 디스크 템플릿</option></select></label></div>
+      <section class="panel padded"><div class="eyebrow">01 / SOURCE</div><h2>부팅 원본</h2><div class="field-grid"><label>VM 이름<input v-model="name" required placeholder="web-01"></label><label>원본 종류<select v-model="source"><option value="disk">디스크 / 미디어</option><option value="snapshot">스냅샷 템플릿</option></select></label></div>
         <div v-if="source==='disk'" class="field-grid">
           <label class="wide"><input v-model="overlayEnabled" type="checkbox"> 영구 RAW 오버레이 만들기</label>
           <template v-if="overlayEnabled">
@@ -349,6 +382,14 @@ async function submit(){busy.value=true;error.value='';try{
           <label>원본 노드
             <input :value="selectedSnapshot?.node || ''" placeholder="스냅샷 선택 시 표시" readonly>
           </label>
+          <label v-if="selectedSnapshot?.cuda_memory_clone_available" class="wide">복제 방식
+            <select v-model="snapshotMemoryClone">
+              <option :value="true">CUDA 전체 실행 상태 복제</option>
+              <option :value="false">디스크 템플릿으로 새로 부팅</option>
+            </select>
+            <small v-if="usingMemoryClone">원본 노드에서 RAM, CPU, CUDA 객체 및 VRAM 상태를 복원합니다. VM별 루트 디스크와 VRAM은 독립적이며 네트워크는 비활성화됩니다.</small>
+          </label>
+          <label v-if="usingMemoryClone&&!advanced">생성할 VM 대수<input v-model.number="cloneCount" type="number" min="1" max="32" step="1" required><small v-if="cloneCount>1">VM 이름 뒤에 -01, -02 등의 번호가 추가됩니다.</small></label>
           <div v-if="snapshotsError" class="actions wide">
             <p class="error" role="alert">스냅샷 목록을 불러오지 못했습니다. {{ snapshotsError }}</p>
             <button class="button small" type="button" @click="loadSnapshots">다시 불러오기</button>
@@ -407,8 +448,8 @@ async function submit(){busy.value=true;error.value='';try{
           <small>쉼표나 줄바꿈으로 구분하세요. 게스트에 없는 계정은 건너뜁니다.</small>
         </label>
       </section>
-      <section class="panel padded"><div class="eyebrow">03 / NETWORK & PLACEMENT</div><h2>네트워크와 배치</h2><div class="field-grid"><label>LAN<select v-model="lan" :disabled="noNetwork"><option v-for="n in networks" :key="n.name" :value="n.name">{{n.name}} ({{n.cidr}})</option></select></label><label v-if="!usingOverlay">배치 노드<select v-model="targetNode"><option value="">자동 배치</option><option v-for="n in targetNodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label v-if="source==='disk'&&!creatingDisk&&!usingOverlay">부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label></div><div class="checks"><label><input v-model="noNetwork" type="checkbox"> 네트워크 없음</label></div><GpuFields v-if="source==='disk'" v-model="gpuDevices" v-model:dxg-proxy="dxgProxy" v-model:dxg-vram-max-mib="dxgVramMaxMib" v-model:dxg-vram-fixed-mib="dxgVramFixedMib" :dxg-available="nodeDxg" :devices="nodeGpus" :node="targetNode" /><p class="muted">외부 포트는 VM 생성 후 포트 포워딩 메뉴에서 설정합니다.</p></section>
+      <section class="panel padded"><div class="eyebrow">03 / NETWORK & PLACEMENT</div><h2>네트워크와 배치</h2><div class="field-grid"><label>LAN<select v-model="lan" :disabled="noNetwork||usingMemoryClone"><option v-for="n in networks" :key="n.name" :value="n.name">{{n.name}} ({{n.cidr}})</option></select></label><label v-if="usingMemoryClone">배치 노드<input :value="selectedSnapshot.node" readonly></label><label v-else-if="!usingOverlay">배치 노드<select v-model="targetNode"><option value="">자동 배치</option><option v-for="n in targetNodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label v-if="source==='disk'&&!creatingDisk&&!usingOverlay">부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label></div><div class="checks"><label><input v-model="noNetwork" type="checkbox" :disabled="usingMemoryClone"> 네트워크 없음</label></div><GpuFields v-if="source==='disk'" v-model="gpuDevices" v-model:dxg-proxy="dxgProxy" v-model:dxg-vram-max-mib="dxgVramMaxMib" v-model:dxg-vram-fixed-mib="dxgVramFixedMib" :dxg-available="nodeDxg" :devices="nodeGpus" :node="targetNode" /><p class="muted">외부 포트는 VM 생성 후 포트 포워딩 메뉴에서 설정합니다.</p></section>
       <section class="panel padded"><div class="panel-head"><div><div class="eyebrow">04 / REVIEW</div><h2>요청 확인</h2></div><label class="inline-check"><input v-model="advanced" type="checkbox"> JSON 직접 편집</label></div><p class="muted">생성 요청은 멱등 키와 함께 전송됩니다. 파일 복사가 오래 걸릴 수 있습니다.</p><textarea v-if="advanced" v-model="raw" class="code-input" rows="18" spellcheck="false"></textarea><pre v-else class="json-view">{{JSON.stringify(payload,null,2)}}</pre></section>
-    </div><aside class="form-side"><div class="panel padded sticky"><div class="eyebrow">READY TO CREATE</div><h2>{{name||'새 가상 머신'}}</h2><p class="muted">{{targetNode||'자동 배치'}} · {{source==='snapshot'?'스냅샷 템플릿':bootDisk||'부트 원본 입력 필요'}}</p><button class="primary full" :disabled="busy">{{busy?'생성 중…':'VM 생성'}}</button></div></aside>
+    </div><aside class="form-side"><div class="panel padded sticky"><div class="eyebrow">READY TO CREATE</div><h2>{{name||'새 가상 머신'}}</h2><p class="muted">{{usingMemoryClone?selectedSnapshot.node:targetNode||'자동 배치'}} · {{usingMemoryClone?'CUDA 상태 복제':source==='snapshot'?'스냅샷 템플릿':bootDisk||'부트 원본 입력 필요'}}</p><button class="primary full" :disabled="busy">{{busy?'생성 중…':requestedInstances>1?`VM ${requestedInstances}대 생성`:'VM 생성'}}</button></div></aside>
   </form>
 </template>

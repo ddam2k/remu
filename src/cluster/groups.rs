@@ -30,7 +30,7 @@ impl Controller {
         let tx = slot.as_mut().unwrap().transaction().await?;
         let row = tx
             .query_opt(
-                "SELECT name,config,next_index,deleting FROM remu_cluster_service_group
+                "SELECT name,config,GREATEST(next_index,COALESCE((SELECT max(member_index) FROM remu_cluster_service_member m WHERE m.cluster=remu_cluster_service_group.cluster AND m.group_name=remu_cluster_service_group.name),0)),deleting FROM remu_cluster_service_group
             WHERE cluster=$1 AND (next_attempt<=clock_timestamp() OR next_attempt>clock_timestamp()+interval '1 minute')
             ORDER BY next_attempt,name LIMIT 1 FOR UPDATE SKIP LOCKED",
                 &[&self.0.name],
@@ -116,6 +116,10 @@ impl Controller {
     }
 
     async fn reconcile_deleting_group(&self, name: &str) -> Result<()> {
+        let live = {
+            let slot = self.db().await?;
+            slot.as_ref().unwrap().query_opt("SELECT config,automatic_snapshot_id,automatic_snapshot_vm FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2 AND automatic_snapshot_id IS NOT NULL", &[&self.0.name,&name]).await?
+        };
         let rows = {
             let slot = self.db().await?;
             slot.as_ref()
@@ -128,6 +132,26 @@ impl Controller {
                 )
                 .await?
         };
+        if let Some(live) = live {
+            if rows
+                .iter()
+                .any(|row| !matches!(row.get::<_, String>(1).as_str(), "stopped" | "failed"))
+            {
+                let slot = self.db().await?;
+                slot.as_ref().unwrap().execute("UPDATE remu_cluster_vm SET desired='stopped',next_attempt=clock_timestamp() WHERE cluster=$1 AND id IN (SELECT vm_id FROM remu_cluster_service_member WHERE cluster=$1 AND group_name=$2) AND guest->>'state' NOT IN ('stopped','failed')", &[&self.0.name,&name]).await?;
+                return Ok(());
+            }
+            let config: ServiceGroupConfig = serde_json::from_value(live.get(0))?;
+            let (nodes, _) = self.inventory().await?;
+            let node = nodes
+                .iter()
+                .find(|node| node.fresh && node.endpoint.name == config.source_node)
+                .context("automatic snapshot node unavailable")?;
+            let id: String = live.get(1);
+            let owner: String = live.get(2);
+            self.remove_live_snapshot(&config, &id, &owner, &node.endpoint)
+                .await?;
+        }
         for row in rows {
             let id: String = row.get(0);
             let state: String = row.get(1);
@@ -317,8 +341,21 @@ impl Controller {
         config: &ServiceGroupConfig,
         index: i64,
     ) -> Result<bool> {
+        if config.live_snapshot {
+            if let Some(started) = self.reconcile_live_bootstrap(config, index).await? {
+                return Ok(started);
+            }
+        }
         self.refresh_group_readiness(config).await?;
-        let (members, ready_nodes, forward_names, ingress_load, low_elapsed, scale_elapsed) = {
+        let (
+            members,
+            ready_nodes,
+            forward_names,
+            ingress_load,
+            low_elapsed,
+            scale_elapsed,
+            original_vm,
+        ) = {
             let slot = self.db().await?;
             let client = slot.as_ref().unwrap();
             let members = client.query(
@@ -350,7 +387,7 @@ impl Controller {
             let Some(timers) = client
                 .query_opt(
                     "SELECT COALESCE(extract(epoch FROM clock_timestamp()-low_since),0)::bigint,
-                        COALESCE(extract(epoch FROM clock_timestamp()-last_scale_at),999999)::bigint
+                         COALESCE(extract(epoch FROM clock_timestamp()-last_scale_at),999999)::bigint, automatic_snapshot_vm
                  FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2 AND NOT deleting",
                     &[&self.0.name, &config.name],
                 )
@@ -378,6 +415,7 @@ impl Controller {
                 ingress_load,
                 timers.get::<_, i64>(0),
                 timers.get::<_, i64>(1),
+                timers.get::<_, Option<String>>(2),
             )
         };
         let (nodes, tracked) = self.inventory().await?;
@@ -474,6 +512,8 @@ impl Controller {
                     memory.push(percent);
                 }
                 candidates.push((id, sessions));
+            } else if config.live_snapshot && guest.state == State::Running {
+                candidates.push((id, sessions));
             }
         }
         let policy = &config.autoscale;
@@ -522,11 +562,13 @@ impl Controller {
                  WHERE cluster=$1 AND name=$2",
                 &[&self.0.name,&config.name],
             ).await?;
-            if low_elapsed >= i64::from(policy.scale_in_delay_secs)
+            if (policy.min == policy.max || low_elapsed >= i64::from(policy.scale_in_delay_secs))
                 && scale_elapsed >= 10
                 && let Some((id, _)) = candidates
                     .into_iter()
-                    .filter(|(_, count)| *count == 0)
+                    .filter(|(id, count)| {
+                        original_vm.as_ref() != Some(id) && (config.live_snapshot || *count == 0)
+                    })
                     .next()
             {
                 slot.as_ref()
@@ -579,6 +621,7 @@ impl Controller {
             .iter()
             .filter(|node| {
                 node.ready_for_vms()
+                    && (!config.live_snapshot || node.endpoint.name == config.source_node)
                     && ready_nodes.contains(&node.endpoint.name)
                     && allowed_nodes
                         .as_ref()
@@ -629,10 +672,6 @@ impl Controller {
                 .await?
         };
         let (nodes, _) = self.inventory().await?;
-        let port = config
-            .readiness
-            .as_ref()
-            .map_or(config.guest_port, |probe| probe.port);
         for row in rows {
             let id: String = row.get(0);
             let node: String = row.get(1);
@@ -657,15 +696,7 @@ impl Controller {
                     .find(|entry| entry.fresh && entry.endpoint.name == node)
                     .map(|entry| entry.endpoint.clone())
                 {
-                    self.node_request(
-                        endpoint,
-                        Method::POST,
-                        format!("/v1/node/vms/{id}/tcp-probe"),
-                        Bytes::from(serde_json::to_vec(&serde_json::json!({"port":port}))?),
-                        None,
-                    )
-                    .await
-                    .is_ok_and(|reply| reply.status.is_success())
+                    self.group_probe(config, &endpoint, &id).await?
                 } else {
                     false
                 }
@@ -694,14 +725,46 @@ impl Controller {
         source: &Endpoint,
         target: &Endpoint,
     ) -> Result<()> {
-        let boot = self
-            .prepare_group_boot(
+        let (snapshot, captured_boot) = if config.live_snapshot {
+            let slot = self.db().await?;
+            let row = slot.as_ref().unwrap().query_opt(
+                "SELECT automatic_snapshot_id,automatic_snapshot_boot FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2 AND snapshot_phase='ready'",
+                &[&self.0.name,&config.name],
+            ).await?;
+            if let Some(row) = row {
+                (
+                    row.get::<_, Option<String>>(0),
+                    row.get::<_, Option<Value>>(1)
+                        .map(serde_json::from_value)
+                        .transpose()?,
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let boot = if let Some(boot) = captured_boot {
+            boot
+        } else {
+            self.prepare_group_boot(
                 source,
                 target,
                 (!config.snapshot_id.is_empty()).then_some(config.snapshot_id.as_str()),
                 config.boot.clone(),
             )
-            .await?;
+            .await?
+        };
+        if config.live_snapshot {
+            ensure!(
+                source.name == target.name
+                    && crate::boot::can_snapshot(&boot)
+                    && !boot.dxg_proxy
+                    && boot.gpu_devices.is_empty()
+                    && !boot.fast_boot,
+                "live snapshot groups require an ordinary snapshot-compatible VM on the source node"
+            );
+        }
         ensure!(
             config.autoscale.memory_target_percent == 0 || boot.memory_stats,
             "memory autoscaling requires a snapshot with memory_stats enabled"
@@ -727,6 +790,8 @@ impl Controller {
             network: "lan".into(),
             lan: config.lan.clone(),
             template_disk: !boot.disk.is_empty(),
+            service_snapshot_clone: snapshot.is_some(),
+            snapshot_id: snapshot.unwrap_or_default(),
             exit_on_reboot: true,
             ..Request::default()
         };
@@ -765,6 +830,297 @@ impl Controller {
             }
             Reservation::AccessDenied(error) => bail!("{}", error.1),
         }
+        Ok(())
+    }
+
+    /// A live group admits exactly one cold VM. Its health check gates the
+    /// capture, and the same VM ID and lease are restarted from the capture.
+    /// All transitions are persisted so a controller restart can resume them.
+    async fn reconcile_live_bootstrap(
+        &self,
+        config: &ServiceGroupConfig,
+        index: i64,
+    ) -> Result<Option<bool>> {
+        let (phase, snapshot_id, member) = {
+            let slot = self.db().await?;
+            let client = slot.as_ref().unwrap();
+            let row = client.query_one(
+                "SELECT snapshot_phase,automatic_snapshot_id FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2",
+                &[&self.0.name,&config.name],
+            ).await?;
+            let phase = row
+                .get::<_, Option<String>>(0)
+                .unwrap_or_else(|| "warming".into());
+            if phase == "ready" {
+                return Ok(None);
+            }
+            let member = client.query_opt(
+                "SELECT v.guest,v.request,v.observed,v.node FROM remu_cluster_service_member m JOIN remu_cluster_vm v ON v.cluster=m.cluster AND v.id=m.vm_id WHERE m.cluster=$1 AND m.group_name=$2 ORDER BY m.member_index LIMIT 1",
+                &[&self.0.name,&config.name],
+            ).await?;
+            (phase, row.get::<_, Option<String>>(1), member)
+        };
+        let (nodes, _) = self.inventory().await?;
+        let source = nodes
+            .iter()
+            .find(|n| n.endpoint.name == config.source_node && n.ready_for_vms())
+            .context("live snapshot source node unavailable")?;
+        let endpoint = &source.endpoint;
+        let Some(member) = member else {
+            ensure!(
+                snapshot_id.is_none(),
+                "live snapshot bootstrap member is missing"
+            );
+            self.launch_group_member(config, index, endpoint, endpoint)
+                .await?;
+            return Ok(Some(true));
+        };
+        let guest: Guest = serde_json::from_value(member.get(0))?;
+        let request: Request = serde_json::from_value(member.get(1))?;
+        let observed: bool = member.get(2);
+        ensure!(
+            member.get::<_, String>(3) == endpoint.name,
+            "live group bootstrap moved to a different node"
+        );
+        if phase == "warming" {
+            if observed && guest.state.finished() {
+                self.cleanup_group_member(&config.name, &guest.id).await?;
+                return Ok(Some(false));
+            }
+            if guest.state != State::Running
+                || !self.group_probe(config, endpoint, &guest.id).await?
+            {
+                return Ok(Some(false));
+            }
+            ensure!(
+                guest.can_snapshot && !guest.dxg_proxy && guest.gpu_devices.is_empty(),
+                "warm VM cannot be captured for a live service group"
+            );
+            let id = format!("snap-{}", crate::api::random_id()?);
+            self.reserve_live_snapshot(config, &guest, &request, &id)
+                .await?;
+            return Ok(Some(false));
+        }
+        let id = snapshot_id.context("live snapshot ID missing")?;
+        if phase == "capturing" {
+            let reply = self
+                .node_request(
+                    endpoint.clone(),
+                    Method::GET,
+                    "/v1/node/snapshots".into(),
+                    Bytes::new(),
+                    None,
+                )
+                .await?;
+            ensure!(reply.status.is_success(), "cannot query warm snapshot");
+            let snapshots: Vec<crate::api::Snapshot> = serde_json::from_slice(&reply.body)?;
+            let snapshot = snapshots.into_iter().find(|snapshot| snapshot.id == id);
+            let snapshot = if let Some(snapshot) = snapshot {
+                snapshot
+            } else {
+                if observed && guest.state.finished() {
+                    self.remove_live_snapshot(config, &id, &guest.id, endpoint)
+                        .await?;
+                    return Ok(Some(false));
+                }
+                let reply = self
+                    .node_request(
+                        endpoint.clone(),
+                        Method::POST,
+                        format!("/v1/vms/{}/snapshots", guest.id),
+                        Bytes::from(serde_json::to_vec(
+                            &serde_json::json!({"type":"full","id":id}),
+                        )?),
+                        None,
+                    )
+                    .await?;
+                ensure!(
+                    reply.status.is_success(),
+                    "automatic snapshot capture rejected: {}",
+                    String::from_utf8_lossy(&reply.body)
+                );
+                serde_json::from_slice(&reply.body)?
+            };
+            match snapshot.state {
+                crate::api::SnapshotState::Saving => return Ok(Some(false)),
+                crate::api::SnapshotState::Failed => {
+                    self.remove_live_snapshot(config, &id, &guest.id, endpoint)
+                        .await?;
+                    bail!("automatic snapshot failed: {}", snapshot.error);
+                }
+                crate::api::SnapshotState::Complete => {
+                    let mut slot = self.db().await?;
+                    let tx = slot.as_mut().unwrap().transaction().await?;
+                    self.lock(&tx).await?;
+                    tx.execute("UPDATE remu_access_resource SET pending=false,disk_bytes=$3 WHERE cluster=$1 AND kind='snapshot' AND resource_key=$2", &[&self.0.name,&id,&i64::try_from(snapshot.stored_bytes)?]).await?;
+                    tx.execute("UPDATE remu_cluster_vm SET desired='stopped',next_attempt=clock_timestamp() WHERE cluster=$1 AND id=$2", &[&self.0.name,&guest.id]).await?;
+                    tx.execute("UPDATE remu_cluster_service_group SET snapshot_phase='stopping' WHERE cluster=$1 AND name=$2", &[&self.0.name,&config.name]).await?;
+                    tx.commit().await?;
+                    return Ok(Some(false));
+                }
+            }
+        }
+        if phase == "stopping" || (phase == "restoring" && observed && guest.state.finished()) {
+            if !observed || !guest.state.finished() {
+                return Ok(Some(false));
+            }
+            let Some(_operation) =
+                routes::access::operations::try_lock(self, "vm", &guest.id).await?
+            else {
+                return Ok(Some(false));
+            };
+            let mut restored = request;
+            restored.snapshot_id = id.clone();
+            restored.service_snapshot_clone = true;
+            restored.template_disk = true;
+            let mut starting = guest;
+            starting.state = State::Starting;
+            starting.snapshot_base = id;
+            starting.error.clear();
+            starting.host_memory_resident_bytes = None;
+            starting.cow_ram_private_bytes = None;
+            starting.cow_ram_pss_bytes = None;
+            let mut slot = self.db().await?;
+            let tx = slot.as_mut().unwrap().transaction().await?;
+            self.lock(&tx).await?;
+            let changed = tx.execute("UPDATE remu_cluster_service_group SET snapshot_phase='restoring' WHERE cluster=$1 AND name=$2 AND NOT deleting", &[&self.0.name,&config.name]).await?;
+            if changed == 0 {
+                return Ok(Some(false));
+            }
+            let lease = restored
+                .cluster_leases
+                .first()
+                .context("warm VM LAN reservation missing")?;
+            let reserved = tx.execute("UPDATE remu_cluster_network_lease SET state='reserved' WHERE cluster=$1 AND vm_id=$2 AND nic_index=0 AND network=$3 AND address=$4::text::inet", &[&self.0.name,&starting.id,&lease.name,&lease.address.to_string()]).await?;
+            ensure!(
+                reserved == 1,
+                "warm VM's original LAN address is no longer reserved"
+            );
+            tx.execute("UPDATE remu_cluster_vm SET request=$3,guest=$4,desired='running',observed=false,restart_cleanup=true,sample_after=clock_timestamp(),next_attempt=clock_timestamp(),instance=$5 WHERE cluster=$1 AND id=$2", &[&self.0.name,&starting.id,&serde_json::to_value(restored)?,&serde_json::to_value(&starting)?,&source.sample.as_ref().context("source sample unavailable")?.instance]).await?;
+            tx.commit().await?;
+            return Ok(Some(false));
+        }
+        ensure!(phase == "restoring", "unknown live snapshot phase: {phase}");
+        if guest.state == State::Running && self.group_probe(config, endpoint, &guest.id).await? {
+            let mut slot = self.db().await?;
+            let tx = slot.as_mut().unwrap().transaction().await?;
+            tx.execute("UPDATE remu_cluster_service_member SET ready=true WHERE cluster=$1 AND group_name=$2 AND vm_id=$3", &[&self.0.name,&config.name,&guest.id]).await?;
+            tx.execute("UPDATE remu_cluster_service_group SET snapshot_phase='ready' WHERE cluster=$1 AND name=$2", &[&self.0.name,&config.name]).await?;
+            tx.commit().await?;
+        }
+        Ok(Some(false))
+    }
+
+    async fn group_probe(
+        &self,
+        config: &ServiceGroupConfig,
+        endpoint: &Endpoint,
+        vm: &str,
+    ) -> Result<bool> {
+        let port = config
+            .readiness
+            .as_ref()
+            .map_or(config.guest_port, |probe| probe.port);
+        let path = config
+            .readiness
+            .as_ref()
+            .filter(|probe| probe.kind == "http_get")
+            .map_or("", |probe| probe.path.as_str());
+        let body = if path.is_empty() {
+            serde_json::json!({"port":port})
+        } else {
+            serde_json::json!({"port":port,"path":path})
+        };
+        Ok(self
+            .node_request(
+                endpoint.clone(),
+                Method::POST,
+                format!("/v1/node/vms/{vm}/tcp-probe"),
+                Bytes::from(serde_json::to_vec(&body)?),
+                None,
+            )
+            .await
+            .is_ok_and(|reply| reply.status.is_success()))
+    }
+
+    async fn reserve_live_snapshot(
+        &self,
+        config: &ServiceGroupConfig,
+        guest: &Guest,
+        request: &Request,
+        id: &str,
+    ) -> Result<()> {
+        use routes::access;
+        let mut slot = self.db().await?;
+        let tx = slot.as_mut().unwrap().transaction().await?;
+        self.lock(&tx).await?;
+        let lease = request
+            .cluster_leases
+            .first()
+            .context("warm VM LAN reservation missing")?;
+        ensure!(tx.query_opt("SELECT 1 FROM remu_cluster_network_lease WHERE cluster=$1 AND vm_id=$2 AND nic_index=0 AND network=$3 AND address=$4::text::inet", &[&self.0.name,&guest.id,&lease.name,&lease.address.to_string()]).await?.is_some(), "warm VM stopped before snapshot reservation");
+        if let Some(parent) = access::resource(&tx, &self.0.name, "vm", &guest.id).await? {
+            let total = guest
+                .disk_bytes
+                .unwrap_or(0)
+                .saturating_add(u64::from(guest.memory_mib.unwrap_or(0)) << 20);
+            let bytes = total.saturating_add(total / 64).saturating_add(64 << 20);
+            let resource = access::Resource {
+                kind: "snapshot".into(),
+                key: id.into(),
+                group: parent.group,
+                owner: parent.owner,
+                visibility: parent.visibility,
+                public_use: false,
+                name: id.into(),
+                description: String::new(),
+                node: Some(config.source_node.clone()),
+                reference: Some(guest.id.clone()),
+                pending: true,
+                amount: access::Amount {
+                    disk_bytes: i64::try_from(bytes)?,
+                    ..Default::default()
+                },
+            };
+            access::reserve_resource(&tx, &self.0.name, &resource)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.1))?;
+        }
+        let changed = tx.execute("UPDATE remu_cluster_service_group SET automatic_snapshot_id=$3,automatic_snapshot_vm=$4,automatic_snapshot_boot=$5,snapshot_phase='capturing' WHERE cluster=$1 AND name=$2 AND NOT deleting AND automatic_snapshot_id IS NULL", &[&self.0.name,&config.name,&id,&guest.id,&serde_json::to_value(request.boot.as_ref().context("warm VM boot configuration missing")?)?]).await?;
+        ensure!(
+            changed == 1,
+            "service group changed during snapshot reservation"
+        );
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn remove_live_snapshot(
+        &self,
+        config: &ServiceGroupConfig,
+        id: &str,
+        vm: &str,
+        endpoint: &Endpoint,
+    ) -> Result<()> {
+        let reply = self
+            .node_request(
+                endpoint.clone(),
+                Method::DELETE,
+                format!("/v1/node/snapshots/{id}"),
+                Bytes::new(),
+                None,
+            )
+            .await?;
+        ensure!(
+            matches!(reply.status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND),
+            "automatic snapshot deletion failed: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        routes::access::remove_snapshot_record(self, id, vm)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.1))?;
+        let slot = self.db().await?;
+        slot.as_ref().unwrap().execute("UPDATE remu_cluster_service_group SET automatic_snapshot_id=NULL,automatic_snapshot_vm=NULL,automatic_snapshot_boot=NULL,snapshot_phase=NULL WHERE cluster=$1 AND name=$2 AND automatic_snapshot_id=$3", &[&self.0.name,&config.name,&id]).await?;
         Ok(())
     }
 }

@@ -420,6 +420,13 @@ impl Controller {
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(27)", &[])
                 .await?;
         }
+        if version < 28 {
+            tx.batch_execute("ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS automatic_snapshot_id text;
+                ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS automatic_snapshot_vm text;
+                ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS snapshot_phase text;
+                ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS automatic_snapshot_boot jsonb").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(28)", &[]).await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],
@@ -836,12 +843,15 @@ impl Controller {
         client
             .execute(
                 "UPDATE remu_cluster_network_lease l SET state='held'
-             WHERE l.cluster=$1 AND l.vm_id=$2 AND EXISTS (
+              WHERE l.cluster=$1 AND l.vm_id=$2 AND (EXISTS (
                 SELECT 1 FROM remu_cluster_forward f
                 WHERE f.cluster=l.cluster AND NOT f.deleting
                   AND f.config->'target'->>'type'='lan_ip'
                   AND f.config->'target'->>'lan'=l.network
-                  AND f.config->'target'->>'ip'=host(l.address))",
+                   AND f.config->'target'->>'ip'=host(l.address)) OR EXISTS (
+                 SELECT 1 FROM remu_cluster_service_group g WHERE g.cluster=l.cluster
+                   AND g.automatic_snapshot_vm=l.vm_id AND NOT g.deleting
+                   AND g.snapshot_phase IN ('capturing','stopping','restoring')))",
                 &[&self.0.name, &id],
             )
             .await?;
@@ -853,7 +863,10 @@ impl Controller {
                 WHERE f.cluster=l.cluster AND NOT f.deleting
                   AND f.config->'target'->>'type'='lan_ip'
                   AND f.config->'target'->>'lan'=l.network
-                  AND f.config->'target'->>'ip'=host(l.address))",
+                   AND f.config->'target'->>'ip'=host(l.address)) AND NOT EXISTS (
+                 SELECT 1 FROM remu_cluster_service_group g WHERE g.cluster=l.cluster
+                   AND g.automatic_snapshot_vm=l.vm_id AND NOT g.deleting
+                   AND g.snapshot_phase IN ('capturing','stopping','restoring'))",
                 &[&self.0.name, &id],
             )
             .await?;
@@ -1113,6 +1126,8 @@ impl Controller {
             memory_used_bytes: None,
             memory_total_bytes: None,
             host_memory_resident_bytes: None,
+            cow_ram_private_bytes: None,
+            cow_ram_pss_bytes: None,
             lan: None,
             lans: vec![],
             network_stats: Default::default(),
@@ -1151,7 +1166,12 @@ impl Controller {
         dispatch_request.lans.clear();
         dispatch_request.cluster_leases.clear();
         dispatch_request.source_node.clear();
-        let restoring = !request.snapshot_id.is_empty();
+        if request.snapshot_memory_clone
+            && (restart_id.is_some() || request.snapshot_id.is_empty() || !networks.is_empty() || !request.cluster_leases.is_empty())
+        {
+            return Ok(Reservation::InvalidNetwork("CUDA memory clones require a new VM without LAN attachments".into()));
+        }
+        let restoring = !request.snapshot_id.is_empty() && !request.snapshot_memory_clone && !request.service_snapshot_clone;
         if restoring && (restart_id.is_none() || request.cluster_leases.len() != networks.len()) {
             return Ok(Reservation::InvalidNetwork(
                 "snapshot LAN attachments differ from VM".into(),

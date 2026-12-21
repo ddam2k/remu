@@ -1,3 +1,4 @@
+mod clone_address;
 mod dhcp;
 mod ipv4;
 mod lan;
@@ -91,6 +92,7 @@ pub struct Network {
     backend: Backend,
     rx: VecDeque<Vec<u8>>,
     counters: Arc<stats::Counters>,
+    clone_address: Option<clone_address::CloneAddress>,
 }
 enum Backend {
     Lan {
@@ -122,7 +124,15 @@ impl Network {
             },
             rx: VecDeque::new(),
             counters: Arc::default(),
+            clone_address: None,
         })
+    }
+
+    pub(crate) fn use_clone_address(&mut self, guest: std::net::Ipv4Addr) {
+        let external = self.lease().unwrap().address;
+        if guest != external {
+            self.clone_address = Some(clone_address::CloneAddress::new(guest, external));
+        }
     }
 
     pub(crate) fn monitor(&self) -> NetworkMonitor {
@@ -150,6 +160,16 @@ impl Network {
         if !(14..=MAX).contains(&frame.len()) {
             return false;
         }
+        let mut translated;
+        let frame = if let Some(address) = &self.clone_address {
+            translated = frame.to_vec();
+            if !address.outbound(&mut translated) {
+                return false;
+            }
+            translated.as_slice()
+        } else {
+            frame
+        };
         let sent = match &mut self.backend {
             Backend::Lan { port, tcp, nat } => {
                 if frame[6..12] == port.mac() && tcp.as_mut().is_some_and(|tcp| tcp.ingress(frame))
@@ -207,16 +227,26 @@ impl Network {
         }
     }
     pub fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
-        let len = if let Some(frame) = self.rx.pop_front() {
-            out.get_mut(..frame.len())?.copy_from_slice(&frame);
-            frame.len()
-        } else {
-            match &self.backend {
-                Backend::Lan { port, .. } => port.receive(out),
-            }?
-        };
-        self.counters.received(len);
-        Some(len)
+        for _ in 0..QUEUE {
+            let len = if let Some(frame) = self.rx.pop_front() {
+                out.get_mut(..frame.len())?.copy_from_slice(&frame);
+                frame.len()
+            } else {
+                match &self.backend {
+                    Backend::Lan { port, .. } => port.receive(out),
+                }?
+            };
+            if self
+                .clone_address
+                .as_ref()
+                .is_some_and(|address| !address.inbound(&mut out[..len]))
+            {
+                continue;
+            }
+            self.counters.received(len);
+            return Some(len);
+        }
+        None
     }
 }
 

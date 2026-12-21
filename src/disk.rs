@@ -40,6 +40,7 @@ pub struct Disk {
     rbd: Option<crate::rbd::Image>,
     overlay: Option<File>,
     persistent_map: Option<overlay::AllocationMap>,
+    shared_snapshot_base: bool,
     allocated: BTreeSet<u64>,
     can_discard: bool,
     tracking: bool,
@@ -159,6 +160,7 @@ impl Disk {
             rbd: Some(image),
             overlay: None,
             persistent_map: None,
+            shared_snapshot_base: false,
             allocated: BTreeSet::new(),
             can_discard: false,
             tracking: false,
@@ -177,7 +179,7 @@ impl Disk {
             return Ok(None);
         };
         let mut blocks = base.metadata()?.blocks();
-        if self.persistent_map.is_some() {
+        if self.persistent_map.is_some() || self.shared_snapshot_base {
             blocks = 0; // The shared base is charged once, as its own RAW volume.
         }
         if let Some(overlay) = &self.overlay {
@@ -232,6 +234,14 @@ impl Disk {
         Self::new(base, Some(file), None)
     }
 
+    pub(crate) fn private_in(base: File, directory: &Path) -> Result<Self> {
+        let file = tempfile::tempfile_in(directory)?;
+        file.set_len(base.metadata()?.len())?;
+        let mut disk = Self::new(base, Some(file), None)?;
+        disk.shared_snapshot_base = true;
+        Ok(disk)
+    }
+
     fn new(base: File, overlay: Option<File>, virtual_len: Option<u64>) -> Result<Self> {
         let metadata = base.metadata()?;
         let base_len = metadata.len();
@@ -255,6 +265,7 @@ impl Disk {
             rbd: None,
             overlay,
             persistent_map: None,
+            shared_snapshot_base: false,
             len,
             allocated: BTreeSet::new(),
             can_discard: false,
@@ -621,6 +632,27 @@ mod template_tests {
         assert_eq!(&result, b"EDIT");
         File::open(&path)?.read_exact_at(&mut result, 0)?;
         assert_eq!(&result, b"BASE");
+        Ok(())
+    }
+
+    #[test]
+    fn service_snapshot_disks_share_the_base_without_counting_it_per_replica() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = tempfile::tempfile_in(directory.path())?;
+        base.set_len((2 * BLOCK) as u64)?;
+        base.write_all_at(&[7; BLOCK], 0)?;
+        let mut first = Disk::private_in(base.try_clone()?, directory.path())?;
+        let second = Disk::private_in(base.try_clone()?, directory.path())?;
+        assert_eq!(first.allocated_bytes()?, Some(0));
+        assert_eq!(second.allocated_bytes()?, Some(0));
+        first.write(0, &[9])?;
+        let mut value = [0];
+        second.read(0, &mut value)?;
+        assert_eq!(value, [7]);
+        base.read_exact_at(&mut value, 0)?;
+        assert_eq!(value, [7]);
+        assert!(first.allocated_bytes()?.unwrap() >= BLOCK as u64);
+        assert_eq!(second.allocated_bytes()?, Some(0));
         Ok(())
     }
 }

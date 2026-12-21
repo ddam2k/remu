@@ -8,13 +8,16 @@ const lan = ref(''), guestPort = ref('')
 const sourceChoice = ref(''), snapshotId = ref(''), sourceNode = ref('')
 const rawImages = ref([]), disk = ref(''), rawLoading = ref(false), rawError = ref('')
 const firmware = ref('uefi'), cpus = ref(1), memory = ref(2048), customBoot = ref('')
+const liveSnapshot = ref(true), kernel = ref(''), initrd = ref(''), append = ref('')
 const min = ref(1), max = ref(4), connections = ref(20), cpuPercent = ref(65), memoryPercent = ref(0)
+const scaleMode=ref('manual'), replicas=ref(1)
 const readinessPort = ref(''), requestTimeout = ref(120), scaleInDelay = ref(120)
+const readinessType = ref('tcp_connect'), readinessPath = ref('/health')
 
 const overlayLans = computed(() => (props.catalogs.networks ?? []).filter(network => network.kind === 'overlay'))
 const availableNodes = computed(() => props.catalogs.nodes ?? [])
 const snapshots = computed(() => (props.catalogs.snapshots ?? [])
-  .filter(snapshot => snapshot.state === 'complete' && snapshot.node &&
+  .filter(snapshot => snapshot.state === 'complete' && !snapshot.system_managed && snapshot.node &&
     (!props.catalogs.nodes || availableNodes.value.some(node => node.name === snapshot.node)))
   .sort((a, b) => b.created_at_unix_ms - a.created_at_unix_ms))
 const source = computed({
@@ -24,7 +27,7 @@ const source = computed({
 const selectedSnapshot = computed(() => snapshots.value.find(snapshot => snapshot.id === snapshotId.value))
 const snapshotDemand = useSnapshotDemand(selectedSnapshot, computed(() => props.ownerGroup))
 const requested = computed(() => {
-  const count = Number(min.value)
+  const count = Number(scaleMode.value==='manual'?replicas.value:min.value)
   if (count === 0) return { cpus:0, memory_mib:0, disk_bytes:0, vms:0 }
   let demand = snapshotDemand.value
   if (source.value !== 'snapshot') {
@@ -81,11 +84,15 @@ function bootSettings() {
     nic: 'virtio-net',
     cpus: cpus.value,
     memory_mib: memory.value,
+    ...(liveSnapshot.value && { kernel:kernel.value, initrd:initrd.value, append:append.value }),
   }
 }
 
 function payload() {
-  if (min.value > max.value) throw new Error('최소 VM 수는 최대 VM 수보다 클 수 없습니다.')
+  const minimum=scaleMode.value==='manual'?replicas.value:min.value
+  const maximum=scaleMode.value==='manual'?replicas.value:max.value
+  if (minimum > maximum) throw new Error('최소 VM 수는 최대 VM 수보다 클 수 없습니다.')
+  if (liveSnapshot.value && minimum < 1) throw new Error('실행 상태 복제는 최소 VM 수가 1대 이상이어야 합니다.')
   let template
   if (source.value === 'snapshot') {
     if (!selectedSnapshot.value) throw new Error('완료된 스냅샷을 선택하세요.')
@@ -96,10 +103,12 @@ function payload() {
   }
   return {
     lan: lan.value, protocol: 'tcp', guest_port: guestPort.value, ...template,
-    ...(readinessPort.value !== '' && { readiness: { type: 'tcp_connect', port: readinessPort.value } }),
+    live_snapshot:liveSnapshot.value,
+    readiness: { type:readinessType.value, port:readinessPort.value || guestPort.value,
+      ...(readinessType.value === 'http_get' && { path:readinessPath.value }) },
     autoscale: {
-      min: min.value, max: max.value, connections_per_second: connections.value,
-      cpu_target_percent: cpuPercent.value, memory_target_percent: memoryPercent.value,
+      min: minimum, max: maximum, connections_per_second: scaleMode.value==='auto'?connections.value:0,
+      cpu_target_percent: scaleMode.value==='auto'?cpuPercent.value:0, memory_target_percent: scaleMode.value==='auto'?memoryPercent.value:0,
       request_timeout_secs: requestTimeout.value, scale_in_delay_secs: scaleInDelay.value,
     },
   }
@@ -123,6 +132,8 @@ defineExpose({ payload, requested })
 
   <fieldset class="service-section">
     <legend>VM 원본</legend>
+    <label class="inline-check"><input v-model="liveSnapshot" type="checkbox"> 실행 상태 복제 (RAM · 디스크 CoW)</label>
+    <p v-if="liveSnapshot" class="muted form-note">최초 VM이 헬스체크를 통과하면 실행 상태 스냅샷을 생성하고 모든 멤버를 같은 노드에서 복원합니다. CUDA/GPU와 펌웨어 부팅은 지원하지 않습니다.</p>
     <label>부팅 원본 유형
       <select v-model="source" aria-label="부팅 원본 유형">
         <option value="snapshot">스냅샷</option>
@@ -162,6 +173,11 @@ defineExpose({ payload, requested })
         <label>부팅 디스크 절대 경로
           <input v-model.trim="disk" required placeholder="/var/lib/remu/volumes/template.raw">
         </label>
+        <template v-if="liveSnapshot">
+          <label>직접 부팅 커널<input v-model.trim="kernel" required placeholder="/var/lib/remu/kernel"></label>
+          <label>initrd<input v-model.trim="initrd"></label>
+          <label>커널 인수<input v-model.trim="append"></label>
+        </template>
         <p class="muted form-note">실행 중인 VM에 쓰기 연결된 RAW는 템플릿으로 복사할 수 없습니다.</p>
         <details>
           <summary>펌웨어와 VM 자원</summary>
@@ -183,18 +199,24 @@ defineExpose({ payload, requested })
 
   <fieldset class="service-section">
     <legend>VM 대수</legend>
-    <div class="field-grid">
-      <label>최소 VM 수<input v-model.number="min" required type="number" min="0" :max="max || 128" step="1"></label>
+    <label>확장 방식<select v-model="scaleMode"><option value="manual">고정 리플리카</option><option value="auto">자동 확장</option></select></label>
+    <label v-if="scaleMode==='manual'">리플리카 수<input v-model.number="replicas" required type="number" min="1" max="128" step="1"></label>
+    <div v-else class="field-grid">
+      <label>최소 VM 수<input v-model.number="min" required type="number" :min="liveSnapshot ? 1 : 0" :max="max || 128" step="1"></label>
       <label>최대 VM 수<input v-model.number="max" required type="number" min="1" max="128" step="1"></label>
     </div>
-    <details>
+    <div class="field-grid">
+      <label>헬스체크 방식<select v-model="readinessType"><option value="tcp_connect">TCP 연결</option><option value="http_get">HTTP GET (2xx)</option></select></label>
+      <label>헬스체크 포트<input v-model.number="readinessPort" type="number" min="1" max="65535" step="1" placeholder="게스트 TCP 포트 사용"></label>
+      <label v-if="readinessType === 'http_get'">헬스체크 경로<input v-model.trim="readinessPath" required placeholder="/health"></label>
+    </div>
+    <details v-if="scaleMode==='auto'">
       <summary>자동 확장과 상태 확인 설정</summary>
       <p class="muted form-note">연결·CPU·메모리 기준에 0을 입력하면 해당 기준을 사용하지 않습니다.</p>
       <div class="field-grid">
         <label>연결 기준 (초당)<input v-model.number="connections" required type="number" min="0" max="4294967295" step="1"></label>
         <label>CPU 기준 (%)<input v-model.number="cpuPercent" required type="number" min="0" max="100" step="1"></label>
         <label>메모리 기준 (%)<input v-model.number="memoryPercent" required type="number" min="0" max="100" step="1"></label>
-        <label>상태 확인 TCP 포트<input v-model.number="readinessPort" type="number" min="1" max="65535" step="1" placeholder="게스트 TCP 포트 사용"></label>
         <label>요청 대기 시간 (초)<input v-model.number="requestTimeout" required type="number" min="1" max="4294967295" step="1"></label>
         <label>VM 축소 대기 (초)<input v-model.number="scaleInDelay" required type="number" min="1" max="4294967295" step="1"></label>
       </div>

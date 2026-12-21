@@ -160,6 +160,8 @@ impl Store {
                     .duration_since(UNIX_EPOCH)?
                     .as_millis() as u64,
                 stored_bytes: 0,
+                cuda_memory_clone_available: false,
+                system_managed: false,
             }
         };
         ensure!(snapshot.id == id, "snapshot catalog ID mismatch");
@@ -168,7 +170,23 @@ impl Store {
             "invalid snapshot parent"
         );
         snapshot.stored_bytes = allocated_bytes(&dir)?;
+        snapshot.cuda_memory_clone_available = self.cuda_memory_clone_available(id, &snapshot).unwrap_or(false);
         Ok(snapshot)
+    }
+
+    fn cuda_memory_clone_available(&self, id: &str, snapshot: &Snapshot) -> Result<bool> {
+        if snapshot.state != SnapshotState::Complete
+            || snapshot.vm_id.is_empty()
+            || snapshot.kind != SnapshotKind::Full
+            || !snapshot.parent.is_empty()
+            || !crate::dxg::snapshot_available()
+            || !self.root.join(id).join("cuda.raw").is_file()
+        {
+            return Ok(false);
+        }
+        let manifest = self.manifest(id)?;
+        Ok(manifest.boot.dxg_proxy && manifest.boot.no_network && manifest.lan_leases().is_empty()
+            && crate::boot::can_snapshot(&manifest.boot))
     }
 
     pub fn delete_saved(&self, id: &str) -> Result<()> {
@@ -182,6 +200,23 @@ impl Store {
         File::open(&self.root)?.sync_all()?;
         self.cache.lock().unwrap().remove(id);
         Ok(())
+    }
+
+    /// A process interruption can leave the unpublished directory behind.
+    /// Associate it with its reserved snapshot ID so retries/deletion reclaim it.
+    pub fn delete_staged(&self, id: &str) -> Result<bool> {
+        ensure!(valid_snapshot_id(id), "invalid snapshot ID");
+        let prefix = format!(".saving-{id}-");
+        let mut removed = false;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() && entry.file_name().to_str().is_some_and(|name|name.starts_with(&prefix)) {
+                fs::remove_dir_all(entry.path())?;
+                removed = true;
+            }
+        }
+        if removed { File::open(&self.root)?.sync_all()?; }
+        Ok(removed)
     }
 
     pub fn image_in_use(&self, id: &str) -> bool {
@@ -265,20 +300,40 @@ impl Store {
         request: &crate::api::Request,
     ) -> Result<Manifest> {
         let saved = self.saved(id)?;
+        let clone_memory = request.snapshot_memory_clone;
+        let service_clone = request.service_snapshot_clone;
         ensure!(
-            saved.vm_id == vm && saved.state == SnapshotState::Complete,
+            (if service_clone { !clone_memory && saved.kind == SnapshotKind::Full && saved.parent.is_empty() } else if clone_memory { saved.vm_id != vm && saved.cuda_memory_clone_available } else { saved.vm_id == vm })
+                && saved.state == SnapshotState::Complete,
             "only a completed snapshot of the same VM can be restored"
         );
-        let manifest = self.manifest(id)?;
+        let mut manifest = self.manifest(id)?;
         let current = request.boot.as_ref().context("missing VM boot settings")?;
         let boot = &manifest.boot;
+        if service_clone {
+            ensure!(request.template_disk && !boot.dxg_proxy && !current.dxg_proxy
+                && !boot.no_network && !current.no_network && manifest.lan_leases().len() == 1
+                && boot.gpu_devices.is_empty() && current.gpu_devices.is_empty(),
+                "service snapshots require a single VirtIO LAN and no GPU devices");
+        }
+        if clone_memory {
+            let disk = Path::new(&current.disk);
+            let name = disk.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            let raw_name = name.strip_suffix(".raw").unwrap_or_default();
+            let managed = raw_name == vm || raw_name.strip_prefix(vm).and_then(|v| v.strip_prefix('-'))
+                .is_some_and(|suffix| suffix.len() == 12 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+            ensure!(managed && disk.parent() == Some(self.root.join("volumes").as_path())
+                && current.disk != boot.disk && current.no_network && current.dxg_proxy,
+                "CUDA memory clone requires an independent managed root volume and a network-disabled snapshot");
+        }
         ensure!(
             crate::boot::can_snapshot(boot)
-                && !request.template_disk
-                && boot.disk == current.disk
+                && (service_clone || !request.template_disk)
+                && (service_clone || clone_memory || boot.disk == current.disk)
                 && boot.cpus == current.cpus
                 && boot.memory_mib == current.memory_mib
                 && boot.disk_controller == current.disk_controller
+                && boot.dxg_proxy == current.dxg_proxy
                 && boot.no_network == current.no_network
                 && boot.nic == current.nic
                 && boot.graphics == current.graphics
@@ -311,6 +366,17 @@ impl Store {
                         && (entry.cidr.is_empty() || entry.cidr == lease.cidr)),
             "VM LAN attachments differ from snapshot"
         );
+        if clone_memory || service_clone {
+            // The source execution state is immutable. The clone owns its own
+            // root disk and uses the boot artifacts prepared by the controller.
+            manifest.boot.disk = current.disk.clone();
+            manifest.boot.kernel = current.kernel.clone();
+            manifest.boot.initrd = current.initrd.clone();
+            manifest.boot.seed = current.seed.clone();
+            manifest.boot.overlay_base.clear();
+            manifest.boot.overlay_size_bytes = None;
+            manifest.boot.create_disk_gib = 0;
+        }
         Ok(manifest)
     }
 
@@ -388,6 +454,7 @@ impl Store {
         network: &str,
         vm: &mut Vm,
     ) -> Result<(Option<Delta>, u64)> {
+        ensure!(!config.dxg_proxy || job.kind == SnapshotKind::Full, "CUDA requires a full VM snapshot");
         vm.prepare_snapshot(job.kind == SnapshotKind::Incremental)?;
         let saved = vm.capture()?;
         let machine = vm.board.get_mut().unwrap();
@@ -397,11 +464,13 @@ impl Store {
             .as_ref()
             .context("snapshot requires a disk")?
             .flush()?;
+        let prefix = format!(".saving-{}-", job.id);
         let temp = tempfile::Builder::new()
-            .prefix(".saving-")
+            .prefix(&prefix)
             .tempdir_in(&self.root)?;
         let path = temp.path();
         machine.save_video(&path.join("video.raw"))?;
+        machine.save_cuda(&path.join("cuda.raw"))?;
         let disk = machine.disk.as_mut().unwrap();
         let delta = match job.kind {
             SnapshotKind::Full => {
@@ -464,6 +533,8 @@ impl Store {
         completed.state = SnapshotState::Complete;
         completed.delta = delta.clone();
         completed.stored_bytes = stored_bytes;
+        completed.cuda_memory_clone_available = config.dxg_proxy && config.no_network
+            && job.kind == SnapshotKind::Full && path.join("cuda.raw").is_file();
         let mut catalog = BufWriter::new(File::create(path.join("catalog.json"))?);
         serde_json::to_writer(&mut catalog, &completed)?;
         catalog.flush()?;
@@ -528,6 +599,25 @@ mod catalog_tests {
     }
 
     #[test]
+    fn abandoned_capture_cleanup_is_limited_to_its_reserved_id() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let wanted = id('a');
+        let other = id('b');
+        let staged = root.path().join(format!(".saving-{wanted}-stage"));
+        let unrelated = root.path().join(format!(".saving-{other}-stage"));
+        fs::create_dir(&staged)?;
+        fs::create_dir(&unrelated)?;
+        fs::create_dir(root.path().join(&wanted))?;
+        let store = Store::new(root.path().to_path_buf());
+        assert!(store.delete_staged(&wanted)?);
+        assert!(!staged.exists());
+        assert!(unrelated.exists());
+        assert!(root.path().join(&wanted).exists());
+        assert!(!store.delete_staged(&wanted)?);
+        Ok(())
+    }
+
+    #[test]
     fn persisted_and_legacy_snapshots_can_be_listed_after_restart() {
         let root = tempfile::tempdir().unwrap();
         let current = id('a');
@@ -549,6 +639,8 @@ mod catalog_tests {
             node: String::new(),
             created_at_unix_ms: 1234,
             stored_bytes: 0,
+            cuda_memory_clone_available: false,
+            system_managed: false,
         };
         fs::write(
             root.path().join(&current).join("catalog.json"),

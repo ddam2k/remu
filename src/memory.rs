@@ -53,6 +53,34 @@ impl Memory {
         Ok(pages.saturating_mul(PAGE as u64))
     }
 
+    /// Linux reports the anonymous CoW pages and proportional share of the
+    /// resident pages for each VMA. A VM's RSS alone double-counts the base.
+    pub(crate) fn cow_usage(&self) -> Option<(u64, u64)> {
+        if !self.backed { return None; }
+        let start = self.base.as_ptr() as usize;
+        let end = start.checked_add(self.len)?;
+        let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
+        let mut selected = false;
+        let mut covered = 0usize;
+        let mut private = 0u64;
+        let mut proportional = 0u64;
+        for line in smaps.lines() {
+            let mut words = line.split_ascii_whitespace();
+            let Some(first) = words.next() else { continue; };
+            if let Some((low, high)) = first.split_once('-')
+                && let (Ok(low), Ok(high)) = (usize::from_str_radix(low,16),usize::from_str_radix(high,16))
+            {
+                selected = low >= start && high <= end;
+                if selected { covered = covered.checked_add(high - low)?; }
+            } else if selected && matches!(first,"Anonymous:"|"Pss:") {
+                let bytes = words.next()?.parse::<u64>().ok()?.checked_mul(1024)?;
+                if first == "Anonymous:" { private = private.checked_add(bytes)?; }
+                else { proportional = proportional.checked_add(bytes)?; }
+            }
+        }
+        (covered == self.len).then_some((private, proportional))
+    }
+
     pub fn new(len: usize, rom: &[u8], backing: Option<&File>) -> Result<Self> {
         Self::create(len, rom, backing, false)
     }
@@ -140,6 +168,22 @@ impl Memory {
 
     pub(crate) fn shared_fd(&self) -> Option<i32> {
         self.shared.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    pub(crate) fn load_shared_snapshot(&self, source: &File) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        ensure!(source.metadata()?.len() == self.len as u64, "snapshot RAM length differs from VM configuration");
+        let target = self.shared.as_ref().context("restore requires shared VM RAM")?;
+        let mut buffer = vec![0u8; 2 << 20];
+        for offset in (0..self.len).step_by(buffer.len()) {
+            let size = buffer.len().min(self.len - offset);
+            let chunk = &mut buffer[..size];
+            source.read_exact_at(chunk, offset as u64)?;
+            if chunk.iter().any(|byte| *byte != 0) {
+                target.write_all_at(chunk, offset as u64)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn prefer_huge_pages(&self) {
@@ -406,6 +450,24 @@ impl Drop for Memory {
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn file_backed_replicas_keep_private_writes() -> Result<()> {
+        let backing = tempfile::tempfile()?;
+        backing.set_len((2 * PAGE) as u64)?;
+        backing.write_all_at(&[7], 0)?;
+        let mut first = Memory::new(2 * PAGE, &[], Some(&backing))?;
+        let second = Memory::new(2 * PAGE, &[], Some(&backing))?;
+        assert!(first.write(0, &[9]));
+        let mut value = [0];
+        assert!(second.read(0, &mut value));
+        assert_eq!(value, [7]);
+        backing.read_exact_at(&mut value, 0)?;
+        assert_eq!(value, [7]);
+        let (private, _) = first.cow_usage().unwrap();
+        assert!(private >= PAGE as u64);
+        Ok(())
+    }
 
     #[test]
     fn resident_bytes_counts_touched_guest_pages() -> io::Result<()> {

@@ -201,6 +201,12 @@ enum ServiceGroupCommand {
         snapshot: Option<String>,
         #[arg(long)]
         boot_json: Option<PathBuf>,
+        #[arg(long)]
+        live_snapshot: bool,
+        #[arg(long)]
+        readiness_port: Option<u16>,
+        #[arg(long)]
+        health_path: Option<String>,
         #[arg(long, default_value_t = 0)]
         min: u16,
         #[arg(long)]
@@ -219,6 +225,10 @@ enum ServiceGroupCommand {
     List,
     Show {
         name: String,
+    },
+    Scale {
+        name: String,
+        replicas: u16,
     },
     Delete {
         name: String,
@@ -416,6 +426,9 @@ struct Start {
     /// Start a new VM from a snapshot's disk as a cold boot.
     #[arg(long, requires = "source_node", conflicts_with_all = ["disk", "boot_disk", "data_disk", "shared_folder", "cdrom", "seed", "kernel", "initrd", "bios", "create_disk"])]
     snapshot_template: Option<String>,
+    /// Restore the full CUDA execution state on the snapshot's source node.
+    #[arg(long, requires = "snapshot_template")]
+    snapshot_memory_clone: bool,
     /// Reuse this ID when retrying the same cluster start request.
     #[arg(long)]
     request_id: Option<String>,
@@ -431,7 +444,7 @@ struct Start {
     /// Pass through an available PCI GPU on --node (repeat for multiple GPUs).
     #[arg(long = "gpu", requires = "node", conflicts_with = "snapshot_template")]
     gpu_devices: Vec<String>,
-    /// Enable the experimental WSL DXG proxy for a Linux guest.
+    /// Enable the experimental VirtIO GPU proxy (DXG or configured CUDA backend).
     #[arg(long, requires = "node", conflicts_with = "snapshot_template")]
     dxg_proxy: bool,
     /// Maximum GPU memory in MiB (0 = unrestricted).
@@ -757,6 +770,9 @@ impl Client {
                 guest_port,
                 snapshot,
                 boot_json,
+                live_snapshot,
+                readiness_port,
+                health_path,
                 min,
                 max,
                 connections_per_second,
@@ -782,7 +798,12 @@ impl Client {
                     guest_port,
                     snapshot_id: snapshot.unwrap_or_default(),
                     boot,
-                    readiness: None,
+                    readiness: (readiness_port.is_some() || health_path.is_some()).then(|| cluster::GroupReadiness {
+                        kind: if health_path.is_some() { "http_get".into() } else { "tcp_connect".into() },
+                        port: readiness_port.unwrap_or(guest_port),
+                        path: health_path.unwrap_or_default(),
+                    }),
+                    live_snapshot,
                     autoscale: cluster::GroupAutoscale {
                         min,
                         max,
@@ -803,6 +824,12 @@ impl Client {
             ServiceGroupCommand::Show { name } => {
                 let group: serde_json::Value = self.get(&named_resource(PATH, &name)?)?;
                 println!("{}", serde_json::to_string_pretty(&group)?);
+            }
+            ServiceGroupCommand::Scale { name, replicas } => {
+                checked(self.agent.put(format!("{}{}/scale", self.url, named_resource(PATH, &name)?))
+                    .header("Authorization", format!("Bearer {}", self.token))
+                    .send_json(serde_json::json!({"replicas":replicas}))?)?;
+                println!("{name} scale requested: {replicas}");
             }
             ServiceGroupCommand::Delete { name } => {
                 let response = checked(
@@ -1133,6 +1160,7 @@ impl Client {
                     );
                     request.boot = None;
                     request.snapshot_template_id = snapshot;
+                    request.snapshot_memory_clone = start.snapshot_memory_clone;
                 }
                 self.start(
                     request,

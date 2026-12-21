@@ -468,8 +468,12 @@ pub fn ram(config: &Boot, rom: &[u8], backing: Option<&File>) -> Result<Memory> 
     if config.shared_folder.is_empty() && !config.file_transfer && !config.dxg_proxy {
         Memory::new(len, rom, backing)
     } else {
-        ensure!(backing.is_none(), "VirtIO-fs snapshots are unsupported");
-        Memory::new_shared(len, rom)
+        let memory = Memory::new_shared(len, rom)?;
+        if let Some(backing) = backing {
+            ensure!(config.dxg_proxy && crate::dxg::snapshot_available() && rom.is_empty(), "shared RAM snapshot restore is unsupported");
+            memory.load_shared_snapshot(backing)?;
+        }
+        Ok(memory)
     }
 }
 

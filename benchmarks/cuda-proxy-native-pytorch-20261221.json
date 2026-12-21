@@ -1,0 +1,38 @@
+{
+  "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "torch": "2.14.0+cu132",
+  "cuda_build": "13.2",
+  "native_torch_cuda": {
+    "exit_code": 0,
+    "matrix_shape": [
+      1024,
+      1024
+    ],
+    "cpu_reference_verified": true,
+    "console_log": "/tmp/remu-cuda-test-sw69emon/vm-a3a988380e804a5bbb35add71c70a414.log",
+    "console_excerpt": [
+      "torch=2.14.0+cu132 cuda_build=13.2",
+      "cuda_devices=1",
+      "PASS: NVIDIA GeForce RTX 4060 Laptop GPU CUDA matrix multiplication 1024x1024",
+      "PASS: CUDA tensor initialization, addition and matrix multiplication",
+      "PYTORCH_NATIVE_EXIT=0"
+    ]
+  },
+  "native_tensor_ops": {
+    "matrix_shape": [256, 256],
+    "operations": ["torch.ones", "torch.full", "add", "matmul"],
+    "cpu_reference_verified": true
+  },
+  "default_driver_regression": {
+    "exit_code": 0,
+    "concurrent_vms": 2,
+    "packed_and_parameter_kernel_launches": true,
+    "40_mib_transfer_verified": true,
+    "console_logs": [
+      "/tmp/remu-cuda-test-gy2p08y2/vm-8aab2757e3944273a43794f4ed7191a4.log",
+      "/tmp/remu-cuda-test-gy2p08y2/vm-8ad96cf19955468d90637b6529c4dbcb.log"
+    ]
+  },
+  "worker_reaped": true,
+  "mode": "local CUDA Runtime/Driver and native cuBLAS compatibility"
+}

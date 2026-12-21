@@ -184,6 +184,20 @@ pub struct Machine {
 }
 
 impl Machine {
+    pub(crate) fn save_cuda(&mut self, path: &Path) -> Result<()> {
+        if let Some(device) = self.dxg.as_mut() {
+            device.save_snapshot(std::fs::File::create(path)?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_cuda(&mut self, path: &Path) -> Result<()> {
+        if let Some(device) = self.dxg.as_mut() {
+            device.restore_snapshot(std::fs::File::open(path)?, &self.memory)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn restore_optical(&mut self, optical: Channel) {
         self.ide[1] = optical;
     }

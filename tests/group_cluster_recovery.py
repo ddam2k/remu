@@ -409,6 +409,40 @@ def main():
                         call("DELETE",f"ingresses/{rule_id}",status=204)
                         call("DELETE",f"service-groups/{elastic_id}",status=(202,204))
                         wait(lambda:call("GET",f"service-groups/{elastic_id}",status=404)[0]==404,"elastic service still exists")
+                        # A health-checked warm VM is restarted with the same ID,
+                        # then scaled from its immutable execution snapshot.
+                        call("PUT",f"groups/{group}/nodes",{"mode":"all","node_ids":[]},actor="admin")
+                        call("PUT",f"groups/{group}/quota",{**limit,"vms":2,"disk_bytes":8<<30},actor="admin")
+                        live={**elastic,"name":"live-replicas","live_snapshot":True,
+                              "readiness":{"type":"http_get","port":8080,"path":"/"},
+                              "autoscale":{"min":1,"max":1,"scale_in_delay_secs":1}}
+                        live_id=call("POST","service-groups",live,group=group,status=201)[1]["name"]
+                        def live_status():
+                            return call("GET",f"service-groups/{live_id}")[1]
+                        first_member=wait(lambda:next(iter(live_status()["members"]),None),"warm VM not created",seconds=60)
+                        wait(lambda:live_status().get("snapshot_phase")=="ready" and live_status()["members"][0]["ready"],"warm VM did not restart from automatic snapshot",seconds=180)
+                        automatic=live_status()["automatic_snapshot_id"]
+                        assert live_status()["members"][0]["vm_id"]==first_member["vm_id"]
+                        assert live_status()["members"][0]["address"]==first_member["address"]
+                        assert call("GET",f"vms/{first_member['vm_id']}")[1]["snapshot_base"]==automatic
+                        assert call("GET",f"snapshots/{automatic}")[1]["system_managed"]
+                        call("DELETE",f"snapshots/{automatic}",status=409)
+                        call("PUT",f"service-groups/{live_id}/scale",{"replicas":2},group=group,status=202)
+                        wait(lambda:len(live_status()["members"])==2 and all(m["ready"] for m in live_status()["members"]),"snapshot clone did not pass HTTP health check",seconds=90)
+                        assert len({m["address"] for m in live_status()["members"]})==2
+                        assert all(call("GET",f"vms/{m['vm_id']}")[1]["snapshot_base"]==automatic for m in live_status()["members"])
+                        call("PUT",f"service-groups/{live_id}/scale",{"replicas":1},group=group,status=202)
+                        wait(lambda:len(live_status()["members"])==1,"live replicas did not scale down",seconds=90)
+                        assert live_status()["members"][0]["vm_id"]==first_member["vm_id"]
+                        assert live_status()["automatic_snapshot_id"]==automatic
+                        call("PUT",f"service-groups/{live_id}/scale",{"replicas":2},group=group,status=202)
+                        wait(lambda:len(live_status()["members"])==2 and all(m["ready"] for m in live_status()["members"]),"automatic snapshot was not reused",seconds=90)
+                        assert live_status()["automatic_snapshot_id"]==automatic
+                        call("DELETE",f"service-groups/{live_id}",status=(202,204))
+                        wait(lambda:call("GET",f"service-groups/{live_id}",status=(200,404))[0]==404,"live service was not deleted",seconds=90)
+                        call("GET",f"snapshots/{automatic}",status=404)
+                        call("PUT",f"groups/{group}/quota",{**limit,"disk_bytes":4<<30},actor="admin")
+                        call("PUT",f"groups/{group}/nodes",{"mode":"selected","node_ids":["node-b"]},actor="admin")
                         call("DELETE","resources/artifacts/"+initrd["id"],status=204)
                         print("PASS demand-driven service scale-out, idle scale-in and quota recovery")
                     nat_port=int(address().rsplit(":",1)[1])

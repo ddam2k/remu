@@ -231,7 +231,7 @@ async function loadSnapshots() {
   try {
     const items = await remu('snapshots',{headers:createHeaders()})
     if(version!==snapshotOptionsVersion)return
-    snapshots.value = items.filter(item => item.state === 'complete' && item.node===createNode.value && (!groupAccess.enabled||item.group_use===true))
+    snapshots.value = items.filter(item => item.state === 'complete' && !item.system_managed && item.node===createNode.value && (!groupAccess.enabled||item.group_use===true))
   } catch (e) { if(version===snapshotOptionsVersion)snapshotsError.value = e.message }
   finally { if(version===snapshotOptionsVersion)snapshotsLoading.value = false }
 }

@@ -28,6 +28,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub(super) struct TcpProbe {
     port: u16,
+    #[serde(default)]
+    path: String,
 }
 
 #[derive(Serialize)]
@@ -41,11 +43,16 @@ pub(super) async fn tcp_probe(
     UrlPath(id): UrlPath<String>,
     Json(probe): Json<TcpProbe>,
 ) -> Http<Json<ProbeStatus>> {
-    if probe.port == 0 {
+    if probe.port == 0 || (!probe.path.is_empty() && !crate::api::valid_health_path(&probe.path)) {
         return Err(bad("invalid readiness port"));
     }
     let entry = app.guest(&headers, &id)?;
-    let (server, _client) = UnixStream::pair().map_err(internal)?;
+    let (server, client) = UnixStream::pair().map_err(internal)?;
+    // The virtual TCP pump runs with the machine lock held. It must never
+    // block waiting for a probe client to write or close while the guest
+    // still needs to execute to produce the HTTP response.
+    server.set_nonblocking(true).map_err(internal)?;
+    client.set_nonblocking(true).map_err(internal)?;
     let (route, receipt) = RoutedTcp::new(ProxyStream::Local(server), probe.port);
     {
         let mut state = entry.state.lock().unwrap();
@@ -58,7 +65,22 @@ pub(super) async fn tcp_probe(
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         match receipt.state() {
-            Delivery::Connected | Delivery::Closed => return Ok(Json(ProbeStatus { ready: true })),
+            Delivery::Connected | Delivery::Closed => {
+                if !probe.path.is_empty() {
+                    let stream = tokio::net::UnixStream::from_std(client).map_err(internal)?;
+                    if !matches!(
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            http_ready(stream, &probe.path)
+                        )
+                        .await,
+                        Ok(Ok(true))
+                    ) {
+                        return Err(conflict("guest HTTP readiness check failed"));
+                    }
+                }
+                return Ok(Json(ProbeStatus { ready: true }));
+            }
             Delivery::Retry | Delivery::Cancelled => {
                 return Err(conflict("guest TCP service is unavailable"));
             }
@@ -67,6 +89,59 @@ pub(super) async fn tcp_probe(
     }
     receipt.cancel_pending();
     Err(conflict("guest TCP readiness timed out"))
+}
+
+async fn http_ready(mut stream: tokio::net::UnixStream, path: &str) -> std::io::Result<bool> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    let mut line = Vec::new();
+    while line.len() < 1024 {
+        let byte = stream.read_u8().await?;
+        if byte == b'\n' {
+            let mut fields = std::str::from_utf8(&line)
+                .unwrap_or_default()
+                .split_ascii_whitespace();
+            return Ok(fields
+                .next()
+                .is_some_and(|version| version.starts_with("HTTP/1."))
+                && fields
+                    .next()
+                    .and_then(|code| code.parse::<u16>().ok())
+                    .is_some_and(|code| (200..300).contains(&code)));
+        }
+        line.push(byte);
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn readiness_requires_successful_http_response() -> Result<()> {
+        for (response, expected) in [
+            ("HTTP/1.1 200 OK\r\n", true),
+            ("HTTP/1.1 503 Starting\r\n", false),
+        ] {
+            let (client, mut guest) = tokio::net::UnixStream::pair()?;
+            let guest = tokio::spawn(async move {
+                let prefix = b"GET /health HTTP/1.1\r\n";
+                let mut request = vec![0; prefix.len()];
+                guest.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, prefix);
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(guest.read_u8().await.unwrap());
+                }
+                guest.write_all(response.as_bytes()).await.unwrap();
+            });
+            assert_eq!(http_ready(client, "/health").await?, expected);
+            guest.await?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn resources(
@@ -84,11 +159,14 @@ pub(super) async fn resources(
             disk_free_bytes: 0,
             guests: Vec::new(),
             dxg_proxy_available: false,
-            gpu_devices: crate::gpu::inventory().into_iter().map(|mut device| {
-                device.available = false;
-                device.reason = "VM hosting is disabled on this networkonly node".into();
-                device
-            }).collect(),
+            gpu_devices: crate::gpu::inventory()
+                .into_iter()
+                .map(|mut device| {
+                    device.available = false;
+                    device.reason = "VM hosting is disabled on this networkonly node".into();
+                    device
+                })
+                .collect(),
             forwards: app.0.lans.forward_loads(),
         }));
     }
@@ -117,11 +195,21 @@ pub(super) async fn resources(
         .map(|entry| entry.state.lock().unwrap().guest())
         .collect();
     let mut gpu_devices = crate::gpu::inventory();
-    let occupied: std::collections::BTreeSet<_> = gpu_devices.iter()
-        .filter(|device| guests.iter().any(|guest| !guest.state.finished() && guest.gpu_devices.contains(&device.address)))
-        .filter_map(|device| device.iommu_group.clone()).collect();
+    let occupied: std::collections::BTreeSet<_> = gpu_devices
+        .iter()
+        .filter(|device| {
+            guests
+                .iter()
+                .any(|guest| !guest.state.finished() && guest.gpu_devices.contains(&device.address))
+        })
+        .filter_map(|device| device.iommu_group.clone())
+        .collect();
     for device in &mut gpu_devices {
-        if device.iommu_group.as_ref().is_some_and(|group| occupied.contains(group)) {
+        if device
+            .iommu_group
+            .as_ref()
+            .is_some_and(|group| occupied.contains(group))
+        {
             device.available = false;
             device.reason = "IOMMU group is assigned to an active VM".into();
         }

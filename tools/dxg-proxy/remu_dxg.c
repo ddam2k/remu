@@ -20,6 +20,12 @@
 
 #define REMU_DXG_ID 0xff00
 #define REMU_DXG_VERSION 1
+#define REMU_CUDA_VERSION 4
+#define REMU_CUDA_IOCTL _IOWR('R', 0x40, struct dxg_packet)
+#define REMU_CUDA_STAGING_IOCTL _IOW('R', 0x41, struct cuda_staging_user)
+#define CUDA_STAGING_SETUP 22
+#define CUDA_STAGING_SIZE ((32UL << 20) + (64UL << 10))
+#define CUDA_WIRE_PAGE 4096UL
 #define MAX_MESSAGE (256 * 1024)
 #define MAX_REFS 196
 #define FENCE_BASE (128ULL << 30)
@@ -33,12 +39,20 @@ struct dxg_packet {
 	u8 body[];
 };
 
+struct cuda_staging_user {
+	u64 address;
+	u64 size;
+};
+
 struct dxg_client {
 	struct virtqueue *queue;
 	struct mutex lock;
 	struct completion completion;
 	struct miscdevice misc;
 	bool connected;
+	bool cuda_ready;
+	struct dxg_pin *cuda_pin;
+	struct dxg_packet *cuda_reset_request, *cuda_reset_response;
 	pid_t owner;
 	unsigned int opens;
 	struct list_head pins;
@@ -397,6 +411,125 @@ static void release_destroyed_pins(struct transaction *tx, unsigned int command)
 	}
 }
 
+/* Pin ordinary guest RAM once, using the same page-list transport as DXG. */
+static long cuda_staging_setup(void __user *user)
+{
+	struct cuda_staging_user staging;
+	struct dxg_packet *request = NULL, *response = NULL;
+	struct dxg_pin *pin = NULL;
+	const unsigned int count = CUDA_STAGING_SIZE / PAGE_SIZE;
+	const size_t size = 8 + CUDA_STAGING_SIZE / CUDA_WIRE_PAGE * 8;
+	const size_t total = sizeof(*request) + size;
+	unsigned int i, j, index = 0;
+	long pinned, ret = -ENOMEM;
+	if (copy_from_user(&staging, user, sizeof(staging)))
+		return -EFAULT;
+	if (!staging.address || staging.address & ~PAGE_MASK || staging.size != CUDA_STAGING_SIZE ||
+	    !access_ok(u64_to_user_ptr(staging.address), staging.size))
+		return -EINVAL;
+	request = kzalloc(total, GFP_KERNEL);
+	response = kzalloc(total, GFP_KERNEL);
+	pin = kzalloc(sizeof(*pin), GFP_KERNEL);
+	if (!request || !response || !pin)
+		goto out;
+	pin->pages = kvcalloc(count, sizeof(*pin->pages), GFP_KERNEL);
+	if (!pin->pages)
+		goto out;
+	pinned = pin_user_pages_fast(staging.address, count, FOLL_WRITE | FOLL_LONGTERM, pin->pages);
+	if (pinned != count) {
+		if (pinned > 0)
+			pin->count = pinned;
+		ret = pinned < 0 ? pinned : -EFAULT;
+		goto out;
+	}
+	pin->count = count;
+	request->command = CUDA_STAGING_SETUP;
+	request->size = size;
+	request->version = REMU_CUDA_VERSION;
+	put64(request->body, 0, CUDA_STAGING_SIZE);
+	for (i = 0; i < count; i++)
+		for (j = 0; j < PAGE_SIZE / CUDA_WIRE_PAGE; j++)
+			put64(request->body, 8 + 8 * index++, page_to_phys(pin->pages[i]) + j * CUDA_WIRE_PAGE);
+	mutex_lock(&client.lock);
+	if (client.owner != task_tgid_nr(current))
+		ret = -EPERM;
+	else if (client.cuda_pin)
+		ret = -EBUSY;
+	else {
+		/* Keep the pins until file release even if the setup response is lost. */
+		client.cuda_pin = pin;
+		pin = NULL;
+		ret = transfer(request, response, total);
+		if (!ret && response->command == request->command && response->size == request->size &&
+		    response->version == request->version)
+			client.cuda_ready = true;
+		else if (!ret)
+			ret = -EIO;
+		/* Reserve the same DMA-safe buffers for reset even under memory pressure. */
+		client.cuda_reset_request = request;
+		client.cuda_reset_response = response;
+		request = NULL;
+		response = NULL;
+	}
+	mutex_unlock(&client.lock);
+out:
+	if (pin) {
+		if (pin->count)
+			free_pin(pin);
+		else {
+			kvfree(pin->pages);
+			kfree(pin);
+		}
+	}
+	kfree(request);
+	kfree(response);
+	return ret;
+}
+
+/* CUDA API control payloads contain no guest pointers. */
+static long cuda_ioctl(void __user *user)
+{
+	struct dxg_packet header, *request, *response;
+	size_t total;
+	long ret = -ENOMEM;
+
+	if (copy_from_user(&header, user, sizeof(header)))
+		return -EFAULT;
+	if (header.version != REMU_CUDA_VERSION || header.size > MAX_MESSAGE - sizeof(header))
+		return -EINVAL;
+	total = sizeof(header) + header.size;
+	request = memdup_user(user, total);
+	if (IS_ERR(request))
+		return PTR_ERR(request);
+	response = kzalloc(total, GFP_KERNEL);
+	if (!response)
+		goto out;
+	if (request->size != header.size || request->version != REMU_CUDA_VERSION || !request->command ||
+	    request->command == CUDA_STAGING_SETUP) {
+		ret = -EINVAL;
+		goto out;
+	}
+	mutex_lock(&client.lock);
+	if (client.owner != task_tgid_nr(current) || !client.cuda_ready)
+		ret = -EPERM;
+	else
+		ret = transfer(request, response, total);
+	mutex_unlock(&client.lock);
+	if (ret >= 0) {
+		if (response->size != request->size || response->version != request->version ||
+		    response->command != request->command)
+			ret = -EIO;
+		else if (copy_to_user(user, response, total))
+			ret = -EFAULT;
+		else
+			ret = 0;
+	}
+out:
+	kfree(response);
+	kfree(request);
+	return ret;
+}
+
 static long dxg_ioctl(struct file *file, unsigned int command, unsigned long arg)
 {
 	struct transaction tx = {0};
@@ -405,6 +538,10 @@ static long dxg_ioctl(struct file *file, unsigned int command, unsigned long arg
 	size_t size = _IOC_SIZE(command), offset = 0;
 	unsigned int i;
 	long ret = -EINVAL;
+	if (command == REMU_CUDA_IOCTL)
+		return cuda_ioctl(user);
+	if (command == REMU_CUDA_STAGING_IOCTL)
+		return cuda_staging_setup(user);
 
 	switch (command) {
 	case 0xc00c4701:	/* OpenAdapterFromLuid */
@@ -554,11 +691,23 @@ static int dxg_release(struct inode *inode, struct file *file)
 	struct dxg_pin *pin, *next;
 	mutex_lock(&client.lock);
 	if (client.opens && !--client.opens) {
-		struct dxg_packet *request = kzalloc(sizeof(*request), GFP_KERNEL);
-		struct dxg_packet *response = kzalloc(sizeof(*response), GFP_KERNEL);
+		struct dxg_packet *request = client.cuda_reset_request;
+		struct dxg_packet *response = client.cuda_reset_response;
+		client.cuda_reset_request = NULL;
+		client.cuda_reset_response = NULL;
+		if (!request)
+			request = kzalloc(sizeof(*request), GFP_KERNEL);
+		if (!response)
+			response = kzalloc(sizeof(*response), GFP_KERNEL);
 		if (request && response) {
+			memset(request, 0, sizeof(*request));
+			memset(response, 0, sizeof(*response));
 			request->version = REMU_DXG_VERSION;
-			transfer(request, response, sizeof(*request));
+			if (transfer(request, response, sizeof(*request)) < 0 &&
+			    client.cuda_pin && client.connected) {
+				client.connected = false;
+				virtio_reset_device(client.queue->vdev);
+			}
 		}
 		kfree(request);
 		kfree(response);
@@ -567,6 +716,11 @@ static int dxg_release(struct inode *inode, struct file *file)
 			free_pin(pin);
 		}
 		release_fences(0, 0);
+		if (client.cuda_pin) {
+			free_pin(client.cuda_pin);
+			client.cuda_pin = NULL;
+		}
+		client.cuda_ready = false;
 		client.owner = 0;
 	}
 	mutex_unlock(&client.lock);

@@ -339,7 +339,7 @@ impl Virtio {
         &mut self,
         memory: &mut Memory,
         command: u8,
-        proxy: &mut crate::dxg::Proxy,
+        proxy: &mut crate::dxg::Backend,
     ) {
         if !self.ready(command) {
             return;

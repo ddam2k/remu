@@ -25,7 +25,7 @@ Go 서버는 `combined` 또는 `controller` 역할의 **클러스터 관리 API*
 Bochs VBE 그래픽 장치는 게스트가 비디오 메모리에 직접 쓰며 변경 사각형을 장치 이벤트로 알려주지 않는다. 화면 WebSocket 연결이 있을 때만 KVM 비디오 메모리 슬롯 10의 더티 페이지 기록을 켠다. 보이는 VRAM 페이지의 쓰기나 화면 모드 변경이 없으면 프레임 캡처와 타일 비교를 건너뛴다. 더티 페이지가 있으면 캡처한 프레임의 각 픽셀 행을 이전 프레임과 바이트 슬라이스로 비교하고, 바뀐 행에서만 타일별 바이트 슬라이스를 비교한다. 연결이 없으면 더티 기록을 끄며, KVM 조회가 실패하면 기존 전체 캡처 방식으로 전환한다. 기존 HTTP delta API는 클라이언트가 보관하는 타일 해시를 사용한다.
 
 VM 생성 화면에서 VRAM 16·32·64 MiB와 최대 해상도를 선택한다. 기본값은 16 MiB·1920×1080이다. 선택 가능한 해상도는 VRAM 단계에 맞춰 제한하고, VM 상세 화면에 저장된 값을 표시한다. 중지·실패한 그래픽 VM은 상세 화면에서 이 값을 바꾸고 다음 시작에 적용한다. 최대 해상도는 가상 모니터 EDID의 권장 해상도로도 전달되지만 실제 출력 크기는 게스트가 결정한다. 실행 중 하드웨어 설정 변경은 지원하지 않는다.
-| 스냅샷 | 전체·증분 생성, 클러스터 전체·VM별 목록, 상세·상태 조회, 안전한 삭제, 디스크 템플릿으로 새 VM 생성 | `POST /v1/vms/{vm}/snapshots`, `GET/DELETE /v1/snapshots[/{id}]`, `POST /v1/vms`의 `snapshot_template_id` | 새 스냅샷의 소유 VM과 생성 시각을 디스크에 보존. 템플릿은 디스크 콜드 부팅이며 RAM 복원이 아님. RBD·CephFS·일부 UEFI VM 등은 `can_snapshot=false` |
+| 스냅샷 | 전체·증분 생성, 클러스터 전체·VM별 목록, 상세·상태 조회, 안전한 삭제, 디스크 템플릿 또는 CUDA 실행 상태로 새 VM 생성 | `POST /v1/vms/{vm}/snapshots`, `GET/DELETE /v1/snapshots[/{id}]`, `POST /v1/vms`의 `snapshot_template_id`, `snapshot_memory_clone` | CUDA 실행 상태 복제는 지원되는 전체 스냅샷에서 동일 노드·네트워크 없음 조건으로 선택한다. 일반 템플릿은 디스크 콜드 부팅을 수행한다. |
 | 클러스터 네트워크 | LAN 목록·상세·생성, CIDR/MTU/NAT 게이트웨이, 노드별 적용 상태 | `GET/POST /v1/networks`, `GET /v1/networks/{network}` | 수정·삭제 API 없음. `default` LAN은 자동 생성 |
 | 포트 포워딩 | TCP/UDP 규칙 목록·상세·생성·대상 수정·삭제, 노드별 적용 상태 | `GET/POST /v1/network-forwards`, `GET/PUT/DELETE /v1/network-forwards/{name}` | UDP는 고정 LAN IP 대상만 지원. 프로토콜·포트·대상 LAN 변경은 삭제 후 재생성 필요 |
 | 가상 라우터 | 인터페이스, 경로 광고, 방화벽 규칙, 소유 노드, 적용 상태 관리 | `GET/POST /v1/routers`, `GET/PUT/DELETE /v1/routers/{name}`, `GET /v1/routers/{name}/nodes` | NAT가 꺼진 클러스터 LAN에 연결 |

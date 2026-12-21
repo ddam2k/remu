@@ -1,7 +1,8 @@
-//! Experimental VirtIO transport for the WSL /dev/dxg userspace ABI.
+//! Experimental VirtIO GPU transport for DXG and CUDA API proxy backends.
 //!
 //! The protocol carries a Dxg ioctl argument and its pointed-to buffers.
 //! Pointers on the wire are offsets within the packet, never host addresses.
+mod cuda;
 mod worker;
 
 use crate::{
@@ -12,6 +13,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{Read, Write},
     sync::Arc,
 };
 use worker::Worker;
@@ -33,28 +36,114 @@ const CHANGE_VIDEO_MEMORY_RESERVATION: u32 = 0xc0204716;
 const MIB: u64 = 1024 * 1024;
 
 pub(crate) fn available() -> Result<()> {
-    ensure!(cfg!(target_arch = "x86_64"), "DXG proxy requires x86-64");
+    ensure!(cfg!(target_arch = "x86_64"), "GPU proxy VMM requires x86-64");
     ensure!(
         std::env::var_os("REMU_EXPERIMENTAL_DXG_PROXY").as_deref() == Some("1".as_ref()),
         "experimental DXG proxy requires REMU_EXPERIMENTAL_DXG_PROXY=1"
     );
-    ensure!(
-        std::path::Path::new("/dev/dxg").exists(),
-        "WSL /dev/dxg is unavailable"
-    );
+    ensure!(std::env::var_os("REMU_CUDA_PROXY_SOCKET").is_none(),
+        "REMU_CUDA_PROXY_SOCKET was removed; configure REMU_CUDA_PROXY_WORKER for local CUDA");
+    if let Some(path) = cuda::worker_path() {
+        cuda::available(&path)?;
+    } else {
+        ensure!(
+            std::path::Path::new("/dev/dxg").exists(),
+            "WSL /dev/dxg is unavailable"
+        );
+    }
     Ok(())
 }
 
 pub(crate) struct Device {
     pci: [u8; 256],
     queue: Virtio,
-    proxy: Proxy,
+    proxy: Backend,
+}
+
+pub(crate) fn snapshot_available() -> bool {
+    cuda::snapshot_available()
+}
+
+#[derive(serde::Serialize)]
+struct SnapshotRef<'a> {
+    pci: &'a [u8],
+    queue: &'a Virtio,
+    offsets: &'a [u64],
+}
+
+#[derive(serde::Deserialize)]
+struct SnapshotDevice {
+    pci: Vec<u8>,
+    queue: Virtio,
+    offsets: Vec<u64>,
+}
+
+pub(crate) enum Backend {
+    Dxg(Proxy),
+    Cuda(cuda::Proxy),
+}
+
+impl Backend {
+    pub(crate) fn request(&mut self, packet: &mut [u8], memory: &Memory) {
+        match self {
+            Self::Dxg(proxy) => proxy.request(packet, memory),
+            Self::Cuda(proxy) => proxy.request(packet, memory),
+        }
+    }
 }
 
 impl Device {
+    pub(crate) fn save_snapshot(&mut self, mut file: File) -> Result<()> {
+        let Backend::Cuda(proxy) = &mut self.proxy else { anyhow::bail!("DXG snapshots are unsupported") };
+        ensure!(snapshot_available(), "CUDA cold snapshots are disabled");
+        let metadata = serde_json::to_vec(&SnapshotRef { pci: &self.pci, queue: &self.queue, offsets: proxy.snapshot_offsets()? })?;
+        file.write_all(b"RMUGPU01")?;
+        file.write_all(&(metadata.len() as u64).to_le_bytes())?;
+        file.write_all(&metadata)?;
+        proxy.save_snapshot(&file)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    pub(crate) fn restore_snapshot(&mut self, mut file: File, memory: &Memory) -> Result<()> {
+        let Backend::Cuda(proxy) = &mut self.proxy else { anyhow::bail!("DXG snapshots are unsupported") };
+        ensure!(snapshot_available(), "CUDA cold snapshots are disabled");
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header)?;
+        ensure!(&header[..8] == b"RMUGPU01", "invalid GPU snapshot header");
+        let len = le64(&header, 8);
+        ensure!(len <= 1 << 20, "GPU snapshot metadata is too large");
+        let mut metadata = vec![0; len as usize];
+        file.read_exact(&mut metadata)?;
+        let saved: SnapshotDevice = serde_json::from_slice(&metadata)?;
+        ensure!(saved.pci.len() == 256 && le32(&saved.pci,0) == 0x103f1af4, "invalid CUDA saved PCI device");
+        proxy.restore_snapshot(&file, memory, saved.offsets)?;
+        self.pci.copy_from_slice(&saved.pci);
+        self.queue = saved.queue;
+        Ok(())
+    }
+
     pub(crate) fn open(max_mib: u32, fixed_mib: u32) -> Result<Self> {
         available()?;
-        let worker = Worker::open()?;
+        let proxy = if let Some(path) = cuda::worker_path() {
+            ensure!(
+                max_mib == 0 && fixed_mib == 0,
+                "CUDA API proxy does not support DXG VRAM reservation/limits"
+            );
+            Backend::Cuda(cuda::Proxy::new(path)?)
+        } else {
+            Backend::Dxg(Proxy {
+                worker: Worker::open()?,
+                vm: None,
+                fences: Vec::new(),
+                contexts: BTreeMap::new(),
+                allocations: BTreeMap::new(),
+                devices: BTreeMap::new(),
+                max_vram: u64::from(if max_mib == 0 { fixed_mib } else { max_mib }) * MIB,
+                fixed_vram: u64::from(fixed_mib) * MIB,
+                reserved_adapter: None,
+            })
+        };
         let mut pci = [0; 256];
         p32(&mut pci, 0, 0x103f1af4);
         p32(&mut pci, 0x10, 0xc601);
@@ -67,22 +156,14 @@ impl Device {
         Ok(Self {
             pci,
             queue: Virtio::default(),
-            proxy: Proxy {
-                worker,
-                vm: None,
-                fences: Vec::new(),
-                contexts: BTreeMap::new(),
-                allocations: BTreeMap::new(),
-                devices: BTreeMap::new(),
-                max_vram: u64::from(if max_mib == 0 { fixed_mib } else { max_mib }) * MIB,
-                fixed_vram: u64::from(fixed_mib) * MIB,
-                reserved_adapter: None,
-            },
+            proxy,
         })
     }
 
     pub(crate) fn attach_vm(&mut self, vm: Arc<kvm_ioctls::VmFd>) {
-        self.proxy.vm = Some(vm);
+        if let Backend::Dxg(proxy) = &mut self.proxy {
+            proxy.vm = Some(vm);
+        }
     }
 
     pub(crate) fn config(&mut self, offset: usize, bytes: &mut [u8], write: bool) {
@@ -124,6 +205,14 @@ impl Device {
             return None;
         }
         let offset = (port - base) as usize;
+        if offset == 18
+            && width == 1
+            && write
+            && value == 0
+            && let Backend::Cuda(proxy) = &mut self.proxy
+        {
+            proxy.reset();
+        }
         let result = self.queue.io(
             Kind::Dxg,
             offset,

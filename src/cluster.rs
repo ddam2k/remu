@@ -323,6 +323,8 @@ pub struct ServiceGroupConfig {
     pub boot: Option<Boot>,
     #[serde(default)]
     pub readiness: Option<GroupReadiness>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live_snapshot: bool,
     pub autoscale: GroupAutoscale,
 }
 
@@ -336,6 +338,8 @@ pub struct GroupReadiness {
     #[serde(rename = "type")]
     pub kind: String,
     pub port: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -346,6 +350,12 @@ pub struct ServiceGroupMember {
     pub ready: bool,
     pub draining: bool,
     pub address: Option<Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cow_ram_private_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cow_ram_pss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_allocated_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -355,6 +365,12 @@ pub struct ServiceGroupStatus {
     pub members: Vec<ServiceGroupMember>,
     pub error: Option<String>,
     pub deleting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_vm_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]

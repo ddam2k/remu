@@ -13,7 +13,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use subtle::ConstantTimeEq;
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -146,6 +146,7 @@ pub(super) fn router(controller: Controller) -> Router {
             "/v1/service-groups/{group}",
             get(service_group_show).delete(service_group_delete),
         )
+        .route("/v1/service-groups/{group}/scale", axum::routing::put(service_group_scale))
         .route(
             "/v1/storage/raw/{node}",
             get(raw_collection).post(raw_collection),
@@ -333,6 +334,7 @@ async fn all_snapshots(controller: &Controller) -> Http<Vec<api::Snapshot>> {
             .then_with(|| b.id.cmp(&a.id))
     });
     access::reconcile_snapshots(controller, &snapshots, None).await?;
+    mark_automatic_snapshots(controller, &mut snapshots).await?;
     Ok(snapshots)
 }
 
@@ -356,7 +358,24 @@ async fn snapshots_on_node(controller: &Controller, node: &str) -> Http<Vec<api:
         item.node = node.to_owned();
     }
     access::reconcile_snapshots(controller, &items, Some(node)).await?;
+    mark_automatic_snapshots(controller, &mut items).await?;
     Ok(items)
+}
+
+async fn mark_automatic_snapshots(controller: &Controller, snapshots: &mut [api::Snapshot]) -> Http<()> {
+    let slot = controller.read_db().await.map_err(internal)?;
+    let ids: HashSet<String> = slot.client().query("SELECT automatic_snapshot_id FROM remu_cluster_service_group WHERE cluster=$1 AND automatic_snapshot_id IS NOT NULL", &[&controller.0.name]).await.map_err(internal)?.into_iter().map(|row| row.get(0)).collect();
+    for snapshot in snapshots { snapshot.system_managed = ids.contains(&snapshot.id); }
+    Ok(())
+}
+
+async fn reject_automatic_snapshot(controller: &Controller, id: &str) -> Http<()> {
+    if id.is_empty() { return Ok(()); }
+    let slot = controller.read_db().await.map_err(internal)?;
+    if slot.client().query_opt("SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND automatic_snapshot_id=$2", &[&controller.0.name,&id]).await.map_err(internal)?.is_some() {
+        return Err(conflict("automatic snapshot is managed by its service group"));
+    }
+    Ok(())
 }
 
 async fn find_snapshot(controller: &Controller, id: &str) -> Http<api::Snapshot> {
@@ -440,7 +459,7 @@ async fn snapshot_delete(
         .unwrap()
         .query_opt(
             "SELECT 1 FROM remu_cluster_service_group
-             WHERE cluster=$1 AND config->>'snapshot_id'=$2 AND NOT deleting LIMIT 1",
+              WHERE cluster=$1 AND (config->>'snapshot_id'=$2 OR automatic_snapshot_id=$2) LIMIT 1",
             &[&controller.0.name, &id],
         )
         .await
@@ -670,6 +689,7 @@ async fn raw_overlay_create(
             api::NodeOverlaySource::Raw { name }
         }
         api::OverlaySource::Snapshot { id, node } if api::valid_snapshot_id(&id) => {
+            reject_automatic_snapshot(&controller, &id).await?;
             let source = raw_node(&controller, &node).await?;
             let disk = controller
                 .prepare_snapshot_disk(&source, &target, &id)
@@ -1932,7 +1952,7 @@ async fn service_group_list(
     let client = slot.client();
     let rows = client
         .query(
-            "SELECT config,error,deleting FROM remu_cluster_service_group
+            "SELECT config,error,deleting,automatic_snapshot_id,snapshot_phase,automatic_snapshot_vm FROM remu_cluster_service_group
         WHERE cluster=$1 ORDER BY name",
             &[&controller.0.name],
         )
@@ -1942,7 +1962,7 @@ async fn service_group_list(
     for member in client
         .query(
             "SELECT m.vm_id,vm.node,vm.guest->>'state',m.ready,m.draining,
-            vm.guest->'lan'->>'address',m.group_name FROM remu_cluster_service_member m
+             vm.guest->'lan'->>'address',m.group_name,vm.guest FROM remu_cluster_service_member m
          JOIN remu_cluster_vm vm ON vm.cluster=m.cluster AND vm.id=m.vm_id
          WHERE m.cluster=$1 ORDER BY m.group_name,m.member_index",
             &[&controller.0.name],
@@ -1963,7 +1983,9 @@ async fn service_group_list(
             config,
             members: members
                 .into_iter()
-                .map(|member| ServiceGroupMember {
+                .map(|member| {
+                    let guest: serde_json::Value = member.get(7);
+                    ServiceGroupMember {
                     vm_id: member.get(0),
                     node: member.get(1),
                     state: member.get(2),
@@ -1972,10 +1994,16 @@ async fn service_group_list(
                     address: member
                         .get::<_, Option<String>>(5)
                         .and_then(|ip| ip.parse().ok()),
-                })
+                    cow_ram_private_bytes: guest["cow_ram_private_bytes"].as_u64(),
+                    cow_ram_pss_bytes: guest["cow_ram_pss_bytes"].as_u64(),
+                    disk_allocated_bytes: guest["disk_allocated_bytes"].as_u64(),
+                }})
                 .collect(),
             error: row.get(1),
             deleting: row.get(2),
+            automatic_snapshot_id: row.get(3),
+            snapshot_phase: row.get(4),
+            original_vm_id: row.get(5),
         });
     }
     Ok(Json(groups))
@@ -2021,6 +2049,10 @@ async fn service_group_create(
     if !config.snapshot_id.is_empty() && !api::valid_snapshot_id(&config.snapshot_id) {
         return Err(bad("invalid snapshot ID"));
     }
+    reject_automatic_snapshot(&controller, &config.snapshot_id).await?;
+    if config.live_snapshot && config.autoscale.min == 0 {
+        return Err(bad("live snapshot groups require at least one replica"));
+    }
     if let Some(boot) = &mut config.boot {
         if boot.cloud_init.is_some() {
             return Err(bad("cloud-init is supported for individual VM creation"));
@@ -2030,6 +2062,9 @@ async fn service_group_create(
         }
         boot.memory_stats |= config.autoscale.memory_target_percent != 0;
         boot::validate(boot).map_err(|error| bad(error.to_string()))?;
+        if config.live_snapshot && (!boot::can_snapshot(boot) || boot.no_network || boot.fast_boot) {
+            return Err(bad("live snapshot groups require a snapshot-compatible direct kernel boot with VirtIO networking"));
+        }
         if crate::rbd::is_uri(&boot.disk) {
             return Err(bad("RBD service group templates are not supported"));
         }
@@ -2037,9 +2072,14 @@ async fn service_group_create(
     let readiness = config.readiness.get_or_insert(GroupReadiness {
         kind: "tcp_connect".into(),
         port: config.guest_port,
+        path: String::new(),
     });
-    if readiness.kind != "tcp_connect" || readiness.port == 0 {
-        return Err(bad("only TCP connect readiness is supported"));
+    if readiness.port == 0 || !match readiness.kind.as_str() {
+        "tcp_connect" => readiness.path.is_empty(),
+        "http_get" => crate::api::valid_health_path(&readiness.path),
+        _ => false,
+    } {
+        return Err(bad("invalid TCP or HTTP readiness check"));
     }
     let mut slot = controller.db().await.map_err(internal)?;
     let tx = slot
@@ -2082,14 +2122,22 @@ async fn service_group_create(
     {
         return Err(bad("source node is not registered"));
     }
+    if config.live_snapshot
+        && let Some(resource) = access::resource(&tx, &controller.0.name, "service_group", &config.name).await.map_err(internal)?
+        && let Some(allowed) = access::allowed_nodes(&tx, &controller.0.name, &resource.group).await?
+        && !allowed.contains(&config.source_node)
+    {
+        return Err(conflict("live snapshot source node is outside the group's allowed placement"));
+    }
     tx.execute(
-        "INSERT INTO remu_cluster_service_group(cluster,name,config,source_node)
-        VALUES($1,$2,$3,$4)",
+        "INSERT INTO remu_cluster_service_group(cluster,name,config,source_node,snapshot_phase)
+        VALUES($1,$2,$3,$4,CASE WHEN $5 THEN 'warming' ELSE NULL END)",
         &[
             &controller.0.name,
             &config.name,
             &serde_json::to_value(&config).map_err(internal)?,
             &config.source_node,
+            &config.live_snapshot,
         ],
     )
     .await
@@ -2098,12 +2146,42 @@ async fn service_group_create(
     Ok((
         StatusCode::CREATED,
         Json(ServiceGroupStatus {
+            snapshot_phase: config.live_snapshot.then(|| "warming".into()),
             config,
             members: Vec::new(),
             error: None,
             deleting: false,
+            automatic_snapshot_id: None,
+            original_vm_id: None,
         }),
     ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupScale {
+    replicas: u16,
+}
+
+async fn service_group_scale(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(group): Path<String>,
+    Json(scale): Json<GroupScale>,
+) -> Http<StatusCode> {
+    auth(&controller, &headers)?;
+    access::check_resource(&controller, "service_group", &group, "manage").await?;
+    if !(1..=128).contains(&scale.replicas) {
+        return Err(bad("replicas must be between 1 and 128"));
+    }
+    let slot = controller.db().await.map_err(internal)?;
+    let client = slot.as_ref().unwrap();
+    let updated = client.execute(
+        "UPDATE remu_cluster_service_group SET config=jsonb_set(jsonb_set(config,'{autoscale,min}',to_jsonb($3::integer)),'{autoscale,max}',to_jsonb($3::integer)),next_attempt=clock_timestamp() WHERE cluster=$1 AND name=$2 AND NOT deleting",
+        &[&controller.0.name, &group, &i32::from(scale.replicas)],
+    ).await.map_err(internal)?;
+    if updated == 0 { return Err(missing("service group not found")); }
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn service_group_delete(
@@ -2122,15 +2200,13 @@ async fn service_group_delete(
     controller.lock(&tx).await.map_err(internal)?;
     let row = tx
         .query_opt(
-            "SELECT 1 FROM remu_cluster_service_group
+            "SELECT automatic_snapshot_id FROM remu_cluster_service_group
         WHERE cluster=$1 AND name=$2 FOR UPDATE",
             &[&controller.0.name, &name],
         )
         .await
         .map_err(internal)?;
-    if row.is_none() {
-        return Err(missing("service group not found"));
-    }
+    let row = row.ok_or_else(|| missing("service group not found"))?;
     if tx
         .query_opt(
             "SELECT 1 FROM remu_cluster_forward WHERE cluster=$1
@@ -2169,7 +2245,7 @@ async fn service_group_delete(
         .await
         .map_err(internal)?
         .get(0);
-    if count == 0 {
+    if count == 0 && row.get::<_, Option<String>>(0).is_none() {
         tx.execute(
             "DELETE FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2",
             &[&controller.0.name, &name],
@@ -3254,12 +3330,15 @@ async fn restart_vm(
     }
     drop(slot);
     request.snapshot_id = restore.clone().unwrap_or_default();
+    // A clone starts from its source exactly once. Later starts and restores
+    // use this VM's own disk and its own snapshots.
+    request.snapshot_memory_clone = false;
     request.restore_clock = None;
     let boot = request
         .boot
         .as_mut()
         .ok_or_else(|| conflict("snapshot VM cannot cold start from its saved state"))?;
-    if restore.is_some() && (!boot.gpu_devices.is_empty() || boot.dxg_proxy) {
+    if restore.is_some() && !boot.gpu_devices.is_empty() {
         return Err(conflict("GPU assignment does not support memory snapshot restore"));
     }
     if boot.graphics && old.max_height.is_none() {
@@ -3563,7 +3642,7 @@ async fn vm_delete(
                     return Err(conflict("snapshot_in_use"));
                 }
             }
-            if tx.query_opt("SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND config->>'snapshot_id'=$2 AND NOT deleting LIMIT 1", &[&controller.0.name,&snapshot.id]).await.map_err(internal)?.is_some() || tx.query_opt("SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND id<>$3 AND (request->>'snapshot_template_id'=$2 OR source_request->>'snapshot_template_id'=$2) LIMIT 1", &[&controller.0.name,&snapshot.id,&guest.id]).await.map_err(internal)?.is_some() {
+            if tx.query_opt("SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND (config->>'snapshot_id'=$2 OR automatic_snapshot_id=$2) LIMIT 1", &[&controller.0.name,&snapshot.id]).await.map_err(internal)?.is_some() || tx.query_opt("SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND id<>$3 AND (request->>'snapshot_template_id'=$2 OR source_request->>'snapshot_template_id'=$2) LIMIT 1", &[&controller.0.name,&snapshot.id,&guest.id]).await.map_err(internal)?.is_some() {
                 return Err(conflict("snapshot_in_use"));
             }
         }
@@ -3766,7 +3845,14 @@ async fn vm_start(
         return Err(bad("container VM creation requires a container job"));
     }
     let template = !request.snapshot_template_id.is_empty();
+    if request.service_snapshot_clone {
+        return Err(bad("service snapshot cloning is managed by service groups"));
+    }
+    if request.snapshot_memory_clone && (!template || !request.lan.is_empty() || !request.lans.is_empty() || !request.lan_cidr.is_empty()) {
+        return Err(bad("CUDA memory cloning requires a snapshot template without LAN attachments"));
+    }
     if template {
+        reject_automatic_snapshot(&controller, &request.snapshot_template_id).await?;
         if request.boot.is_some()
             || !api::valid_snapshot_id(&request.snapshot_template_id)
             || request.source_node.is_empty()
@@ -3815,6 +3901,11 @@ async fn vm_start(
     }
     let original = request.clone();
     let requested_target = target;
+    let clone_node = request.snapshot_memory_clone.then(|| request.source_node.clone());
+    if clone_node.as_deref().is_some_and(|source| target.is_some_and(|target| target != source)) {
+        return Err(bad("CUDA memory clones must run on the snapshot's source node"));
+    }
+    let target = clone_node.as_deref().or(target);
     let request_key = headers
         .get("idempotency-key")
         .map(|value| value.to_str().map_err(|_| bad("invalid request ID")))
@@ -3856,6 +3947,13 @@ async fn vm_start(
             .ok_or_else(|| conflict("boot source node is unavailable"))?
             .endpoint
             .clone();
+        if request.snapshot_memory_clone {
+            let demand = controller.snapshot_demand(&source, &request.snapshot_template_id).await
+                .map_err(|error| conflict(format!("CUDA snapshot information unavailable: {error:#}")))?;
+            if !demand.cuda_memory_clone_available {
+                return Err(conflict("snapshot does not support CUDA memory cloning on its source node"));
+            }
+        }
         let mut targets: Vec<_> = nodes
             .iter()
             .filter(|node| {
@@ -3922,6 +4020,9 @@ async fn vm_start(
             }
             let mut prepared = request.clone();
             prepared.boot = Some(copied);
+            if prepared.snapshot_memory_clone {
+                prepared.snapshot_id = prepared.snapshot_template_id.clone();
+            }
             prepared.snapshot_template_id.clear();
             let boot = prepared.boot.as_ref().unwrap();
             if let Err(error) =

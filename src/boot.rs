@@ -253,7 +253,7 @@ pub fn validate(b: &Boot) -> Result<()> {
 
 pub fn can_snapshot(b: &Boot) -> bool {
     b.gpu_devices.is_empty()
-        && !b.dxg_proxy
+        && (!b.dxg_proxy || crate::dxg::snapshot_available())
         && b.shared_folder.is_empty()
         && !b.file_transfer
         && !b.kernel.is_empty()
