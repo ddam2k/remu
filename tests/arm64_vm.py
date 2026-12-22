@@ -39,12 +39,13 @@ def main():
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             guest = api(vm)
-            assert guest["state"] != "failed", guest
+            if guest["state"] == "failed":
+                raise AssertionError((description, guest, console()[-8192:]))
             if check(guest):
                 print("PASS " + description, flush=True)
                 return
             time.sleep(0.25)
-        raise AssertionError("timed out: {}: {}".format(description, api(vm)))
+        raise AssertionError(("timed out: " + description, api(vm), console()[-8192:]))
 
     resources = api("/v1/node/resources")
     assert not resources["network_only"] and not resources["container_vms"], resources

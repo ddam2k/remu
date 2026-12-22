@@ -23,6 +23,12 @@ Tegra210의 기본 장치 트리는 GIC-400의 가상화 인터페이스와 main
 
 R32.7.1 소스에서 Nano 보드별 GIC 지원 DTB 후보를 컴파일했습니다. 실제 보드의 DTS 모델을 먼저 확인하여 해당 DTB만 사용해야 합니다. 원격 연결을 복구할 때는 부팅 메뉴의 `primary` 항목을 선택하거나 SD 카드의 `/boot/extlinux/extlinux.conf`에서 기본 항목을 `primary`로 복구합니다. 원래 extlinux 설정은 `/boot/extlinux/extlinux.conf.remu-original`에도 저장했습니다.
 
+KVM 활성화에 따른 `CONFIG_PREEMPT_NOTIFIERS` 변경은 커널 모듈의 ABI에 영향을 줍니다. 실기기에서 기존 WireGuard, nvgpu, overlay, netfilter 모듈과 후보 커널의 심볼 CRC가 일치하지 않는 것을 확인했습니다. `LOCALVERSION=-tegra-remu-kvm`으로 `Image`와 `modules`를 함께 빌드하고, 장비의 기존 WireGuard 소스도 새 커널의 `Module.symvers`에 맞추어 다시 빌드했습니다. 후보 모듈은 `/lib/modules/4.9.253-tegra-remu-kvm`에 별도로 설치하여 기본 커널 모듈을 보존합니다.
+
+확인된 B00 보드의 기존 DTB를 복사해 GIC-400의 CPU, 가상화 제어, 가상 CPU 인터페이스 영역과 maintenance interrupt를 추가했습니다. 후보 extlinux 항목에는 전용 커널, 전용 initramfs, 이 DTB를 함께 지정합니다. WireGuard의 자동 시작과 부팅 후 5분 내 미확인 시 기본 항목을 복구하는 타이머를 준비했습니다.
+
+전용 커널 빌드의 WireGuard, nvgpu, overlay, br_netfilter, ip_tables, iptable_nat, zram 모듈을 `Module.symvers`와 대조한 결과 심볼 CRC 불일치는 없었습니다. 그러나 실제 두 번째 후보 부팅에서는 반복 재부팅이 보고되었고 SSH 연결이 복구되지 않았습니다. `primary kernel`로 먼저 복구한 후 부팅 로그를 확인해야 합니다. 이 시점에서 KVM 초기화 또는 ARM64 게스트 실행 성공은 확인되지 않았습니다.
+
 ## 실행
 
 ARM64 호스트의 `/dev/kvm`이 있는 상태에서 저장소의 `release/arm64` 디렉터리로 이동합니다.
@@ -63,6 +69,14 @@ token_dir=$(sudo docker volume inspect --format '{{.Mountpoint}}' remu-jetson-vm
 sudo python3 tests/arm64_vm.py --token-file "$token_dir/api.token" \
   --kernel /fixtures/vmlinuz --initrd /fixtures/initramfs.cpio.gz \
   --disk /var/lib/remu/arm64-smoke.raw
+```
+
+동일한 fixture를 이용해 ARM64 virtio-net의 DHCP 주소 할당과 실제 게스트 웹 서버까지의 TCP 포트포워딩도 검사할 수 있습니다.
+
+```sh
+sudo python3 tests/arm64_network.py --token-file "$token_dir/api.token" \
+  --kernel /fixtures/vmlinuz --initrd /fixtures/initramfs.cpio.gz \
+  --underlay-ip 10.1.0.11 --mtu 1370
 ```
 
 ## 기능별 지원 및 추가 작업

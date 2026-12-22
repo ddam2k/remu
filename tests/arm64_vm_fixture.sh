@@ -7,7 +7,7 @@ mkdir -p "$output"
 output=$(cd "$output" && pwd)
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-mkdir -p "$stage/guest/bin" "$stage/guest/dev" "$stage/guest/proc" "$stage/alpine"
+mkdir -p "$stage/guest/bin" "$stage/guest/dev" "$stage/guest/proc" "$stage/guest/sys" "$stage/alpine"
 cp "$(command -v busybox)" "$stage/guest/bin/busybox"
 ln -s busybox "$stage/guest/bin/sh"
 
@@ -16,10 +16,22 @@ curl -fsSL "$alpine/vmlinuz-virt" -o "$output/vmlinuz"
 curl -fsSL "$alpine/initramfs-virt" -o "$stage/alpine-initramfs"
 (cd "$stage/alpine" && gzip -dc "$stage/alpine-initramfs" | cpio -id --quiet)
 cp -a "$stage/alpine/lib" "$stage/guest/"
+cat >"$stage/guest/bin/remu-dhcp" <<'DHCP'
+#!/bin/sh
+case "$1" in
+    bound|renew)
+        /bin/busybox ifconfig "$interface" "$ip" netmask "$subnet" up
+        if [ -n "$router" ]; then
+            /bin/busybox ip route replace default via "${router%% *}" dev "$interface"
+        fi ;;
+esac
+DHCP
+chmod +x "$stage/guest/bin/remu-dhcp"
 cat >"$stage/guest/init" <<'INIT'
 #!/bin/sh
 /bin/busybox mount -t devtmpfs devtmpfs /dev
 /bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox modprobe virtio_mmio 2>/dev/null || true
 /bin/busybox modprobe virtio_blk 2>/dev/null || true
 exec </dev/ttyS0 >/dev/ttyS0 2>&1
@@ -39,6 +51,14 @@ while IFS= read -r line; do
             if /bin/busybox dd if=/dev/vda bs=512 count=1 2>/dev/null | /bin/busybox grep -a -q REMU_ARM64_DISK_DATA; then
                 echo REMU_ARM64_DISK_RW
             fi ;;
+        network)
+            /bin/busybox modprobe virtio_net 2>/dev/null || true
+            /bin/busybox ip link set eth0 up &&
+            /bin/busybox udhcpc -i eth0 -s /bin/remu-dhcp -n -q -t 5 -T 2 &&
+            /bin/busybox mkdir -p /www &&
+            echo REMU_ARM64_NET_OK >/www/index.html &&
+            /bin/busybox httpd -p 9876 -h /www &&
+            echo REMU_ARM64_NET_READY ;;
         poweroff) /bin/busybox poweroff -f ;;
     esac
 done
