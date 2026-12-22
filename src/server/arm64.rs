@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
     os::{
         fd::AsRawFd,
@@ -199,12 +199,18 @@ pub(super) fn work(
         if request.exit_on_reboot {
             command.arg("-no-reboot");
         }
-        let disk_fd = disk.as_ref().map(|disk| disk.raw_file().as_raw_fd());
-        // QEMU opens both read-only and writable handles for the raw block
-        // backend. Supply both access modes for the same already-locked inode.
-        let readonly_disk = disk_fd
-            .map(|fd| File::open(format!("/proc/self/fd/{fd}")))
+        let disk_path = disk
+            .as_ref()
+            .map(|disk| format!("/proc/self/fd/{}", disk.raw_file().as_raw_fd()));
+        // Reopen the locked inode for QEMU. Its OFD block locks must belong
+        // to fresh file descriptions so they are released before a VM reboot.
+        // QEMU also needs a read-only descriptor for its block format probe.
+        let writable_disk = disk_path
+            .as_ref()
+            .map(|path| OpenOptions::new().read(true).write(true).open(path))
             .transpose()?;
+        let readonly_disk = disk_path.as_ref().map(File::open).transpose()?;
+        let disk_fd = writable_disk.as_ref().map(AsRawFd::as_raw_fd);
         let readonly_fd = readonly_disk.as_ref().map(AsRawFd::as_raw_fd);
         if let Some(fd) = disk_fd {
             command
