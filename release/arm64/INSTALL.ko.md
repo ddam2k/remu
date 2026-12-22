@@ -23,6 +23,8 @@ Guest Agent를 사용하려면 호스트 `/dev/vhost-vsock`이 필요하며 Dock
 
 Linux 직접 부팅, RAW virtio-blk 디스크 및 virtio-net LAN으로 구성한 ARM64 VM은 전체와 증분 메모리 스냅샷을 지원합니다. CPU 및 KVM 레지스터 형식이 호환되는 ARM64 노드에서 복원합니다. UEFI와 Guest Agent가 활성화된 VM의 메모리 스냅샷은 추가 구현 대상입니다.
 
+동일 버전 컨트롤러는 VM의 아키텍처에 맞는 노드를 선택합니다. ARM64 노드 사이의 전체·증분 상태 복제와 격리된 원본 노드의 수동 장애 복구는 노드 artifact API를 통해 지원합니다. Jetson 한 대의 두 독립 노드에서 4 vCPU의 메모리와 디스크 상태 복구를 검증했습니다. 자동 호스트 펜싱 및 클러스터 자동 장애 전환은 추가 구현 대상입니다.
+
 Jetson의 VXLAN underlay가 MTU 1420인 WireGuard 인터페이스이면 LAN MTU를 1370 이하로 설정합니다. Docker의 브리지 필터링 정책에 따라 remu 브리지 내부 전달을 허용해야 할 수 있습니다.
 
 ## 1. ARM64 노드에 설치

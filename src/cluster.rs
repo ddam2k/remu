@@ -65,6 +65,8 @@ pub(crate) struct DiskDemand {
 pub(crate) struct NodeSample {
     pub instance: String,
     #[serde(default)]
+    pub architecture: crate::api::Architecture,
+    #[serde(default)]
     pub container_vms: bool,
     #[serde(default)]
     pub network_only: bool,
@@ -261,6 +263,8 @@ pub struct NetworkForwardStatus {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct NodeStatus {
     pub name: String,
+    #[serde(default)]
+    pub architecture: crate::api::Architecture,
     #[serde(default)]
     pub gpu_devices: Vec<crate::gpu::Device>,
     #[serde(default)]

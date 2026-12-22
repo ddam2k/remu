@@ -188,6 +188,7 @@ impl StoredNode {
             }
         }
         NodeStatus {
+            architecture: self.sample.as_ref().map_or(crate::api::Architecture::default(), |sample| sample.architecture),
             name: self.endpoint.name.clone(),
             dxg_proxy_available: self.ready_for_vms()
                 && self.sample.as_ref().is_some_and(|sample| sample.dxg_proxy_available),
@@ -1041,6 +1042,7 @@ impl Controller {
                 let status = node.status(&tracked);
                 let available = status.available;
                 if !node.ready_for_vms()
+                    || sample.architecture != boot.architecture
                     || boot.dxg_proxy && !status.dxg_proxy_available
                     || boot.gpu_devices.iter().any(|address| {
                         !status.gpu_devices.iter().any(|device| device.address == *address && device.available)
@@ -1606,6 +1608,7 @@ mod tests {
                 underlay_ip: None,
             },
             sample: Some(NodeSample {
+                architecture: crate::api::Architecture::X86_64,
                 instance: "instance".into(),
                 container_vms: true,
                 network_only: false,
@@ -1671,6 +1674,7 @@ mod tests {
             let slot = controller.db().await?;
             let client = slot.as_ref().unwrap();
             let sample = NodeSample {
+                architecture: crate::api::Architecture::X86_64,
                 gpu_devices: Vec::new(),
                 dxg_proxy_available: false,
                 instance: "instance".into(),

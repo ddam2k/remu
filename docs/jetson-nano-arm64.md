@@ -129,7 +129,7 @@ Jetson에서 EDK II 펌웨어를 통해 ARM64 Alpine Linux의 EFI 부팅, EFI �
 | qcow2/RBD, CephFS, 파일 전송, 그래픽, 핫플러그 | 기존 스토리지/네트워크 로직과 ARM 장치 통합 필요 |
 | Guest agent | VirtIO-MMIO vsock 호스트/게스트 hello와 재부팅 후 재연결 실기기 검증 완료 |
 | 메모리 스냅샷 | ARM64 Linux 직접 부팅, RAW virtio-blk 및 virtio-net LAN의 전체·증분 스냅샷 및 복구 실기기 검증 완료 |
-| HA, 서비스 그룹 | ARM64 장비 간 복구 및 서비스 복제 정책 추가 검증 필요 |
+| HA, 서비스 그룹 | ARM64 배치 필터 및 노드 간 전체·증분 실행 상태 복제, 수동 장애 복구 지원. 서비스 그룹 자동 장애 전환 및 호스트 펜싱은 추가 구현 필요 |
 | GPU passthrough 및 GPU-P | Tegra GPU는 nvhost 기반 SoC 플랫폼 장치이므로 기존 PCI VFIO 또는 Windows DXG 방식을 그대로 적용할 수 없음 |
 
 ### ARM64 스냅샷 검증
@@ -143,3 +143,13 @@ sudo python3 tests/arm64_snapshot.py --token-file "$token_dir/api.token" \
 ```
 
 Jetson에서 전체 및 증분 스냅샷 복원 후 게스트 프로세스의 RAM 변수와 RAW 디스크 데이터가 해당 저장 시점으로 돌아왔고, 복원된 모든 vCPU에서 작업 실행 및 게스트 종료를 확인했습니다. 256 MiB 메모리, 4 vCPU의 테스트 VM에서 전체 스냅샷 약 62 MiB, 증분 약 2.1 MiB가 저장되었습니다. LAN VM은 `tests/arm64_network.py`의 `--snapshot-disk` 옵션으로 별도로 검증했으며, 기존 DHCP 임대와 TCP 포트포워딩이 복원 후 정상 동작했습니다. 테스트 디스크는 기존 데이터를 보존할 필요가 없는 시험 전용 RAW 파일을 지정합니다.
+
+### ARM64 노드 간 상태 복제 및 수동 장애 복구
+
+노드 자원 API는 `architecture`를 함께 제공하며 동일 버전의 컨트롤러는 VM과 서비스 그룹을 아키텍처가 일치하는 노드에 배치합니다. 이전 노드는 기본적으로 `x86_64`로 인식합니다.
+
+호스트가 호환되는 ARM64 노드 사이에서는 전체 스냅샷과 후속 증분 스냅샷을 노드 API로 복제할 수 있습니다. 소스의 `POST /v1/node/artifacts/snapshot-state`에 `{"snapshot_id":"..."}`를 보내면 전체 스냅샷부터 복원 시점까지의 파일별 SHA-256 및 크기를 받습니다. 각 파일을 기존 artifact `ranges`, `chunks`, `skip`, `finalize` API로 대상 노드에 전송하고, 대상의 `POST /v1/node/artifacts/snapshot-state/import`에 체인 정보를 보내면 복원 가능한 스냅샷을 등록합니다. 노드 API 토큰이 필요합니다. 같은 체인을 재등록할 수 있으며 기존 스냅샷과 내용이 다르면 거부합니다.
+
+복원에 사용할 대상 노드의 VM ID, 장치 설정, RAW 디스크 경로와 LAN 구성을 스냅샷과 동일하게 준비합니다. 원본 VM을 종료하고 이전 노드가 VM을 다시 실행할 수 없도록 격리한 후 대상 노드에 동일한 VM ID 및 `snapshot_id`로 VM 생성을 요청합니다. 원본 노드가 오프라인이면서 격리 여부를 확인할 수 없으면 복원 작업을 진행하면 안 됩니다. 현재는 노드 API 기반 수동 복구이며 클러스터 컨트롤러에서의 자동 소유권 이전, 지속적인 복제 일정 및 물리 호스트 펜싱은 별도로 구현해야 합니다. Jetson 한 대에서 실행한 두 노드 컨테이너의 시험은 데몬 장애 시 복구를 모사하며 물리 호스트 장애 시험에는 두 번째 ARM64 장비가 필요합니다.
+
+`tests/arm64_ha.py`를 서로 다른 전용 Docker 볼륨을 쓰는 두 ARM64 노드에서 실행했습니다. 4 vCPU VM에서 전체·증분 스냅샷을 생성하고 복제, 역순 체인 거부, 동일 체인 재등록을 검증했습니다. 원본 노드 컨테이너를 종료하고 대상 노드에서 동일 VM ID로 복원하여 게스트 RAM 변수, RAW 디스크 기록, 4 vCPU의 CPU별 작업 실행 및 전원 종료를 확인했습니다. 이 시험은 네트워크를 끈 VM을 사용했습니다.

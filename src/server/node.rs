@@ -152,6 +152,7 @@ pub(super) async fn resources(
     if app.0.network_only {
         return Ok(Json(NodeSample {
             instance: app.0.instance.clone(),
+            architecture: crate::api::Architecture::native(),
             network_only: true,
             container_vms: false,
             total: Resources::default(),
@@ -217,6 +218,7 @@ pub(super) async fn resources(
     let dxg_proxy_available = crate::dxg::available().is_ok();
     Ok(Json(NodeSample {
         instance: app.0.instance.clone(),
+        architecture: crate::api::Architecture::native(),
         network_only: false,
         container_vms: cfg!(target_arch = "x86_64"),
         total,

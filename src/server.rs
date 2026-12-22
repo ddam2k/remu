@@ -729,10 +729,7 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
 }
 
 fn validate_host_boot(boot: &api::Boot) -> Result<()> {
-    #[cfg(target_arch = "x86_64")]
-    let native = api::Architecture::X86_64;
-    #[cfg(target_arch = "aarch64")]
-    let native = api::Architecture::Aarch64;
+    let native = api::Architecture::native();
     ensure!(boot.architecture == native, "guest architecture does not match this node");
     Ok(())
 }

@@ -621,6 +621,11 @@ impl Controller {
             .iter()
             .filter(|node| {
                 node.ready_for_vms()
+                    && node.sample.as_ref().is_some_and(|sample| {
+                        config.boot.as_ref().map(|boot| boot.architecture)
+                            .or_else(|| source.sample.as_ref().map(|source| source.architecture))
+                            == Some(sample.architecture)
+                    })
                     && (!config.live_snapshot || node.endpoint.name == config.source_node)
                     && ready_nodes.contains(&node.endpoint.name)
                     && allowed_nodes

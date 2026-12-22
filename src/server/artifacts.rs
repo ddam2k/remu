@@ -14,6 +14,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom},
     os::{
@@ -36,6 +37,19 @@ pub(crate) struct Artifact {
 pub(crate) struct SnapshotTemplate {
     pub boot: Boot,
     pub disk: Artifact,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SnapshotPart {
+    pub id: String,
+    pub files: BTreeMap<String, Artifact>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SnapshotChain {
+    pub parts: Vec<SnapshotPart>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -101,6 +115,14 @@ pub(super) fn routes() -> Router<App> {
         .route(
             "/v1/node/artifacts/snapshot-template/{id}/info",
             get(snapshot_info),
+        )
+        .route(
+            "/v1/node/artifacts/snapshot-state",
+            post(export_snapshot_state),
+        )
+        .route(
+            "/v1/node/artifacts/snapshot-state/import",
+            post(import_snapshot_state),
         )
         .route("/v1/node/artifacts/{hash}/status", get(status))
         .route("/v1/node/artifacts/{hash}/ranges", get(ranges))
@@ -347,6 +369,191 @@ fn import_open_file(root: &Path, source: File, expected_size: Option<u64>) -> Re
     }
     File::open(root)?.sync_all()?;
     describe(&path, &hash)
+}
+
+fn state_files(kind: crate::api::SnapshotKind) -> [&'static str; 4] {
+    match kind {
+        crate::api::SnapshotKind::Full => ["manifest.json", "catalog.json", "ram.raw", "disk.raw"],
+        crate::api::SnapshotKind::Incremental => {
+            ["manifest.json", "catalog.json", "ram.delta", "disk.delta"]
+        }
+    }
+}
+
+async fn export_snapshot_state(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(source): Json<SnapshotSource>,
+) -> Http<Json<SnapshotChain>> {
+    app.auth(&headers)?;
+    tokio::task::spawn_blocking(move || -> Result<SnapshotChain> {
+        let store = &app.0.store;
+        let _guard = store.management.lock().unwrap();
+        let directory = root(&app)?;
+        let mut id = source.snapshot_id;
+        let mut visited = HashSet::new();
+        let mut parts = Vec::new();
+        while !id.is_empty() {
+            ensure!(
+                visited.insert(id.clone()) && visited.len() <= 1024,
+                "invalid snapshot chain"
+            );
+            let saved = store.saved(&id)?;
+            let manifest = store.manifest(&id)?;
+            ensure!(
+                saved.state == crate::api::SnapshotState::Complete
+                    && !saved.vm_id.is_empty()
+                    && manifest.boot.architecture == crate::api::Architecture::Aarch64
+                    && saved.parent == manifest.parent,
+                "invalid or unsupported ARM64 snapshot"
+            );
+            let mut files = BTreeMap::new();
+            for name in state_files(saved.kind) {
+                let path = store.root.join(&id).join(name);
+                let artifact =
+                    import_file(&directory, path.to_str().context("snapshot path")?, None)?;
+                files.insert(name.to_owned(), artifact);
+            }
+            parts.push(SnapshotPart { id, files });
+            id = saved.parent;
+        }
+        parts.reverse();
+        ensure!(!parts.is_empty(), "empty snapshot chain");
+        Ok(SnapshotChain { parts })
+    })
+    .await
+    .map_err(internal)?
+    .map(Json)
+    .map_err(|error| conflict(&format!("export snapshot state: {error:#}")))
+}
+
+async fn import_snapshot_state(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(chain): Json<SnapshotChain>,
+) -> Http<Json<crate::api::Snapshot>> {
+    app.auth(&headers)?;
+    tokio::task::spawn_blocking(move || -> Result<crate::api::Snapshot> {
+        use crate::api::{Architecture, SnapshotKind, SnapshotState, valid_snapshot_id};
+        ensure!(
+            Architecture::native() == Architecture::Aarch64,
+            "ARM64 snapshot requires an ARM64 node"
+        );
+        ensure!(
+            !chain.parts.is_empty() && chain.parts.len() <= 1024,
+            "invalid snapshot chain length"
+        );
+        let store = &app.0.store;
+        let _guard = store.management.lock().unwrap();
+        let directory = root(&app)?;
+        let stage = tempfile::tempdir_in(&store.root)?;
+        let staged = super::snapshots::Store::new(stage.path().to_owned());
+        let mut parent = String::new();
+        let mut owner = None;
+        let mut visited = HashSet::new();
+        for part in &chain.parts {
+            ensure!(
+                valid_snapshot_id(&part.id) && visited.insert(part.id.clone()),
+                "invalid snapshot ID"
+            );
+            let path = stage.path().join(&part.id);
+            fs::create_dir(&path)?;
+            ensure!(
+                part.files.len() == 4
+                    && part.files.contains_key("manifest.json")
+                    && part.files.contains_key("catalog.json"),
+                "invalid snapshot file count"
+            );
+            for (name, descriptor) in &part.files {
+                ensure!(
+                    [
+                        "manifest.json",
+                        "catalog.json",
+                        "ram.raw",
+                        "disk.raw",
+                        "ram.delta",
+                        "disk.delta"
+                    ]
+                    .contains(&name.as_str()),
+                    "invalid snapshot filename"
+                );
+                let source = artifact(&directory, &descriptor.sha256)?;
+                let file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(source)?;
+                ensure!(
+                    file.metadata()?.is_file()
+                        && file.metadata()?.len() == descriptor.size
+                        && descriptor.size <= MAX_DISK,
+                    "snapshot artifact size mismatch"
+                );
+                let target = File::create(path.join(name))?;
+                disk::sparse_copy(&file, &target)?;
+                target.sync_all()?;
+            }
+            let saved = staged.saved(&part.id)?;
+            let manifest = staged.manifest(&part.id)?;
+            ensure!(
+                saved.state == SnapshotState::Complete
+                    && !saved.vm_id.is_empty()
+                    && saved.parent == parent
+                    && saved.kind
+                        == (if parent.is_empty() {
+                            SnapshotKind::Full
+                        } else {
+                            SnapshotKind::Incremental
+                        })
+                    && manifest.parent == parent
+                    && manifest.boot.architecture == Architecture::Aarch64
+                    && state_files(saved.kind)
+                        .iter()
+                        .all(|name| part.files.contains_key(*name)),
+                "invalid snapshot chain metadata"
+            );
+            if let Some(owner) = &owner {
+                ensure!(*owner == saved.vm_id, "snapshot owner mismatch");
+            } else {
+                owner = Some(saved.vm_id);
+            }
+            parent = part.id.clone();
+            File::open(path)?.sync_all()?;
+        }
+        staged.images(&parent, &staged.manifest(&parent)?)?;
+        for part in &chain.parts {
+            let target = store.root.join(&part.id);
+            if target.exists() {
+                ensure!(
+                    target.symlink_metadata()?.file_type().is_dir(),
+                    "invalid existing snapshot directory"
+                );
+                for (name, descriptor) in &part.files {
+                    let path = target.join(name);
+                    let actual = import_file(
+                        &directory,
+                        path.to_str().context("snapshot path")?,
+                        Some(descriptor.size),
+                    )?;
+                    ensure!(
+                        actual.sha256 == descriptor.sha256,
+                        "existing snapshot differs from transferred state"
+                    );
+                }
+            }
+        }
+        for part in &chain.parts {
+            let target = store.root.join(&part.id);
+            if !target.exists() {
+                fs::rename(stage.path().join(&part.id), &target)?;
+                File::open(&store.root)?.sync_all()?;
+            }
+        }
+        store.saved(&parent)
+    })
+    .await
+    .map_err(internal)?
+    .map(Json)
+    .map_err(|error| conflict(&format!("import snapshot state: {error:#}")))
 }
 
 async fn snapshot_template(

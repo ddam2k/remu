@@ -233,6 +233,10 @@ pub enum Architecture {
 }
 
 impl Architecture {
+    pub(crate) const fn native() -> Self {
+        if cfg!(target_arch = "aarch64") { Self::Aarch64 } else { Self::X86_64 }
+    }
+
     fn is_x86_64(&self) -> bool {
         *self == Self::X86_64
     }
