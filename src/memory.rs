@@ -12,6 +12,7 @@ pub const PAGE: usize = 4096;
 
 pub struct Memory {
     base: NonNull<u8>,
+    guest_base: Option<u64>,
     pub len: usize,
     pub low: usize,
     rom_len: usize,
@@ -89,6 +90,14 @@ impl Memory {
         Self::create(len, rom, None, true)
     }
 
+    #[cfg(any(target_arch = "aarch64", test))]
+    pub(crate) fn contiguous(len: usize, guest_base: u64) -> Result<Self> {
+        ensure!(guest_base.checked_add(len as u64).is_some(), "guest RAM address overflow");
+        let mut memory = Self::new(len, &[], None)?;
+        memory.guest_base = Some(guest_base);
+        Ok(memory)
+    }
+
     fn create(len: usize, rom: &[u8], backing: Option<&File>, shared: bool) -> Result<Self> {
         ensure!(
             (backing.is_none() || rom.is_empty()) && !(backing.is_some() && shared),
@@ -140,6 +149,7 @@ impl Memory {
         }
         let mut memory = Self {
             base: NonNull::new(raw.cast()).context("empty VM memory mapping")?,
+            guest_base: None,
             len,
             low: len.min(LOW_LIMIT),
             rom_len: rom.len(),
@@ -205,6 +215,9 @@ impl Memory {
     }
 
     pub fn slots(&self) -> Vec<(u64, usize, usize, bool)> {
+        if let Some(base) = self.guest_base {
+            return vec![(base, 0, self.len, false)];
+        }
         let mut slots = vec![
             (0, 0, 0xa0000, false),
             (0xc0000, 0xc0000, self.low - 0xc0000, false),
@@ -224,6 +237,10 @@ impl Memory {
 
     pub fn offset(&self, addr: u64, size: usize) -> Option<usize> {
         let end = addr.checked_add(size as u64)?;
+        if let Some(base) = self.guest_base {
+            return (addr >= base && end <= base + self.len as u64)
+                .then(|| (addr - base) as usize);
+        }
         if addr >= HIGH_RAM && end <= HIGH_RAM + (self.len - self.low) as u64 {
             return Some(self.low + (addr - HIGH_RAM) as usize);
         }

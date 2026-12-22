@@ -426,7 +426,7 @@ impl Network {
 }
 #[derive(Args)]
 struct Start {
-    /// Guest CPU architecture (ARM64 uses the direct-boot QEMU backend).
+    /// Guest CPU architecture (ARM64 currently supports direct Linux boot).
     #[arg(long, value_enum, default_value = "x86_64")]
     architecture: api::Architecture,
     #[arg(long)]

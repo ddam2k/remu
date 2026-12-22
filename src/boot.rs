@@ -48,8 +48,8 @@ pub(crate) fn validate_gpu_config(
 pub fn validate(b: &Boot) -> Result<()> {
     if b.architecture == crate::api::Architecture::Aarch64 {
         ensure!(
-            !b.kernel.is_empty() && b.no_network,
-            "ARM64 currently requires an explicit kernel and no_network"
+            !b.kernel.is_empty() && b.cpus == 1,
+            "ARM64 KVM currently requires an explicit kernel and one vCPU"
         );
         ensure!(
             b.bios.is_empty() && b.cdrom.is_empty() && b.seed.is_empty()
@@ -57,11 +57,12 @@ pub fn validate(b: &Boot) -> Result<()> {
                 && b.overlay_base.is_empty() && b.overlay_size_bytes.is_none()
                 && b.data_disks.is_empty() && !crate::rbd::is_uri(&b.disk)
                 && (b.disk.is_empty() || b.disk_controller == "virtio-blk")
+                && (b.no_network || b.nic == "virtio-net")
                 && b.autostart.is_none() && b.container_env.is_none()
                 && b.gpu_devices.is_empty() && !b.dxg_proxy && b.shared_folder.is_empty()
                 && !b.file_transfer && !b.guest_agent && !b.graphics && !b.serial_log
                 && !b.free_page_reporting && !b.memory_stats && !b.debug_firmware,
-            "ARM64 direct boot currently supports only a kernel, optional initrd, RAW virtio disk, and serial console"
+            "ARM64 direct boot supports a kernel, optional initrd, RAW virtio disk, virtio-net and serial console"
         );
     }
     validate_gpu_config(

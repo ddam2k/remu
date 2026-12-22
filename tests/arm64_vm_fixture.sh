@@ -22,7 +22,7 @@ cat >"$stage/guest/init" <<'INIT'
 /bin/busybox mount -t proc proc /proc
 /bin/busybox modprobe virtio_mmio 2>/dev/null || true
 /bin/busybox modprobe virtio_blk 2>/dev/null || true
-exec </dev/ttyAMA0 >/dev/ttyAMA0 2>&1
+exec </dev/ttyS0 >/dev/ttyS0 2>&1
 echo "REMU_ARM64_GUEST_READY $(/bin/busybox uname -m)"
 if [ -b /dev/vda ]; then
     echo REMU_ARM64_DISK_READY

@@ -5,6 +5,8 @@
 compile_error!("remu requires x86-64 or ARM64 Linux");
 
 pub mod api;
+#[cfg(any(target_arch = "aarch64", test))]
+mod arm64_boot;
 pub mod boot;
 pub mod cephfs;
 pub mod cephfs_virtio;

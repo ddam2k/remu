@@ -1,39 +1,39 @@
-//! Direct-boot ARM64 VMs using QEMU's virtual platform and software CPU emulation.
+//! Native ARM64 KVM execution using remu's UART, disk and network devices.
 use super::{Entry, Inner};
 use crate::{
     api::{Request, State, VmType},
+    arm64_boot as board,
     disk::{self, Disk},
+    machine::uart::Uart,
+    memory::Memory,
     net,
+    virtio::{Kind, Virtio},
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
+use kvm_bindings::*;
+use kvm_ioctls::{Cap, DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
 use std::{
-    fs::{File, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{net::UnixStream, process::CommandExt},
-    },
+    mem::offset_of,
     path::Path,
-    process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
-const QEMU: &str = "qemu-system-aarch64";
+fn open() -> Result<Kvm> {
+    let kvm = Kvm::new().context("open /dev/kvm; enable ARM64 KVM in the host kernel")?;
+    ensure!(
+        kvm.get_api_version() == 12 && kvm.check_extension(Cap::ArmPsci02),
+        "ARM64 KVM API 12 and PSCI 0.2 support are required"
+    );
+    Ok(kvm)
+}
 
 pub(super) fn available() -> Result<()> {
-    ensure!(
-        Command::new(QEMU)
-            .arg("--version")
-            .output()
-            .context("install qemu-system-arm for ARM64 VM hosting")?
-            .status
-            .success(),
-        "QEMU ARM64 backend unavailable"
-    );
-    Ok(())
+    open().map(|_| ())
 }
 
 pub(super) fn validate_request(request: &Request) -> Result<()> {
@@ -48,81 +48,329 @@ pub(super) fn validate_request(request: &Request) -> Result<()> {
     Ok(())
 }
 
-struct Process(Child);
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
-
-struct Qmp(BufReader<UnixStream>);
-
-impl Qmp {
-    fn connect(path: &Path, process: &mut Process) -> Result<Self> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let stream = loop {
-            if let Ok(stream) = UnixStream::connect(path) {
-                break stream;
-            }
-            if let Some(status) = process.0.try_wait()? {
-                bail!("QEMU exited during startup: {status}");
-            }
-            ensure!(Instant::now() < deadline, "QEMU monitor startup timed out");
-            thread::sleep(Duration::from_millis(10));
+fn register_memory(vm: &VmFd, ram: &Memory) -> Result<()> {
+    for (slot, (address, offset, size, _)) in ram.slots().into_iter().enumerate() {
+        let region = kvm_userspace_memory_region {
+            slot: slot as u32,
+            flags: 0,
+            guest_phys_addr: address,
+            memory_size: size as u64,
+            userspace_addr: ram.host(offset),
         };
-        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-        let mut monitor = Self(BufReader::new(stream));
-        ensure!(
-            monitor.read()?.get("QMP").is_some(),
-            "invalid QEMU monitor greeting"
-        );
-        monitor.execute("qmp_capabilities")?;
-        Ok(monitor)
-    }
-
-    fn read(&mut self) -> Result<Value> {
-        let mut line = String::new();
-        ensure!(self.0.read_line(&mut line)? != 0, "QEMU monitor closed");
-        Ok(serde_json::from_str(&line)?)
-    }
-
-    fn execute(&mut self, command: &str) -> Result<()> {
-        writeln!(self.0.get_mut(), "{}", json!({"execute": command}))?;
-        loop {
-            let reply = self.read()?;
-            if reply.get("return").is_some() {
-                return Ok(());
-            }
-            if let Some(error) = reply.get("error") {
-                bail!("QEMU {command}: {error}");
-            }
-        }
-    }
-}
-
-fn nonblocking(file: &impl AsRawFd) -> io::Result<()> {
-    let fd = file.as_raw_fd();
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
+        unsafe { vm.set_user_memory_region(region) }.context("register ARM64 guest RAM")?;
     }
     Ok(())
 }
 
-fn drain_serial(entry: &Entry, serial: &mut impl Read) -> Result<()> {
-    let mut output = [0u8; 4096];
-    for _ in 0..64 {
-        match serial.read(&mut output) {
-            Ok(0) => break,
-            Ok(n) => entry.output(&output[..n]),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Err(error) => return Err(error.into()),
+fn core_register(offset: usize) -> u64 {
+    KVM_REG_ARM64 | KVM_REG_SIZE_U64 | u64::from(KVM_REG_ARM_CORE) | (offset / 4) as u64
+}
+
+fn set_core(cpu: &VcpuFd, offset: usize, value: u64) -> Result<()> {
+    cpu.set_one_reg(core_register(offset), &value.to_ne_bytes())?;
+    Ok(())
+}
+
+fn create_cpu(vm: &VmFd, pc: u64, dtb: u64) -> Result<VcpuFd> {
+    let mut init = kvm_vcpu_init::default();
+    vm.get_preferred_target(&mut init)?;
+    init.features[0] |= 1 << KVM_ARM_VCPU_PSCI_0_2;
+    let cpu = vm.create_vcpu(0)?;
+    cpu.vcpu_init(&init)?;
+    let base = offset_of!(kvm_regs, regs);
+    set_core(&cpu, base + offset_of!(user_pt_regs, pc), pc)?;
+    // EL1h with interrupts masked, as required by the ARM64 boot protocol.
+    set_core(&cpu, base + offset_of!(user_pt_regs, pstate), 0x3c5)?;
+    for index in 0..4 {
+        set_core(
+            &cpu,
+            base + offset_of!(user_pt_regs, regs) + index * 8,
+            if index == 0 { dtb } else { 0 },
+        )?;
+    }
+    Ok(cpu)
+}
+
+fn create_gic(vm: &VmFd) -> Result<DeviceFd> {
+    let mut config = kvm_create_device {
+        type_: kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V2,
+        fd: 0,
+        flags: 0,
+    };
+    let gic = vm.create_device(&mut config).context("create ARM GICv2")?;
+    for (id, address) in [
+        (KVM_VGIC_V2_ADDR_TYPE_DIST, board::GIC_DIST),
+        (KVM_VGIC_V2_ADDR_TYPE_CPU, board::GIC_CPU),
+    ] {
+        gic.set_device_attr(&kvm_device_attr {
+            flags: 0,
+            group: KVM_DEV_ARM_VGIC_GRP_ADDR,
+            attr: u64::from(id),
+            addr: &address as *const u64 as u64,
+        })?;
+    }
+    let interrupts = 64u32;
+    gic.set_device_attr(&kvm_device_attr {
+        flags: 0,
+        group: KVM_DEV_ARM_VGIC_GRP_NR_IRQS,
+        attr: 0,
+        addr: &interrupts as *const u32 as u64,
+    })?;
+    let init = kvm_device_attr {
+        flags: 0,
+        group: KVM_DEV_ARM_VGIC_GRP_CTRL,
+        attr: u64::from(KVM_DEV_ARM_VGIC_CTRL_INIT),
+        addr: 0,
+    };
+    if gic.has_device_attr(&init).is_ok() {
+        gic.set_device_attr(&init)?;
+    }
+    Ok(gic)
+}
+
+fn update_irq(vm: &VmFd, spi: u32, level: bool, previous: &mut bool) -> Result<()> {
+    if level != *previous {
+        let irq = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | (spi + 32);
+        vm.set_irq_line(irq, level)?;
+        *previous = level;
+    }
+    Ok(())
+}
+
+// Legacy virtio-mmio transport. The existing remu device model already provides
+// the fixed-size split virtqueue and storage/network operations.
+#[derive(Default)]
+struct Transport {
+    device: Virtio,
+    feature_sel: u32,
+    driver_sel: u32,
+    page_size: u32,
+    queue: u32,
+    queue_size: [u32; 3],
+    queue_align: [u32; 3],
+    irq: bool,
+}
+
+struct Peripheral {
+    kind: Kind,
+    transport: Transport,
+    network: Option<net::Network>,
+    mac: [u8; 6],
+}
+
+impl Peripheral {
+    fn io(
+        &mut self,
+        ram: &mut Memory,
+        disk: Option<&mut Disk>,
+        offset: usize,
+        bytes: &mut [u8],
+        write: bool,
+    ) -> Result<()> {
+        let t = &mut self.transport;
+        let mut value = [0; 4];
+        if bytes.len() > 4 {
+            ensure!(offset >= 0x100, "invalid virtio MMIO access width");
+            let (low, high) = bytes.split_at_mut(4);
+            let mut disk = disk;
+            self.io(ram, disk.as_deref_mut(), offset, low, write)?;
+            return self.io(ram, disk, offset + 4, high, write);
         }
+        value[..bytes.len()].copy_from_slice(bytes);
+        let value = u32::from_le_bytes(value);
+        let mut legacy = |register, width, val, write| {
+            t.device.io(
+                self.kind,
+                register,
+                width,
+                val,
+                write,
+                ram,
+                disk,
+                self.network.as_mut(),
+                &mut self.mac,
+                4,
+            )
+        };
+        // Each access invokes at most one legacy device operation.
+        let result = match offset {
+            0x000 => 0x7472_6976,
+            0x004 => 1,
+            0x008 => {
+                if matches!(self.kind, Kind::Block) {
+                    2
+                } else {
+                    1
+                }
+            }
+            0x00c => 0x554d_4552,
+            0x010 if t.feature_sel == 0 => legacy(0, 4, 0, false),
+            0x014 => {
+                if write {
+                    t.feature_sel = value;
+                }
+                t.feature_sel
+            }
+            0x020 if t.driver_sel == 0 => legacy(4, 4, value, write),
+            0x024 => {
+                if write {
+                    t.driver_sel = value;
+                }
+                t.driver_sel
+            }
+            0x028 => {
+                if write {
+                    t.page_size = value;
+                }
+                t.page_size
+            }
+            0x030 => {
+                if write {
+                    t.queue = value;
+                }
+                legacy(14, 2, value, write)
+            }
+            0x034 => legacy(12, 2, 0, false),
+            0x038 if t.queue < 3 => {
+                if write {
+                    t.queue_size[t.queue as usize] = value;
+                }
+                t.queue_size[t.queue as usize]
+            }
+            0x03c if t.queue < 3 => {
+                if write {
+                    t.queue_align[t.queue as usize] = value;
+                }
+                t.queue_align[t.queue as usize]
+            }
+            0x040 => {
+                if write && value != 0 {
+                    ensure!(
+                        t.queue < 3
+                            && t.page_size == 4096
+                            && t.queue_align[t.queue as usize] == 4096
+                            && t.queue_size[t.queue as usize] == 256,
+                        "unsupported virtio legacy queue geometry"
+                    );
+                }
+                legacy(8, 4, value, write)
+            }
+            0x050 if write => legacy(16, 2, value, true),
+            0x060 => u32::from(t.device.interrupt),
+            0x064 if write => {
+                t.device.interrupt &= !(value as u8);
+                0
+            }
+            0x070 => {
+                let result = legacy(18, 1, value, write);
+                if write && value == 0 {
+                    *t = Transport::default();
+                }
+                result
+            }
+            0x100..=0x1ff => legacy(20 + offset - 0x100, bytes.len(), value, write),
+            _ => 0,
+        };
+        if !write {
+            bytes.copy_from_slice(&result.to_le_bytes()[..bytes.len()]);
+        }
+        Ok(())
+    }
+}
+
+const KICK: libc::c_int = libc::SIGURG;
+extern "C" fn kick_handler(_: libc::c_int) {}
+
+struct Ticker {
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Ticker {
+    fn new() -> Result<Self> {
+        static INSTALLED: OnceLock<i32> = OnceLock::new();
+        let status = *INSTALLED.get_or_init(|| unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = kick_handler as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            if libc::sigaction(KICK, &action, std::ptr::null_mut()) == 0 {
+                0
+            } else {
+                std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EINVAL)
+            }
+        });
+        ensure!(status == 0, "install ARM64 vCPU signal handler: {status}");
+        let mut signals = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+        let status = unsafe {
+            libc::sigemptyset(&mut signals);
+            libc::sigaddset(&mut signals, KICK);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut())
+        };
+        ensure!(status == 0, "unblock ARM64 vCPU interrupt signal: {status}");
+        let target = unsafe { libc::pthread_self() };
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = stop.clone();
+        let worker = thread::Builder::new()
+            .name("remu-arm64-kick".into())
+            .spawn(move || {
+                while !active.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(5));
+                    if !active.load(Ordering::Acquire) {
+                        unsafe {
+                            libc::pthread_kill(target, KICK);
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn mmio(
+    ram: &mut Memory,
+    disk: Option<&mut Disk>,
+    devices: &mut [Option<Peripheral>],
+    uart: &mut Uart,
+    start: Instant,
+    address: u64,
+    bytes: &mut [u8],
+    write: bool,
+) -> Result<()> {
+    if (board::UART_BASE..board::UART_BASE + 32).contains(&address) {
+        let register = ((address - board::UART_BASE) / 4) as u16;
+        if write {
+            uart.write(register, bytes[0], start.elapsed().as_nanos() as u64);
+        } else {
+            bytes.fill(0);
+            bytes[0] = uart.read(register);
+        }
+    } else if let Some(offset) = address.checked_sub(board::VIRTIO_BASE) {
+        let index = (offset / board::VIRTIO_STRIDE) as usize;
+        if let Some(Some(device)) = devices.get_mut(index) {
+            device.io(
+                ram,
+                if index == 0 { disk } else { None },
+                (offset % board::VIRTIO_STRIDE) as usize,
+                bytes,
+                write,
+            )?;
+        } else if !write {
+            bytes.fill(0);
+        }
+    } else if !write {
+        bytes.fill(0);
     }
     Ok(())
 }
@@ -134,10 +382,9 @@ pub(super) fn work(
     lans: Vec<Arc<net::LanPort>>,
     _runtime: &tokio::runtime::Handle,
 ) -> Result<()> {
-    ensure!(lans.is_empty(), "ARM64 VM networking is not implemented");
     let boot = request.boot.context("missing ARM64 boot configuration")?;
     let volumes = inner.store.root.join("volumes");
-    let disk = if boot.disk.is_empty() {
+    let mut disk = if boot.disk.is_empty() {
         None
     } else {
         let path = Path::new(&boot.disk);
@@ -149,171 +396,156 @@ pub(super) fn work(
         disk.protect_writable_base(&volumes)?;
         Some(disk)
     };
-    if let Some(disk) = &disk {
-        let mut state = entry.state.lock().unwrap();
-        state.info.disk_bytes = Some(disk.len);
-        state.info.disk_allocated_bytes = disk.allocated_bytes()?;
-    }
+    let kvm = open()?;
+    let _ticker = Ticker::new()?;
     loop {
         if entry.state.lock().unwrap().info.state == State::Stopping {
             return Ok(());
         }
-        let monitor_dir = tempfile::tempdir_in("/tmp")?;
-        let monitor_path = monitor_dir.path().join("qmp");
-        let mut command = Command::new(QEMU);
-        command
-            .args([
-                "-machine",
-                "virt,accel=tcg",
-                "-cpu",
-                "cortex-a57",
-                "-nodefaults",
-                "-display",
-                "none",
-                "-serial",
-                "stdio",
-                "-monitor",
-                "none",
-                "-nic",
-                "none",
-                "-S",
-            ])
-            .arg("-qmp")
-            .arg(format!(
-                "unix:{},server=on,wait=off",
-                monitor_path.display()
-            ))
-            .arg("-smp")
-            .arg(boot.cpus.to_string())
-            .arg("-m")
-            .arg(boot.memory_mib.to_string())
-            .arg("-kernel")
-            .arg(&boot.kernel)
-            .arg("-append")
-            .arg(format!("console=ttyAMA0 {}", boot.append))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        if !boot.initrd.is_empty() {
-            command.arg("-initrd").arg(&boot.initrd);
+        let mut ram = Memory::contiguous(boot.memory_mib as usize * (1 << 20), board::RAM_BASE)?;
+        let (pc, dtb) = board::load(&mut ram, &boot, lans.len())?;
+        let vm = kvm.create_vm()?;
+        register_memory(&vm, &ram)?;
+        let mut cpu = create_cpu(&vm, pc, dtb)?;
+        let _gic = create_gic(&vm)?;
+        let mut devices = vec![disk.as_ref().map(|_| Peripheral {
+            kind: Kind::Block,
+            transport: Transport::default(),
+            network: None,
+            mac: [0; 6],
+        })];
+        for port in &lans {
+            devices.push(Some(Peripheral {
+                kind: Kind::Network,
+                transport: Transport::default(),
+                network: Some(net::Network::lan(port.clone())?),
+                mac: port.mac(),
+            }));
         }
-        if request.exit_on_reboot {
-            command.arg("-no-reboot");
-        }
-        let disk_path = disk
-            .as_ref()
-            .map(|disk| format!("/proc/self/fd/{}", disk.raw_file().as_raw_fd()));
-        // Reopen the locked inode for QEMU. Its OFD block locks must belong
-        // to fresh file descriptions so they are released before a VM reboot.
-        // QEMU also needs a read-only descriptor for its block format probe.
-        let writable_disk = disk_path
-            .as_ref()
-            .map(|path| OpenOptions::new().read(true).write(true).open(path))
-            .transpose()?;
-        let readonly_disk = disk_path.as_ref().map(File::open).transpose()?;
-        let disk_fd = writable_disk.as_ref().map(AsRawFd::as_raw_fd);
-        let readonly_fd = readonly_disk.as_ref().map(AsRawFd::as_raw_fd);
-        if let Some(fd) = disk_fd {
-            command
-                .arg("-add-fd")
-                .arg(format!("fd={fd},set=1"))
-                .arg("-add-fd")
-                .arg(format!("fd={},set=1", readonly_fd.unwrap()))
-                .args([
-                    "-drive",
-                    "file=/dev/fdset/1,format=raw,if=none,id=bootdisk",
-                    "-device",
-                    "virtio-blk-device,drive=bootdisk",
-                ]);
-        }
-        let parent = unsafe { libc::getpid() };
-        unsafe {
-            command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::getppid() != parent {
-                    return Err(io::Error::from_raw_os_error(libc::ECHILD));
-                }
-                for fd in [disk_fd, readonly_fd].into_iter().flatten() {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        let mut process = Process(command.spawn().context("start ARM64 QEMU")?);
-        let mut serial_out = process.0.stdout.take().context("missing QEMU console")?;
-        let mut serial_in = process
-            .0
-            .stdin
-            .take()
-            .context("missing QEMU console input")?;
-        nonblocking(&serial_out)?;
-        nonblocking(&serial_in)?;
-        let mut monitor =
-            Qmp::connect(&monitor_path, &mut process).context("initialize QEMU monitor")?;
+        let mut uart = Uart::default();
+        let start = Instant::now();
+        let mut uart_irq = false;
         {
             let mut state = entry.state.lock().unwrap();
             if state.info.state == State::Stopping {
                 return Ok(());
             }
-            monitor.execute("cont")?;
+            state.info.disk_bytes = disk.as_ref().map(|disk| disk.len);
+            state.info.disk_allocated_bytes = disk
+                .as_ref()
+                .map(Disk::allocated_bytes)
+                .transpose()?
+                .flatten();
+            state.network_monitors = devices
+                .iter()
+                .flatten()
+                .filter_map(|device| device.network.as_ref().map(net::Network::monitor))
+                .collect();
             state.info.state = State::Running;
             entry.changed.notify_all();
         }
-        let reboot = loop {
-            drain_serial(entry, &mut serial_out)?;
-            if let Some(status) = process.0.try_wait()? {
-                drain_serial(entry, &mut serial_out)?;
-                ensure!(status.success(), "QEMU exited: {status}");
-                return Ok(());
+        let restart = loop {
+            if !uart.output.is_empty() {
+                entry.output(&std::mem::take(&mut uart.output));
             }
-            let mut state = entry.state.lock().unwrap();
-            if state.info.state == State::Stopping || state.reboot_requested {
-                let reboot = state.reboot_requested && state.info.state != State::Stopping;
-                state.reboot_requested = false;
-                drop(state);
-                let _ = monitor.execute("quit");
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while process.0.try_wait()?.is_none() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(10));
+            {
+                let mut state = entry.state.lock().unwrap();
+                if state.info.state == State::Stopping {
+                    return Ok(());
                 }
-                break reboot;
-            }
-            match state.info.state {
-                State::Pausing => {
-                    monitor.execute("stop")?;
+                if state.reboot_requested {
+                    state.reboot_requested = false;
+                    break true;
+                }
+                if state.info.state == State::Pausing {
                     state.info.state = State::Paused;
                     entry.changed.notify_all();
                 }
-                State::Resuming => {
-                    monitor.execute("cont")?;
+                if state.info.state == State::Resuming {
                     state.info.state = State::Running;
                     entry.changed.notify_all();
                 }
-                State::Running => {
-                    if let Some(input) = state.input.front_mut() {
-                        match serial_in.write(input) {
-                            Ok(n) => {
-                                input.drain(..n);
-                                if input.is_empty() {
-                                    state.input.pop_front();
-                                }
-                                state.input_size -= n;
-                            }
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
-                            Err(error) => return Err(error.into()),
-                        }
+                if state.info.state == State::Paused {
+                    drop(state);
+                    thread::park_timeout(Duration::from_millis(10));
+                    continue;
+                }
+                while state
+                    .input
+                    .front()
+                    .is_some_and(|input| uart.input.len() + input.len() <= 4096)
+                {
+                    let input = state.input.pop_front().unwrap();
+                    state.input_size -= input.len();
+                    uart.input.extend(input);
+                }
+                if let Some(net) = devices
+                    .iter_mut()
+                    .flatten()
+                    .find_map(|device| device.network.as_mut())
+                {
+                    while let Some(route) = state.routed.pop_front() {
+                        net.route_tcp(route);
                     }
                 }
-                _ => (),
             }
-            drop(state);
-            thread::park_timeout(Duration::from_millis(10));
+            uart.advance(start.elapsed().as_nanos() as u64);
+            update_irq(&vm, board::UART_SPI, uart.irq(), &mut uart_irq)?;
+            for (index, device) in devices.iter_mut().enumerate() {
+                if let Some(device) = device {
+                    if let Some(network) = &mut device.network {
+                        network.poll();
+                        device.transport.device.rx(&mut ram, network, 4);
+                    }
+                    update_irq(
+                        &vm,
+                        board::VIRTIO_SPI + index as u32,
+                        device.transport.device.interrupt != 0,
+                        &mut device.transport.irq,
+                    )?;
+                }
+            }
+            match cpu.run() {
+                Ok(VcpuExit::MmioRead(address, bytes)) => mmio(
+                    &mut ram,
+                    disk.as_mut(),
+                    &mut devices,
+                    &mut uart,
+                    start,
+                    address,
+                    bytes,
+                    false,
+                )?,
+                Ok(VcpuExit::MmioWrite(address, data)) => {
+                    let mut bytes = [0; 8];
+                    ensure!(data.len() <= bytes.len(), "invalid ARM64 MMIO write");
+                    bytes[..data.len()].copy_from_slice(data);
+                    mmio(
+                        &mut ram,
+                        disk.as_mut(),
+                        &mut devices,
+                        &mut uart,
+                        start,
+                        address,
+                        &mut bytes[..data.len()],
+                        true,
+                    )?;
+                }
+                Ok(VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_SHUTDOWN, _))
+                | Ok(VcpuExit::Shutdown) => break false,
+                Ok(VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_RESET, _)) => {
+                    break !request.exit_on_reboot;
+                }
+                Ok(VcpuExit::Intr | VcpuExit::Hlt) => (),
+                Err(error) if matches!(error.errno(), libc::EINTR | libc::EAGAIN) => (),
+                Ok(exit) => bail!("unexpected ARM64 KVM exit: {exit:?}"),
+                Err(error) => return Err(error).context("ARM64 KVM_RUN"),
+            }
         };
-        drop(process);
-        if !reboot {
+        if !uart.output.is_empty() {
+            entry.output(&uart.output);
+        }
+        if !restart {
             return Ok(());
         }
     }

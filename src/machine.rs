@@ -1,7 +1,7 @@
 mod ide;
 pub(crate) mod ps2;
 mod rtl;
-mod uart;
+pub(crate) mod uart;
 pub(crate) mod video;
 
 use crate::{

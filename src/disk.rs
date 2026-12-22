@@ -230,11 +230,6 @@ impl Disk {
         overlay::ensure_unreferenced(volumes, self.base.as_ref().unwrap())
     }
 
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn raw_file(&self) -> &File {
-        self.base.as_ref().expect("RAW disk has a file")
-    }
-
     pub fn private(base: File) -> Result<Self> {
         let file = tempfile::tempfile()?;
         file.set_len(base.metadata()?.len())?;
