@@ -4,6 +4,12 @@
 
 Vue 3·Go 관리 UI의 실행 방법은 [관리 UI README](admin-ui/README.md), 기능 목록과 설계는 [관리 UI 설계](docs/admin-ui-design.md)에 있습니다.
 
+다음 개발 단계의 우선순위와 기능별 작업은 [고도화 작업목록](docs/upgrade-backlog.md)에 정리되어 있습니다. [서비스 그룹 고도화 설계](docs/service-group-enhancement.md)와 [클러스터 고가용성 설계](docs/cluster-ha-enhancement.md)에는 단계별 구현 및 검증 기준을 기술합니다.
+
+[RAW·RBD 디스크 핫플러그 설계](docs/disk-hotplug-enhancement.md) 및 [code-server 개발 디스크 설계](docs/development-disk-design.md)에서는 실행 중인 VM에 연결할 스토리지와 브라우저 기반 개발 환경의 관리 방안을 다룹니다.
+
+[Guest Agent](guest-agent/README.md)는 VirtIO-vsock 연동을 위한 Rust 정적 실행 파일로 개발 중입니다.
+
 사용자 그룹, 리소스 쿼터, 공개 범위의 도입 계획은 [그룹과 리소스 쿼터 기획](docs/group-resource-plan.md)에 있습니다.
 
 Ceph RBD 서버 구성은 [Ceph RBD 설치 문서](docs/ceph-rbd-install.md), 모든 KVM 노드에서 RBD 부트·데이터 디스크를 사용하는 방법은 [remu–Ceph 연결 문서](docs/ceph-rbd-remu.md)에 있습니다.
