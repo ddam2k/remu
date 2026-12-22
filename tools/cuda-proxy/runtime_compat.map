@@ -10,6 +10,6 @@ libcublas.so.13 {
         cublasGetPointerMode_v2; cublasSetSmCountTarget; cublasGetVersion_v2;
 };
 libcublasLt.so.13 {
-    global: cublasLtGetVersion;
+    global: cublasLt*;
     local: *;
 };

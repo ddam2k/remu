@@ -569,11 +569,6 @@ cublasStatus_t cublasGetVersion_v2(cublasHandle_t handle, int *version)
     if (status == CUBLAS_STATUS_SUCCESS) *version = (int)call.arg[0];
     return status;
 }
-size_t cublasLtGetVersion(void)
-{
-    struct remu_compat_call call = {.operation=BLAS_LT_VERSION};
-    return blas_call(&call, 0, 0) == CUBLAS_STATUS_SUCCESS ? (size_t)call.arg[0] : 0;
-}
 static cublasStatus_t gemm(struct remu_compat_call *call, cublasHandle_t handle, const void *alpha, const void *beta, size_t scalar_size)
 {
     cublasPointerMode_t mode;

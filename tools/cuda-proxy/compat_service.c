@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "compat_service.h"
 #include "compat_protocol.h"
+#include "blaslt_service.h"
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <cublas_v2.h>
@@ -31,6 +32,7 @@ struct remu_compat_session {
     unsigned next_memory;
 #endif
     int used_virtual_memory;
+    struct remu_blaslt_session *blaslt;
 #ifdef REMU_CUDNN_COMPAT
     struct remu_cudnn_session *cudnn;
 #endif
@@ -40,7 +42,7 @@ struct remu_compat_session {
  * Until implemented, refuse a legacy inventory for a context that used them. */
 int remu_compat_snapshot_supported(const struct remu_compat_session *s)
 {
-    return !s || (!s->used_virtual_memory
+    return !s || (!s->used_virtual_memory && remu_blaslt_snapshot_supported(s->blaslt)
 #ifdef REMU_CUDNN_COMPAT
         && !s->cudnn
 #endif
@@ -149,6 +151,8 @@ static cublasHandle_t handle_from_id(struct remu_compat_session *s, uint64_t id)
 {
     return id && id <= s->next_handle ? s->handles[id - 1] : NULL;
 }
+void *remu_compat_blas_handle(struct remu_compat_session *s,uint64_t id)
+{ return handle_from_id(s,id); }
 
 static int runtime_call(struct remu_compat_session *s, struct remu_compat_call *call, size_t payload, int has_context)
 {
@@ -481,6 +485,12 @@ int remu_compat_dispatch(struct remu_compat_session **session, unsigned char *bo
     }
     struct remu_compat_session *s = *session;
     s->driver = driver;
+    if (call->operation>=LT_VERSION) {
+        int result=remu_blaslt_dispatch(&s->blaslt,s,call,size-REMU_COMPAT_HEADER,has_context);
+        if (getenv("REMU_CUBLASLT_TRACE") && (result || call->result))
+            fprintf(stderr,"REMu cuBLASLt RPC %u status %u\n",call->operation,call->result);
+        return result;
+    }
     if (call->operation >= DNN_VERSION) {
 #ifdef REMU_CUDNN_COMPAT
         uint64_t arg0=call->arg[0],arg1=call->arg[1],arg2=call->arg[2],arg3=call->arg[3];
@@ -508,6 +518,7 @@ void remu_compat_reset(struct remu_compat_session **session)
 {
     struct remu_compat_session *s = *session;
     if (!s) return;
+    remu_blaslt_reset(&s->blaslt);
 #ifdef REMU_CUDNN_COMPAT
     remu_cudnn_reset(&s->cudnn);
 #endif

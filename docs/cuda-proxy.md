@@ -160,7 +160,7 @@ Jetson Nano Tegra X1 실기기에서 2 vCPU/2048 MiB ARM64 Linux 6.12.123 VM, CU
 - VM별 로컬 GPU 워커, 32 MiB 데이터 스테이징 및 커널 호출·동기화용 공유 제어 메모리
 - 지원 Driver API 부분집합의 `cuGetProcAddress` 함수 조회 및 초기화 전 드라이버 버전 조회
 
-선택적으로 CUDA 13 또는 CUDA 10.2 SDK 기반 Runtime/Driver 호환 라이브러리를 빌드할 수 있다. 이 경로에서는 PyTorch의 장치 조회, primary context, 스트림·이벤트, CUDA fatbin 로딩 및 커널 실행, FP32 cuBLAS 행렬 곱을 지원한다. CUDA 13 빌드는 GPU 가상 메모리 API도 제공한다. 별도 cuDNN 8/9 호환 빌드는 legacy 컨볼루션, cuDNN backend Graph API, BatchNorm 학습·추론 및 ResNet 학습을 지원한다. CUDA Graph, IPC 메모리 공유, NCCL, fused BatchNorm activation 등 다른 cuDNN 연산 및 컨테이너 VM CUDA 런타임 자동 구성은 추가 구현 대상이다. 기존 DXG 방식의 GPU-P 기능은 [WSL GPU-P 문서](gpu-p-wsl.md)를 참고한다.
+선택적으로 CUDA 13 또는 CUDA 10.2 SDK 기반 Runtime/Driver 호환 라이브러리를 빌드할 수 있다. 이 경로에서는 PyTorch의 장치 조회, primary context, 스트림·이벤트, CUDA fatbin 로딩 및 커널 실행, FP32 cuBLAS 및 cuBLASLt 행렬 곱을 지원한다. CUDA 13 빌드는 GPU 가상 메모리 API도 제공한다. 별도 cuDNN 8/9 호환 빌드는 legacy 컨볼루션, cuDNN backend Graph API, BatchNorm 학습·추론 및 ResNet 학습을 지원한다. CUDA Graph, IPC 메모리 공유, NCCL, fused BatchNorm activation 등 다른 cuDNN 연산 및 컨테이너 VM CUDA 런타임 자동 구성은 추가 구현 대상이다. 기존 DXG 방식의 GPU-P 기능은 [WSL GPU-P 문서](gpu-p-wsl.md)를 참고한다.
 
 ## cuDNN CNN 학습
 
@@ -209,6 +209,29 @@ CNN 시험의 `--cnn-training` 대신 `--resnet-training`을 지정한다. `test
 | Jetson Nano Tegra X1 (ARM64 KVM) | 10.2 / 8.2.1 / 1.10.0 | PASS | PASS | 2.277527 → 1.633544 |
 
 두 환경 모두 `PYTORCH_RESNET_EXIT=0`, `PYTORCH_GRAPH_EXIT=0` 및 VM 종료 후 워커 회수를 확인했다. PC의 ResNet 컨볼루션은 PyTorch가 생성한 cuDNN backend graph로 실행되었으며, Jetson의 PyTorch 1.10.0은 legacy 컨볼루션을 사용했다. 두 장비에서 별도 backend graph 실행 및 BatchNorm 학습·역전파·추론의 호스트 워커 로그도 확인했다.
+
+### cuBLASLt 및 표준 ResNet-18 학습
+
+`compat` 및 `cudnn` 빌드는 CUDA 10.2의 `libcublasLt.so.10` 또는 CUDA 13의 `libcublasLt.so.13` ABI를 제공한다. 워커는 `REMU_CUBLASLT_LIBRARY` 값으로 지정한 네이티브 라이브러리를 로드하며, 지정하지 않으면 빌드에 사용한 CUDA SDK 계열의 라이브러리 이름을 사용한다. 호스트와 게스트에는 동일한 CUDA ABI 계열을 사용하고 라이브러리 의존성은 `LD_LIBRARY_PATH`에서 조회할 수 있도록 구성한다.
+
+cuBLASLt 핸들, 행렬 layout, matmul 디스크립터와 preference의 생성·해제 및 속성 조회·설정은 VM별 워커에서 실행한다. Heuristic 검색, 알고리즘 ID 조회·초기화·검증·구성, capability 조회를 지원한다. 알고리즘 값은 동일 cuBLAS 버전의 직렬화 가능한 구조체로 전달한다. Matmul은 기존 컨텍스트의 GPU 주소와 스트림을 사용하고 CPU 및 GPU 스칼라 포인터 모드를 지원한다. PyTorch가 cuBLAS 핸들을 cuBLASLt 핸들로 사용하는 경로도 전달한다. cuBLASLt 객체를 사용한 세션의 전체 CUDA 스냅샷은 지원하지 않는다.
+
+호스트 cuBLASLt와 GPU가 지원하는 알고리즘 및 epilogue를 사용한다. Tegra X1의 CUDA 10.2 네이티브 라이브러리는 FP32 in-place GEMM을 지원하며, 분리된 C·D 버퍼와 fused bias epilogue는 자체적으로 `CUBLAS_STATUS_NOT_SUPPORTED`를 반환한다. PC의 CUDA 13 환경에서는 분리된 C·D 버퍼 및 fused bias GEMM을 검증한다.
+
+PyTorch VM 시험에서 다음 옵션을 지정하면 표준 ImageNet ResNet-18 구조를 사용한다. 7×7 stride-2 convolution, max pooling, 단계별 64/128/256/512 채널, 8개 residual block, 1,000개 출력의 `nn.Linear`를 포함하며 학습 파라미터 수는 11,689,512개다.
+
+```sh
+--cudnn-sdk /path/to/cudnn-sdk --standard-resnet-training --require-native-pytorch --native-only
+```
+
+2×3×64×64 합성 입력으로 SGD 두 단계를 수행한다. 각 단계의 CPU 참조 모델은 GPU 모델과 같은 시작 가중치 및 BatchNorm 통계에서 출력, 손실, 모든 gradient와 갱신 가중치를 비교한다. GPU 모델은 학습 상태를 연속 유지하며 마지막에 eval 추론을 검증한다. 별도로 cuDNN backend convolution graph와 `tests/gpu_pytorch_blaslt.py`의 네이티브 Lt heuristic, 알고리즘 구성·조회 및 GEMM 출력 검증을 실행한다. PC에서는 ResNet 분류기 실행 중 호스트 cuBLASLt matmul 호출도 검사하며, Jetson의 PyTorch 1.10.0 분류기는 일반 cuBLAS를 사용한다.
+
+| 호스트 GPU / VM 메모리 | CUDA / cuDNN / cuBLASLt / PyTorch | 표준 ResNet-18 | cuBLASLt GEMM | SGD 손실 (1단계 → 2단계) |
+| --- | --- | --- | --- | --- |
+| RTX 4060 Laptop GPU (x86-64 WSL2 KVM) / 4096 MiB | 13.2 / 9.24.0 / 13.4.0 / 2.14.0+cu132 | PASS | PASS (fused bias) | 7.225386 → 4.226668 |
+| Jetson Nano Tegra X1 (ARM64 KVM) / 2048 MiB | 10.2 / 8.2.1 / 10.2.3 / 1.10.0 | PASS | PASS (in-place) | 7.225385 → 4.226668 |
+
+두 환경에서 `PYTORCH_NATIVE_EXIT=0`, `PYTORCH_RESNET_EXIT=0`, `PYTORCH_GRAPH_EXIT=0`, `PYTORCH_BLASLT_EXIT=0` 및 네이티브 GPU 워커의 cuBLASLt matmul 완료와 VM 종료 후 워커 회수를 확인했다.
 
 ## node-b 실기 검증
 

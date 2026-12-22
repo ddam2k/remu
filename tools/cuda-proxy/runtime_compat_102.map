@@ -6,5 +6,8 @@ libcublas.so.10 {
     global: cublasSgemm_v2; cublasGemmEx; cublasCreate_v2; cublasDestroy_v2;
         cublasSetStream_v2; cublasGetStream_v2; cublasSetMathMode; cublasGetMathMode;
         cublasSetPointerMode_v2; cublasGetPointerMode_v2; cublasGetVersion_v2;
+};
+libcublasLt.so.10 {
+    global: cublasLt*;
     local: *;
 };
