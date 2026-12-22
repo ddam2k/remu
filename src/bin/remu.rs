@@ -447,6 +447,9 @@ struct Start {
     /// Enable the experimental VirtIO GPU proxy (DXG or configured CUDA backend).
     #[arg(long, requires = "node", conflicts_with = "snapshot_template")]
     dxg_proxy: bool,
+    /// Enable the guest agent VirtIO-vsock transport.
+    #[arg(long, conflicts_with = "snapshot_template")]
+    guest_agent: bool,
     /// Maximum GPU memory in MiB (0 = unrestricted).
     #[arg(long, requires = "dxg_proxy", default_value_t = 0)]
     dxg_vram_max_mib: u32,
@@ -1125,6 +1128,7 @@ impl Client {
                     data_disks: start.data_disk,
                     gpu_devices: start.gpu_devices,
                     dxg_proxy: start.dxg_proxy,
+                    guest_agent: start.guest_agent,
                     dxg_vram_max_mib: start.dxg_vram_max_mib,
                     dxg_vram_fixed_mib: start.dxg_vram_fixed_mib,
                     shared_folder: start.shared_folder,

@@ -310,6 +310,7 @@ pub struct Image {
     image: ImageRef,
     _pool: Pool,
     pub len: u64,
+    locked: bool,
 }
 
 impl Image {
@@ -329,6 +330,7 @@ impl Image {
             image,
             _pool: pool,
             len,
+            locked: true,
         })
     }
 
@@ -377,12 +379,20 @@ impl Image {
     pub fn flush(&self) -> io::Result<()> {
         check(unsafe { rbd_flush(self.image.0) })
     }
+
+    pub(crate) fn release_lock(&mut self) -> io::Result<()> {
+        if self.locked {
+            check(unsafe { rbd_lock_release(self.image.0) })?;
+            self.locked = false;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Image {
     fn drop(&mut self) {
         // A failed flush must be reported by the VM before dropping this image.
-        let _ = unsafe { rbd_lock_release(self.image.0) };
+        let _ = self.release_lock();
     }
 }
 

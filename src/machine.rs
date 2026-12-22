@@ -13,7 +13,7 @@ use crate::{
     virtio::{Kind, Virtio},
     virtiofs::VirtioFs,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ide::Cd;
 pub(crate) use ide::Channel;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,8 @@ pub(crate) const TRANSFER_SLOT: u8 = 22;
 pub(crate) const NIC_IRQ: u8 = 11;
 const NIC_BAR_SIZE: u32 = 32;
 const DISCARD_BLOCK_BAR_SIZE: u32 = 128;
+const HOT_DISK_BAR_SIZE: u32 = 128;
+const HOT_DISK_COUNT: usize = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
@@ -57,6 +59,10 @@ struct ExtraNic {
 
 #[derive(Serialize, Deserialize)]
 pub struct Devices {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vsock_pci: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hot_disk_pci: Vec<Option<Vec<u8>>>,
     pci: Vec<Vec<u8>>,
     pci_addr: u32,
     cmos: Cmos,
@@ -101,7 +107,8 @@ impl Devices {
 
     pub fn validate(&self) -> Result<()> {
         anyhow::ensure!(
-            self.extra_nics.len() < crate::net::MAX_NICS
+            self.vsock_pci.is_none() && self.hot_disk_pci.is_empty()
+                && self.extra_nics.len() < crate::net::MAX_NICS
                 && self.extra_blocks.len() <= 7
                 && self.pci.len()
                     == DEVS.len()
@@ -146,10 +153,12 @@ impl Devices {
 pub struct Machine {
     // VFIO must release DMA mappings before guest RAM is unmapped.
     gpus: Vec<crate::gpu::Passthrough>,
+    vsock: Option<crate::vsock::Device>,
     dxg: Option<crate::dxg::Device>,
     pub memory: Memory,
     pub disk: Option<Disk>,
     pub extra_disks: Vec<Disk>,
+    hot_disks: [Option<HotDisk>; HOT_DISK_COUNT],
     pub devices: Devices,
     pub network: Option<Network>,
     extra_networks: Vec<Network>,
@@ -181,6 +190,12 @@ pub struct Machine {
     next_memory_sample: u64,
     stats_primed: bool,
     memory_sample: Option<crate::virtio::MemoryUsage>,
+}
+
+struct HotDisk {
+    disk: Disk,
+    block: Virtio,
+    pending: bool,
 }
 
 impl Machine {
@@ -402,6 +417,8 @@ impl Machine {
             ]);
         }
         let mut devices = devices.unwrap_or(Devices {
+            vsock_pci: cfg.guest_agent.then(crate::vsock::pci_config),
+            hot_disk_pci: if cfg.guest_agent { vec![None; HOT_DISK_COUNT] } else { Vec::new() },
             pci,
             pci_addr: 0,
             cmos,
@@ -444,6 +461,7 @@ impl Machine {
             "snapshot devices do not match the VM configuration"
         );
         let irq_applied = devices.irq;
+        let vsock = cfg.guest_agent.then(crate::vsock::Device::new).transpose()?;
         let firmware = boot::firmware_data_with_nics(&cfg, &memory, extra_networks.len());
         let ide = [
             Channel::new(true, ide_disk, &cd),
@@ -451,6 +469,7 @@ impl Machine {
         ];
         Ok(Self {
             gpus: Vec::new(),
+            vsock,
             dxg: cfg.dxg_proxy
                 .then(|| crate::dxg::Device::open(cfg.dxg_vram_max_mib, cfg.dxg_vram_fixed_mib))
                 .transpose()?,
@@ -458,6 +477,7 @@ impl Machine {
             disk,
             extra_block_pending: vec![false; extra_disks.len()],
             extra_disks,
+            hot_disks: std::array::from_fn(|_| None),
             devices,
             network,
             extra_networks: extra_networks
@@ -754,6 +774,40 @@ impl Machine {
         std::mem::take(&mut self.wake_worker)
     }
 
+    pub(crate) fn guest_agent_cid(&self) -> Option<u32> {
+        self.vsock.as_ref().map(crate::vsock::Device::cid)
+    }
+
+    pub(crate) fn attach_hot_disk(&mut self, mut disk: Disk, serial: [u8; 20]) -> Result<u8> {
+        anyhow::ensure!(self.devices.hot_disk_pci.len() == HOT_DISK_COUNT, "hotplug is disabled");
+        let index = (self.extra_disks.len()..HOT_DISK_COUNT)
+            .find(|&index| self.hot_disks[index].is_none())
+            .context("no free data disk slot")?;
+        disk.set_serial(serial);
+        let mut config = vec![0; 256];
+        virtio_block(&mut config, 0xc800 + index as u32 * HOT_DISK_BAR_SIZE);
+        self.devices.hot_disk_pci[index] = Some(config);
+        self.hot_disks[index] = Some(HotDisk { disk, block: Virtio::default(), pending: false });
+        Ok(FIRST_DATA_DISK + index as u8)
+    }
+
+    pub(crate) fn detach_hot_disk(&mut self, slot: u8, serial: &[u8; 20]) -> Result<()> {
+        let index = slot.checked_sub(FIRST_DATA_DISK).map(usize::from)
+            .filter(|&index| index < HOT_DISK_COUNT).context("invalid hotplug slot")?;
+        let hot = self.hot_disks[index].as_mut().context("disk slot is empty")?;
+        anyhow::ensure!(hot.disk.serial() == serial, "disk attachment changed");
+        anyhow::ensure!(!hot.pending, "disk I/O has not completed");
+        hot.disk.detach().context("flush and release hotplug disk")?;
+        self.devices.hot_disk_pci[index] = None;
+        self.hot_disks[index] = None;
+        self.refresh_irq();
+        Ok(())
+    }
+
+    pub(crate) fn hot_disk_capacity(&self) -> u64 {
+        self.hot_disks.iter().flatten().map(|disk| disk.disk.len).sum()
+    }
+
     pub(crate) fn set_virtiofs_waker(&self, worker: std::thread::Thread) {
         for fs in [&self.virtiofs, &self.transfer].into_iter().flatten() {
             fs.set_waker(worker.clone());
@@ -785,7 +839,8 @@ impl Machine {
     }
 
     pub(crate) fn poll_timeout(&self) -> Option<Duration> {
-        if self.block_pending || self.extra_block_pending.iter().any(|pending| *pending) {
+        if self.block_pending || self.extra_block_pending.iter().any(|pending| *pending)
+            || self.hot_disks.iter().flatten().any(|disk| disk.pending) {
             return Some(Duration::ZERO);
         }
         let now = self.now();
@@ -804,7 +859,7 @@ impl Machine {
             .chain(self.serial_at.into_iter().flatten())
             .chain(self.cfg.memory_stats.then_some(self.next_memory_sample))
             .chain(
-                (self.network.is_some() || !self.gpus.is_empty())
+                (self.network.is_some() || !self.gpus.is_empty() || self.vsock.is_some())
                     .then(|| now.saturating_add(1_000_000)),
             )
             .min()
@@ -888,7 +943,10 @@ impl Machine {
                     &d.pci[DEVS.len() + d.extra_nics.len()
                         ..DEVS.len() + d.extra_nics.len() + d.extra_blocks.len()],
                 )
-                .any(|(block, pci)| block.interrupt != 0 && pci[5] & 4 == 0);
+                .any(|(block, pci)| block.interrupt != 0 && pci[5] & 4 == 0)
+            || self.hot_disks.iter().zip(&d.hot_disk_pci).any(|(disk, pci)| {
+                disk.as_ref().zip(pci.as_ref()).is_some_and(|(disk, pci)| disk.block.interrupt != 0 && pci[5] & 4 == 0)
+            });
         let virtiofs = [
             (&self.virtiofs, d.share_index()),
             (&self.transfer, d.pci.len() - 1),
@@ -906,7 +964,7 @@ impl Machine {
             | (u16::from(d.uart.irq()) << 4)
             | (u16::from(rtc) << 8)
             | (u16::from(nic) << NIC_IRQ)
-            | (u16::from(block || virtiofs || self.dxg.as_ref().is_some_and(crate::dxg::Device::interrupt)) << 10)
+            | (u16::from(block || virtiofs || self.vsock.as_ref().zip(d.vsock_pci.as_ref()).is_some_and(|(device,pci)| device.interrupt() && pci[5] & 4 == 0) || self.dxg.as_ref().is_some_and(crate::dxg::Device::interrupt)) << 10)
             | (u16::from(d.balloon.interrupt != 0 && d.pci[6][5] & 4 == 0) << 5)
             | (u16::from(self.ide[0].irq()) << 14)
             | (u16::from(self.ide[1].irq()) << 15);
@@ -940,6 +998,13 @@ impl Machine {
                 );
             }
         }
+        for (disk, pci) in self.hot_disks.iter_mut().zip(&self.devices.hot_disk_pci) {
+            if let Some((disk, pci)) = disk.as_mut().zip(pci.as_ref())
+                && std::mem::take(&mut disk.pending) && pci[4] & 1 != 0
+            {
+                disk.pending = disk.block.block(&mut self.memory, &mut disk.disk, pci[4], false);
+            }
+        }
         self.refresh_irq();
     }
 
@@ -949,6 +1014,10 @@ impl Machine {
 
     pub fn poll(&mut self) {
         self.process_block();
+        if let Some(vsock) = self.vsock.as_mut() {
+            vsock.poll();
+            self.refresh_irq();
+        }
         for fs in [&mut self.virtiofs, &mut self.transfer]
             .into_iter()
             .flatten()
@@ -1050,6 +1119,21 @@ impl Machine {
 
     fn port(&mut self, port: u16, width: usize, value: u32, write: bool) -> u32 {
         let d = &mut self.devices;
+        for (disk, config) in self.hot_disks.iter_mut().zip(&d.hot_disk_pci) {
+            let Some((disk, config)) = disk.as_mut().zip(config.as_ref()) else { continue; };
+            let base = le32(config, 0x10) & !(HOT_DISK_BAR_SIZE - 1);
+            let port = u32::from(port);
+            if config[4] & 1 == 0 || base == 0 || port < base || port - base + width as u32 > HOT_DISK_BAR_SIZE { continue; }
+            let offset = (port - base) as usize;
+            if offset == 16 && width == 2 && write && value == 0 && disk.block.can_defer_block(config[4]) {
+                if !disk.pending {
+                    disk.pending = disk.block.block(&mut self.memory, &mut disk.disk, config[4], true);
+                    self.wake_worker |= disk.pending;
+                }
+                return 0;
+            }
+            return disk.block.io(Kind::Block, offset, width, value, write, &mut self.memory, Some(&mut disk.disk), None, &mut d.mac, config[4]);
+        }
         if let Some(video) = &mut d.video
             && matches!(port, 0x1ce | 0x1cf)
         {
@@ -1423,6 +1507,17 @@ impl Machine {
     }
 
     pub fn mmio(&mut self, address: u64, data: &mut [u8], write: bool) -> Result<()> {
+        if let (Some(vsock), Some(config)) = (&mut self.vsock, &self.devices.vsock_pci) {
+            let size = crate::vsock::BAR_SIZE;
+            let base = u64::from(le32(config, 0x10) & !(size - 1));
+            if config[4] & 2 != 0 && base != 0 && address >= base
+                && address - base + data.len() as u64 <= u64::from(size)
+            {
+                vsock.mmio((address - base) as usize, data, write, &self.memory)?;
+                self.refresh_irq();
+                return Ok(());
+            }
+        }
         if let Some(video) = &mut self.devices.video {
             let slot = DEVS.len() + self.devices.extra_nics.len() + self.devices.extra_blocks.len();
             let config = &self.devices.pci[slot];
@@ -1516,6 +1611,9 @@ impl Machine {
         }
         for disk in &self.extra_disks {
             disk.flush()?;
+        }
+        for disk in self.hot_disks.iter().flatten() {
+            disk.disk.flush()?;
         }
         if let Some(flash) = &mut self.flash
             && flash.dirty
@@ -1626,6 +1724,36 @@ fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> 
         return 255;
     }
     let id = (d.pci_addr >> 8) as u8;
+    if id & 7 == 0
+        && let Some(index) = (id >> 3).checked_sub(FIRST_DATA_DISK).map(usize::from)
+        && let Some(Some(config)) = d.hot_disk_pci.get_mut(index)
+    {
+        let offset = (d.pci_addr & 0xfc) as usize + usize::from(port - 0xcfc);
+        if write {
+            config[offset] = match offset {
+                4 => value & 5,
+                5 => value & 4,
+                0x10 => value & !((HOT_DISK_BAR_SIZE - 1) as u8) | 1,
+                0x11..=0x13 | 0xc | 0xd => value,
+                _ => config[offset],
+            };
+        }
+        return config[offset];
+    }
+    if id == crate::vsock::SLOT << 3 {
+        let Some(config) = d.vsock_pci.as_mut() else { return 255; };
+        let offset = (d.pci_addr & 0xfc) as usize + usize::from(port - 0xcfc);
+        if write {
+            config[offset] = match offset {
+                4 => value & 6,
+                5 => value & 4,
+                0x10..=0x13 => value & ((!(crate::vsock::BAR_SIZE - 1) >> (8 * (offset - 0x10))) as u8),
+                0xc | 0xd => value,
+                _ => config[offset],
+            };
+        }
+        return config[offset];
+    }
     let Some(slot) = DEVS.iter().position(|&dev| dev == id).or_else(|| {
         if id & 7 != 0 {
             return None;
@@ -1723,6 +1851,45 @@ fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> 
         };
     }
     config[offset]
+}
+
+#[cfg(test)]
+mod hotplug_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_slots_keep_other_devices_and_serials_unchanged() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let first_path = temporary.path().join("first.raw");
+        let second_path = temporary.path().join("second.raw");
+        std::fs::write(&first_path, [0u8; 4096])?;
+        std::fs::write(&second_path, [0u8; 4096])?;
+        let mut board = Machine::with_networks(
+            Boot::default(), Memory::new(256 << 20, &[], None)?, None, None,
+            DEFAULT_MAC, Vec::new(), None, Seed::Boot("test"), None,
+        )?;
+        // Exercise the slot and device model without opening a KVM/vhost fd.
+        board.devices.hot_disk_pci = vec![None; HOT_DISK_COUNT];
+        let first = *b"remu-000000000000001";
+        let second = *b"remu-000000000000002";
+        let slot_a = board.attach_hot_disk(Disk::open(&first_path, 0)?, first)?;
+        let slot_b = board.attach_hot_disk(Disk::open(&second_path, 0)?, second)?;
+        assert_eq!((slot_a, slot_b), (13, 14));
+        assert_eq!(board.hot_disk_capacity(), 8192);
+        assert!(board.detach_hot_disk(slot_a, &second).is_err());
+        board.detach_hot_disk(slot_a, &first)?;
+        assert!(board.devices.hot_disk_pci[0].is_none());
+        assert_eq!(board.hot_disks[1].as_ref().unwrap().disk.serial(), &second);
+        board.devices.pci_addr = 0x8000_0000 | u32::from(slot_b) << 11;
+        assert_eq!(pci_access(&mut board.devices, 0xcfc, 0, false, false), 0xf4);
+        board.devices.pci_addr = 0x8000_0000 | u32::from(slot_a) << 11;
+        assert_eq!(pci_access(&mut board.devices, 0xcfc, 0, false, false), 0xff);
+        assert_eq!(board.attach_hot_disk(Disk::open(&first_path, 0)?, first)?, slot_a);
+        board.detach_hot_disk(slot_a, &first)?;
+        board.detach_hot_disk(slot_b, &second)?;
+        assert_eq!(board.hot_disk_capacity(), 0);
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]

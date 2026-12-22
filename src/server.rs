@@ -2,6 +2,7 @@ pub(crate) mod artifacts;
 mod console_ws;
 mod forwards;
 mod ingress;
+mod hotplug;
 pub(crate) mod iso;
 mod node;
 mod overlay;
@@ -93,6 +94,7 @@ struct Entry {
     worker: OnceLock<thread::Thread>,
     boot_cancel: Notify,
     transfer: Option<Arc<crate::file_transfer::Transfer>>,
+    hotplug_lock: tokio::sync::Mutex<()>,
 }
 struct EntryState {
     info: Guest,
@@ -100,6 +102,9 @@ struct EntryState {
     snapshots: HashMap<String, Snapshot>,
     pending: Option<String>,
     media_change: Option<MediaChange>,
+    agent_cid: Option<u32>,
+    hot_disks: Vec<hotplug::Attachment>,
+    hotplug_change: Option<hotplug::Change>,
     reboot_requested: bool,
     serial: [SerialBuffer; 2],
     console_size: Option<ConsoleSize>,
@@ -229,6 +234,9 @@ impl Entry {
                 .reply
                 .send(Err("VM stopped before media change".into()));
         }
+        state.agent_cid = None;
+        state.hot_disks.clear();
+        if let Some(change) = state.hotplug_change.take() { change.cancel(); }
         state.routed.clear();
         self.changed.notify_all();
         drop(state);
@@ -411,6 +419,10 @@ fn vm_routes() -> Router<App> {
         .route("/v1/vms/{vm}/resume", post(resume))
         .route("/v1/vms/{vm}/stop", post(stop))
         .route("/v1/vms/{vm}/reboot", post(reboot))
+        .route("/v1/vms/{vm}/agent", get(hotplug::agent))
+        .route("/v1/vms/{vm}/hotplug", get(hotplug::list).post(hotplug::attach))
+        .route("/v1/vms/{vm}/hotplug/{slot}", axum::routing::delete(hotplug::detach))
+        .route("/v1/vms/{vm}/development", get(hotplug::development_status).post(hotplug::development_start).delete(hotplug::development_stop))
         .route("/v1/vms/{vm}/console", get(console).post(send))
         .route(
             "/v1/vms/{vm}/console/size",
@@ -800,6 +812,9 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
             snapshots: HashMap::new(),
             pending: None,
             media_change: None,
+            agent_cid: None,
+            hot_disks: Vec::new(),
+            hotplug_change: None,
             reboot_requested: false,
             serial: Default::default(),
             console_size: None,
@@ -816,6 +831,7 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
         changed: Condvar::new(),
         worker: OnceLock::new(),
         boot_cancel: Notify::new(),
+        hotplug_lock: tokio::sync::Mutex::new(()),
         transfer: if guest.file_transfer {
             Some(crate::file_transfer::Transfer::new(&app.0.store.root, &id).map_err(internal)?)
         } else {
@@ -957,7 +973,7 @@ async fn reboot(
 ) -> Http<(StatusCode, Json<Guest>)> {
     let entry = app.guest(&headers, &vm)?;
     let mut state = entry.state.lock().unwrap();
-    if state.pending.is_some() || state.media_change.is_some() {
+    if state.pending.is_some() || state.media_change.is_some() || state.hotplug_change.is_some() {
         return Err(conflict("snapshot or media change in progress"));
     }
     if !matches!(state.info.state, State::Running | State::Paused) {
@@ -1561,6 +1577,9 @@ fn work(
                 return board.flush();
             }
             state.info.state = State::Running;
+            state.agent_cid = board.guest_agent_cid();
+            state.hot_disks.clear();
+            if let Some(change) = state.hotplug_change.take() { change.cancel(); }
             state.info.serial_log = serial_log;
             state.info.can_snapshot = !request.service_snapshot_clone && boot::can_snapshot(&active);
             state.info.disk_bytes = board.disk.as_ref().map(|disk| {
@@ -1607,6 +1626,10 @@ fn work(
                 };
                 drop(state);
                 let _ = change.reply.send(response);
+                continue;
+            }
+            if let Some(change) = state.hotplug_change.take() {
+                hotplug::apply(vm.board.get_mut().unwrap(), &mut state, change);
                 continue;
             }
             if let Some(id) = &state.pending {
@@ -1713,6 +1736,7 @@ fn work(
                 if state.info.state != State::Running
                     || state.pending.is_some()
                     || state.media_change.is_some()
+                    || state.hotplug_change.is_some()
                     || failure
                     || share_failed
                 {
@@ -1729,7 +1753,7 @@ fn work(
                         state.info.cow_ram_private_bytes = usage.map(|usage| usage.0);
                         state.info.cow_ram_pss_bytes = usage.map(|usage| usage.1);
                     }
-                    state.info.disk_allocated_bytes = allocated_disk_bytes(board);
+                    state.info.disk_allocated_bytes = if state.hot_disks.is_empty() { allocated_disk_bytes(board) } else { None };
                     next_host_sample = Instant::now() + Duration::from_secs(10);
                 }
                 if let Some(percent) = cpu {

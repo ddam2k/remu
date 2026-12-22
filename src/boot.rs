@@ -256,6 +256,7 @@ pub fn can_snapshot(b: &Boot) -> bool {
         && (!b.dxg_proxy || crate::dxg::snapshot_available())
         && b.shared_folder.is_empty()
         && !b.file_transfer
+        && !b.guest_agent
         && !b.kernel.is_empty()
         && !crate::rbd::is_uri(&b.disk)
         && b.data_disks.is_empty()
@@ -685,7 +686,7 @@ fn devices(b: &Boot, extra_nics: usize) -> Vec<u8> {
             u32::from(NIC_IRQ),
         )
     }))
-    .chain((0..b.data_disks.len()).map(|i| (true, u32::from(FIRST_DATA_DISK) + i as u32, 10)))
+    .chain((0..if b.guest_agent { 7 } else { b.data_disks.len() }).map(|i| (true, u32::from(FIRST_DATA_DISK) + i as u32, 10)))
     .chain(std::iter::once((
         !b.shared_folder.is_empty(),
         u32::from(SHARE_SLOT),
@@ -696,6 +697,7 @@ fn devices(b: &Boot, extra_nics: usize) -> Vec<u8> {
         u32::from(TRANSFER_SLOT),
         10,
     )))
+    .chain(std::iter::once((b.guest_agent, u32::from(crate::vsock::SLOT), 10)))
     .chain(std::iter::once((b.dxg_proxy, u32::from(crate::dxg::PCI_ID >> 3), 10))) {
         if enabled {
             routes[0] += 1;

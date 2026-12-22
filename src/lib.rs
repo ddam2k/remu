@@ -22,4 +22,5 @@ pub mod rbd;
 pub mod server;
 pub mod virtio;
 pub mod virtiofs;
+mod vsock;
 pub mod gpu;

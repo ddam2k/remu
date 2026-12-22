@@ -34,6 +34,7 @@ pub fn create(path: &Path, gib: u16) -> Result<()> {
 }
 
 pub struct Disk {
+    serial: [u8; 20],
     base: Option<File>,
     base_len: u64,
     parent: Option<Box<Disk>>,
@@ -153,6 +154,7 @@ impl Disk {
             "RBD disk exceeds maximum supported size"
         );
         Ok(Self {
+            serial: *b"remu-virtio-disk\0\0\0\0",
             len: image.len,
             base: None,
             base_len: 0,
@@ -259,6 +261,7 @@ impl Disk {
             "invalid overlay size"
         );
         Ok(Self {
+            serial: *b"remu-virtio-disk\0\0\0\0",
             base: Some(base),
             base_len,
             parent: None,
@@ -296,6 +299,16 @@ impl Disk {
             position += size as u64;
             rest = &mut rest[size..];
         }
+        Ok(())
+    }
+
+    pub(crate) fn serial(&self) -> &[u8; 20] { &self.serial }
+
+    pub(crate) fn set_serial(&mut self, serial: [u8; 20]) { self.serial = serial; }
+
+    pub(crate) fn detach(&mut self) -> io::Result<()> {
+        self.flush()?;
+        if let Some(image) = self.rbd.as_mut() { image.release_lock()?; }
         Ok(())
     }
 

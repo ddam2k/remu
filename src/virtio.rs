@@ -652,7 +652,7 @@ fn block_request(
         }
         4 => u8::from(!body.is_empty() || disk.flush().is_err()),
         8 if body.len() == 1 && body[0].write && body[0].len >= 20 => {
-            memory.write(body[0].addr, b"remu-virtio-disk\0\0\0\0");
+            memory.write(body[0].addr, disk.serial());
             used += 20;
             0
         }
