@@ -15,6 +15,10 @@ pub(crate) const UART_SPI: u32 = 1;
 pub(crate) const VIRTIO_BASE: u64 = 0x0a00_0000;
 pub(crate) const VIRTIO_STRIDE: u64 = 0x200;
 pub(crate) const VIRTIO_SPI: u32 = 16;
+pub(crate) const FLASH_SIZE: u64 = 64 << 20;
+pub(crate) const FW_CFG_BASE: u64 = 0x0902_0000;
+pub(crate) const RTC_BASE: u64 = 0x0901_0000;
+pub(crate) const RTC_SPI: u32 = 2;
 
 #[derive(Default)]
 struct Fdt {
@@ -99,6 +103,7 @@ fn tree(
     initrd: Option<(u64, u64)>,
     block: bool,
     nics: usize,
+    uefi: bool,
 ) -> Vec<u8> {
     let mut fdt = Fdt::default();
     fdt.begin("");
@@ -153,13 +158,44 @@ fn tree(
     );
     fdt.end();
     fdt.begin("uart@9000000");
-    fdt.string("compatible", "ns16550a");
+    if uefi {
+        fdt.property("compatible", b"arm,pl011\0arm,primecell\0");
+        fdt.cells("clocks", &[2, 2]);
+        fdt.property("clock-names", b"uartclk\0apb_pclk\0");
+    } else {
+        fdt.string("compatible", "ns16550a");
+        fdt.cells("clock-frequency", &[1_843_200]);
+        fdt.cells("reg-shift", &[2]);
+        fdt.cells("reg-io-width", &[4]);
+    }
     fdt.reg(&[(UART_BASE, 0x1000)]);
     fdt.cells("interrupts", &[0, UART_SPI, 4]);
-    fdt.cells("clock-frequency", &[1_843_200]);
-    fdt.cells("reg-shift", &[2]);
-    fdt.cells("reg-io-width", &[4]);
     fdt.end();
+    if uefi {
+        fdt.begin("apb-clock");
+        fdt.string("compatible", "fixed-clock");
+        fdt.cells("#clock-cells", &[0]);
+        fdt.cells("clock-frequency", &[24_000_000]);
+        fdt.cells("phandle", &[2]);
+        fdt.end();
+        fdt.begin("flash@0");
+        fdt.string("compatible", "cfi-flash");
+        fdt.reg(&[(0, FLASH_SIZE), (FLASH_SIZE, FLASH_SIZE)]);
+        fdt.cells("bank-width", &[4]);
+        fdt.end();
+        fdt.begin("fw-cfg@9020000");
+        fdt.string("compatible", "qemu,fw-cfg-mmio");
+        fdt.reg(&[(FW_CFG_BASE, 0x18)]);
+        fdt.property("dma-coherent", &[]);
+        fdt.end();
+        fdt.begin("rtc@9010000");
+        fdt.property("compatible", b"arm,pl031\0arm,primecell\0");
+        fdt.reg(&[(RTC_BASE, 0x1000)]);
+        fdt.cells("interrupts", &[0, RTC_SPI, 4]);
+        fdt.cells("clocks", &[2]);
+        fdt.string("clock-names", "apb_pclk");
+        fdt.end();
+    }
     for index in 0..=nics {
         if index == 0 && !block {
             continue;
@@ -224,6 +260,14 @@ fn kernel_image(path: &str, limit: usize) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn load(memory: &mut Memory, boot: &Boot, nics: usize) -> Result<(u64, u64)> {
+    if boot.kernel.is_empty() && boot.firmware == "uefi" {
+        let dt = tree(memory.len as u64, boot.cpus, "", None, true, nics, true);
+        ensure!(
+            memory.write(RAM_BASE, &dt),
+            "UEFI device tree does not fit guest RAM"
+        );
+        return Ok((0, RAM_BASE));
+    }
     let kernel = kernel_image(&boot.kernel, memory.len)?;
     ensure!(
         kernel.len() >= 64 && &kernel[56..60] == b"ARM\x64",
@@ -264,6 +308,7 @@ pub(crate) fn load(memory: &mut Memory, boot: &Boot, nics: usize) -> Result<(u64
         initrd,
         !boot.disk.is_empty(),
         nics,
+        false,
     );
     ensure!(memory.write(dtb, &dt), "device tree does not fit guest RAM");
     Ok((entry, dtb))
@@ -280,7 +325,7 @@ mod tests {
         assert_eq!(ram.slots(), vec![(RAM_BASE, 0, 256 << 20, false)]);
         assert!(ram.offset(0, 1).is_none());
         assert!(ram.offset(UART_BASE, 4).is_none());
-        let dt = tree(ram.len as u64, 4, "console=ttyS0", None, true, 1);
+        let dt = tree(ram.len as u64, 4, "console=ttyS0", None, true, 1, false);
         assert_eq!(
             u32::from_be_bytes(dt[0..4].try_into().unwrap()),
             0xd00d_feed
@@ -305,6 +350,33 @@ mod tests {
         let mut copy = vec![0; dt.len()];
         assert!(ram.read(RAM_BASE + 0x1000, &mut copy));
         assert_eq!(dt, copy);
+        Ok(())
+    }
+
+    #[test]
+    fn arm64_uefi_places_the_fdt_at_ram_base() -> Result<()> {
+        let mut ram = Memory::contiguous(256 << 20, RAM_BASE)?;
+        let boot = Boot {
+            firmware: "uefi".into(),
+            disk: "boot.raw".into(),
+            cpus: 2,
+            ..Boot::default()
+        };
+        assert_eq!(load(&mut ram, &boot, 0)?, (0, RAM_BASE));
+        let mut header = [0u8; 8];
+        assert!(ram.read(RAM_BASE, &mut header));
+        assert_eq!(&header[..4], &0xd00d_feedu32.to_be_bytes());
+        let mut dt = vec![0; u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize];
+        assert!(ram.read(RAM_BASE, &mut dt));
+        for node in [
+            "flash@0",
+            "arm,pl011",
+            "rtc@9010000",
+            "fw-cfg@9020000",
+            "cpu@1",
+        ] {
+            assert!(dt.windows(node.len()).any(|bytes| bytes == node.as_bytes()));
+        }
         Ok(())
     }
 

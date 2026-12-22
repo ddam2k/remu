@@ -63,7 +63,15 @@ remu vm start --node jetson --name arm-linux --architecture aarch64 \
   --append 'rdinit=/init' --no-network --mem 256 --cpus 1
 ```
 
-ARM64 구현은 GICv2, PSCI 0.2, ARM64 가상 타이머, 16550 MMIO 시리얼, 연속 RAM 주소 공간, legacy virtio-mmio 블록 및 네트워크 장치와 기존 remu RAW 디스크 및 LAN 코드를 결합합니다. GICv2의 CPU 인터페이스 수에 맞추어 1–8 vCPU를 지원하며 ARM64 Linux를 직접 부팅합니다. 각 vCPU는 별도 호스트 스레드에서 실행하고 보조 CPU는 PSCI로 시작합니다. 일시정지 상태는 모든 vCPU가 실행을 멈춘 후에 보고합니다. 게스트 커널은 이에 대응하는 장치 드라이버를 포함해야 합니다.
+ARM64 구현은 GICv2, PSCI 0.2, ARM64 가상 타이머, 연속 RAM 주소 공간, legacy virtio-mmio 블록 및 네트워크 장치와 기존 remu RAW 디스크 및 LAN 코드를 결합합니다. GICv2의 CPU 인터페이스 수에 맞추어 1–8 vCPU를 지원합니다. 각 vCPU는 별도 호스트 스레드에서 실행하고 보조 CPU는 PSCI로 시작합니다. 일시정지 상태는 모든 vCPU가 실행을 멈춘 후에 보고합니다. 직접 부팅에서는 16550 MMIO 시리얼을, UEFI에서는 PL011 시리얼과 PL031 RTC를 사용합니다. 게스트 커널은 이에 대응하는 장치 드라이버를 포함해야 합니다.
+
+ARM64 UEFI는 내장 EDK II 펌웨어와 RAW 디스크의 EFI 시스템 파티션에서 부팅합니다. UEFI 변수는 디스크 옆의 `<disk>.arm64-uefi-vars.fd` 파일에 저장되며, Secure Boot를 등록하지 않은 기본 변수 템플릿으로 시작합니다. 폴백 부트 파일은 `EFI/BOOT/BOOTAA64.EFI`입니다.
+
+```sh
+remu vm start --node jetson --name arm-uefi --architecture aarch64 \
+  --firmware uefi --disk /var/lib/remu/arm64-uefi.raw \
+  --disk-controller virtio-blk --no-network --mem 512 --cpus 4
+```
 
 KVM이 꺼진 호스트에서는 [ARM64 설치 가이드](../release/arm64/INSTALL.ko.md)의 `networkonly` 역할을 사용할 수 있습니다. WireGuard underlay MTU가 1420인 경우 VXLAN LAN MTU는 1370 이하로 설정합니다. Docker의 FORWARD 정책이 DROP이고 bridge netfilter가 활성화된 호스트는 실제 사용하는 remu 브리지 내부 전달을 방화벽에서 허용해야 할 수 있습니다.
 
@@ -93,6 +101,17 @@ sudo python3 tests/arm64_network.py --token-file "$token_dir/api.token" \
 
 Jetson Nano 실기기에서 1, 2, 4, 8 vCPU로 게스트를 각각 부팅했습니다. 모든 요청 CPU의 온라인 상태와 CPU별 affinity 작업 실행, 디스크 읽기·쓰기, 일시정지·재개, 재부팅 후 CPU 온라인 상태 및 디스크 데이터 유지, 전원 종료를 검증했습니다. 4 vCPU 게스트의 DHCP와 TCP 포트포워딩도 통과했습니다. 4개의 물리 코어에서 8 vCPU 구성은 호스트 스케줄러의 CPU 시간 공유를 사용합니다.
 
+UEFI 시험은 systemd의 ARM64 EFI stub을 이용해 커널과 initramfs를 하나의 UKI로 구성한 후 GPT 디스크의 EFI 시스템 파티션에 배치합니다. UEFI 변수 시험에는 Alpine `linux-virt` APK로 만든 전체 모듈이 포함된 initramfs가 필요합니다. ARM64 장비에서 `tests/arm64_vm_fixture.sh /path/to/fixtures /path/to/linux-virt.apk`를 실행하면 커널과 모듈 버전이 일치합니다. Linux 빌드 환경의 `aarch64-linux-gnu-binutils`, `mtools`, `sfdisk`를 사용하여 다음과 같이 디스크를 생성합니다.
+
+```sh
+sh tests/arm64_uefi_fixture.sh /path/to/fixtures/vmlinuz \
+  /path/to/fixtures/initramfs.cpio.gz /path/to/linuxaa64.efi.stub /path/to/uefi-smoke.raw
+sudo python3 tests/arm64_vm.py --token-file "$token_dir/api.token" \
+  --disk /var/lib/remu/uefi-smoke.raw --uefi --cpus 2
+```
+
+Jetson에서 EDK II 펌웨어를 통해 ARM64 Alpine Linux의 EFI 부팅, EFI 시간 서비스, EFI 변수 기록 및 게스트 재부팅 후 유지, 2 vCPU 작업 실행, 시리얼 콘솔 및 전원 종료를 검증했습니다.
+
 ## 기능별 지원 및 추가 작업
 
 | remu 기능 | ARM64 구현 범위 |
@@ -102,7 +121,8 @@ Jetson Nano 실기기에서 1, 2, 4, 8 vCPU로 게스트를 각각 부팅했습�
 | RAW 디스크, LAN, 시리얼 콘솔 | 기존 장치 로직 재사용 및 ARM MMIO 연결 |
 | 다중 vCPU | PSCI 보조 CPU 시작, 병렬 KVM 실행, 전체 CPU 일시정지·재개 실기기 검증 완료 |
 | x86-64 Linux/Windows VM, 기존 OVMF/SeaBIOS | ARM64 KVM의 CPU 아키텍처와 호환되지 않음 |
-| ARM64 UEFI, OCI 이미지 기반 VM | ARM64 펌웨어, UKI, OCI `linux/arm64` 선택 및 ARM64 게스트 프로그램 빌드 필요 |
+| ARM64 UEFI | EDK II, RAW virtio-blk EFI 시스템 파티션 및 EFI 변수 저장 실기기 검증 완료 |
+| OCI 이미지 기반 VM | OCI `linux/arm64` 선택 및 ARM64 게스트 프로그램 빌드 필요 |
 | qcow2/RBD, CephFS, 파일 전송, 그래픽, 핫플러그 | 기존 스토리지/네트워크 로직과 ARM 장치 통합 필요 |
 | Guest agent | ARM64 virtio-vsock 장치 연결 및 호스트 커널 검증 필요 |
 | 메모리 스냅샷, RAM CoW, HA, 서비스 그룹 | ARM64 vCPU/GIC/타이머/장치 상태 저장 및 복구 구현, 아키텍처별 호환성 정책 필요 |

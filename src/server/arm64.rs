@@ -1,4 +1,6 @@
 //! Native ARM64 KVM execution using remu's UART, disk and network devices.
+mod firmware;
+
 use super::{Entry, Inner};
 use crate::{
     api::{Request, State, VmType},
@@ -428,11 +430,15 @@ fn mmio(
     disk: Option<&mut Disk>,
     devices: &mut [Option<Peripheral>],
     uart: &mut Uart,
+    firmware: Option<&mut firmware::Firmware>,
     start: Instant,
     address: u64,
     bytes: &mut [u8],
     write: bool,
 ) -> Result<()> {
+    if firmware.is_some_and(|firmware| firmware.io(uart, address, bytes, write)) {
+        return Ok(());
+    }
     if (board::UART_BASE..board::UART_BASE + 32).contains(&address) {
         let register = ((address - board::UART_BASE) / 4) as u16;
         if write {
@@ -492,8 +498,14 @@ pub(super) fn work(
         }
         let mut ram = Memory::contiguous(boot.memory_mib as usize * (1 << 20), board::RAM_BASE)?;
         let (pc, dtb) = board::load(&mut ram, &boot, lans.len())?;
+        let mut firmware = (boot.kernel.is_empty() && boot.firmware == "uefi")
+            .then(|| firmware::Firmware::new(&boot))
+            .transpose()?;
         let vm = kvm.create_vm()?;
         register_memory(&vm, &ram)?;
+        if let Some(firmware) = &firmware {
+            firmware.register(&vm)?;
+        }
         let cpus = (0..boot.cpus)
             .map(|index| create_cpu(&vm, index, pc, dtb))
             .collect::<Result<Vec<_>>>()?;
@@ -515,6 +527,7 @@ pub(super) fn work(
         let mut uart = Uart::default();
         let start = Instant::now();
         let mut uart_irq = false;
+        let mut rtc_irq = false;
         {
             let mut state = entry.state.lock().unwrap();
             if state.info.state == State::Stopping {
@@ -598,7 +611,17 @@ pub(super) fn work(
                     state.info.state != State::Pausing
                 };
                 uart.advance(start.elapsed().as_nanos() as u64);
-                update_irq(&vm, board::UART_SPI, uart.irq(), &mut uart_irq)?;
+                update_irq(
+                    &vm,
+                    board::UART_SPI,
+                    firmware
+                        .as_ref()
+                        .map_or_else(|| uart.irq(), |firmware| firmware.irq(&uart)),
+                    &mut uart_irq,
+                )?;
+                if let Some(firmware) = &mut firmware {
+                    update_irq(&vm, board::RTC_SPI, firmware.poll()?, &mut rtc_irq)?;
+                }
                 for (index, device) in devices.iter_mut().enumerate() {
                     if let Some(device) = device {
                         if let Some(network) = &mut device.network {
@@ -634,6 +657,7 @@ pub(super) fn work(
                         disk.as_mut(),
                         &mut devices,
                         &mut uart,
+                        firmware.as_mut(),
                         start,
                         address,
                         &mut reply[..len],
@@ -645,6 +669,7 @@ pub(super) fn work(
                             disk.as_mut(),
                             &mut devices,
                             &mut uart,
+                            firmware.as_mut(),
                             start,
                             address,
                             &mut bytes,
@@ -657,7 +682,11 @@ pub(super) fn work(
                 }
                 waiting[index] = Some(reply);
             }
-        })?;
+        });
+        if let Some(firmware) = &mut firmware {
+            firmware.flush()?;
+        }
+        let restart = restart?;
         if !uart.output.is_empty() {
             entry.output(&uart.output);
         }

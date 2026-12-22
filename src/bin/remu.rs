@@ -1134,6 +1134,7 @@ impl Client {
                 let disk = start.boot_disk.or(start.disk).unwrap_or_default();
                 let fast = start.fast_boot
                     || !start.no_fast_boot
+                        && start.architecture == api::Architecture::X86_64
                         && order == "disk"
                         && !disk.is_empty()
                         && !rbd::is_uri(&disk)

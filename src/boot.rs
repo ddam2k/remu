@@ -48,8 +48,9 @@ pub(crate) fn validate_gpu_config(
 pub fn validate(b: &Boot) -> Result<()> {
     if b.architecture == crate::api::Architecture::Aarch64 {
         ensure!(
-            !b.kernel.is_empty() && (1..=8).contains(&b.cpus),
-            "ARM64 KVM requires an explicit kernel and 1–8 vCPUs (GICv2)"
+            (1..=8).contains(&b.cpus) && (!b.kernel.is_empty()
+                || (b.firmware == "uefi" && !b.disk.is_empty() && b.initrd.is_empty())),
+            "ARM64 KVM requires 1–8 vCPUs (GICv2) and a kernel or UEFI disk"
         );
         ensure!(
             b.bios.is_empty() && b.cdrom.is_empty() && b.seed.is_empty()
@@ -62,7 +63,7 @@ pub fn validate(b: &Boot) -> Result<()> {
                 && b.gpu_devices.is_empty() && !b.dxg_proxy && b.shared_folder.is_empty()
                 && !b.file_transfer && !b.guest_agent && !b.graphics && !b.serial_log
                 && !b.free_page_reporting && !b.memory_stats && !b.debug_firmware,
-            "ARM64 direct boot supports a kernel, optional initrd, RAW virtio disk, virtio-net and serial console"
+            "ARM64 supports Linux direct boot or UEFI RAW disk boot, virtio-net and serial console"
         );
     }
     validate_gpu_config(

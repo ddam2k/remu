@@ -12,11 +12,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8081")
     parser.add_argument("--token-file", required=True)
-    parser.add_argument("--kernel", required=True)
-    parser.add_argument("--initrd", required=True)
+    parser.add_argument("--kernel")
+    parser.add_argument("--initrd")
+    parser.add_argument("--uefi", action="store_true", help="boot an existing ARM64 EFI system disk")
     parser.add_argument("--cpus", type=int, default=1)
     parser.add_argument("--disk", help="new RAW disk path on the node (1 GiB sparse)")
     args = parser.parse_args()
+    if args.uefi:
+        assert args.disk and not args.kernel and not args.initrd
+    else:
+        assert args.kernel and args.initrd
     with open(args.token_file) as handle:
         token = handle.read().strip()
     headers = {"Authorization": "Bearer " + token}
@@ -54,10 +59,16 @@ def main():
     headers["x-remu-node-instance"] = resources["instance"]
     headers["x-remu-vm-id"] = "vm-" + uuid.uuid4().hex
     vm = "/v1/vms/" + headers["x-remu-vm-id"]
-    boot = {"architecture": "aarch64", "kernel": args.kernel, "initrd": args.initrd,
-            "append": "rdinit=/init panic=-1", "cpus": args.cpus, "memory_mib": 256, "no_network": True}
+    boot = {"architecture": "aarch64", "cpus": args.cpus, "memory_mib": 512 if args.uefi else 256,
+            "no_network": True}
+    if args.uefi:
+        boot["firmware"] = "uefi"
+    else:
+        boot.update({"kernel": args.kernel, "initrd": args.initrd, "append": "rdinit=/init panic=-1"})
     if args.disk:
-        boot.update({"disk": args.disk, "disk_controller": "virtio-blk", "create_disk_gib": 1})
+        boot.update({"disk": args.disk, "disk_controller": "virtio-blk"})
+        if not args.uefi:
+            boot["create_disk_gib"] = 1
     api("/v1/node/inspect", boot)
     wrong_architecture = dict(boot, architecture="x86_64")
     api("/v1/node/inspect", wrong_architecture, expected=409)
@@ -72,6 +83,10 @@ def main():
     try:
         marker = b"REMU_ARM64_GUEST_READY aarch64"
         wait_for(lambda guest: marker in console(), "ARM64 Linux boot and serial output")
+        if args.uefi:
+            wait_for(lambda guest: b"REMU_ARM64_UEFI_BOOTED" in console(), "UEFI Linux boot")
+            api(vm + "/console", b"uefivar\n", expected=204, raw=True)
+            wait_for(lambda guest: b"REMU_ARM64_UEFI_VAR_WRITTEN" in console(), "UEFI variable write")
         online = f"REMU_ARM64_CPU_ONLINE {args.cpus}".encode()
         wait_for(lambda guest: online in console() and guest["cpus"] == args.cpus, "all requested vCPUs online")
         api(vm + "/console", b"cpucheck\n", expected=204, raw=True)
@@ -79,7 +94,7 @@ def main():
             data = console()
             return all(f"REMU_ARM64_CPU_WORK {cpu}".encode() in data for cpu in range(args.cpus))
         wait_for(lambda guest: all_cpus_worked(), "task affinity on every vCPU")
-        if args.disk:
+        if args.disk and not args.uefi:
             wait_for(lambda guest: b"REMU_ARM64_DISK_READY" in console() and
                      guest["disk_bytes"] == 1 << 30, "RAW virtio disk attachment")
             api(vm + "/console", b"disk\n", expected=204, raw=True)
@@ -94,7 +109,9 @@ def main():
         api(vm + "/reboot", {}, expected=202)
         wait_for(lambda guest: console().count(marker) >= 2, "reboot")
         wait_for(lambda guest: console().count(online) >= 2, "all vCPUs online after reboot")
-        if args.disk:
+        if args.uefi:
+            wait_for(lambda guest: b"REMU_ARM64_UEFI_VAR_PERSISTED" in console(), "UEFI variable persistence across reboot")
+        if args.disk and not args.uefi:
             wait_for(lambda guest: b"REMU_ARM64_DISK_PERSISTED" in console(), "RAW disk persistence across reboot")
         api(vm + "/console", b"poweroff\n", expected=204, raw=True)
         wait_for(lambda guest: guest["state"] == "stopped", "guest poweroff")
