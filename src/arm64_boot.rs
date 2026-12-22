@@ -94,6 +94,7 @@ impl Fdt {
 
 fn tree(
     memory_size: u64,
+    cpus: u8,
     args: &str,
     initrd: Option<(u64, u64)>,
     block: bool,
@@ -120,12 +121,14 @@ fn tree(
     fdt.begin("cpus");
     fdt.cells("#address-cells", &[1]);
     fdt.cells("#size-cells", &[0]);
-    fdt.begin("cpu@0");
-    fdt.string("device_type", "cpu");
-    fdt.string("compatible", "arm,armv8");
-    fdt.cells("reg", &[0]);
-    fdt.string("enable-method", "psci");
-    fdt.end();
+    for cpu in 0..cpus {
+        fdt.begin(&format!("cpu@{cpu:x}"));
+        fdt.string("device_type", "cpu");
+        fdt.string("compatible", "arm,armv8");
+        fdt.cells("reg", &[u32::from(cpu)]);
+        fdt.string("enable-method", "psci");
+        fdt.end();
+    }
     fdt.end();
     fdt.begin("psci");
     fdt.string("compatible", "arm,psci-0.2");
@@ -141,9 +144,12 @@ fn tree(
     fdt.end();
     fdt.begin("timer");
     fdt.string("compatible", "arm,armv8-timer");
+    let ppi_flags = ((1u32 << cpus) - 1) << 8 | 8;
     fdt.cells(
         "interrupts",
-        &[1, 13, 0xf08, 1, 14, 0xf08, 1, 11, 0xf08, 1, 10, 0xf08],
+        &[
+            1, 13, ppi_flags, 1, 14, ppi_flags, 1, 11, ppi_flags, 1, 10, ppi_flags,
+        ],
     );
     fdt.end();
     fdt.begin("uart@9000000");
@@ -253,6 +259,7 @@ pub(crate) fn load(memory: &mut Memory, boot: &Boot, nics: usize) -> Result<(u64
     };
     let dt = tree(
         memory.len as u64,
+        boot.cpus,
         &format!("console=ttyS0,115200 {}", boot.append),
         initrd,
         !boot.disk.is_empty(),
@@ -273,7 +280,7 @@ mod tests {
         assert_eq!(ram.slots(), vec![(RAM_BASE, 0, 256 << 20, false)]);
         assert!(ram.offset(0, 1).is_none());
         assert!(ram.offset(UART_BASE, 4).is_none());
-        let dt = tree(ram.len as u64, "console=ttyS0", None, true, 1);
+        let dt = tree(ram.len as u64, 4, "console=ttyS0", None, true, 1);
         assert_eq!(
             u32::from_be_bytes(dt[0..4].try_into().unwrap()),
             0xd00d_feed
@@ -283,6 +290,10 @@ mod tests {
             dt.len()
         );
         for node in [
+            "cpu@0",
+            "cpu@1",
+            "cpu@2",
+            "cpu@3",
             "memory@40000000",
             "uart@9000000",
             "virtio_mmio@a000000",

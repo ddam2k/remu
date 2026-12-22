@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--token-file", required=True)
     parser.add_argument("--kernel", required=True)
     parser.add_argument("--initrd", required=True)
+    parser.add_argument("--cpus", type=int, default=1)
     parser.add_argument("--underlay-ip", required=True)
     parser.add_argument("--mtu", type=int, default=1370)
     args = parser.parse_args()
@@ -66,7 +67,7 @@ def main():
     started = forwarded = False
     try:
         boot = {"architecture": "aarch64", "kernel": args.kernel, "initrd": args.initrd,
-                "append": "rdinit=/init panic=-1", "cpus": 1, "memory_mib": 256,
+                "append": "rdinit=/init panic=-1", "cpus": args.cpus, "memory_mib": 256,
                 "nic": "virtio-net", "no_network": False}
         attachment = {"name": lan, "cidr": cidr, "nat": True}
         lease = dict(attachment, address=address, mtu=args.mtu)

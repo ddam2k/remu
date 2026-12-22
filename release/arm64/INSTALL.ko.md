@@ -17,7 +17,7 @@ sudo docker run -d --name remud-jetson --restart unless-stopped \
   -v remu-jetson-state:/var/lib/remu remu-networkonly:arm64
 ```
 
-ARM64 VM 실행에는 호스트의 KVM 활성화와 `/dev/kvm` 접근 권한이 필요합니다. Docker 실행 명령에 `--device /dev/kvm:/dev/kvm`을 추가하고 이미지명 뒤에 `--role node --listen 127.0.0.1:8080 --snapshots /var/lib/remu`를 지정합니다. 현재 VM 백엔드는 `architecture: aarch64`, vCPU 1개, 명시적인 ARM64 Linux 커널, 선택적인 initramfs 및 RAW virtio 블록 디스크를 지원합니다. 동일 버전의 클러스터 컨트롤러에서 CLI `remu vm start --architecture aarch64`를 사용합니다.
+ARM64 VM 실행에는 호스트의 KVM 활성화와 `/dev/kvm` 접근 권한이 필요합니다. Docker 실행 명령에 `--device /dev/kvm:/dev/kvm`을 추가하고 이미지명 뒤에 `--role node --listen 127.0.0.1:8080 --snapshots /var/lib/remu`를 지정합니다. 현재 VM 백엔드는 `architecture: aarch64`, 1–8 vCPU(GICv2), 명시적인 ARM64 Linux 커널, 선택적인 initramfs 및 RAW virtio 블록 디스크를 지원합니다. 동일 버전의 클러스터 컨트롤러에서 CLI `remu vm start --architecture aarch64`를 사용합니다.
 
 Jetson의 VXLAN underlay가 MTU 1420인 WireGuard 인터페이스이면 LAN MTU를 1370 이하로 설정합니다. Docker의 브리지 필터링 정책에 따라 remu 브리지 내부 전달을 허용해야 할 수 있습니다.
 

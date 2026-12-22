@@ -14,6 +14,7 @@ def main():
     parser.add_argument("--token-file", required=True)
     parser.add_argument("--kernel", required=True)
     parser.add_argument("--initrd", required=True)
+    parser.add_argument("--cpus", type=int, default=1)
     parser.add_argument("--disk", help="new RAW disk path on the node (1 GiB sparse)")
     args = parser.parse_args()
     with open(args.token_file) as handle:
@@ -54,13 +55,14 @@ def main():
     headers["x-remu-vm-id"] = "vm-" + uuid.uuid4().hex
     vm = "/v1/vms/" + headers["x-remu-vm-id"]
     boot = {"architecture": "aarch64", "kernel": args.kernel, "initrd": args.initrd,
-            "append": "rdinit=/init panic=-1", "cpus": 1, "memory_mib": 256, "no_network": True}
+            "append": "rdinit=/init panic=-1", "cpus": args.cpus, "memory_mib": 256, "no_network": True}
     if args.disk:
         boot.update({"disk": args.disk, "disk_controller": "virtio-blk", "create_disk_gib": 1})
     api("/v1/node/inspect", boot)
     wrong_architecture = dict(boot, architecture="x86_64")
     api("/v1/node/inspect", wrong_architecture, expected=409)
     api("/v1/node/inspect", dict(boot, guest_agent=True), expected=400)
+    api("/v1/node/inspect", dict(boot, cpus=9), expected=400)
     print("PASS architecture and unsupported-feature validation", flush=True)
 
     def console():
@@ -70,6 +72,13 @@ def main():
     try:
         marker = b"REMU_ARM64_GUEST_READY aarch64"
         wait_for(lambda guest: marker in console(), "ARM64 Linux boot and serial output")
+        online = f"REMU_ARM64_CPU_ONLINE {args.cpus}".encode()
+        wait_for(lambda guest: online in console() and guest["cpus"] == args.cpus, "all requested vCPUs online")
+        api(vm + "/console", b"cpucheck\n", expected=204, raw=True)
+        def all_cpus_worked():
+            data = console()
+            return all(f"REMU_ARM64_CPU_WORK {cpu}".encode() in data for cpu in range(args.cpus))
+        wait_for(lambda guest: all_cpus_worked(), "task affinity on every vCPU")
         if args.disk:
             wait_for(lambda guest: b"REMU_ARM64_DISK_READY" in console() and
                      guest["disk_bytes"] == 1 << 30, "RAW virtio disk attachment")
@@ -84,6 +93,7 @@ def main():
         api(vm + "/snapshots", {}, expected=409)
         api(vm + "/reboot", {}, expected=202)
         wait_for(lambda guest: console().count(marker) >= 2, "reboot")
+        wait_for(lambda guest: console().count(online) >= 2, "all vCPUs online after reboot")
         if args.disk:
             wait_for(lambda guest: b"REMU_ARM64_DISK_PERSISTED" in console(), "RAW disk persistence across reboot")
         api(vm + "/console", b"poweroff\n", expected=204, raw=True)

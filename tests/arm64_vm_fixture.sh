@@ -36,6 +36,7 @@ cat >"$stage/guest/init" <<'INIT'
 /bin/busybox modprobe virtio_blk 2>/dev/null || true
 exec </dev/ttyS0 >/dev/ttyS0 2>&1
 echo "REMU_ARM64_GUEST_READY $(/bin/busybox uname -m)"
+echo "REMU_ARM64_CPU_ONLINE $(/bin/busybox grep -c '^processor' /proc/cpuinfo)"
 if [ -b /dev/vda ]; then
     echo REMU_ARM64_DISK_READY
     if /bin/busybox dd if=/dev/vda bs=512 count=1 2>/dev/null | /bin/busybox grep -a -q REMU_ARM64_DISK_DATA; then
@@ -45,6 +46,15 @@ fi
 while IFS= read -r line; do
     case "$line" in
         ping) echo REMU_ARM64_PONG ;;
+        cpucheck)
+            count=$(/bin/busybox grep -c '^processor' /proc/cpuinfo)
+            cpu=0
+            while [ "$cpu" -lt "$count" ]; do
+                mask=$(/bin/busybox printf '%x' "$((1 << cpu))")
+                /bin/busybox taskset "$mask" /bin/busybox awk '{print "REMU_ARM64_CPU_WORK", $39}' /proc/self/stat &
+                cpu=$((cpu + 1))
+            done
+            wait ;;
         disk)
             printf REMU_ARM64_DISK_DATA | /bin/busybox dd of=/dev/vda bs=512 count=1 conv=sync 2>/dev/null
             /bin/busybox sync

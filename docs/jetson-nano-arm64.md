@@ -63,7 +63,7 @@ remu vm start --node jetson --name arm-linux --architecture aarch64 \
   --append 'rdinit=/init' --no-network --mem 256 --cpus 1
 ```
 
-ARM64 구현은 GICv2, PSCI 0.2, ARM64 가상 타이머, 16550 MMIO 시리얼, 연속 RAM 주소 공간, legacy virtio-mmio 블록 및 네트워크 장치와 기존 remu RAW 디스크 및 LAN 코드를 결합합니다. 현재는 vCPU 1개와 ARM64 Linux 직접 부팅으로 제한합니다. 게스트 커널은 이에 대응하는 장치 드라이버를 포함해야 합니다.
+ARM64 구현은 GICv2, PSCI 0.2, ARM64 가상 타이머, 16550 MMIO 시리얼, 연속 RAM 주소 공간, legacy virtio-mmio 블록 및 네트워크 장치와 기존 remu RAW 디스크 및 LAN 코드를 결합합니다. GICv2의 CPU 인터페이스 수에 맞추어 1–8 vCPU를 지원하며 ARM64 Linux를 직접 부팅합니다. 각 vCPU는 별도 호스트 스레드에서 실행하고 보조 CPU는 PSCI로 시작합니다. 일시정지 상태는 모든 vCPU가 실행을 멈춘 후에 보고합니다. 게스트 커널은 이에 대응하는 장치 드라이버를 포함해야 합니다.
 
 KVM이 꺼진 호스트에서는 [ARM64 설치 가이드](../release/arm64/INSTALL.ko.md)의 `networkonly` 역할을 사용할 수 있습니다. WireGuard underlay MTU가 1420인 경우 VXLAN LAN MTU는 1370 이하로 설정합니다. Docker의 FORWARD 정책이 DROP이고 bridge netfilter가 활성화된 호스트는 실제 사용하는 remu 브리지 내부 전달을 방화벽에서 허용해야 할 수 있습니다.
 
@@ -80,7 +80,7 @@ sh tests/arm64_vm_fixture.sh /path/to/guest-files
 token_dir=$(sudo docker volume inspect --format '{{.Mountpoint}}' remu-jetson-vm-state)
 sudo python3 tests/arm64_vm.py --token-file "$token_dir/api.token" \
   --kernel /fixtures/vmlinuz --initrd /fixtures/initramfs.cpio.gz \
-  --disk /var/lib/remu/arm64-smoke.raw
+  --cpus 4 --disk /var/lib/remu/arm64-smoke.raw
 ```
 
 동일한 fixture를 이용해 ARM64 virtio-net의 DHCP 주소 할당과 실제 게스트 웹 서버까지의 TCP 포트포워딩도 검사할 수 있습니다.
@@ -88,17 +88,19 @@ sudo python3 tests/arm64_vm.py --token-file "$token_dir/api.token" \
 ```sh
 sudo python3 tests/arm64_network.py --token-file "$token_dir/api.token" \
   --kernel /fixtures/vmlinuz --initrd /fixtures/initramfs.cpio.gz \
-  --underlay-ip 10.1.0.11 --mtu 1370
+  --cpus 4 --underlay-ip 10.1.0.11 --mtu 1370
 ```
+
+Jetson Nano 실기기에서 1, 2, 4, 8 vCPU로 게스트를 각각 부팅했습니다. 모든 요청 CPU의 온라인 상태와 CPU별 affinity 작업 실행, 디스크 읽기·쓰기, 일시정지·재개, 재부팅 후 CPU 온라인 상태 및 디스크 데이터 유지, 전원 종료를 검증했습니다. 4 vCPU 게스트의 DHCP와 TCP 포트포워딩도 통과했습니다. 4개의 물리 코어에서 8 vCPU 구성은 호스트 스케줄러의 CPU 시간 공유를 사용합니다.
 
 ## 기능별 지원 및 추가 작업
 
 | remu 기능 | ARM64 구현 범위 |
 | --- | --- |
 | REST API, 클러스터 컨트롤러, VXLAN, TCP/UDP 중계 | 기존 ARM64 노드와 컨트롤러 코드 재사용 |
-| ARM64 Linux VM | 네이티브 KVM 직접 부팅, 초기 단일 vCPU 지원 |
+| ARM64 Linux VM | 네이티브 KVM 직접 부팅, 1–8 vCPU 지원 |
 | RAW 디스크, LAN, 시리얼 콘솔 | 기존 장치 로직 재사용 및 ARM MMIO 연결 |
-| 다중 vCPU | ARM PSCI secondary CPU 시작, vCPU 동기화 및 상태 관리 추가 필요 |
+| 다중 vCPU | PSCI 보조 CPU 시작, 병렬 KVM 실행, 전체 CPU 일시정지·재개 실기기 검증 완료 |
 | x86-64 Linux/Windows VM, 기존 OVMF/SeaBIOS | ARM64 KVM의 CPU 아키텍처와 호환되지 않음 |
 | ARM64 UEFI, OCI 이미지 기반 VM | ARM64 펌웨어, UKI, OCI `linux/arm64` 선택 및 ARM64 게스트 프로그램 빌드 필요 |
 | qcow2/RBD, CephFS, 파일 전송, 그래픽, 핫플러그 | 기존 스토리지/네트워크 로직과 ARM 장치 통합 필요 |

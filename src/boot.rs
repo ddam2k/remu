@@ -48,8 +48,8 @@ pub(crate) fn validate_gpu_config(
 pub fn validate(b: &Boot) -> Result<()> {
     if b.architecture == crate::api::Architecture::Aarch64 {
         ensure!(
-            !b.kernel.is_empty() && b.cpus == 1,
-            "ARM64 KVM currently requires an explicit kernel and one vCPU"
+            !b.kernel.is_empty() && (1..=8).contains(&b.cpus),
+            "ARM64 KVM requires an explicit kernel and 1–8 vCPUs (GICv2)"
         );
         ensure!(
             b.bios.is_empty() && b.cdrom.is_empty() && b.seed.is_empty()

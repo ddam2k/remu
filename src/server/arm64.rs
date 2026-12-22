@@ -18,6 +18,7 @@ use std::{
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -71,12 +72,18 @@ fn set_core(cpu: &VcpuFd, offset: usize, value: u64) -> Result<()> {
     Ok(())
 }
 
-fn create_cpu(vm: &VmFd, pc: u64, dtb: u64) -> Result<VcpuFd> {
+fn create_cpu(vm: &VmFd, index: u8, pc: u64, dtb: u64) -> Result<VcpuFd> {
     let mut init = kvm_vcpu_init::default();
     vm.get_preferred_target(&mut init)?;
     init.features[0] |= 1 << KVM_ARM_VCPU_PSCI_0_2;
-    let cpu = vm.create_vcpu(0)?;
+    if index != 0 {
+        init.features[0] |= 1 << KVM_ARM_VCPU_POWER_OFF;
+    }
+    let cpu = vm.create_vcpu(u64::from(index))?;
     cpu.vcpu_init(&init)?;
+    if index != 0 {
+        return Ok(cpu);
+    }
     let base = offset_of!(kvm_regs, regs);
     set_core(&cpu, base + offset_of!(user_pt_regs, pc), pc)?;
     // EL1h with interrupts masked, as required by the ARM64 boot protocol.
@@ -356,6 +363,66 @@ impl Drop for Ticker {
     }
 }
 
+enum CpuEvent {
+    Idle,
+    MmioRead(u64, usize),
+    MmioWrite(u64, Vec<u8>),
+    Shutdown,
+    Reset,
+}
+
+// Each vCPU runs independently. All MMIO device accesses are serialized by
+// the board thread, and a vCPU waits for its next command after every exit.
+fn run_cpu(
+    mut cpu: VcpuFd,
+    index: usize,
+    events: &mpsc::Sender<(usize, Result<CpuEvent>)>,
+    commands: mpsc::Receiver<[u8; 8]>,
+) -> Result<()> {
+    let _ticker = Ticker::new()?;
+    if commands.recv().is_err() {
+        return Ok(());
+    }
+    loop {
+        let mut read_buffer = None;
+        let event = match cpu.run() {
+            Ok(VcpuExit::MmioRead(address, bytes)) => {
+                ensure!(bytes.len() <= 8, "invalid ARM64 MMIO read");
+                let len = bytes.len();
+                read_buffer = Some(bytes);
+                CpuEvent::MmioRead(address, len)
+            }
+            Ok(VcpuExit::MmioWrite(address, bytes)) => {
+                ensure!(bytes.len() <= 8, "invalid ARM64 MMIO write");
+                CpuEvent::MmioWrite(address, bytes.to_vec())
+            }
+            Ok(VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_SHUTDOWN, _) | VcpuExit::Shutdown) => {
+                CpuEvent::Shutdown
+            }
+            Ok(VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_RESET, _)) => CpuEvent::Reset,
+            Ok(VcpuExit::Intr | VcpuExit::Hlt) => CpuEvent::Idle,
+            Err(error) if error.errno() == libc::EINTR => CpuEvent::Idle,
+            Err(error) if error.errno() == libc::EAGAIN => {
+                thread::sleep(Duration::from_millis(1));
+                CpuEvent::Idle
+            }
+            Ok(exit) => bail!("unexpected ARM64 KVM exit on vCPU {index}: {exit:?}"),
+            Err(error) => {
+                return Err(error).with_context(|| format!("ARM64 KVM_RUN on vCPU {index}"));
+            }
+        };
+        if events.send((index, Ok(event))).is_err() {
+            return Ok(());
+        }
+        let Ok(reply) = commands.recv() else {
+            return Ok(());
+        };
+        if let Some(bytes) = read_buffer {
+            bytes.copy_from_slice(&reply[..bytes.len()]);
+        }
+    }
+}
+
 fn mmio(
     ram: &mut Memory,
     disk: Option<&mut Disk>,
@@ -415,6 +482,10 @@ pub(super) fn work(
         Some(disk)
     };
     let kvm = open()?;
+    ensure!(
+        usize::from(boot.cpus) <= kvm.get_max_vcpus(),
+        "requested ARM64 vCPU count exceeds the host KVM limit"
+    );
     loop {
         if entry.state.lock().unwrap().info.state == State::Stopping {
             return Ok(());
@@ -423,7 +494,9 @@ pub(super) fn work(
         let (pc, dtb) = board::load(&mut ram, &boot, lans.len())?;
         let vm = kvm.create_vm()?;
         register_memory(&vm, &ram)?;
-        let mut cpu = create_cpu(&vm, pc, dtb)?;
+        let cpus = (0..boot.cpus)
+            .map(|index| create_cpu(&vm, index, pc, dtb))
+            .collect::<Result<Vec<_>>>()?;
         let _gic = create_gic(&vm)?;
         let mut devices = vec![disk.as_ref().map(|_| Peripheral {
             kind: Kind::Block,
@@ -461,108 +534,130 @@ pub(super) fn work(
             state.info.state = State::Running;
             entry.changed.notify_all();
         }
-        // The timer interrupts KVM_RUN. Keep it out of kernel and device setup,
-        // including setup after a guest reboot.
-        let ticker = Ticker::new()?;
-        let restart = loop {
-            if !uart.output.is_empty() {
-                entry.output(&std::mem::take(&mut uart.output));
+        let restart = thread::scope(|scope| -> Result<bool> {
+            let (events, reports) = mpsc::channel();
+            let mut commands = Vec::with_capacity(cpus.len());
+            let mut waiting = vec![Some([0u8; 8]); cpus.len()];
+            for (index, cpu) in cpus.into_iter().enumerate() {
+                let (send, receive) = mpsc::channel();
+                commands.push(send);
+                let events = events.clone();
+                thread::Builder::new()
+                    .name(format!("remu-arm64-vcpu-{index}"))
+                    .spawn_scoped(scope, move || {
+                        if let Err(error) = run_cpu(cpu, index, &events, receive) {
+                            let _ = events.send((index, Err(error)));
+                        }
+                    })?;
             }
-            {
-                let mut state = entry.state.lock().unwrap();
-                if state.info.state == State::Stopping {
-                    return Ok(());
+            drop(events);
+            loop {
+                if !uart.output.is_empty() {
+                    entry.output(&std::mem::take(&mut uart.output));
                 }
-                if state.reboot_requested {
-                    state.reboot_requested = false;
-                    break true;
-                }
-                if state.info.state == State::Pausing {
-                    state.info.state = State::Paused;
-                    entry.changed.notify_all();
-                }
-                if state.info.state == State::Resuming {
-                    state.info.state = State::Running;
-                    entry.changed.notify_all();
-                }
-                if state.info.state == State::Paused {
-                    drop(state);
-                    thread::park_timeout(Duration::from_millis(10));
-                    continue;
-                }
-                while state
-                    .input
-                    .front()
-                    .is_some_and(|input| uart.input.len() + input.len() <= 4096)
-                {
-                    let input = state.input.pop_front().unwrap();
-                    state.input_size -= input.len();
-                    uart.input.extend(input);
-                }
-                if let Some(net) = devices
-                    .iter_mut()
-                    .flatten()
-                    .find_map(|device| device.network.as_mut())
-                {
-                    while let Some(route) = state.routed.pop_front() {
-                        net.route_tcp(route);
+                let running = {
+                    let mut state = entry.state.lock().unwrap();
+                    if state.info.state == State::Stopping {
+                        return Ok(false);
+                    }
+                    if state.reboot_requested {
+                        state.reboot_requested = false;
+                        return Ok(true);
+                    }
+                    if state.info.state == State::Pausing && waiting.iter().all(Option::is_some) {
+                        state.info.state = State::Paused;
+                        entry.changed.notify_all();
+                    }
+                    if state.info.state == State::Resuming {
+                        state.info.state = State::Running;
+                        entry.changed.notify_all();
+                    }
+                    if state.info.state == State::Paused {
+                        drop(state);
+                        thread::park_timeout(Duration::from_millis(10));
+                        continue;
+                    }
+                    while state
+                        .input
+                        .front()
+                        .is_some_and(|input| uart.input.len() + input.len() <= 4096)
+                    {
+                        let input = state.input.pop_front().unwrap();
+                        state.input_size -= input.len();
+                        uart.input.extend(input);
+                    }
+                    if let Some(net) = devices
+                        .iter_mut()
+                        .flatten()
+                        .find_map(|device| device.network.as_mut())
+                    {
+                        while let Some(route) = state.routed.pop_front() {
+                            net.route_tcp(route);
+                        }
+                    }
+                    state.info.state != State::Pausing
+                };
+                uart.advance(start.elapsed().as_nanos() as u64);
+                update_irq(&vm, board::UART_SPI, uart.irq(), &mut uart_irq)?;
+                for (index, device) in devices.iter_mut().enumerate() {
+                    if let Some(device) = device {
+                        if let Some(network) = &mut device.network {
+                            network.poll();
+                            device.transport.device.rx(&mut ram, network, 4);
+                        }
+                        update_irq(
+                            &vm,
+                            board::VIRTIO_SPI + index as u32,
+                            device.transport.device.interrupt != 0,
+                            &mut device.transport.irq,
+                        )?;
                     }
                 }
-            }
-            uart.advance(start.elapsed().as_nanos() as u64);
-            update_irq(&vm, board::UART_SPI, uart.irq(), &mut uart_irq)?;
-            for (index, device) in devices.iter_mut().enumerate() {
-                if let Some(device) = device {
-                    if let Some(network) = &mut device.network {
-                        network.poll();
-                        device.transport.device.rx(&mut ram, network, 4);
+                if running {
+                    for (command, reply) in commands.iter().zip(&mut waiting) {
+                        if let Some(reply) = reply.take() {
+                            command
+                                .send(reply)
+                                .context("ARM64 vCPU command channel closed")?;
+                        }
                     }
-                    update_irq(
-                        &vm,
-                        board::VIRTIO_SPI + index as u32,
-                        device.transport.device.interrupt != 0,
-                        &mut device.transport.irq,
-                    )?;
                 }
-            }
-            match cpu.run() {
-                Ok(VcpuExit::MmioRead(address, bytes)) => mmio(
-                    &mut ram,
-                    disk.as_mut(),
-                    &mut devices,
-                    &mut uart,
-                    start,
-                    address,
-                    bytes,
-                    false,
-                )?,
-                Ok(VcpuExit::MmioWrite(address, data)) => {
-                    let mut bytes = [0; 8];
-                    ensure!(data.len() <= bytes.len(), "invalid ARM64 MMIO write");
-                    bytes[..data.len()].copy_from_slice(data);
-                    mmio(
+                let (index, event) = match reports.recv_timeout(Duration::from_millis(2)) {
+                    Ok(report) => report,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(error) => return Err(error).context("ARM64 vCPU report channel closed"),
+                };
+                let mut reply = [0u8; 8];
+                match event? {
+                    CpuEvent::MmioRead(address, len) => mmio(
                         &mut ram,
                         disk.as_mut(),
                         &mut devices,
                         &mut uart,
                         start,
                         address,
-                        &mut bytes[..data.len()],
-                        true,
-                    )?;
+                        &mut reply[..len],
+                        false,
+                    )?,
+                    CpuEvent::MmioWrite(address, mut bytes) => {
+                        mmio(
+                            &mut ram,
+                            disk.as_mut(),
+                            &mut devices,
+                            &mut uart,
+                            start,
+                            address,
+                            &mut bytes,
+                            true,
+                        )?;
+                    }
+                    CpuEvent::Shutdown => return Ok(false),
+                    CpuEvent::Reset => return Ok(!request.exit_on_reboot),
+                    CpuEvent::Idle => (),
                 }
-                Ok(VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_SHUTDOWN, _))
-                | Ok(VcpuExit::Shutdown) => break false,
-                Ok(VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_RESET, _)) => {
-                    break !request.exit_on_reboot;
-                }
-                Ok(VcpuExit::Intr | VcpuExit::Hlt) => (),
-                Err(error) if matches!(error.errno(), libc::EINTR | libc::EAGAIN) => (),
-                Ok(exit) => bail!("unexpected ARM64 KVM exit: {exit:?}"),
-                Err(error) => return Err(error).context("ARM64 KVM_RUN"),
+                waiting[index] = Some(reply);
             }
-        };
-        drop(ticker);
+        })?;
         if !uart.output.is_empty() {
             entry.output(&uart.output);
         }
