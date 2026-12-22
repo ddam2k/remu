@@ -860,6 +860,15 @@ func allowedRemu(method string, p []string) bool {
 			return method == "GET" || method == "DELETE"
 		}
 		if len(p) == 3 {
+			if p[2] == "hotplug" {
+				return method == "GET" || method == "POST"
+			}
+			if p[2] == "agent" {
+				return method == "GET"
+			}
+			if p[2] == "development" {
+				return method == "GET" || method == "POST" || method == "DELETE"
+			}
 			if p[2] == "start" || p[2] == "reboot" {
 				return method == "POST"
 			}
@@ -888,6 +897,9 @@ func allowedRemu(method string, p []string) bool {
 				return method == "GET" || method == "POST"
 			}
 			return (p[2] == "pause" || p[2] == "resume" || p[2] == "stop") && method == "POST"
+		}
+		if len(p) == 4 && p[2] == "hotplug" {
+			return validName(p[3]) && method == "DELETE"
 		}
 		if len(p) == 4 && p[2] == "transfer" {
 			return (p[3] == "files" && (method == "GET" || method == "POST")) || (p[3] == "file" && (method == "GET" || method == "PUT"))

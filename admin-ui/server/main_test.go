@@ -461,6 +461,41 @@ func TestServiceGroupScaleProxy(t *testing.T) {
 	}
 }
 
+func TestHotplugDevelopmentProxy(t *testing.T) {
+	a, calls := testApp(t)
+	admin, csrf := loginTest(t, a, "admin", "admin-password-123")
+	viewer, viewerCSRF := loginTest(t, a, "viewer", "viewer-password-123")
+	prefix := "/api/remu/vms/vm-0123456789abcdef0123456789abcdef/"
+	for _, tc := range []struct {
+		method, suffix string
+		cookie         *http.Cookie
+		csrf           string
+		want           int
+	}{
+		{"GET", "hotplug", admin, csrf, 200},
+		{"POST", "hotplug", admin, csrf, 200},
+		{"DELETE", "hotplug/att-test", admin, csrf, 200},
+		{"POST", "development", admin, csrf, 200},
+		{"DELETE", "development", admin, csrf, 200},
+		{"POST", "development", viewer, viewerCSRF, 403},
+		{"POST", "hotplug", admin, "", 403},
+		{"PUT", "development", admin, csrf, 404},
+	} {
+		r := httptest.NewRequest(tc.method, prefix+tc.suffix, strings.NewReader("{}"))
+		r.AddCookie(tc.cookie)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-CSRF-Token", tc.csrf)
+		w := httptest.NewRecorder()
+		a.api(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("%s %s: got %d, want %d", tc.method, tc.suffix, w.Code, tc.want)
+		}
+	}
+	if *calls != 5 {
+		t.Fatalf("upstream calls=%d, want 5", *calls)
+	}
+}
+
 func TestGraphicalConsoleAllowlist(t *testing.T) {
 	id := "vm-0123456789abcdef0123456789abcdef"
 	for _, tc := range []struct {

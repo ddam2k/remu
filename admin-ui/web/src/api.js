@@ -143,7 +143,7 @@ async function fetchRequest(path, { responseType, ...options } = {}) {
   let fingerprint
   if ((groupAccess.enabled || path === '/remu/container-jobs') && options.method && options.method !== 'GET' && !headers['Idempotency-Key'] &&
       /^(\/remu\/|\/groups(?:\/|$)|\/resources\/)/.test(path) &&
-      !/\/(?:console|input|screen|container-env|autostart|chunks|qcow2|transfer)(?:\/|$)/.test(path) &&
+      !/\/(?:console|input|screen|container-env|autostart|chunks|qcow2|transfer|hotplug|development)(?:\/|$)/.test(path) &&
       (options.body === undefined || typeof options.body === 'string') && globalThis.crypto?.subtle) {
     const scope = JSON.stringify([auth.user?.principal, options.method, path, headers['X-Remu-Group'] || '',
       headers['X-Remu-Visibility'] || '', headers['X-Remu-Target-Node'] || '', options.body || ''])
