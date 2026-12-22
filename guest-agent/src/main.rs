@@ -1,0 +1,335 @@
+#[cfg(not(target_os = "linux"))]
+compile_error!("remu-guest-agent requires Linux");
+
+mod development;
+mod disk;
+mod vsock;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::{self, Read, Write};
+
+const PORT: u32 = 4050;
+const MAX_MESSAGE: usize = 16 * 1024;
+const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    id: String,
+    command: Command,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Command {
+    Hello,
+    Inspect {
+        slot: u8,
+    },
+    Rescan {
+        slot: u8,
+        serial: String,
+        boot_id: String,
+    },
+    Remove {
+        slot: u8,
+        serial: String,
+        boot_id: String,
+    },
+    DevelopmentStart {
+        slot: u8,
+        serial: String,
+        boot_id: String,
+        user: String,
+        port: u16,
+    },
+    DevelopmentStatus,
+    DevelopmentStop {
+        slot: u8,
+        serial: String,
+        boot_id: String,
+    },
+}
+
+#[derive(Serialize)]
+struct Response {
+    id: String,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+}
+
+fn handle(request: Request) -> Response {
+    let result = if valid_id(&request.id) {
+        execute(request.command)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid request ID",
+        ))
+    };
+    match result {
+        Ok(result) => Response {
+            id: request.id,
+            ok: true,
+            result: Some(result),
+            error: None,
+        },
+        Err(error) => Response {
+            id: request.id,
+            ok: false,
+            result: None,
+            error: Some(error.to_string()),
+        },
+    }
+}
+
+fn boot_id() -> io::Result<String> {
+    Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+        .trim()
+        .to_owned())
+}
+
+fn check_boot_id(expected: &str) -> io::Result<()> {
+    if boot_id()? != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "guest boot ID changed",
+        ));
+    }
+    Ok(())
+}
+
+fn execute(command: Command) -> io::Result<Value> {
+    match command {
+        Command::Hello => Ok(json!({
+            "protocol": PROTOCOL_VERSION,
+            "version": env!("CARGO_PKG_VERSION"),
+            "architecture": std::env::consts::ARCH,
+            "boot_id": boot_id()?,
+            "capabilities": ["inspect", "rescan", "remove", "development"]
+        })),
+        Command::Inspect { slot } => Ok(json!(disk::inspect(slot)?)),
+        Command::Rescan {
+            slot,
+            serial,
+            boot_id,
+        } => {
+            check_boot_id(&boot_id)?;
+            Ok(json!(disk::rescan(slot, &serial)?))
+        }
+        Command::Remove {
+            slot,
+            serial,
+            boot_id,
+        } => {
+            check_boot_id(&boot_id)?;
+            disk::remove(slot, &serial)?;
+            Ok(json!({ "removed": true }))
+        }
+        Command::DevelopmentStart {
+            slot,
+            serial,
+            boot_id,
+            user,
+            port,
+        } => {
+            check_boot_id(&boot_id)?;
+            development::start(slot, &serial, &user, port)
+        }
+        Command::DevelopmentStatus => development::status(),
+        Command::DevelopmentStop {
+            slot,
+            serial,
+            boot_id,
+        } => {
+            check_boot_id(&boot_id)?;
+            development::stop(slot, &serial)
+        }
+    }
+}
+
+fn serve_connection(stream: &mut (impl Read + Write)) -> io::Result<()> {
+    // Each connection is a single bounded request/response exchange.
+    let mut length = [0; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 || length > MAX_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid message length",
+        ));
+    }
+    let mut payload = vec![0; length];
+    stream.read_exact(&mut payload)?;
+    let response = match serde_json::from_slice::<Request>(&payload) {
+        Ok(request) => handle(request),
+        Err(error) => Response {
+            id: String::new(),
+            ok: false,
+            result: None,
+            error: Some(error.to_string()),
+        },
+    };
+    let bytes = serde_json::to_vec(&response)?;
+    if bytes.len() > MAX_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "response too large",
+        ));
+    }
+    stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    stream.write_all(&bytes)?;
+    stream.flush()
+}
+
+fn run() -> io::Result<()> {
+    let mut args = std::env::args().skip(1);
+    match (args.next().as_deref(), args.next()) {
+        (Some("--version"), None) => {
+            println!("remu-guest-agent {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        (Some("serve"), None) => {
+            if unsafe { libc::geteuid() } != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "serve requires root",
+                ));
+            }
+            let listener = vsock::Listener::bind(PORT)?;
+            eprintln!("remu-guest-agent listening on vsock port {PORT}");
+            loop {
+                match listener.accept_host() {
+                    Ok(mut connection) => {
+                        if let Err(error) = serve_connection(&mut connection) {
+                            eprintln!("guest agent request: {error}");
+                        }
+                    }
+                    Err(error)
+                        if error.kind() == io::ErrorKind::Interrupted
+                            || error.kind() == io::ErrorKind::PermissionDenied =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: remu-guest-agent serve | --version",
+        )),
+    }
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Stream {
+        input: io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for Stream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for Stream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn exchange(message: &[u8]) -> Value {
+        let mut framed = (message.len() as u32).to_be_bytes().to_vec();
+        framed.extend(message);
+        let mut stream = Stream {
+            input: io::Cursor::new(framed),
+            output: Vec::new(),
+        };
+        serve_connection(&mut stream).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(stream.output[..4].try_into().unwrap()) as usize,
+            stream.output.len() - 4
+        );
+        serde_json::from_slice(&stream.output[4..]).unwrap()
+    }
+
+    #[test]
+    fn hello_reports_protocol_and_boot_id() {
+        let result = exchange(br#"{"id":"req-1","command":{"type":"hello"}}"#);
+        assert_eq!(result["id"], "req-1");
+        assert_eq!(result["result"]["protocol"], 1);
+        assert!(
+            result["result"]["boot_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_commands_and_slots() {
+        assert_eq!(
+            exchange(br#"{"id":"req","command":{"type":"exec","script":"id"}}"#)["ok"],
+            false
+        );
+        let request = json!({
+            "id": "req", "command": {"type":"remove","slot":4,"serial":"abc","boot_id":boot_id().unwrap()}
+        });
+        assert_eq!(
+            exchange(&serde_json::to_vec(&request).unwrap())["ok"],
+            false
+        );
+        assert_eq!(
+            exchange(br#"{"id":"req","command":{"type":"hello"},"extra":true}"#)["ok"],
+            false
+        );
+    }
+
+    #[test]
+    fn rejects_mutating_requests_from_previous_guest_boot() {
+        let request = exchange(
+            br#"{"id":"req","command":{"type":"rescan","slot":13,"serial":"abc","boot_id":"old"}}"#,
+        );
+        assert_eq!(request["ok"], false);
+        assert_eq!(request["error"], "guest boot ID changed");
+    }
+
+    #[test]
+    fn rejects_oversized_or_incomplete_frames() {
+        let oversized = ((MAX_MESSAGE + 1) as u32).to_be_bytes().to_vec();
+        for input in [oversized, vec![0, 0, 0, 10, b'{']] {
+            let mut stream = Stream {
+                input: io::Cursor::new(input),
+                output: Vec::new(),
+            };
+            assert!(serve_connection(&mut stream).is_err());
+            assert!(stream.output.is_empty());
+        }
+    }
+}
