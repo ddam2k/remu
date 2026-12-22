@@ -23,7 +23,7 @@ WSL2 노드에서는 실험적인 VirtIO DXG 프록시로 Windows GPU-P를 Linux
 
 ## 빌드 및 실행
 
-VM 실행에는 Linux x86-64와 KVM 접근 권한이 필요합니다. Linux ARM64에서는 `networkonly` 역할로 클러스터 네트워크에 참여할 수 있습니다. 소스 빌드에는 Rust 1.88 이상이 필요합니다. SeaBIOS 부팅에는 배포판의 독립 SeaBIOS ROM을 설치하거나 `--bios`를 지정합니다. 직접 부팅에는 펌웨어 파일이 필요 없으며, UEFI 부팅에는 바이너리에 포함된 OVMF를 사용합니다.
+Linux x86-64에서는 KVM 백엔드로 VM을 실행합니다. Linux ARM64에서는 `networkonly` 역할과 실험적인 네이티브 ARM64 KVM Linux 직접 부팅 백엔드를 지원합니다. Jetson Nano의 커널, 설치 방법, 지원하는 VM 옵션 및 추가 구현 범위는 [Jetson Nano ARM64 백엔드](docs/jetson-nano-arm64.md)를 참고하세요. 소스 빌드에는 Rust 1.88 이상이 필요합니다. x86-64 SeaBIOS 부팅에는 배포판의 독립 SeaBIOS ROM을 설치하거나 `--bios`를 지정합니다. 직접 부팅에는 펌웨어 파일이 필요 없으며, x86-64 UEFI 부팅에는 바이너리에 포함된 OVMF를 사용합니다.
 
 소스 빌드에는 내장 Docker 이미지 레이어 적용기를 위한 Go 1.24 이상과 컨테이너 실행기를 정적으로 링크할 수 있는 C 컴파일러가 필요합니다. 바이너리를 배포할 때는 [내장 OCI 적용기 라이선스 고지](licenses/oci-unpack-third-party-notices.txt)를 함께 제공합니다.
 

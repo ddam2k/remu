@@ -2,7 +2,24 @@
 
 `networkonly`는 ARM64 노드를 remu 클러스터의 VXLAN과 TCP·UDP 포트포워딩에 참여시키는 실행 모드입니다. 이 노드의 포트로 들어온 트래픽은 다른 노드에서 실행 중인 VM으로 전달됩니다. 이 노드의 VM 배치 가능량은 0이며 KVM 장치 없이 실행됩니다.
 
-이 패키지의 소스 기준은 커밋 `82b03059498f1336585a75252e5154f258ee2f7b`입니다.
+이 패키지의 소스 기준은 커밋 `ca903649dacc4edee8eae0c10e794043387e8888`입니다. ARM64 Linux에서 네이티브 KVM을 이용한 실험적인 ARM64 게스트 직접 부팅도 포함합니다.
+
+## Jetson Nano (JetPack 4)
+
+Jetson Nano의 Ubuntu 18.04/glibc 2.27 호스트에서는 이 바이너리에 필요한 Ubuntu 24.04 사용자 공간을 Docker로 제공할 수 있습니다. 압축을 푼 패키지 디렉터리에서 다음 명령을 실행합니다.
+
+```sh
+sudo docker build --network host -t remu-networkonly:arm64 .
+sudo docker run -d --name remud-jetson --restart unless-stopped \
+  --network host --device /dev/net/tun:/dev/net/tun \
+  --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --cap-add NET_BIND_SERVICE \
+  --security-opt no-new-privileges:true \
+  -v remu-jetson-state:/var/lib/remu remu-networkonly:arm64
+```
+
+ARM64 VM 실행에는 호스트의 KVM 활성화와 `/dev/kvm` 접근 권한이 필요합니다. Docker 실행 명령에 `--device /dev/kvm:/dev/kvm`을 추가하고 이미지명 뒤에 `--role node --listen 127.0.0.1:8080 --snapshots /var/lib/remu`를 지정합니다. 현재 VM 백엔드는 `architecture: aarch64`, vCPU 1개, 명시적인 ARM64 Linux 커널, 선택적인 initramfs 및 RAW virtio 블록 디스크를 지원합니다. 동일 버전의 클러스터 컨트롤러에서 CLI `remu vm start --architecture aarch64`를 사용합니다.
+
+Jetson의 VXLAN underlay가 MTU 1420인 WireGuard 인터페이스이면 LAN MTU를 1370 이하로 설정합니다. Docker의 브리지 필터링 정책에 따라 remu 브리지 내부 전달을 허용해야 할 수 있습니다.
 
 ## 1. ARM64 노드에 설치
 

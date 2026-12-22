@@ -1,0 +1,81 @@
+# Jetson Nano의 ARM64 KVM 백엔드
+
+remu의 ARM64 실행 경로는 Linux KVM에 직접 연결하며, ARM64 Linux 커널과 장치 트리를 부팅하기 위한 가상 보드를 구현합니다. JetPack 4의 오래된 사용자 공간에서는 ARM64 remud 바이너리를 Ubuntu 24.04 기반 Docker 환경에서 실행할 수 있습니다.
+
+## 실기기 환경
+
+| 항목 | 확인값 |
+| --- | --- |
+| 장비 | NVIDIA Jetson Nano Developer Kit |
+| CPU | ARM Cortex-A57 4코어, aarch64 |
+| 메모리 | 3.9 GiB |
+| OS | Ubuntu 18.04.6, Jetson Linux R32.7.1 |
+| 기본 커널 | 4.9.253-tegra |
+| 사용자 공간 | glibc 2.27, systemd 237, Docker 20.10.7 |
+| 가상화 | CPU가 EL2로 시작함. NVIDIA 기본 설정에는 `CONFIG_KVM`이 비활성화됨 |
+| 네트워크 | TUN/TAP, Linux bridge, VXLAN 지원 |
+| Guest agent | 기본 커널의 vsock 및 vhost-vsock 비활성화 |
+| GPU | Tegra 통합 Maxwell GPU, CUDA 10.2, nvhost 드라이버 |
+
+NVIDIA R32.7.1 기반 커널 소스 및 GCC 7.3.1 크로스 컴파일러는 [NVIDIA 릴리스 페이지](https://developer.nvidia.com/embedded/linux-tegra-r3271)에서 제공합니다. 기존 장비의 `/proc/config.gz`를 사용하고 `CONFIG_KVM=y`, `CONFIG_VSOCKETS=y`, `CONFIG_VHOST_VSOCK=y`로 변경해 후보 `Image`를 빌드할 수 있습니다. 기존 부팅 이미지를 보존하여 별도의 extlinux 항목에서 후보를 검증합니다.
+
+Tegra210의 기본 장치 트리는 GIC-400의 가상화 인터페이스와 maintenance interrupt를 생략합니다. KVM에서 VGIC를 사용하려면 장비의 정확한 보드 DTB를 확인하고 이 리소스를 추가해야 합니다. [Jetson Nano KVM 장치 트리 사례](https://forums.developer.nvidia.com/t/getting-kvm-to-work-on-nvidia-jetson-nano/183484/)를 참고하세요. 최초 실기기 부팅 시 KVM 활성화 커널을 기존 DTB와 함께 선택했고 원격 접속이 복구되지 않았습니다. 기존 `/boot/Image`와 `primary` 부팅 항목은 유지했습니다. 후보 커널과 수정 DTB를 함께 검증해야 합니다.
+
+R32.7.1 소스에서 Nano 보드별 GIC 지원 DTB 후보를 컴파일했습니다. 실제 보드의 DTS 모델을 먼저 확인하여 해당 DTB만 사용해야 합니다. 원격 연결을 복구할 때는 부팅 메뉴의 `primary` 항목을 선택하거나 SD 카드의 `/boot/extlinux/extlinux.conf`에서 기본 항목을 `primary`로 복구합니다. 원래 extlinux 설정은 `/boot/extlinux/extlinux.conf.remu-original`에도 저장했습니다.
+
+## 실행
+
+ARM64 호스트의 `/dev/kvm`이 있는 상태에서 저장소의 `release/arm64` 디렉터리로 이동합니다.
+
+```sh
+sudo docker build --network host -t remu:arm64 .
+sudo docker run -d --name remud-jetson-vm --restart unless-stopped \
+  --network host --device /dev/kvm:/dev/kvm --device /dev/net/tun:/dev/net/tun \
+  --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --cap-add NET_BIND_SERVICE \
+  --security-opt no-new-privileges:true \
+  -v remu-jetson-vm-state:/var/lib/remu -v /path/to/guest-files:/fixtures:ro \
+  remu:arm64 --role node --listen 127.0.0.1:8081 --snapshots /var/lib/remu
+```
+
+API 토큰은 컨테이너의 `/var/lib/remu/api.token`에 유지됩니다. 동일 버전의 컨트롤러에 노드를 등록하고 게스트 아키텍처를 명시합니다. 이전 요청 및 VM 데이터의 기본 아키텍처는 x86-64이며, 서로 다른 아키텍처의 노드는 부팅 요청을 거부합니다.
+
+```sh
+remu vm start --node jetson --name arm-linux --architecture aarch64 \
+  --kernel /fixtures/vmlinuz --initrd /fixtures/initramfs.cpio.gz \
+  --append 'rdinit=/init' --no-network --mem 256 --cpus 1
+```
+
+ARM64 구현은 GICv2, PSCI 0.2, ARM64 가상 타이머, 16550 MMIO 시리얼, 연속 RAM 주소 공간, legacy virtio-mmio 블록 및 네트워크 장치와 기존 remu RAW 디스크 및 LAN 코드를 결합합니다. 현재는 vCPU 1개와 ARM64 Linux 직접 부팅으로 제한합니다. 게스트 커널은 이에 대응하는 장치 드라이버를 포함해야 합니다.
+
+KVM이 꺼진 호스트에서는 [ARM64 설치 가이드](../release/arm64/INSTALL.ko.md)의 `networkonly` 역할을 사용할 수 있습니다. WireGuard underlay MTU가 1420인 경우 VXLAN LAN MTU는 1370 이하로 설정합니다. Docker의 FORWARD 정책이 DROP이고 bridge netfilter가 활성화된 호스트는 실제 사용하는 remu 브리지 내부 전달을 방화벽에서 허용해야 할 수 있습니다.
+
+## 검증
+
+기존 네트워크 노드에서는 Jetson 실기기에서 REST API와 자원 조회, VXLAN/bridge/TAP 생성·재적용·제거, 격리된 LAN endpoint로 TCP·UDP 전달을 검증했습니다. Linux 4.9의 TAP 장치 유형 정보를 인식하도록 보완했습니다.
+
+네이티브 KVM 백엔드는 ARM64 크로스 빌드 및 ARM64 메모리 매핑·장치 트리·EFI zboot 로더 단위 테스트를 통과했습니다. Jetson에서 ARM64 KVM 게스트의 실제 실행 검증은 새 커널과 DTB가 정상 부팅한 후 수행해야 합니다.
+
+다음 테스트는 새로운 KVM 노드에서 게스트 부팅, RAW 디스크 읽기·쓰기·재부팅 후 유지, 시리얼 입력, 일시정지·재개, 종료를 확인합니다.
+
+```sh
+sh tests/arm64_vm_fixture.sh /path/to/guest-files
+token_dir=$(sudo docker volume inspect --format '{{.Mountpoint}}' remu-jetson-vm-state)
+sudo python3 tests/arm64_vm.py --token-file "$token_dir/api.token" \
+  --kernel /fixtures/vmlinuz --initrd /fixtures/initramfs.cpio.gz \
+  --disk /var/lib/remu/arm64-smoke.raw
+```
+
+## 기능별 지원 및 추가 작업
+
+| remu 기능 | ARM64 구현 범위 |
+| --- | --- |
+| REST API, 클러스터 컨트롤러, VXLAN, TCP/UDP 중계 | 기존 ARM64 노드와 컨트롤러 코드 재사용 |
+| ARM64 Linux VM | 네이티브 KVM 직접 부팅, 초기 단일 vCPU 지원 |
+| RAW 디스크, LAN, 시리얼 콘솔 | 기존 장치 로직 재사용 및 ARM MMIO 연결 |
+| 다중 vCPU | ARM PSCI secondary CPU 시작, vCPU 동기화 및 상태 관리 추가 필요 |
+| x86-64 Linux/Windows VM, 기존 OVMF/SeaBIOS | ARM64 KVM의 CPU 아키텍처와 호환되지 않음 |
+| ARM64 UEFI, OCI 이미지 기반 VM | ARM64 펌웨어, UKI, OCI `linux/arm64` 선택 및 ARM64 게스트 프로그램 빌드 필요 |
+| qcow2/RBD, CephFS, 파일 전송, 그래픽, 핫플러그 | 기존 스토리지/네트워크 로직과 ARM 장치 통합 필요 |
+| Guest agent | ARM64 virtio-vsock 장치 연결 및 호스트 커널 검증 필요 |
+| 메모리 스냅샷, RAM CoW, HA, 서비스 그룹 | ARM64 vCPU/GIC/타이머/장치 상태 저장 및 복구 구현, 아키텍처별 호환성 정책 필요 |
+| GPU passthrough 및 GPU-P | Tegra GPU는 nvhost 기반 SoC 플랫폼 장치이므로 기존 PCI VFIO 또는 Windows DXG 방식을 그대로 적용할 수 없음 |
