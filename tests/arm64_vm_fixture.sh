@@ -52,6 +52,7 @@ while IFS= read -r line; do
                 echo REMU_ARM64_DISK_RW
             fi ;;
         network)
+            /bin/busybox modprobe af_packet 2>/dev/null || true
             /bin/busybox modprobe virtio_net 2>/dev/null || true
             /bin/busybox ip link set eth0 up &&
             /bin/busybox udhcpc -i eth0 -s /bin/remu-dhcp -n -q -t 5 -T 2 &&

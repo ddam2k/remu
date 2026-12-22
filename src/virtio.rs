@@ -9,11 +9,6 @@ use std::sync::atomic::{Ordering, fence};
 
 const SIZE: u16 = 256;
 pub(crate) const BLOCK_SEGMENTS: usize = SIZE as usize - 2;
-const AVAIL: u64 = 4096;
-const USED: u64 = 8192;
-const USED_EVENT: u64 = AVAIL + 4 + 2 * SIZE as u64;
-const AVAIL_EVENT: u64 = USED + 4 + 8 * SIZE as u64;
-const RING_LEN: usize = AVAIL_EVENT as usize + 2;
 const MAX_FRAME: usize = 1518;
 const NET_HEADER: usize = 10;
 const BALLOON_STATS: u32 = 1 << 1;
@@ -45,6 +40,15 @@ const DISCARD_SEGMENT_SIZE: usize = 16;
 struct Queue {
     page: u32,
     last: u16,
+    #[serde(skip)]
+    layout: Option<QueueLayout>,
+}
+
+#[derive(Clone, Copy)]
+struct QueueLayout {
+    size: u16,
+    align: u32,
+    page_size: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -55,8 +59,38 @@ struct Descriptor {
 }
 
 impl Queue {
+    fn size(self) -> u16 {
+        self.layout.map_or(SIZE, |layout| layout.size)
+    }
+
     fn base(self) -> u64 {
-        u64::from(self.page) * PAGE as u64
+        u64::from(self.page)
+            * self
+                .layout
+                .map_or(PAGE as u64, |layout| u64::from(layout.page_size))
+    }
+
+    fn avail(self) -> u64 {
+        16 * u64::from(self.size())
+    }
+
+    fn used_event(self) -> u64 {
+        self.avail() + 4 + 2 * u64::from(self.size())
+    }
+
+    fn used(self) -> u64 {
+        let align = self
+            .layout
+            .map_or(PAGE as u64, |layout| u64::from(layout.align));
+        (self.used_event() + 2).div_ceil(align) * align
+    }
+
+    fn avail_event(self) -> u64 {
+        self.used() + 4 + 8 * u64::from(self.size())
+    }
+
+    fn ring_len(self) -> usize {
+        self.avail_event() as usize + 2
     }
 
     fn available(self, memory: &Memory) -> u16 {
@@ -64,12 +98,12 @@ impl Queue {
     }
 
     fn available_at(self, memory: &Memory, index: u16) -> u16 {
-        if self.page == 0 || memory.offset(self.base(), RING_LEN).is_none() {
+        if self.page == 0 || memory.offset(self.base(), self.ring_len()).is_none() {
             return 0;
         }
-        let word = memory.load_ring(self.base() + AVAIL).unwrap_or(0);
+        let word = memory.load_ring(self.base() + self.avail()).unwrap_or(0);
         let count = ((word >> 16) as u16).wrapping_sub(index);
-        if count <= SIZE { count } else { 0 }
+        if count <= self.size() { count } else { 0 }
     }
 
     fn head(self, memory: &Memory) -> u16 {
@@ -79,7 +113,7 @@ impl Queue {
     fn head_at(self, memory: &Memory, index: u16) -> u16 {
         let mut head = [0; 2];
         memory.read(
-            self.base() + AVAIL + 4 + 2 * u64::from(index % SIZE),
+            self.base() + self.avail() + 4 + 2 * u64::from(index % self.size()),
             &mut head,
         );
         u16::from_le_bytes(head)
@@ -101,7 +135,7 @@ impl Queue {
         chain.clear();
         let mut seen = [false; SIZE as usize];
         for _ in 0..max {
-            if head >= SIZE || seen[head as usize] {
+            if head >= self.size() || seen[head as usize] {
                 return false;
             }
             seen[head as usize] = true;
@@ -139,19 +173,19 @@ impl Queue {
         p32(&mut entry, 0, u32::from(head));
         p32(&mut entry, 4, len);
         memory.write(
-            self.base() + USED + 4 + 8 * u64::from(self.last % SIZE),
+            self.base() + self.used() + 4 + 8 * u64::from(self.last % self.size()),
             &entry,
         );
         self.last = self.last.wrapping_add(1);
     }
 
     fn publish_used(self, memory: &mut Memory) {
-        memory.store_ring(self.base() + USED, u32::from(self.last) << 16);
+        memory.store_ring(self.base() + self.used(), u32::from(self.last) << 16);
     }
 
     fn interrupt_allowed(self, memory: &Memory) -> bool {
         memory
-            .load_ring(self.base() + AVAIL)
+            .load_ring(self.base() + self.avail())
             .is_some_and(|word| word & 1 == 0)
     }
 }
@@ -182,6 +216,37 @@ pub struct Virtio {
 }
 
 impl Virtio {
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn configure_mmio_queue(
+        &mut self,
+        index: usize,
+        page: u32,
+        size: u32,
+        align: u32,
+        page_size: u32,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            index < self.queues.len()
+                && size.is_power_of_two()
+                && size <= u32::from(SIZE)
+                && align.is_power_of_two()
+                && (4..=65536).contains(&align)
+                && page_size.is_power_of_two()
+                && (4096..=65536).contains(&page_size),
+            "invalid virtio MMIO queue geometry: index={index}, size={size}, align={align}, page_size={page_size}"
+        );
+        self.queues[index] = Queue {
+            page,
+            last: 0,
+            layout: Some(QueueLayout {
+                size: size as u16,
+                align,
+                page_size,
+            }),
+        };
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn io(
         &mut self,
@@ -275,6 +340,7 @@ impl Virtio {
                     *queue = Queue {
                         page: value,
                         last: 0,
+                        layout: None,
                     };
                 }
                 queue.page
@@ -383,12 +449,12 @@ impl Virtio {
         }
         let event_idx = self.features & EVENT_IDX != 0;
         let queue = &mut self.queues[0];
-        if queue.page == 0 || memory.offset(queue.base(), RING_LEN).is_none() {
+        if queue.page == 0 || memory.offset(queue.base(), queue.ring_len()).is_none() {
             return false;
         }
 
         let old = queue.last;
-        let mut remaining = SIZE;
+        let mut remaining = queue.size();
         if try_single_read {
             match queue.available(memory) {
                 0 => return false,
@@ -426,7 +492,7 @@ impl Virtio {
             }
             // Arm the next kick before looking for submissions that raced with
             // the update. The guest pairs this with a barrier in its kick path.
-            memory.store_event_index(queue.base() + AVAIL_EVENT, queue.last);
+            memory.store_event_index(queue.base() + queue.avail_event(), queue.last);
             fence(Ordering::SeqCst);
             remaining -= n;
             if remaining == 0 || queue.available(memory) == 0 {
@@ -438,7 +504,7 @@ impl Virtio {
             fence(Ordering::SeqCst);
             let notify = if event_idx {
                 let event = memory
-                    .load_event_index(queue.base() + USED_EVENT)
+                    .load_event_index(queue.base() + queue.used_event())
                     .unwrap_or(old);
                 needs_event(event, queue.last, old)
             } else {
@@ -578,7 +644,7 @@ impl Virtio {
                         && rings.iter().copied().chain(stats_queue).all(|ring| {
                             ring.page == 0
                                 || item.addr + item.len as u64 <= ring.base()
-                                || ring.base() + RING_LEN as u64 <= item.addr
+                                || ring.base() + ring.ring_len() as u64 <= item.addr
                         })
                 })
             {
@@ -707,6 +773,43 @@ mod tests {
     use anyhow::Result;
     use std::fs::File;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn split_ring_uses_negotiated_size_and_preserves_legacy_snapshot_layout() -> Result<()> {
+        let legacy: Queue = serde_json::from_str(r#"{"page":1,"last":0}"#)?;
+        assert_eq!(
+            (legacy.avail(), legacy.used(), legacy.ring_len()),
+            (4096, 8192, 10246)
+        );
+        let mut queue = Queue {
+            page: 1,
+            last: 127,
+            layout: Some(QueueLayout {
+                size: 128,
+                align: 4096,
+                page_size: 4096,
+            }),
+        };
+        assert_eq!(
+            (queue.base(), queue.avail(), queue.used()),
+            (4096, 2048, 4096)
+        );
+        assert_eq!((queue.used_event(), queue.avail_event()), (2308, 5124));
+        let mut memory = Memory::new(2 << 20, &[], None)?;
+        assert!(memory.write(queue.base() + queue.avail(), &[0, 0, 129, 0]));
+        assert!(memory.write(queue.base() + queue.avail() + 4 + 254, &[7, 0]));
+        assert!(memory.write(queue.base() + queue.avail() + 4, &[8, 0]));
+        assert_eq!(queue.available(&memory), 2);
+        assert_eq!(queue.head(&memory), 7);
+        queue.complete(&mut memory, 7, 16);
+        assert_eq!(queue.head(&memory), 8);
+        queue.complete(&mut memory, 8, 32);
+        let mut entry = [0; 8];
+        assert!(memory.read(queue.base() + queue.used() + 4, &mut entry));
+        assert_eq!((le32(&entry, 0), le32(&entry, 4)), (8, 32));
+        assert_eq!(queue.available(&memory), 0);
+        Ok(())
+    }
 
     #[test]
     fn event_index_checks_the_completed_batch_and_wraps() {

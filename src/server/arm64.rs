@@ -137,8 +137,7 @@ fn update_irq(vm: &VmFd, spi: u32, level: bool, previous: &mut bool) -> Result<(
     Ok(())
 }
 
-// Legacy virtio-mmio transport. The existing remu device model already provides
-// the fixed-size split virtqueue and storage/network operations.
+// Legacy virtio-mmio transport backed by remu's split virtqueue device model.
 #[derive(Default)]
 struct Transport {
     device: Virtio,
@@ -245,15 +244,28 @@ impl Peripheral {
             }
             0x040 => {
                 if write && value != 0 {
+                    let queues = if matches!(self.kind, Kind::Block) {
+                        1
+                    } else {
+                        2
+                    };
                     ensure!(
-                        t.queue < 3
-                            && t.page_size == 4096
-                            && t.queue_align[t.queue as usize] == 4096
-                            && t.queue_size[t.queue as usize] == 256,
-                        "unsupported virtio legacy queue geometry"
+                        t.queue < queues,
+                        "invalid virtio MMIO queue index {}",
+                        t.queue
                     );
+                    let index = t.queue as usize;
+                    t.device.configure_mmio_queue(
+                        index,
+                        value,
+                        t.queue_size[index],
+                        t.queue_align[index],
+                        t.page_size,
+                    )?;
+                    value
+                } else {
+                    legacy(8, 4, value, write)
                 }
-                legacy(8, 4, value, write)
             }
             0x050 if write => legacy(16, 2, value, true),
             0x060 => u32::from(t.device.interrupt),
@@ -264,7 +276,12 @@ impl Peripheral {
             0x070 => {
                 let result = legacy(18, 1, value, write);
                 if write && value == 0 {
-                    *t = Transport::default();
+                    // Linux sets the guest page size when probing the MMIO
+                    // transport, before registering and resetting the device.
+                    *t = Transport {
+                        page_size: t.page_size,
+                        ..Transport::default()
+                    };
                 }
                 result
             }
@@ -291,6 +308,7 @@ impl Ticker {
         let status = *INSTALLED.get_or_init(|| unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = kick_handler as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
             libc::sigemptyset(&mut action.sa_mask);
             if libc::sigaction(KICK, &action, std::ptr::null_mut()) == 0 {
                 0
@@ -397,7 +415,6 @@ pub(super) fn work(
         Some(disk)
     };
     let kvm = open()?;
-    let _ticker = Ticker::new()?;
     loop {
         if entry.state.lock().unwrap().info.state == State::Stopping {
             return Ok(());
@@ -444,6 +461,9 @@ pub(super) fn work(
             state.info.state = State::Running;
             entry.changed.notify_all();
         }
+        // The timer interrupts KVM_RUN. Keep it out of kernel and device setup,
+        // including setup after a guest reboot.
+        let ticker = Ticker::new()?;
         let restart = loop {
             if !uart.output.is_empty() {
                 entry.output(&std::mem::take(&mut uart.output));
@@ -542,6 +562,7 @@ pub(super) fn work(
                 Err(error) => return Err(error).context("ARM64 KVM_RUN"),
             }
         };
+        drop(ticker);
         if !uart.output.is_empty() {
             entry.output(&uart.output);
         }

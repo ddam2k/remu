@@ -25,11 +25,21 @@ R32.7.1 소스에서 Nano 보드별 GIC 지원 DTB 후보를 컴파일했습니�
 
 KVM 활성화에 따른 `CONFIG_PREEMPT_NOTIFIERS` 변경은 커널 모듈의 ABI에 영향을 줍니다. 실기기에서 기존 WireGuard, nvgpu, overlay, netfilter 모듈과 후보 커널의 심볼 CRC가 일치하지 않는 것을 확인했습니다. `LOCALVERSION=-tegra-remu-kvm`으로 `Image`와 `modules`를 함께 빌드하고, 장비의 기존 WireGuard 소스도 새 커널의 `Module.symvers`에 맞추어 다시 빌드했습니다. 후보 모듈은 `/lib/modules/4.9.253-tegra-remu-kvm`에 별도로 설치하여 기본 커널 모듈을 보존합니다.
 
-확인된 B00 보드의 DTB에 GIC-400의 CPU, 가상화 제어, 가상 CPU 인터페이스 영역과 maintenance interrupt를 추가했습니다. 초기 후보에는 수정한 정적 DTB를 지정했습니다. 다음 후보의 DTB는 부팅 중 펌웨어가 메모리 영역과 기타 노드를 보정한 `/sys/firmware/fdt`를 복사해 수정했습니다. 이전 부팅의 initramfs 주소 속성을 제거하고 새 initramfs와 함께 로드할 수 있도록 했습니다.
+확인된 B00 보드의 DTB에 GIC-400의 CPU, 가상화 제어, 가상 CPU 인터페이스 영역과 maintenance interrupt를 추가했습니다. 초기 후보에는 수정한 정적 DTB를 지정했습니다. 다음 후보의 DTB는 부팅 중 펌웨어가 메모리 영역과 기타 노드를 보정한 `/sys/firmware/fdt`를 복사해 수정했습니다. 이전 부팅의 initramfs 주소 속성을 제거하고 새 initramfs와 함께 로드할 수 있도록 했습니다. 이 보드의 `arm,gic-400` 노드에 적용한 값은 아래와 같습니다.
+
+```dts
+reg = <0 0x50041000 0 0x1000>,
+      <0 0x50042000 0 0x2000>,
+      <0 0x50044000 0 0x2000>,
+      <0 0x50046000 0 0x2000>;
+interrupts = <1 9 0xf04>;
+```
 
 전용 커널 빌드의 WireGuard, nvgpu, overlay, br_netfilter, ip_tables, iptable_nat, zram 모듈을 `Module.symvers`와 대조한 결과 심볼 CRC 불일치는 없었습니다. 두 번째 후보를 선택한 후 반복 재부팅이 보고되었습니다. 기본 커널로 복구한 뒤 검사한 시스템 로그에는 전용 커널의 시작 기록이 없었고 `/sys/fs/pstore`도 비어 있었습니다. 이 시기에 LAN 케이블이 빠져 있었으므로 SSH 접속 실패만으로 부팅 실패의 원인을 확정할 수 없습니다.
 
-현재 extlinux의 기본 항목은 `primary`이며, 전용 커널과 initramfs를 기존 부트로더 DTB로 부팅하는 `remu-kvm-stockdtb`와 수정된 실제 DTB로 부팅하는 `remu-kvm-livedtb`를 별도 진단 항목으로 구성했습니다. 기존 커널의 `CONFIG_KEXEC` 지원을 이용한 전용 커널, 실제 DTB, initramfs의 메모리 로드와 언로드 검사도 통과했습니다. 첫 번째 `systemctl kexec` 실행은 systemd 237이 `/sbin/kexec`를 호출하는 특성 때문에 일반 재부팅으로 전환되었습니다. 해당 실행 파일을 임시 설치하여 재시도한 결과 pstore에 `kexec_core: Starting new kernel` 및 보조 CPU 종료 기록이 남았으나 이후 기본 커널로 다시 부팅했습니다. kexec를 통한 후보 커널 부팅은 검증하지 못했으며 전용 부트로더 진단 항목을 직접 선택해 `/dev/kvm`, VGIC 및 ARM64 게스트 실행을 검사해야 합니다.
+전용 extlinux 진단 항목인 `remu-kvm-stockdtb`는 부트로더 DTB를, `remu-kvm-livedtb`는 수정된 실제 DTB를 사용합니다. 기존 커널의 `CONFIG_KEXEC` 지원을 이용한 전용 커널, 실제 DTB, initramfs의 메모리 로드와 언로드 검사도 통과했습니다. 첫 번째 `systemctl kexec` 실행은 systemd 237이 `/sbin/kexec`를 호출하는 특성 때문에 일반 재부팅으로 전환되었습니다. 해당 실행 파일을 임시 설치하여 재시도한 결과 pstore에 `kexec_core: Starting new kernel` 및 보조 CPU 종료 기록이 남았으나 이후 기본 커널로 다시 부팅했습니다.
+
+부트로더에서 `4.9.253-tegra-remu-kvm` 커널과 NVIDIA 기본 `/boot/initrd`를 함께 지정하고 `remu-kvm-stockdtb`로 부팅한 결과 `/dev/kvm` 및 `/dev/vhost-vsock`가 생성되고 네트워크와 Docker가 정상 동작했습니다. 기존 장치 트리에서는 VM 생성 시 GICv2 장치 생성이 `ENODEV`로 실패했습니다. 동일한 커널과 기본 initramfs에 수정된 실제 DTB(`/boot/tegra210-remu-kvm-live-b00.dtb`)를 지정한 두 번째 부팅에서 `vgic-v2@50044000`, `vgic interrupt IRQ1`, `virtual timer IRQ8` 초기화까지 확인했습니다. 각 시험 부팅에서는 systemd 초기 부팅 서비스가 extlinux의 기본 항목을 `primary`로 자동 복원했습니다. 이후 실기기에서 동작한 `remu-kvm-livedtb`를 기본 항목으로 설정했으며, 호스트의 일반 재부팅 후 KVM, VGICv2, WireGuard 및 remu Docker 컨테이너의 자동 시작을 확인했습니다. 기존 `primary` 옵션과 원본 설정 파일은 복구용으로 보존되어 있습니다.
 
 ## 실행
 
@@ -61,7 +71,7 @@ KVM이 꺼진 호스트에서는 [ARM64 설치 가이드](../release/arm64/INSTA
 
 기존 네트워크 노드에서는 Jetson 실기기에서 REST API와 자원 조회, VXLAN/bridge/TAP 생성·재적용·제거, 격리된 LAN endpoint로 TCP·UDP 전달을 검증했습니다. Linux 4.9의 TAP 장치 유형 정보를 인식하도록 보완했습니다.
 
-네이티브 KVM 백엔드는 ARM64 크로스 빌드 및 ARM64 메모리 매핑·장치 트리·EFI zboot 로더 단위 테스트를 통과했습니다. Jetson에서 ARM64 KVM 게스트의 실제 실행 검증은 새 커널과 DTB가 정상 부팅한 후 수행해야 합니다.
+네이티브 KVM 백엔드는 ARM64 크로스 빌드 및 ARM64 메모리 매핑·장치 트리·EFI zboot 로더 단위 테스트를 통과했습니다. KVM 및 VGICv2가 활성화된 Jetson에서 Alpine ARM64 Linux 게스트 부팅, 시리얼 입출력, 일시정지·재개, 재부팅, 게스트 전원 종료 및 VM 기록 정리를 실기기로 검증했습니다. RAW 디스크 연결 검증에서 Linux가 virtio-mmio 페이지 크기를 설정한 뒤 장치를 리셋하는 순서를 확인하여 페이지 크기를 유지하도록 수정했고, virtqueue 크기와 정렬을 게스트가 지정할 수 있도록 구현했습니다. 호스트 재부팅 후 VM 초기화에서 발생한 `EINTR` 문제를 보완하기 위해 vCPU 실행 타이머는 VM 초기화 완료 후 시작하고 게스트 재부팅 시 해제하도록 변경했습니다. 최종 빌드에서 RAW virtio-blk 디스크 연결, 읽기·쓰기 및 재부팅 후 데이터 유지를 포함한 VM 시험 전체를 연속 3회 통과했습니다. 게스트의 AF_PACKET 모듈을 로드한 테스트 initramfs를 사용하여 virtio-net DHCP, TCP 포트포워딩 및 테스트 LAN 정리까지 확인했습니다. x86-64 호스트의 라이브러리 테스트는 권한을 갖춘 환경에서 순차 실행하여 114개 통과, 2개 제외 결과를 확인했습니다.
 
 다음 테스트는 새로운 KVM 노드에서 게스트 부팅, RAW 디스크 읽기·쓰기·재부팅 후 유지, 시리얼 입력, 일시정지·재개, 종료를 확인합니다.
 
