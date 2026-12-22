@@ -29,6 +29,7 @@ mod boot_settings;
 mod container_env;
 pub(super) mod container_jobs;
 mod ingress;
+pub(super) mod hotplug;
 pub(super) mod inventory_cache;
 mod raw_qcow2;
 mod storage_attachments;
@@ -228,6 +229,9 @@ pub(super) fn router(controller: Controller) -> Router {
         )
         .route("/v1/vms/{vm}", get(vm_status).delete(vm_delete))
         .route("/v1/vms/{vm}/start", axum::routing::post(vm_restart))
+        .route("/v1/vms/{vm}/hotplug", get(hotplug::list).post(hotplug::attach))
+        .route("/v1/vms/{vm}/hotplug/{id}", axum::routing::delete(hotplug::detach))
+        .route("/v1/vms/{vm}/development", get(hotplug::development_status).post(hotplug::development_start).delete(hotplug::development_stop))
         .route(
             "/v1/vms/{vm}/transfer",
             get(transfer::status).put(transfer::attach),
@@ -598,6 +602,7 @@ async fn rbd_resize(
 ) -> Http<Json<crate::rbd::ManagedImage>> {
     auth(&controller, &headers)?;
     let uri = managed_rbd_name(&name)?;
+    let _volume = hotplug::lock_volume(&controller, &uri).await?;
     if rbd_in_use(&controller, &uri).await? {
         return Err(conflict("RBD image is assigned to an active VM"));
     }
@@ -620,6 +625,7 @@ async fn rbd_delete(
 ) -> Http<StatusCode> {
     auth(&controller, &headers)?;
     let uri = managed_rbd_name(&name)?;
+    let _volume = hotplug::lock_volume(&controller, &uri).await?;
     if rbd_in_use(&controller, &uri).await? {
         return Err(conflict("RBD image is assigned to an active VM"));
     }
@@ -662,6 +668,12 @@ async fn raw_item(
     if !matches!(method, Method::GET | Method::PUT | Method::DELETE) {
         return Err(missing("unsupported storage action"));
     }
+    let _volume = if method != Method::GET {
+        let key = format!("raw:{node}/{name}");
+        let guard = hotplug::lock_volume(&controller, &key).await?;
+        if hotplug::reserved(&controller, &key).await? { return Err(conflict("RAW image is reserved for hotplug")); }
+        Some(guard)
+    } else { None };
     raw_proxy(&controller, &node, Some(&name), method, body).await
 }
 
@@ -4162,7 +4174,7 @@ async fn proxy_action(
         (
             &Method::POST,
             "pause" | "resume" | "stop" | "reboot" | "snapshots" | "console" | "input"
-        ) | (&Method::GET, "console" | "screen" | "snapshots")
+        ) | (&Method::GET, "console" | "screen" | "snapshots" | "agent" | "hotplug")
     ) {
         return Err(missing("unknown VM action"));
     }

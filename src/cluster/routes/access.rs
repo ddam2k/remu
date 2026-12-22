@@ -5805,6 +5805,23 @@ pub(super) async fn check_vm_reference(
     Ok(())
 }
 
+pub(super) async fn reserve_hot_disk_dependency(
+    client: &impl GenericClient, cluster: &str, vm: &str, kind: &str, key: &str,
+) -> Http<bool> {
+    let context = ctx()?;
+    let Some(parent) = resource(client, cluster, "vm", vm).await.map_err(internal)? else {
+        return Ok(false);
+    };
+    require(rights(client, cluster, &context, &parent).await.map_err(internal)?, Action::Manage)?;
+    let target = resource(client, cluster, kind, key).await.map_err(internal)?
+        .ok_or_else(|| forbidden("resource must be registered in a group"))?;
+    group_can_use(client, cluster, &target, &parent.group, &context).await?;
+    if client.query_one("SELECT deleting FROM remu_access_resource WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&cluster,&kind,&key]).await.map_err(internal)?.get::<_, bool>(0) {
+        return Err(conflict("resource is being deleted"));
+    }
+    Ok(client.execute("INSERT INTO remu_access_dependency(cluster,consumer_kind,consumer_key,target_kind,target_key) VALUES($1,'vm',$2,$3,$4) ON CONFLICT DO NOTHING", &[&cluster,&vm,&kind,&key]).await.map_err(internal)? != 0)
+}
+
 pub(in crate::cluster) async fn lock_vm_operation(
     controller: &Controller,
     vm: &str,
@@ -6441,6 +6458,10 @@ mod tests {
             local_iso_node: None,
             ingress: crate::cluster::ingress::Ingress::new(Ipv4Addr::LOCALHOST.into())?,
             agent: ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent(),
+            hotplug_agent: ureq::Agent::config_builder()
                 .proxy(None)
                 .build()
                 .new_agent(),

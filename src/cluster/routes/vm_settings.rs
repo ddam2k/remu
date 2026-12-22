@@ -28,6 +28,8 @@ struct Hardware {
     cpus: u8,
     memory_mib: u32,
     memory_stats: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest_agent: Option<bool>,
     free_page_reporting: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     serial_log: Option<bool>,
@@ -87,6 +89,7 @@ fn settings(request: Request, guest: &Guest, editable: bool) -> Settings {
                 cpus: boot.cpus,
                 memory_mib: boot.memory_mib,
                 memory_stats: boot.memory_stats,
+                guest_agent: Some(boot.guest_agent),
                 free_page_reporting: boot.free_page_reporting,
                 serial_log: Some(boot.serial_log),
                 graphics: boot.graphics,
@@ -382,6 +385,7 @@ fn apply(
         }
     }
     boot.firmware = options.firmware;
+    if let Some(enabled) = hardware.guest_agent { boot.guest_agent = enabled; }
     boot.order = options.order;
     boot.disk_controller = options.disk_controller;
     boot.bios = options.bios;

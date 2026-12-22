@@ -418,6 +418,7 @@ struct Inner {
     gpu_observations: std::sync::Mutex<std::collections::HashMap<String, db::GpuObservation>>,
     local_iso_node: Option<Endpoint>,
     agent: ureq::Agent,
+    hotplug_agent: ureq::Agent,
     artifact_agent: ureq::Agent,
     ingress: ingress::Ingress,
 }
@@ -439,7 +440,11 @@ impl Controller {
     ) -> Result<NodeReply> {
         let iso_path = path.starts_with("/v1/node/storage/iso/");
         let iso_chunk = method == Method::PUT && iso_path;
-        let agent = if (iso_path
+        let hotplug = path.starts_with("/v1/vms/")
+            && (path.ends_with("/hotplug") || path.contains("/hotplug/") || path.ends_with("/development"));
+        let agent = if hotplug {
+            self.0.hotplug_agent.clone()
+        } else if (iso_path
             && (iso_chunk || method == Method::POST || path.ends_with("/upload")))
             || path.starts_with("/v1/node/artifacts/")
             || path == "/v1/node/boot-profile"
@@ -457,7 +462,13 @@ impl Controller {
             let url = format!("{}{path}", node.url);
             let auth = format!("Bearer {}", node.token);
             let mut response = match method {
-                Method::GET => agent.get(url).header("Authorization", auth).call()?,
+                Method::GET => {
+                    let mut request = agent.get(url).header("Authorization", auth);
+                    if let Some((id, instance)) = identity {
+                        request = request.header(VM_ID_HEADER, id).header(INSTANCE_HEADER, instance);
+                    }
+                    request.call()?
+                }
                 Method::OPTIONS => agent.options(url).header("Authorization", auth).call()?,
                 Method::POST => {
                     let mut request = agent.post(url).header("Authorization", auth).header(
@@ -490,7 +501,13 @@ impl Controller {
                         },
                     )
                     .send(body.as_ref())?,
-                Method::DELETE => agent.delete(url).header("Authorization", auth).call()?,
+                Method::DELETE => {
+                    let mut request = agent.delete(url).header("Authorization", auth);
+                    if let Some((id, instance)) = identity {
+                        request = request.header(VM_ID_HEADER, id).header(INSTANCE_HEADER, instance);
+                    }
+                    request.call()?
+                }
                 _ => anyhow::bail!("unsupported node method"),
             };
             Ok(NodeReply {
@@ -556,6 +573,13 @@ pub async fn serve(
         agent: ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(3)))
+            .max_redirects(0)
+            .proxy(None)
+            .build()
+            .new_agent(),
+        hotplug_agent: ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(30)))
             .max_redirects(0)
             .proxy(None)
             .build()

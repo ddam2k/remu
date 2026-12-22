@@ -427,6 +427,10 @@ impl Controller {
                 ALTER TABLE remu_cluster_service_group ADD COLUMN IF NOT EXISTS automatic_snapshot_boot jsonb").await?;
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(28)", &[]).await?;
         }
+        if version < 29 {
+            tx.batch_execute(include_str!("hotplug.sql")).await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(29)", &[]).await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],
@@ -834,6 +838,7 @@ impl Controller {
         client: &impl tokio_postgres::GenericClient,
         id: &str,
     ) -> Result<()> {
+        super::routes::hotplug::release_vm(client, &self.0.name, id).await?;
         client
             .execute(
                 "DELETE FROM remu_cluster_disk_lease WHERE cluster=$1 AND vm_id=$2",
@@ -1074,6 +1079,12 @@ impl Controller {
         let Some((node, sample, disk, _)) = selected else {
             return Ok(Reservation::Unavailable);
         };
+        if !boot.disk.is_empty() && !crate::rbd::is_uri(&boot.disk)
+            && tx.query_opt("SELECT 1 FROM remu_cluster_hot_disk WHERE cluster=$1 AND node=$2 AND kind='raw' AND path=$3",
+                &[&self.0.name, &node.endpoint.name, &boot.disk]).await?.is_some()
+        {
+            return Ok(Reservation::DiskInUse(boot.disk.clone()));
+        }
         let access = if restart_id.is_none() {
             match routes::access::vm_admission(
                 &tx,
@@ -1643,6 +1654,10 @@ mod tests {
             local_iso_node: None,
             ingress: crate::cluster::ingress::Ingress::new(Ipv4Addr::LOCALHOST.into())?,
             agent: ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent(),
+            hotplug_agent: ureq::Agent::config_builder()
                 .proxy(None)
                 .build()
                 .new_agent(),

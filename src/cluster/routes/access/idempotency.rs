@@ -134,6 +134,8 @@ pub(super) async fn invoke(
         || method == Method::GET
         || path.contains("/chunks/")
         || path.contains("/transfer")
+        || path.contains("/hotplug")
+        || path.contains("/development")
         || path.contains("/container-env")
         || path.contains("/autostart")
         || path.ends_with("/input")

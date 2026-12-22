@@ -1,0 +1,20 @@
+CREATE TABLE remu_cluster_hot_disk (
+    cluster text NOT NULL,
+    id text NOT NULL,
+    vm_id text NOT NULL,
+    node text NOT NULL,
+    instance text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('raw','rbd')),
+    name text NOT NULL,
+    volume_key text NOT NULL,
+    path text NOT NULL,
+    slot integer,
+    serial text,
+    guest_ready boolean NOT NULL DEFAULT false,
+    dependency_added boolean NOT NULL DEFAULT false,
+    error text,
+    PRIMARY KEY (cluster,id),
+    UNIQUE (cluster,volume_key),
+    UNIQUE (cluster,vm_id,slot),
+    FOREIGN KEY (cluster,vm_id) REFERENCES remu_cluster_vm(cluster,id) ON DELETE CASCADE
+);

@@ -32,6 +32,7 @@ pub(super) async fn list(
         .into_iter()
         .filter_map(|row| Some((row.get(0), row.get::<_, Option<_>>(1)?)))
         .collect();
+    let hot_disks = client.query("SELECT vm_id,kind,path FROM remu_cluster_hot_disk WHERE cluster=$1", &[&controller.0.name]).await.map_err(internal)?;
     drop(slot);
 
     let mut attachments = Vec::new();
@@ -74,6 +75,12 @@ pub(super) async fn list(
             );
         }
         add("iso", &guest.cdrom, "cdrom");
+        for disk in &hot_disks {
+            if disk.get::<_,String>(0) == guest.id {
+                let kind = if disk.get::<_,String>(1) == "raw" { "raw" } else { "rbd" };
+                add(kind, &disk.get::<_,String>(2), "data");
+            }
+        }
     }
     Ok(Json(attachments))
 }
