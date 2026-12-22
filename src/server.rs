@@ -13,7 +13,7 @@ mod screen_delta;
 mod screen_ws;
 mod snapshot_admin;
 mod snapshots;
-mod storage;
+pub(crate) mod storage;
 mod transfer;
 
 #[cfg(target_arch = "x86_64")]

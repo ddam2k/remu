@@ -40,6 +40,11 @@ pub(super) async fn lock_volume(
     controller: &Controller,
     key: &str,
 ) -> Http<access::operations::OperationLock> {
+    let slot = controller.db().await.map_err(internal)?;
+    if slot.as_ref().unwrap().query_opt("SELECT 1 FROM remu_cluster_archive a WHERE cluster=$1 AND phase IN ('backing_up','cleanup','restoring') AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(a.plan->'disks') d(path) WHERE d.path=$2 OR ('raw:' || a.node || '/' || regexp_replace(d.path, '^.*/|\\.raw$', '', 'g'))=$2) LIMIT 1", &[&controller.0.name,&key]).await.map_err(internal)?.is_some() {
+        return Err(conflict("volume archive operation pending"));
+    }
+    drop(slot);
     access::operations::try_lock(controller, "hotplug-volume", key)
         .await
         .map_err(internal)?

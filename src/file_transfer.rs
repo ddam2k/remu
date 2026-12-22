@@ -78,6 +78,10 @@ impl Transfer {
         Ok(guard)
     }
 
+    pub(crate) fn archive_lock(&self) -> io::Result<tokio::sync::OwnedRwLockWriteGuard<bool>> {
+        self.operations.clone().try_write_owned().map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "file transfers are in progress"))
+    }
+
     pub fn remove(&self, base: &Path, vm: &str) -> io::Result<()> {
         let mut removed = self.operations.try_write().map_err(|_| {
             io::Error::new(io::ErrorKind::WouldBlock, "file transfers are in progress")

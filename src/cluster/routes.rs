@@ -24,6 +24,7 @@ use tokio_tungstenite::{
 };
 
 pub(super) mod access;
+mod archive;
 mod autostart;
 mod boot_settings;
 mod container_env;
@@ -210,6 +211,11 @@ pub(super) fn router(controller: Controller) -> Router {
             get(access::snapshot_template_demand),
         )
         .route("/v1/vms", get(vm_list).post(vm_start))
+        .route("/v1/vms/{vm}/archive", axum::routing::post(archive::create))
+        .route("/v1/archives", get(archive::list))
+        .route("/v1/archives/{id}", axum::routing::put(archive::memo))
+        .route("/v1/archives/{id}/retry", axum::routing::post(archive::retry))
+        .route("/v1/archives/{id}/restore", axum::routing::post(archive::restore))
         .route("/v1/storage/attachments", get(storage_attachments::list))
         .route(
             "/v1/storage/container-env/{node}",
@@ -375,6 +381,9 @@ async fn mark_automatic_snapshots(controller: &Controller, snapshots: &mut [api:
 
 async fn reject_automatic_snapshot(controller: &Controller, id: &str) -> Http<()> {
     if id.is_empty() { return Ok(()); }
+    let reservation = controller.db().await.map_err(internal)?;
+    if reservation.as_ref().unwrap().query_opt("SELECT 1 FROM remu_cluster_archive WHERE cluster=$1 AND phase IN ('backing_up','cleanup','restoring') AND (plan->'snapshots') ? $2 LIMIT 1", &[&controller.0.name,&id]).await.map_err(internal)?.is_some() { return Err(conflict("snapshot archive operation pending")); }
+    drop(reservation);
     let slot = controller.read_db().await.map_err(internal)?;
     if slot.client().query_opt("SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND automatic_snapshot_id=$2", &[&controller.0.name,&id]).await.map_err(internal)?.is_some() {
         return Err(conflict("automatic snapshot is managed by its service group"));
@@ -583,6 +592,7 @@ async fn rbd_create(
 ) -> Http<(StatusCode, Json<crate::rbd::ManagedImage>)> {
     auth(&controller, &headers)?;
     let uri = managed_rbd_name(&body.name)?;
+    let _target = hotplug::lock_volume(&controller, &uri).await?;
     if !(1..=128).contains(&body.size_gib) {
         return Err(bad("size_gib must be 1–128"));
     }
@@ -672,6 +682,11 @@ async fn raw_collection(
             return Ok(Json(sample).into_response());
         }
     }
+    let _volume = if method == Method::POST {
+        let payload: serde_json::Value = serde_json::from_slice(&body).map_err(|_| bad("invalid RAW image request"))?;
+        let name = payload["name"].as_str().filter(|name| valid_name(name)).ok_or_else(|| bad("invalid RAW image name"))?;
+        Some(hotplug::lock_volume(&controller, &format!("raw:{node}/{name}")).await?)
+    } else { None };
     raw_proxy(&controller, &node, None, method, body).await
 }
 
@@ -713,6 +728,11 @@ async fn raw_overlay_create(
             "overlay size must be a multiple of 512 bytes and at most 128 GiB",
         ));
     }
+    let _volume = hotplug::lock_volume(&controller, &format!("raw:{node}/{name}")).await?;
+    let _source = if let api::OverlaySource::Raw { name: source } = &body.source {
+        if source == &name { return Err(bad("overlay source and target must differ")); }
+        Some(hotplug::lock_volume(&controller, &format!("raw:{node}/{source}")).await?)
+    } else { None };
     let target = raw_node(&controller, &node).await?;
     let source = match body.source {
         api::OverlaySource::Raw { name } if valid_name(&name) => {
@@ -761,6 +781,7 @@ async fn raw_docker_create(
             "invalid Docker image reference, disk size, name or environment",
         ));
     }
+    let _volume = hotplug::lock_volume(&controller, &format!("raw:{node}/{name}")).await?;
     let target = raw_node(&controller, &node).await?;
     controller
         .node_request(
@@ -3479,6 +3500,9 @@ async fn vm_delete(
     auth(&controller, &headers)?;
     let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
     let guest = lookup(guests(&nodes, &tracked), &vm)?;
+    let _operation = if access::current().is_some_and(|context| !context.enabled) {
+        Some(access::lock_vm_operation(&controller, &guest.id).await?)
+    } else { None };
     let owned_vm = {
         let slot = controller.db().await.map_err(internal)?;
         access::resource(slot.as_ref().unwrap(), &controller.0.name, "vm", &guest.id)

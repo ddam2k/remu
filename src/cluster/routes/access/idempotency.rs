@@ -131,6 +131,8 @@ pub(super) async fn invoke(
     let parts: Vec<_> = path.split('/').collect();
     if (!context.enabled && path != "groups")
         || path.starts_with("container-jobs")
+        || path.starts_with("archives")
+        || path.ends_with("/archive")
         || method == Method::GET
         || path.contains("/chunks/")
         || path.contains("/transfer")

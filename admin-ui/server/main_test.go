@@ -831,3 +831,26 @@ func TestChangeOwnPassword(t *testing.T) {
 	}
 	loginTest(t, a, "viewer", "new-viewer-password-123")
 }
+
+func TestArchiveAllowlist(t *testing.T) {
+	id := "archive-0123456789abcdef0123456789abcdef"
+	vm := "vm-0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		method string
+		parts  []string
+		want   bool
+	}{
+		{"POST", []string{"vms", vm, "archive"}, true},
+		{"GET", []string{"archives"}, true},
+		{"PUT", []string{"archives", id}, true},
+		{"POST", []string{"archives", id, "restore"}, true},
+		{"POST", []string{"archives", id, "retry"}, true},
+		{"GET", []string{"vms", vm, "archive"}, false},
+		{"POST", []string{"archives", "../token", "restore"}, false},
+		{"DELETE", []string{"archives", id}, false},
+	} {
+		if got := allowedRemu(tc.method, tc.parts); got != tc.want {
+			t.Fatalf("%s %v = %v, want %v", tc.method, tc.parts, got, tc.want)
+		}
+	}
+}

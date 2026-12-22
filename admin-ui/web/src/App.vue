@@ -38,7 +38,7 @@ const qcow2Message = computed(() => ({
   failed: 'QCOW2 가져오기 실패',
 })[qcow2Import.value?.phase])
 const nav = [
-  ['/', '대시보드', '◫'], ['/vms', '가상 머신', '▣'], ['/snapshots', '스냅샷', '◩'], ['/storage', '스토리지', '▥'], ['/nodes', '노드', '◇'],
+  ['/', '대시보드', '◫'], ['/vms', '가상 머신', '▣'], ['/snapshots', '스냅샷', '◩'], ['/archives', '아카이브', '▤'], ['/storage', '스토리지', '▥'], ['/nodes', '노드', '◇'],
   ['/networks', '네트워크', '◎'], ['/network-forwards', '포트 포워딩', '⇄'],
   ['/ingresses', '인그레스', '⇥'],
   ['/routers', '라우터', '⬡'], ['/service-groups', '서비스 그룹', '▤']
@@ -111,7 +111,7 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
       </div>
       <div class="nav-label">WORKSPACE</div>
       <nav>
-        <RouterLink v-for="item in nav" :key="item[0]" :to="item[0]" :class="{ active: route.path === item[0] || (item[0] !== '/' && route.path.startsWith(item[0] + '/')) }" @click="closeMenu"><span class="nav-icon">{{ item[2] }}</span>{{ item[1] }}</RouterLink>
+        <RouterLink v-for="item in nav.filter(item => item[0] !== '/archives' || groupAccess.enabled || auth.user.role !== 'viewer')" :key="item[0]" :to="item[0]" :class="{ active: route.path === item[0] || (item[0] !== '/' && route.path.startsWith(item[0] + '/')) }" @click="closeMenu"><span class="nav-icon">{{ item[2] }}</span>{{ item[1] }}</RouterLink>
       </nav>
       <div class="sidebar-bottom">
         <div class="nav-label">SETTINGS</div>

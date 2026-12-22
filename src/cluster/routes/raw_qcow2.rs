@@ -81,6 +81,7 @@ pub(super) async fn import(
     body: Body,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
+    let _volume = super::hotplug::lock_volume(&controller, &format!("raw:{node}/{name}")).await?;
     let node = raw_node(&controller, &node).await?;
     let url = node_url(&node, &name)?;
     check_qcow2(&controller, &node).await?;

@@ -24,6 +24,7 @@ const router = createRouter({
     { path: '/vms/:id', component: () => import('./pages/VMDetail.vue') },
     { path: '/storage', component: Storage },
     { path: '/snapshots', component: Snapshots },
+    { path: '/archives', component: () => import('./pages/Archives.vue') },
     { path: '/network-forwards/:id?', component: PortForwards },
     { path: '/ingresses', component: () => import('./pages/Ingress.vue') },
     { path: '/:resource(nodes|networks|routers|service-groups)', component: Resources },

@@ -21,6 +21,7 @@ use std::{
 };
 
 mod qcow2;
+pub(crate) mod archive;
 
 #[derive(Serialize)]
 struct RawImage {
@@ -50,6 +51,7 @@ struct ResizeImage {
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/v1/node/storage/raw", get(list).post(create))
+        .route("/v1/node/archives/{operation}", post(archive::execute))
         .route("/v1/node/storage/raw-root", get(raw_root))
         .route("/v1/node/storage/vm-root", post(remove_vm_root))
         .route("/v1/node/storage/vm-root/check", post(check_vm_root))

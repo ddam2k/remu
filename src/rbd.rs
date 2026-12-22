@@ -610,10 +610,14 @@ pub fn resize_managed(name: &str, size: u64) -> Result<ManagedImage> {
     managed_image(name)
 }
 
-pub fn remove_managed(name: &str) -> Result<()> {
+pub(crate) fn check_managed_removable(name: &str) -> Result<()> {
     let uri = format!("rbd:remu-vm/{name}");
     parse(&uri)?;
     let pool = Pool::open("remu-vm")?;
+    check_linked_clones(&pool, name, &uri)
+}
+
+fn check_linked_clones(pool: &Pool, name: &str, uri: &str) -> Result<()> {
     for other in pool.list_images()? {
         if other == name {
             continue;
@@ -630,10 +634,18 @@ pub fn remove_managed(name: &str) -> Result<()> {
             }
             Err(error) => return Err(error),
         };
-        if image.parent()?.as_deref() == Some(uri.as_str()) {
+        if image.parent()?.as_deref() == Some(uri) {
             bail!("RBD image has dependent linked clones");
         }
     }
+    Ok(())
+}
+
+pub fn remove_managed(name: &str) -> Result<()> {
+    let uri = format!("rbd:remu-vm/{name}");
+    parse(&uri)?;
+    let pool = Pool::open("remu-vm")?;
+    check_linked_clones(&pool, name, &uri)?;
     pool.remove_image(name)?;
     pool.remove_object(&crate::boot::rbd_vars_key(&uri))
 }

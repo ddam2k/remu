@@ -789,6 +789,8 @@ func allowedRemu(method string, p []string) bool {
 			return method == "GET" || method == "POST"
 		}
 		return (len(p) == 2 && validName(p[1]) && method == "GET") || (len(p) == 3 && p[1] == "image" && validName(p[2]) && method == "POST")
+	case "archives":
+		return (len(p) == 1 && method == "GET") || (len(p) == 2 && validName(p[1]) && method == "PUT") || (len(p) == 3 && validName(p[1]) && (p[2] == "restore" || p[2] == "retry") && method == "POST")
 	case "snapshots":
 		if len(p) == 1 {
 			return method == "GET"
@@ -869,7 +871,7 @@ func allowedRemu(method string, p []string) bool {
 			if p[2] == "development" {
 				return method == "GET" || method == "POST" || method == "DELETE"
 			}
-			if p[2] == "start" || p[2] == "reboot" {
+			if p[2] == "start" || p[2] == "reboot" || p[2] == "archive" {
 				return method == "POST"
 			}
 			if p[2] == "display" {

@@ -3261,6 +3261,23 @@ async fn guard(
 ) -> Http<Response> {
     let path = request.uri().path().trim_start_matches("/v1/").to_owned();
     let parts: Vec<_> = path.split('/').collect();
+    if parts.first() == Some(&"archives") || (parts.first() == Some(&"vms") && parts.get(2) == Some(&"archive")) {
+        if context.actor.viewer && !context.enabled { return Err(forbidden("operator required")); }
+        return Ok(next.run(request).await);
+    }
+    if request.method() != Method::GET && parts.first() == Some(&"vms") && parts.len() >= 2 {
+        let slot = controller.db().await.map_err(internal)?;
+        if slot.as_ref().unwrap().query_opt("SELECT 1 FROM remu_cluster_archive a WHERE a.cluster=$1 AND a.phase IN ('backing_up','cleanup','restoring') AND (a.vm_id=$2 OR EXISTS(SELECT 1 FROM remu_cluster_vm v WHERE v.cluster=a.cluster AND v.id=a.vm_id AND v.name=$2)) LIMIT 1", &[&controller.0.name,&parts[1]]).await.map_err(internal)?.is_some() {
+            return Err(conflict("VM archive operation pending"));
+        }
+    }
+
+    if request.method() != Method::GET && parts.first() == Some(&"snapshots") && parts.len() >= 2 {
+        let slot = controller.db().await.map_err(internal)?;
+        if slot.as_ref().unwrap().query_opt("SELECT 1 FROM remu_cluster_archive WHERE cluster=$1 AND phase IN ('backing_up','cleanup','restoring') AND (plan->'snapshots') ? $2 LIMIT 1", &[&controller.0.name,&parts[1]]).await.map_err(internal)?.is_some() {
+            return Err(conflict("snapshot archive operation pending"));
+        }
+    }
     if parts.first() == Some(&"vms")
         && parts.len() >= 2
         && request.method() != Method::GET
@@ -6135,6 +6152,45 @@ pub(super) async fn check_root_delete(
     } else {
         Ok(None)
     }
+}
+
+pub(super) async fn require_archive_delete(
+    client: &impl GenericClient,
+    cluster: &str,
+    vm: &str,
+) -> Http<()> {
+    require_vm_action(client, cluster, vm, Action::Delete).await.map(|_| ())
+}
+
+pub(super) async fn restore_archive_resource(
+    client: &impl GenericClient,
+    cluster: &str,
+    value: &Value,
+) -> Http<()> {
+    let text = |key: &str| value[key].as_str().unwrap_or_default().to_owned();
+    let amount = |key: &str| value[key].as_i64().unwrap_or_default();
+    let item = Resource {
+        kind: text("kind"),
+        key: text("resource_key"),
+        group: text("group_id"),
+        owner: text("owner_id"),
+        visibility: text("visibility"),
+        public_use: value["public_use"] == true,
+        name: text("display_name"),
+        description: text("description"),
+        node: value["node"].as_str().map(str::to_owned),
+        reference: value["reference"].as_str().map(str::to_owned),
+        amount: Amount {
+            cpus: amount("cpus"),
+            memory_mib: amount("memory_mib"),
+            disk_bytes: amount("disk_bytes"),
+            vms: amount("vms"),
+        },
+        pending: true,
+    };
+    reserve_resource(client, cluster, &item).await?;
+    client.execute("UPDATE remu_access_resource SET description=$4 WHERE cluster=$1 AND kind=$2 AND resource_key=$3", &[&cluster,&item.kind,&item.key,&item.description]).await.map_err(internal)?;
+    Ok(())
 }
 
 pub(super) struct SnapshotReservation {

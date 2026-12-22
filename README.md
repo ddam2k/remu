@@ -2,7 +2,7 @@
 
 `remu`는 x86-64 Linux 호스트에서 Alpine 같은 x86-64 게스트를 실행하는 Rust VMM입니다. `remud`가 `/dev/kvm`을 직접 열어 vCPU와 메모리를 관리하고, Rust로 구현된 PC 장치와 REST API를 제공합니다. `remu` CLI는 REST로 서버에 연결하거나 로컬에 빈 RAW 디스크를 만듭니다.
 
-Vue 3·Go 관리 UI의 실행 방법은 [관리 UI README](admin-ui/README.md), 기능 목록과 설계는 [관리 UI 설계](docs/admin-ui-design.md)에 있습니다.
+Vue 3·Go 관리 UI의 실행 방법은 [관리 UI README](admin-ui/README.md), 기능 목록과 설계는 [관리 UI 설계](docs/admin-ui-design.md)에 있습니다. 중지된 VM의 CephFS 백업과 복원은 [VM 아카이브](docs/vm-archive.md)를 참고하세요.
 
 다음 개발 단계의 우선순위와 기능별 작업은 [고도화 작업목록](docs/upgrade-backlog.md)에 정리되어 있습니다. [서비스 그룹 고도화 설계](docs/service-group-enhancement.md)와 [클러스터 고가용성 설계](docs/cluster-ha-enhancement.md)에는 단계별 구현 및 검증 기준을 기술합니다.
 
