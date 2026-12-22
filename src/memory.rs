@@ -98,6 +98,14 @@ impl Memory {
         Ok(memory)
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn contiguous_from(len: usize, guest_base: u64, source: &File) -> Result<Self> {
+        ensure!(guest_base.checked_add(len as u64).is_some(), "guest RAM address overflow");
+        let mut memory = Self::new(len, &[], Some(source))?;
+        memory.guest_base = Some(guest_base);
+        Ok(memory)
+    }
+
     fn create(len: usize, rom: &[u8], backing: Option<&File>, shared: bool) -> Result<Self> {
         ensure!(
             (backing.is_none() || rom.is_empty()) && !(backing.is_some() && shared),

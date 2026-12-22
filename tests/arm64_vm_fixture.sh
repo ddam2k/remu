@@ -80,6 +80,15 @@ fi
 while IFS= read -r line; do
     case "$line" in
         ping) echo REMU_ARM64_PONG ;;
+        snap-before|snap-after)
+            snapshot_value=$line
+            printf '%s' "$snapshot_value" | /bin/busybox dd of=/dev/vda bs=512 count=1 conv=sync 2>/dev/null
+            /bin/busybox sync
+            echo "REMU_SNAPSHOT_SET $snapshot_value" ;;
+        snap-check)
+            echo "REMU_SNAPSHOT_MEMORY $snapshot_value"
+            disk_value=$(/bin/busybox dd if=/dev/vda bs=512 count=1 2>/dev/null | /bin/busybox grep -a -o 'snap-before\|snap-after')
+            echo "REMU_SNAPSHOT_DISK $disk_value" ;;
         uefivar)
             if [ -n "$variable" ]; then
                 printf '\007\000\000\000REMU_ARM64_UEFI_DATA' >"$variable" &&

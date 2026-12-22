@@ -40,15 +40,31 @@ const DISCARD_SEGMENT_SIZE: usize = 16;
 struct Queue {
     page: u32,
     last: u16,
-    #[serde(skip)]
+    #[cfg_attr(
+        target_arch = "aarch64",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(not(target_arch = "aarch64"), serde(skip))]
     layout: Option<QueueLayout>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct QueueLayout {
     size: u16,
     align: u32,
     page_size: u32,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl QueueLayout {
+    fn valid(self) -> bool {
+        self.size.is_power_of_two()
+            && self.size <= SIZE
+            && self.align.is_power_of_two()
+            && (4..=65536).contains(&self.align)
+            && self.page_size.is_power_of_two()
+            && (4096..=65536).contains(&self.page_size)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -216,6 +232,16 @@ pub struct Virtio {
 }
 
 impl Virtio {
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn validate_mmio_snapshot(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.queues
+                .iter()
+                .all(|queue| queue.layout.is_none_or(QueueLayout::valid)),
+            "invalid saved VirtIO queue layout"
+        );
+        Ok(())
+    }
     #[cfg(target_arch = "aarch64")]
     pub(crate) fn configure_mmio_queue(
         &mut self,

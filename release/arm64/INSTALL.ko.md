@@ -21,6 +21,8 @@ ARM64 VM 실행에는 호스트의 KVM 활성화와 `/dev/kvm` 접근 권한이 
 
 Guest Agent를 사용하려면 호스트 `/dev/vhost-vsock`이 필요하며 Docker 실행 명령에 `--device /dev/vhost-vsock:/dev/vhost-vsock`을 추가합니다. VM에 `--guest-agent` 옵션을 지정하고, 패키지의 ARM64 정적 바이너리 `remu-guest-agent`를 게스트에 복사하여 `remu-guest-agent serve`를 실행합니다. 게스트 커널의 `vmw_vsock_virtio_transport` 모듈 또는 기본 드라이버가 필요합니다.
 
+Linux 직접 부팅, RAW virtio-blk 디스크 및 virtio-net LAN으로 구성한 ARM64 VM은 전체와 증분 메모리 스냅샷을 지원합니다. CPU 및 KVM 레지스터 형식이 호환되는 ARM64 노드에서 복원합니다. UEFI와 Guest Agent가 활성화된 VM의 메모리 스냅샷은 추가 구현 대상입니다.
+
 Jetson의 VXLAN underlay가 MTU 1420인 WireGuard 인터페이스이면 LAN MTU를 1370 이하로 설정합니다. Docker의 브리지 필터링 정책에 따라 remu 브리지 내부 전달을 허용해야 할 수 있습니다.
 
 ## 1. ARM64 노드에 설치

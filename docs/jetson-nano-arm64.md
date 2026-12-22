@@ -128,5 +128,18 @@ Jetson에서 EDK II 펌웨어를 통해 ARM64 Alpine Linux의 EFI 부팅, EFI �
 | OCI 이미지 기반 VM | OCI `linux/arm64` 선택 및 ARM64 게스트 프로그램 빌드 필요 |
 | qcow2/RBD, CephFS, 파일 전송, 그래픽, 핫플러그 | 기존 스토리지/네트워크 로직과 ARM 장치 통합 필요 |
 | Guest agent | VirtIO-MMIO vsock 호스트/게스트 hello와 재부팅 후 재연결 실기기 검증 완료 |
-| 메모리 스냅샷, RAM CoW, HA, 서비스 그룹 | ARM64 vCPU/GIC/타이머/장치 상태 저장 및 복구 구현, 아키텍처별 호환성 정책 필요 |
+| 메모리 스냅샷 | ARM64 Linux 직접 부팅, RAW virtio-blk 및 virtio-net LAN의 전체·증분 스냅샷 및 복구 실기기 검증 완료 |
+| HA, 서비스 그룹 | ARM64 장비 간 복구 및 서비스 복제 정책 추가 검증 필요 |
 | GPU passthrough 및 GPU-P | Tegra GPU는 nvhost 기반 SoC 플랫폼 장치이므로 기존 PCI VFIO 또는 Windows DXG 방식을 그대로 적용할 수 없음 |
+
+### ARM64 스냅샷 검증
+
+Linux 직접 부팅 VM에서 전체 스냅샷을 생성한 후 KVM dirty log와 virtio 장치의 메모리 쓰기 추적을 결합해 증분 스냅샷을 생성합니다. ARM64 vCPU의 코어 및 시스템 레지스터, 가상 타이머, PSCI 실행 상태, GICv2, UART, virtio-blk와 virtio-net 상태 및 LAN 임대를 저장합니다. 복원에서 저장된 메모리는 파일 기반 private 매핑을 사용하고 RAW 디스크 교체는 VM 상태 복원이 성공한 후 수행합니다. ARM64와 x86-64의 CPU 상태 형식은 아키텍처별로 검증합니다. Jetson의 Linux 4.9 VGICv2는 활성 인터럽트 우선순위 스택을 완전히 내보내지 못하므로 활성 인터럽트가 남아 있는 스냅샷 요청은 재시도할 수 있도록 실패 처리합니다. UEFI와 Guest Agent가 활성화된 VM은 현재 메모리 스냅샷 지원 범위에서 제외됩니다.
+
+```sh
+sudo python3 tests/arm64_snapshot.py --token-file "$token_dir/api.token" \
+  --kernel /fixtures/vmlinuz --initrd /fixtures/initramfs.cpio.gz \
+  --disk /var/lib/remu/disposable-snapshot.raw --cpus 4 --incremental
+```
+
+Jetson에서 전체 및 증분 스냅샷 복원 후 게스트 프로세스의 RAM 변수와 RAW 디스크 데이터가 해당 저장 시점으로 돌아왔고, 복원된 모든 vCPU에서 작업 실행 및 게스트 종료를 확인했습니다. 256 MiB 메모리, 4 vCPU의 테스트 VM에서 전체 스냅샷 약 62 MiB, 증분 약 2.1 MiB가 저장되었습니다. LAN VM은 `tests/arm64_network.py`의 `--snapshot-disk` 옵션으로 별도로 검증했으며, 기존 DHCP 임대와 TCP 포트포워딩이 복원 후 정상 동작했습니다. 테스트 디스크는 기존 데이터를 보존할 필요가 없는 시험 전용 RAW 파일을 지정합니다.

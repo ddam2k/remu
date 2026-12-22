@@ -1,13 +1,12 @@
 #[cfg(target_arch = "x86_64")]
 use crate::{
-    api::Delta,
     kvm::{Saved, Vm},
-    memory::PAGE,
 };
 use crate::{
-    api::{Boot, LanLease, Snapshot, SnapshotKind, SnapshotState, valid_snapshot_id},
+    api::{Boot, Delta, LanLease, Snapshot, SnapshotKind, SnapshotState, valid_snapshot_id},
     disk,
     machine::{Channel, Devices},
+    memory::PAGE,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -21,7 +20,6 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::UNIX_EPOCH,
 };
-#[cfg(target_arch = "x86_64")]
 use std::{io::BufWriter, os::unix::fs::FileExt};
 
 #[derive(Deserialize)]
@@ -35,8 +33,10 @@ pub struct Manifest {
     lans: Vec<LanLease>,
     pub parent: String,
     #[cfg(target_arch = "x86_64")]
-    pub kvm: Saved,
-    pub devices: Devices,
+    pub kvm: Option<Saved>,
+    pub devices: Option<Devices>,
+    #[serde(default)]
+    pub arm64: Option<serde_json::Value>,
     #[serde(default)]
     pub seed: Option<SavedSeed>,
 }
@@ -253,6 +253,19 @@ impl Store {
             }
         }
         let manifest: Manifest = serde_json::from_value(value)?;
+        if manifest.version == 3 {
+            ensure!(manifest.boot.architecture == crate::api::Architecture::Aarch64
+                && manifest.arm64.is_some() && manifest.devices.is_none()
+                && manifest.seed.is_none() && manifest.network == "lan"
+                && (!manifest.boot.no_network || manifest.lan_leases().is_empty()),
+                "invalid ARM64 snapshot manifest");
+            let nics = manifest.arm64.as_ref().unwrap().get("nics").and_then(serde_json::Value::as_array);
+            let leases = manifest.lan_leases();
+            ensure!(nics.map_or(0, Vec::len) == leases.len() && nics.into_iter().flatten().zip(leases).all(|(nic, lease)| {
+                nic.get("mac").and_then(|mac| serde_json::from_value::<[u8;6]>(mac.clone()).ok()) == Some(crate::net::lan_mac(lease.address))
+            }), "invalid ARM64 snapshot LAN state");
+            return Ok(manifest);
+        }
         match (manifest.version, &manifest.seed) {
             (1, None) => {}
             (2, Some(seed)) => {
@@ -269,22 +282,23 @@ impl Store {
             }
             _ => anyhow::bail!("unsupported remu snapshot format"),
         }
-        manifest.devices.validate()?;
+        ensure!(manifest.boot.architecture == crate::api::Architecture::X86_64 && manifest.arm64.is_none(), "invalid x86 snapshot architecture");
+        let devices = manifest.devices.as_ref().context("missing snapshot device state")?;
+        devices.validate()?;
         let leases = manifest.lan_leases();
         let first_lan_nic = usize::from(manifest.network != "lan" && !manifest.boot.no_network);
         // The saved device state keeps a primary MAC slot even without a NIC.
         let nic_count = if manifest.boot.no_network {
             0
         } else {
-            manifest.devices.network_macs().count()
+            devices.network_macs().count()
         };
         let lan_enabled = !manifest.boot.no_network && manifest.network == "lan";
         ensure!(
             (lan_enabled || leases.is_empty())
                 && !(manifest.lan.is_some() && !manifest.lans.is_empty())
                 && nic_count == leases.len() + first_lan_nic
-                && manifest
-                    .devices
+                && devices
                     .network_macs()
                     .skip(first_lan_nic)
                     .zip(leases)
@@ -328,6 +342,7 @@ impl Store {
         }
         ensure!(
             crate::boot::can_snapshot(boot)
+                && boot.architecture == current.architecture
                 && (service_clone || !request.template_disk)
                 && (service_clone || clone_memory || boot.disk == current.disk)
                 && boot.cpus == current.cpus
@@ -446,6 +461,45 @@ impl Store {
         Ok(fs::metadata(self.root.join(current).join("disk.raw"))?.len())
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn save_arm64(
+        &self, job: &Snapshot, boot: &Boot, ram: &crate::memory::Memory,
+        disk: &disk::Disk, cpu_and_devices: &serde_json::Value, leases: &[LanLease],
+        paused: std::time::Instant,
+    ) -> Result<Snapshot> {
+        let temp = tempfile::Builder::new().prefix(&format!(".saving-{}-", job.id)).tempdir_in(&self.root)?;
+        let path = temp.path();
+        disk.flush()?;
+        let delta = match job.kind {
+            SnapshotKind::Full => { full_ram(path, ram)?; disk.full_image(&File::create(path.join("disk.raw"))?)?; None }
+            SnapshotKind::Incremental => {
+                ensure!(!job.parent.is_empty(), "incremental snapshot requires a parent");
+                let memory_bytes = disk::write_delta(File::create(path.join("ram.delta"))?, ram.len as u64, &ram.dirty,
+                    |offset, page| { ram.read_at(offset as usize, page); Ok(()) })?;
+                let disk_bytes = disk.delta(File::create(path.join("disk.delta"))?)?;
+                Some(Delta { memory_bytes, disk_bytes })
+            }
+        };
+        let manifest = serde_json::json!({"version":3,"boot":boot,"network":"lan","parent":job.parent,"lans":leases,"arm64":cpu_and_devices});
+        let mut out = BufWriter::new(File::create(path.join("manifest.json"))?);
+        serde_json::to_writer(&mut out, &manifest)?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        let mut completed = job.clone();
+        completed.state = SnapshotState::Complete;
+        completed.delta = delta;
+        completed.stored_bytes = allocated_bytes(path)?;
+        completed.pause_ms = paused.elapsed().as_millis() as u64;
+        let mut catalog = BufWriter::new(File::create(path.join("catalog.json"))?);
+        serde_json::to_writer(&mut catalog, &completed)?;
+        catalog.flush()?;
+        catalog.get_ref().sync_all()?;
+        File::open(path)?.sync_all()?;
+        fs::rename(path, self.root.join(&job.id))?;
+        File::open(&self.root)?.sync_all()?;
+        Ok(completed)
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub fn save(
         &self,
@@ -561,7 +615,6 @@ fn allocated_bytes(dir: &Path) -> Result<u64> {
     Ok(total)
 }
 
-#[cfg(target_arch = "x86_64")]
 fn full_ram(path: &Path, memory: &crate::memory::Memory) -> Result<()> {
     let file = File::create(path.join("ram.raw"))?;
     file.set_len(memory.len as u64)?;

@@ -1,5 +1,6 @@
 //! Native ARM64 KVM execution using remu's UART, disk and network devices.
 mod firmware;
+mod snapshot;
 
 use super::{Entry, Inner};
 use crate::{
@@ -14,6 +15,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use kvm_bindings::*;
 use kvm_ioctls::{Cap, DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
+use serde::{Deserialize, Serialize};
 use std::{
     mem::offset_of,
     path::Path,
@@ -42,20 +44,24 @@ pub(super) fn available() -> Result<()> {
 pub(super) fn validate_request(request: &Request) -> Result<()> {
     ensure!(
         request.vm_type == VmType::Vm
-            && request.snapshot_id.is_empty()
             && !request.template_disk
             && !request.snapshot_memory_clone
             && !request.service_snapshot_clone,
-        "ARM64 backend does not support container VMs, snapshots, or template disks"
+        "ARM64 backend does not support container VMs or snapshot clones"
+    );
+    ensure!(
+        request.snapshot_id.is_empty()
+            || request.boot.as_ref().is_some_and(crate::boot::can_snapshot),
+        "ARM64 snapshots require direct Linux boot, RAW disk, and no guest agent"
     );
     Ok(())
 }
 
-fn register_memory(vm: &VmFd, ram: &Memory) -> Result<()> {
+fn register_memory(vm: &VmFd, ram: &Memory, tracking: bool) -> Result<()> {
     for (slot, (address, offset, size, _)) in ram.slots().into_iter().enumerate() {
         let region = kvm_userspace_memory_region {
             slot: slot as u32,
-            flags: 0,
+            flags: if tracking { KVM_MEM_LOG_DIRTY_PAGES } else { 0 },
             guest_phys_addr: address,
             memory_size: size as u64,
             userspace_addr: ram.host(offset),
@@ -147,7 +153,7 @@ fn update_irq(vm: &VmFd, spi: u32, level: bool, previous: &mut bool) -> Result<(
 }
 
 // Legacy virtio-mmio transport backed by remu's split virtqueue device model.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Transport {
     device: Virtio,
     feature_sel: u32,
@@ -373,16 +379,48 @@ enum CpuEvent {
     Reset,
 }
 
+enum CpuCommand {
+    Run([u8; 8]),
+    Capture(mpsc::Sender<Result<snapshot::CpuState>>),
+}
+
+fn next_run(cpu: &VcpuFd, commands: &mpsc::Receiver<CpuCommand>) -> Option<[u8; 8]> {
+    loop {
+        match commands.recv().ok()? {
+            CpuCommand::Run(data) => return Some(data),
+            CpuCommand::Capture(reply) => {
+                let mut set = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+                let mut previous = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+                let blocked = unsafe {
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, KICK);
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut previous)
+                };
+                let result = if blocked == 0 {
+                    let saved = snapshot::capture_cpu(cpu);
+                    unsafe {
+                        libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+                    }
+                    saved
+                } else {
+                    Err(std::io::Error::from_raw_os_error(blocked).into())
+                };
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
 // Each vCPU runs independently. All MMIO device accesses are serialized by
 // the board thread, and a vCPU waits for its next command after every exit.
 fn run_cpu(
     mut cpu: VcpuFd,
     index: usize,
     events: &mpsc::Sender<(usize, Result<CpuEvent>)>,
-    commands: mpsc::Receiver<[u8; 8]>,
+    commands: mpsc::Receiver<CpuCommand>,
 ) -> Result<()> {
     let _ticker = Ticker::new()?;
-    if commands.recv().is_err() {
+    if next_run(&cpu, &commands).is_none() {
         return Ok(());
     }
     loop {
@@ -416,11 +454,14 @@ fn run_cpu(
         if events.send((index, Ok(event))).is_err() {
             return Ok(());
         }
-        let Ok(reply) = commands.recv() else {
-            return Ok(());
-        };
         if let Some(bytes) = read_buffer {
-            bytes.copy_from_slice(&reply[..bytes.len()]);
+            match commands.recv() {
+                Ok(CpuCommand::Run(reply)) => bytes.copy_from_slice(&reply[..bytes.len()]),
+                Ok(CpuCommand::Capture(_)) => bail!("capture requested with unfinished MMIO read"),
+                Err(_) => return Ok(()),
+            }
+        } else if next_run(&cpu, &commands).is_none() {
+            return Ok(());
         }
     }
 }
@@ -483,9 +524,22 @@ pub(super) fn work(
     lans: Vec<Arc<net::LanPort>>,
     _runtime: &tokio::runtime::Handle,
 ) -> Result<()> {
-    let boot = request.boot.context("missing ARM64 boot configuration")?;
+    let boot = request
+        .boot
+        .clone()
+        .context("missing ARM64 boot configuration")?;
     let volumes = inner.store.root.join("volumes");
-    let mut disk = if boot.disk.is_empty() {
+    let vm_id = entry.state.lock().unwrap().info.id.clone();
+    let mut restore = if request.snapshot_id.is_empty() {
+        None
+    } else {
+        Some(
+            inner
+                .store
+                .restore_manifest(&request.snapshot_id, &vm_id, &request)?,
+        )
+    };
+    let mut disk = if boot.disk.is_empty() || restore.is_some() {
         None
     } else {
         let path = Path::new(&boot.disk);
@@ -506,20 +560,57 @@ pub(super) fn work(
         if entry.state.lock().unwrap().info.state == State::Stopping {
             return Ok(());
         }
-        let mut ram = Memory::contiguous(boot.memory_mib as usize * (1 << 20), board::RAM_BASE)?;
-        let (pc, dtb) = board::load(&mut ram, &boot, lans.len())?;
+        let manifest = restore.take();
+        let images = manifest
+            .as_ref()
+            .map(|manifest| inner.store.images(&request.snapshot_id, manifest))
+            .transpose()?;
+        let mut saved = manifest
+            .map(|manifest| {
+                serde_json::from_value::<snapshot::State>(
+                    manifest.arm64.context("missing ARM64 snapshot state")?,
+                )
+                .map_err(anyhow::Error::from)
+            })
+            .transpose()?;
+        let mut replacement = None;
+        let mut ram = if let Some(images) = &images {
+            let (next, restored_disk) =
+                disk::RestoreDisk::prepare(&volumes, Path::new(&boot.disk), &images.disk)?;
+            replacement = Some(next);
+            disk = Some(restored_disk);
+            Memory::contiguous_from(
+                boot.memory_mib as usize * (1 << 20),
+                board::RAM_BASE,
+                &images.ram,
+            )?
+        } else {
+            Memory::contiguous(boot.memory_mib as usize * (1 << 20), board::RAM_BASE)?
+        };
+        let (pc, dtb) = if saved.is_some() {
+            (board::RAM_BASE, board::RAM_BASE)
+        } else {
+            board::load(&mut ram, &boot, lans.len())?
+        };
         let mut firmware = (boot.kernel.is_empty() && boot.firmware == "uefi")
             .then(|| firmware::Firmware::new(&boot))
             .transpose()?;
         let vm = kvm.create_vm()?;
-        register_memory(&vm, &ram)?;
+        let tracking = crate::boot::can_snapshot(&boot);
+        register_memory(&vm, &ram, tracking)?;
+        if tracking {
+            ram.start_tracking();
+            if let Some(disk) = &mut disk {
+                disk.set_tracking(true);
+            }
+        }
         if let Some(firmware) = &firmware {
             firmware.register(&vm)?;
         }
         let cpus = (0..boot.cpus)
             .map(|index| create_cpu(&vm, index, pc, dtb))
             .collect::<Result<Vec<_>>>()?;
-        let _gic = create_gic(&vm)?;
+        let gic = create_gic(&vm)?;
         let mut vsock = boot
             .guest_agent
             .then(crate::vsock::Device::new)
@@ -540,7 +631,54 @@ pub(super) fn work(
             }));
         }
         let mut uart = Uart::default();
-        let start = Instant::now();
+        let mut start = Instant::now();
+        if let Some(saved) = saved.take() {
+            ensure!(
+                saved.cpus.len() == cpus.len(),
+                "ARM64 snapshot vCPU count differs"
+            );
+            for (cpu, state) in cpus.iter().zip(&saved.cpus) {
+                snapshot::restore_cpu(cpu, state)?;
+            }
+            snapshot::restore_gic(&gic, boot.cpus, &saved.gic)?;
+            snapshot::restore_timer(
+                &cpus[0],
+                &saved.cpus[0],
+                request.restore_clock.unwrap_or_default(),
+                saved.wall_ns,
+            )?;
+            saved.block.device.validate_mmio_snapshot()?;
+            let device = devices[0]
+                .as_mut()
+                .context("missing restored block device")?;
+            device.transport = saved.block;
+            device.transport.irq = false;
+            ensure!(
+                saved.nics.len() == lans.len(),
+                "ARM64 snapshot network device count differs"
+            );
+            for (device, nic) in devices.iter_mut().skip(1).zip(saved.nics) {
+                nic.transport.device.validate_mmio_snapshot()?;
+                let device = device.as_mut().context("missing restored network device")?;
+                ensure!(
+                    device.mac == nic.mac,
+                    "snapshot network MAC differs from LAN"
+                );
+                device.transport = nic.transport;
+                device.transport.irq = false;
+            }
+            uart = saved.uart;
+            start = Instant::now()
+                .checked_sub(Duration::from_nanos(saved.elapsed_ns))
+                .context("snapshot elapsed time exceeds host uptime")?;
+        }
+        if let Some(replacement) = replacement {
+            ensure!(
+                entry.state.lock().unwrap().info.state != State::Stopping,
+                "VM stopped before restoring snapshot"
+            );
+            replacement.commit()?;
+        }
         let mut uart_irq = false;
         let mut rtc_irq = false;
         {
@@ -560,6 +698,7 @@ pub(super) fn work(
                 .filter_map(|device| device.network.as_ref().map(net::Network::monitor))
                 .collect();
             state.agent_cid = vsock.as_ref().map(crate::vsock::Device::cid);
+            state.info.can_snapshot = tracking;
             state.info.state = State::Running;
             entry.changed.notify_all();
         }
@@ -567,6 +706,7 @@ pub(super) fn work(
             let (events, reports) = mpsc::channel();
             let mut commands = Vec::with_capacity(cpus.len());
             let mut waiting = vec![Some([0u8; 8]); cpus.len()];
+            let mut safe = vec![true; cpus.len()];
             for (index, cpu) in cpus.into_iter().enumerate() {
                 let (send, receive) = mpsc::channel();
                 commands.push(send);
@@ -584,7 +724,11 @@ pub(super) fn work(
                 if !uart.output.is_empty() {
                     entry.output(&std::mem::take(&mut uart.output));
                 }
-                let running = {
+                let quiescent = waiting
+                    .iter()
+                    .zip(&safe)
+                    .all(|(reply, safe)| reply.is_some() && *safe);
+                let (running, job) = {
                     let mut state = entry.state.lock().unwrap();
                     if state.info.state == State::Stopping {
                         return Ok(false);
@@ -593,7 +737,7 @@ pub(super) fn work(
                         state.reboot_requested = false;
                         return Ok(true);
                     }
-                    if state.info.state == State::Pausing && waiting.iter().all(Option::is_some) {
+                    if state.info.state == State::Pausing && quiescent {
                         state.info.state = State::Paused;
                         entry.changed.notify_all();
                     }
@@ -601,7 +745,16 @@ pub(super) fn work(
                         state.info.state = State::Running;
                         entry.changed.notify_all();
                     }
-                    if state.info.state == State::Paused {
+                    let job = if quiescent {
+                        state
+                            .pending
+                            .as_ref()
+                            .and_then(|id| state.snapshots.get(id))
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    if state.info.state == State::Paused && job.is_none() {
                         drop(state);
                         thread::park_timeout(Duration::from_millis(10));
                         continue;
@@ -624,8 +777,76 @@ pub(super) fn work(
                             net.route_tcp(route);
                         }
                     }
-                    state.info.state != State::Pausing
+                    (
+                        state.info.state == State::Running && state.pending.is_none(),
+                        job,
+                    )
                 };
+                if let Some(job) = job {
+                    let paused = Instant::now();
+                    let saved = (|| -> Result<crate::api::Snapshot> {
+                        let mut cpu_states = Vec::with_capacity(commands.len());
+                        for command in &commands {
+                            let (send, receive) = mpsc::channel();
+                            command
+                                .send(CpuCommand::Capture(send))
+                                .context("snapshot vCPU command channel closed")?;
+                            cpu_states.push(
+                                receive
+                                    .recv_timeout(Duration::from_secs(5))
+                                    .context("vCPU capture timed out")??,
+                            );
+                        }
+                        let gic_state = snapshot::capture_gic(&gic, boot.cpus)?;
+                        let block = &devices[0]
+                            .as_ref()
+                            .context("snapshot requires block device")?
+                            .transport;
+                        let nics: Vec<_> = devices.iter().skip(1).flatten().map(|device| serde_json::json!({"mac":device.mac,"transport":&device.transport})).collect();
+                        let leases: Vec<_> = lans.iter().map(|port| port.lease.clone()).collect();
+                        // KVM reports guest writes separately from device DMA; keep
+                        // the union until a snapshot has been published successfully.
+                        for (index, word) in vm.get_dirty_log(0, ram.len)?.into_iter().enumerate() {
+                            for bit in 0..64 {
+                                if word & (1u64 << bit) != 0 {
+                                    ram.dirty.insert((index * 64 + bit) as u64);
+                                }
+                            }
+                        }
+                        let state = serde_json::json!({"cpus":cpu_states,"gic":gic_state,"uart":&uart,"block":block,"nics":nics,
+                            "elapsed_ns":start.elapsed().as_nanos() as u64, "wall_ns":snapshot::wall_ns()});
+                        inner.store.save_arm64(
+                            &job,
+                            &boot,
+                            &ram,
+                            disk.as_ref().context("snapshot requires disk")?,
+                            &state,
+                            &leases,
+                            paused,
+                        )
+                    })();
+                    let mut state = entry.state.lock().unwrap();
+                    state.pending = None;
+                    let completed = match saved {
+                        Ok(saved) => {
+                            ram.dirty.clear();
+                            if let Some(disk) = &mut disk {
+                                disk.dirty.clear();
+                            }
+                            state.info.snapshot_base = saved.id.clone();
+                            saved
+                        }
+                        Err(error) => {
+                            let mut failed = job;
+                            failed.state = crate::api::SnapshotState::Failed;
+                            failed.error = format!("{error:#}");
+                            failed
+                        }
+                    };
+                    state.snapshots.insert(completed.id.clone(), completed);
+                    entry.changed.notify_all();
+                    continue;
+                }
                 uart.advance(start.elapsed().as_nanos() as u64);
                 update_irq(
                     &vm,
@@ -656,11 +877,11 @@ pub(super) fn work(
                         )?;
                     }
                 }
-                if running {
-                    for (command, reply) in commands.iter().zip(&mut waiting) {
+                for ((command, reply), safe) in commands.iter().zip(&mut waiting).zip(&safe) {
+                    if running || !*safe {
                         if let Some(reply) = reply.take() {
                             command
-                                .send(reply)
+                                .send(CpuCommand::Run(reply))
                                 .context("ARM64 vCPU command channel closed")?;
                         }
                     }
@@ -671,7 +892,9 @@ pub(super) fn work(
                     Err(error) => return Err(error).context("ARM64 vCPU report channel closed"),
                 };
                 let mut reply = [0u8; 8];
-                match event? {
+                let event = event?;
+                safe[index] = matches!(&event, CpuEvent::Idle);
+                match event {
                     CpuEvent::MmioRead(address, len) => mmio(
                         &mut ram,
                         disk.as_mut(),
@@ -716,5 +939,8 @@ pub(super) fn work(
         if !restart {
             return Ok(());
         }
+        let mut state = entry.state.lock().unwrap();
+        state.info.snapshot_base.clear();
+        state.fail_pending("guest restarted before capture");
     }
 }

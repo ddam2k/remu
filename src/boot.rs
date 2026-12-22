@@ -272,6 +272,11 @@ pub fn validate(b: &Boot) -> Result<()> {
 }
 
 pub fn can_snapshot(b: &Boot) -> bool {
+    if b.architecture == crate::api::Architecture::Aarch64 {
+        return !b.kernel.is_empty() && !b.disk.is_empty() && (b.no_network || b.nic == "virtio-net") && !b.guest_agent
+            && b.disk_controller == "virtio-blk" && b.overlay_base.is_empty()
+            && !crate::rbd::is_uri(&b.disk);
+    }
     b.architecture == crate::api::Architecture::X86_64
         && b.gpu_devices.is_empty()
         && (!b.dxg_proxy || crate::dxg::snapshot_available())

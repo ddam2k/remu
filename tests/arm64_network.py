@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--kernel", required=True)
     parser.add_argument("--initrd", required=True)
     parser.add_argument("--cpus", type=int, default=1)
+    parser.add_argument("--snapshot-disk", help="existing disposable RAW disk for LAN snapshot restore")
     parser.add_argument("--underlay-ip", required=True)
     parser.add_argument("--mtu", type=int, default=1370)
     args = parser.parse_args()
@@ -65,14 +66,17 @@ def main():
 
     api("/v1/node/networks/apply", network)
     started = forwarded = False
+    snapshot = None
     try:
         boot = {"architecture": "aarch64", "kernel": args.kernel, "initrd": args.initrd,
                 "append": "rdinit=/init panic=-1", "cpus": args.cpus, "memory_mib": 256,
                 "nic": "virtio-net", "no_network": False}
+        if args.snapshot_disk:
+            boot.update({"disk": args.snapshot_disk, "disk_controller": "virtio-blk"})
         attachment = {"name": lan, "cidr": cidr, "nat": True}
         lease = dict(attachment, address=address, mtu=args.mtu)
-        api("/v1/vms", {"name": vm_id, "boot": boot, "lans": [attachment],
-                        "cluster_leases": [lease]}, expected=202)
+        request = {"name": vm_id, "boot": boot, "lans": [attachment], "cluster_leases": [lease]}
+        api("/v1/vms", request, expected=202)
         started = True
         wait_console(b"REMU_ARM64_GUEST_READY aarch64")
         api(vm + "/console", b"network\n", expected=204, raw=True)
@@ -91,6 +95,48 @@ def main():
             response = client.makefile("rb").read()
         assert b"REMU_ARM64_NET_OK" in response, response
         print("PASS TCP forwarding to ARM64 guest", flush=True)
+        if args.snapshot_disk:
+            def wait_state(expected):
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    guest = api(vm)
+                    assert guest["state"] != "failed", guest
+                    if guest["state"] == expected:
+                        return
+                    time.sleep(.25)
+                raise AssertionError((expected, api(vm)))
+
+            api(vm + "/pause", {}, expected=202)
+            wait_state("paused")
+            job = api(vm + "/snapshots", {"type": "full"}, expected=202)
+            for _ in range(240):
+                time.sleep(.25)
+                job = api(vm + "/snapshots/" + job["id"])
+                if job["state"] != "saving":
+                    break
+            assert job["state"] == "complete", job
+            snapshot = job["id"]
+            api(vm + "/stop", {}, expected=202)
+            wait_state("stopped")
+            api(vm, method="DELETE", expected=204)
+            started = False
+            api("/v1/vms", dict(request, snapshot_id=snapshot), expected=202)
+            started = True
+            wait_state("running")
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                try:
+                    with socket.create_connection((args.underlay_ip, port), timeout=2) as client:
+                        client.sendall(b"GET / HTTP/1.0\r\nHost: remu\r\n\r\n")
+                        response = client.makefile("rb").read()
+                    if b"REMU_ARM64_NET_OK" in response:
+                        break
+                except OSError:
+                    pass
+                time.sleep(.5)
+            else:
+                raise AssertionError("restored TCP forwarding failed")
+            print("PASS restored LAN and TCP forwarding", flush=True)
     finally:
         if forwarded:
             api("/v1/node/network-forwards/delete", {"cluster": lan, "name": "http",
@@ -102,6 +148,8 @@ def main():
                 while api(vm)["state"] not in ("stopped", "failed") and time.monotonic() < deadline:
                     time.sleep(0.25)
             api(vm, method="DELETE", expected=204)
+        if snapshot:
+            api("/v1/node/snapshots/" + snapshot, method="DELETE", expected=204)
         api("/v1/node/networks/remove", {"cluster": lan, "name": lan, "vni": vni,
             "generation": 3}, expected=204)
     print("PASS ARM64 network cleanup", flush=True)

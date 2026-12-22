@@ -1526,7 +1526,7 @@ fn work(
                 .map(|port| Ok((net::Network::lan(port.clone())?, port.mac())))
                 .collect::<Result<Vec<_>>>()?;
             let (devices, saved_cpu, saved_seed) = match manifest {
-                Some(manifest) => (Some(manifest.devices), Some(manifest.kvm), manifest.seed),
+                Some(manifest) => (Some(manifest.devices.context("missing x86 device state")?), Some(manifest.kvm.context("missing x86 KVM state")?), manifest.seed),
                 None => (None, None, None),
             };
             let seed = if let Some(seed) = &saved_seed {

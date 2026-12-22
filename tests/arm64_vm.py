@@ -120,7 +120,8 @@ def main():
         wait_for(lambda guest: guest["state"] == "running", "resume")
         api(vm + "/console", b"ping\n", expected=204, raw=True)
         wait_for(lambda guest: b"REMU_ARM64_PONG" in console(), "serial input")
-        api(vm + "/snapshots", {}, expected=409)
+        if args.uefi or args.guest_agent or not args.disk:
+            api(vm + "/snapshots", {}, expected=409)
         api(vm + "/reboot", {}, expected=202)
         wait_for(lambda guest: console().count(marker) >= 2, "reboot")
         if args.guest_agent:
