@@ -3,7 +3,7 @@ libcudart.so.10.2 {
         __cudaRegisterFunction; __cudaPushCallConfiguration; __cudaPopCallConfiguration;
 };
 libcublas.so.10 {
-    global: cublasSgemm_v2; cublasGemmEx; cublasCreate_v2; cublasDestroy_v2;
+    global: cublasSgemm_v2; cublasGemmEx; cublasSgemmStridedBatched; cublasGemmStridedBatchedEx; cublasCreate_v2; cublasDestroy_v2;
         cublasSetStream_v2; cublasGetStream_v2; cublasSetMathMode; cublasGetMathMode;
         cublasSetPointerMode_v2; cublasGetPointerMode_v2; cublasGetVersion_v2;
 };

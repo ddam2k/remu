@@ -90,7 +90,7 @@ echo CUDA_PROXY_PARAMS_EXIT=$r
         if args.cuda_sdk:
             library = "libremu-cuda-cudnn-compat.so" if args.cudnn_sdk else "libremu-cuda-compat.so"
             shutil.copy(tools / library, wsl / "lib/libremu-cuda-compat.so")
-        for name in ("gpu_pytorch.py", "gpu_pytorch_cuda_proxy.py", "gpu_pytorch_cuda_snapshot.py", "gpu_pytorch_cuda_cold_snapshot.py", "gpu_pytorch_cnn.py", "gpu_pytorch_resnet.py", "gpu_pytorch_cudnn_graph.py", "gpu_pytorch_blaslt.py"):
+        for name in ("gpu_pytorch.py", "gpu_pytorch_cuda_proxy.py", "gpu_pytorch_cuda_snapshot.py", "gpu_pytorch_cuda_cold_snapshot.py", "gpu_pytorch_cnn.py", "gpu_pytorch_resnet.py", "gpu_pytorch_cudnn_graph.py", "gpu_pytorch_blaslt.py", "gpu_pytorch_transformer.py"):
             shutil.copy(tools.parent.parent / "tests" / name, wsl)
         torch_init = """#!/bin/busybox sh
 set -e
@@ -135,7 +135,11 @@ echo PYTORCH_RESNET_EXIT=$?
 LD_PRELOAD=/usr/lib/wsl/lib/libremu-cuda-compat.so "$bb" chroot /torch /usr/bin/python3.14 /usr/lib/wsl/gpu_pytorch_cudnn_graph.py
 echo PYTORCH_GRAPH_EXIT=$?
 """
-        if args.standard_resnet_training:
+        if args.transformer_training:
+            torch_init += """LD_PRELOAD=/usr/lib/wsl/lib/libremu-cuda-compat.so REMU_CUDA_TRACE_MISSING=1 "$bb" chroot /torch /usr/bin/python3.14 /usr/lib/wsl/gpu_pytorch_transformer.py
+echo PYTORCH_TRANSFORMER_EXIT=$?
+"""
+        if args.standard_resnet_training or args.transformer_training:
             torch_init += """LD_PRELOAD=/usr/lib/wsl/lib/libremu-cuda-compat.so "$bb" chroot /torch /usr/bin/python3.14 /usr/lib/wsl/gpu_pytorch_blaslt.py
 echo PYTORCH_BLASLT_EXIT=$?
 """
@@ -190,6 +194,7 @@ def main():
     parser.add_argument("--cnn-training", action="store_true", help="validate cuDNN convolution training against CPU results")
     parser.add_argument("--resnet-training", action="store_true", help="validate ResNet-18 training and BatchNorm with native cuDNN")
     parser.add_argument("--standard-resnet-training", action="store_true", help="train full-width ResNet-18 and verify cuBLASLt")
+    parser.add_argument("--transformer-training", action="store_true", help="train a Transformer encoder and verify the cuBLASLt bias epilogue")
     parser.add_argument("--reuse-pytorch-disk", action="store_true", help="use an already disposable RAW test image, mounted read-only inside the VM")
     parser.add_argument("--require-native-pytorch", action="store_true", help="fail if torch.cuda cannot initialize")
     parser.add_argument("--native-only", action="store_true", help="run only the standard torch.cuda test")
@@ -204,6 +209,8 @@ def main():
         parser.error("--cudnn-sdk requires --cuda-sdk")
     if (args.cnn_training or args.resnet_training) and (not args.cudnn_sdk or not args.require_native_pytorch or args.vram_snapshot or args.cold_snapshot):
         parser.error("CNN and ResNet training require --cudnn-sdk and --require-native-pytorch without snapshots")
+    if args.transformer_training and (not args.cuda_sdk or not args.require_native_pytorch or args.vram_snapshot or args.cold_snapshot):
+        parser.error("Transformer training requires --cuda-sdk and --require-native-pytorch without snapshots")
     architecture = platform.machine()
     if architecture == "aarch64" and (args.vram_snapshot or args.cold_snapshot):
         parser.error("ARM64 CUDA proxy does not support VM GPU snapshots")
@@ -253,8 +260,8 @@ def main():
                 env["REMU_CUBLAS_LIBRARY"] = str(native / blas)
                 if (native / lt).is_file():
                     env["REMU_CUBLASLT_LIBRARY"] = str(native / lt)
-                elif args.standard_resnet_training:
-                    parser.error("standard ResNet training requires libcublasLt")
+                elif args.standard_resnet_training or args.transformer_training:
+                    parser.error("standard ResNet and Transformer training require libcublasLt")
                 break
         else:
             parser.error("CUDA SDK must contain matching libcudart and libcublas libraries")
@@ -447,7 +454,7 @@ def main():
                 print("PASS: restored CUDA worker reaped", flush=True)
                 return
             concurrent = False
-            deadline = time.monotonic() + (1200 if args.standard_resnet_training else 900 if args.resnet_training else 300 if torch_disk else 180)
+            deadline = time.monotonic() + (1200 if args.standard_resnet_training or args.transformer_training else 900 if args.resnet_training else 300 if torch_disk else 180)
             while time.monotonic() < deadline:
                 results = []
                 logs = []
@@ -497,6 +504,17 @@ def main():
                                 training_end = worker_log.index("REMu cuDNN BatchNorm inference completed")
                                 assert "REMu cuBLASLt matmul completed" in worker_log[training_start:training_end], worker_log[-6000:]
                             print("PASS: standard ResNet-18 and host cuBLASLt matmul", flush=True)
+                    if args.transformer_training:
+                        assert "PYTORCH_TRANSFORMER_EXIT=0" in log, log[-6000:]
+                        assert "PASS: Transformer standard PyTorch training" in log, log[-6000:]
+                        assert "PASS: Transformer explicit cuBLASLt bias projections training" in log, log[-6000:]
+                        assert "PYTORCH_BLASLT_EXIT=0" in log, log[-6000:]
+                        assert "PASS: cuBLASLt heuristic, algorithm configuration and bias GEMM" in log, log[-6000:]
+                        worker_log = (work / "remud.log").read_text()
+                        legacy = Path(env["REMU_CUBLASLT_LIBRARY"]).name == "libcublasLt.so.10"
+                        bias_log = "REMu cuBLASLt bias epilogue compatibility completed" if legacy else "REMu cuBLASLt native bias epilogue completed"
+                        assert worker_log.count(bias_log) >= 2, worker_log[-6000:]
+                        print("PASS: Transformer training and host cuBLASLt bias epilogue", flush=True)
                     if args.vram_snapshot:
                         assert "PYTORCH_SNAPSHOT_EXIT=0" in log, log[-6000:]
                         assert "PASS: PyTorch CUDA matrix multiplication resumed after VRAM restore" in log

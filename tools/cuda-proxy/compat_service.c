@@ -341,15 +341,21 @@ static int blas_call(struct remu_compat_session *s, struct remu_compat_call *cal
         if (!call->result) ARG(0) = version;
         return 0;
     case BLAS_SGEMM:
-    case BLAS_GEMM_EX: {
+    case BLAS_GEMM_EX:
+    case BLAS_SGEMM_STRIDED_BATCHED:
+    case BLAS_GEMM_STRIDED_BATCHED_EX: {
         call->result = BLAS(cublasGetPointerMode_v2, handle, &mode);
         if (call->result) return 0;
+        int batched=call->operation==BLAS_SGEMM_STRIDED_BATCHED || call->operation==BLAS_GEMM_STRIDED_BATCHED_EX;
+        struct remu_blas_strides strides={0};
+        size_t expected=batched?32+sizeof(strides):mode==CUBLAS_POINTER_MODE_DEVICE?0:32;
+        if (payload!=expected) { call->result=CUBLAS_STATUS_INVALID_VALUE; return 0; }
+        if (batched) memcpy(&strides,call->payload+32,sizeof(strides));
         const void *alpha, *beta;
         if (mode == CUBLAS_POINTER_MODE_DEVICE) {
             alpha = (const void *)(uintptr_t)ARG(17);
             beta = (const void *)(uintptr_t)ARG(18);
         } else {
-            if (payload != 32) { call->result = CUBLAS_STATUS_INVALID_VALUE; return 0; }
             alpha = call->payload; beta = call->payload + 16;
         }
         if (call->operation == BLAS_SGEMM)
@@ -357,6 +363,23 @@ static int blas_call(struct remu_compat_session *s, struct remu_compat_call *cal
               (int)ARG(3), (int)ARG(4), (int)ARG(5), (const float *)alpha,
               (const float *)(uintptr_t)ARG(6), (int)ARG(8), (const float *)(uintptr_t)ARG(9),
               (int)ARG(11), (const float *)beta, (float *)(uintptr_t)ARG(12), (int)ARG(14));
+        if (call->operation==BLAS_SGEMM_STRIDED_BATCHED)
+            B(cublasSgemmStridedBatched,handle,(cublasOperation_t)ARG(1),(cublasOperation_t)ARG(2),
+              (int)ARG(3),(int)ARG(4),(int)ARG(5),(const float *)alpha,
+              (const float *)(uintptr_t)ARG(6),(int)ARG(8),strides.a,(const float *)(uintptr_t)ARG(9),
+              (int)ARG(11),strides.b,(const float *)beta,(float *)(uintptr_t)ARG(12),(int)ARG(14),strides.c,(int)ARG(19));
+        if (call->operation==BLAS_GEMM_STRIDED_BATCHED_EX)
+            B(cublasGemmStridedBatchedEx,handle,(cublasOperation_t)ARG(1),(cublasOperation_t)ARG(2),
+              (int)ARG(3),(int)ARG(4),(int)ARG(5),alpha,(const void *)(uintptr_t)ARG(6),
+              (cudaDataType_t)ARG(7),(int)ARG(8),strides.a,(const void *)(uintptr_t)ARG(9),
+              (cudaDataType_t)ARG(10),(int)ARG(11),strides.b,beta,(void *)(uintptr_t)ARG(12),
+              (cudaDataType_t)ARG(13),(int)ARG(14),strides.c,(int)ARG(19),
+#if CUDA_VERSION >= 11000
+              (cublasComputeType_t)ARG(15),
+#else
+              (cudaDataType_t)ARG(15),
+#endif
+              (cublasGemmAlgo_t)ARG(16));
         B(cublasGemmEx, handle, (cublasOperation_t)ARG(1), (cublasOperation_t)ARG(2),
           (int)ARG(3), (int)ARG(4), (int)ARG(5), alpha, (const void *)(uintptr_t)ARG(6),
           (cudaDataType_t)ARG(7), (int)ARG(8), (const void *)(uintptr_t)ARG(9),
@@ -486,7 +509,7 @@ int remu_compat_dispatch(struct remu_compat_session **session, unsigned char *bo
     struct remu_compat_session *s = *session;
     s->driver = driver;
     if (call->operation>=LT_VERSION) {
-        int result=remu_blaslt_dispatch(&s->blaslt,s,call,size-REMU_COMPAT_HEADER,has_context);
+        int result=remu_blaslt_dispatch(&s->blaslt,s,call,size-REMU_COMPAT_HEADER,has_context,driver);
         if (getenv("REMU_CUBLASLT_TRACE") && (result || call->result))
             fprintf(stderr,"REMu cuBLASLt RPC %u status %u\n",call->operation,call->result);
         return result;

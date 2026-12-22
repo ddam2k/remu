@@ -216,7 +216,7 @@ CNN 시험의 `--cnn-training` 대신 `--resnet-training`을 지정한다. `test
 
 cuBLASLt 핸들, 행렬 layout, matmul 디스크립터와 preference의 생성·해제 및 속성 조회·설정은 VM별 워커에서 실행한다. Heuristic 검색, 알고리즘 ID 조회·초기화·검증·구성, capability 조회를 지원한다. 알고리즘 값은 동일 cuBLAS 버전의 직렬화 가능한 구조체로 전달한다. Matmul은 기존 컨텍스트의 GPU 주소와 스트림을 사용하고 CPU 및 GPU 스칼라 포인터 모드를 지원한다. PyTorch가 cuBLAS 핸들을 cuBLASLt 핸들로 사용하는 경로도 전달한다. cuBLASLt 객체를 사용한 세션의 전체 CUDA 스냅샷은 지원하지 않는다.
 
-호스트 cuBLASLt와 GPU가 지원하는 알고리즘 및 epilogue를 사용한다. Tegra X1의 CUDA 10.2 네이티브 라이브러리는 FP32 in-place GEMM을 지원하며, 분리된 C·D 버퍼와 fused bias epilogue는 자체적으로 `CUBLAS_STATUS_NOT_SUPPORTED`를 반환한다. PC의 CUDA 13 환경에서는 분리된 C·D 버퍼 및 fused bias GEMM을 검증한다.
+호스트 cuBLASLt와 GPU가 지원하는 알고리즘 및 epilogue를 사용한다. Tegra X1의 CUDA 10.2 네이티브 라이브러리는 FP32 in-place GEMM을 지원하며, 분리된 C·D 버퍼와 fused bias epilogue는 자체적으로 `CUBLAS_STATUS_NOT_SUPPORTED`를 반환한다. 아래 fused bias 호환 경로는 CUDA 10.2에서 이 연산을 제공한다.
 
 PyTorch VM 시험에서 다음 옵션을 지정하면 표준 ImageNet ResNet-18 구조를 사용한다. 7×7 stride-2 convolution, max pooling, 단계별 64/128/256/512 채널, 8개 residual block, 1,000개 출력의 `nn.Linear`를 포함하며 학습 파라미터 수는 11,689,512개다.
 
@@ -232,6 +232,25 @@ PyTorch VM 시험에서 다음 옵션을 지정하면 표준 ImageNet ResNet-18 
 | Jetson Nano Tegra X1 (ARM64 KVM) / 2048 MiB | 10.2 / 8.2.1 / 10.2.3 / 1.10.0 | PASS | PASS (in-place) | 7.225385 → 4.226668 |
 
 두 환경에서 `PYTORCH_NATIVE_EXIT=0`, `PYTORCH_RESNET_EXIT=0`, `PYTORCH_GRAPH_EXIT=0`, `PYTORCH_BLASLT_EXIT=0` 및 네이티브 GPU 워커의 cuBLASLt matmul 완료와 VM 종료 후 워커 회수를 확인했다.
+
+### cuBLASLt fused bias epilogue 및 Transformer 학습
+
+CUDA 13에서는 `CUBLASLT_EPILOGUE_BIAS`를 네이티브 cuBLASLt matmul로 실행한다. CUDA 10.2에서는 BIAS 디스크립터로 요청된 FP32 연산의 heuristic 검색과 알고리즘 검증에 임시 plain-GEMM 디스크립터를 사용한다. 실제 GPU 연산은 `D = alpha * op(A) * op(B) + beta * C + bias`를 계산한다. C·D가 분리되어 있고 beta가 0이 아니면 GPU에서 C를 D에 복사하고, in-place cuBLASLt GEMM과 행별 bias broadcast 커널을 같은 스트림에서 실행한다. GPU 스칼라 포인터 모드에서도 같은 스트림 순서를 사용한다. 원본 디스크립터와 preference 속성은 유지한다.
+
+CUDA 10.2의 이 호환 경로는 FP32 compute/scale 및 column-major FP32 C·D, 단일 행렬, transpose가 없는 C, full fill mode를 지원한다. 그 밖의 데이터 타입, batched Lt bias와 다른 epilogue는 호스트 cuBLASLt의 지원 범위를 따르며 추가 호환 구현이 필요할 수 있다. Attention에 필요한 `cublasSgemmStridedBatched`와 `cublasGemmStridedBatchedEx`도 기존 세션별 cuBLAS 핸들 및 GPU 스트림으로 전달한다.
+
+```sh
+--cuda-sdk /path/to/cuda-sdk --transformer-training --require-native-pytorch --native-only
+```
+
+`tests/gpu_pytorch_transformer.py`는 표준 `nn.TransformerEncoder` 2개 레이어, hidden dimension 32, attention head 4개, feed-forward dimension 64, 16개 출력의 분류기를 구성한다. Batch 2, sequence length 8의 합성 입력으로 기본 PyTorch 모델과 feed-forward 및 분류기에 cuBLASLt bias projection을 직접 연결한 모델을 각각 SGD 두 단계 학습한다. 현대 PyTorch는 math SDPA backend를 사용하며 CUDA 10.2의 PyTorch 1.10은 기존 multi-head attention 경로를 사용한다. 각 모델의 출력, 손실, 입력 및 파라미터 gradient와 갱신 가중치를 CPU 참조 모델과 비교한다. 추가로 `tests/gpu_pytorch_blaslt.py`에서 별도 CUDA 스트림, non-zero alpha·beta, 분리된 C·D 버퍼의 bias GEMM 및 C 보존을 확인한다.
+
+| 호스트 GPU / VM 메모리 | CUDA / cuBLASLt / PyTorch | 기본 Transformer SGD 손실 | Lt bias projection SGD 손실 | 별도 bias GEMM |
+| --- | --- | --- | --- | --- |
+| RTX 4060 Laptop GPU / 4096 MiB | 13.2 / 13.4.0 / 2.14.0+cu132 | 2.881996 → 2.851316 (PASS) | 2.863585 → 2.829422 (PASS) | PASS |
+| Jetson Nano Tegra X1 / 2048 MiB | 10.2 / 10.2.3 / 1.10.0 | 2.881996 → 2.851316 (PASS) | 2.863585 → 2.829422 (PASS) | PASS |
+
+두 VM에서 `PYTORCH_NATIVE_EXIT=0`, `PYTORCH_TRANSFORMER_EXIT=0`, `PYTORCH_BLASLT_EXIT=0` 및 GPU 워커 회수를 확인했다. 호스트 워커는 Transformer 학습과 별도 GEMM 시험에서 PC의 네이티브 bias epilogue 또는 Jetson의 bias 호환 커널 실행 완료를 기록했다. 같은 최종 빌드에서 표준 ResNet-18 및 cuDNN Graph 회귀 시험도 통과했다.
 
 ## node-b 실기 검증
 

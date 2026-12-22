@@ -4,6 +4,7 @@
 #include "blaslt_compat.h"
 #include "compat_service.h"
 #include <dlfcn.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +21,12 @@ struct remu_blaslt_session {
     struct lt_object *objects;
     uint64_t next_id;
     unsigned count;
-    int used_context, reported;
+    int used_context, reported, reported_bias;
+#if CUDA_VERSION < 11000
+    void *driver;
+    CUmodule bias_module;
+    CUfunction bias_kernel;
+#endif
 };
 
 #define LT(name,...) ({ __typeof__(&name) fn=dlsym(s->library,#name); fn?fn(__VA_ARGS__):CUBLAS_STATUS_NOT_SUPPORTED; })
@@ -113,6 +119,147 @@ static cublasStatus_t scalar_info(struct remu_blaslt_session *s,void *desc,cubla
         CUBLAS_STATUS_SUCCESS:CUBLAS_STATUS_NOT_SUPPORTED;
 }
 
+#if CUDA_VERSION < 11000
+/* CUDA 10.2 exposes the BIAS descriptor attribute even on devices that only
+ * implement plain GEMM. Plan the same operation using a plain, in-place Lt
+ * GEMM and a stream-ordered device epilogue. Keep the guest descriptor intact. */
+struct bias_layout {
+    uint64_t rows, cols;
+    int64_t ld;
+};
+struct bias_plan {
+    cublasLtMatmulDesc_t plain;
+    const void *bias;
+    struct bias_layout c, d;
+};
+
+static cublasStatus_t bias_layout(struct remu_blaslt_session *s,void *layout,struct bias_layout *out)
+{
+    int type, order, batch;
+    cublasStatus_t status;
+#define GET(attr,value) do { \
+    status=LT(cublasLtMatrixLayoutGetAttribute,layout,attr,&(value),sizeof(value),NULL); \
+    if (status) return status; \
+} while (0)
+    GET(CUBLASLT_MATRIX_LAYOUT_TYPE,type);
+    GET(CUBLASLT_MATRIX_LAYOUT_ORDER,order);
+    GET(CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,batch);
+    GET(CUBLASLT_MATRIX_LAYOUT_ROWS,out->rows);
+    GET(CUBLASLT_MATRIX_LAYOUT_COLS,out->cols);
+    GET(CUBLASLT_MATRIX_LAYOUT_LD,out->ld);
+#undef GET
+    if (type!=CUDA_R_32F || order!=CUBLASLT_ORDER_COL || batch!=1 || !out->rows || !out->cols ||
+        out->rows>INT_MAX || out->cols>INT_MAX || out->ld<(int64_t)out->rows ||
+        (uint64_t)out->ld>UINT64_MAX/sizeof(float)/out->cols)
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t prepare_bias(struct remu_blaslt_session *s,void *desc,void *c,void *d,struct bias_plan *plan)
+{
+    cublasLtEpilogue_t epilogue;
+    int compute, scale, trans_c, fill;
+    cublasStatus_t status;
+#define GET(attr,value) do { \
+    status=LT(cublasLtMatmulDescGetAttribute,desc,attr,&(value),sizeof(value),NULL); \
+    if (status) return status; \
+} while (0)
+    GET(CUBLASLT_MATMUL_DESC_EPILOGUE,epilogue);
+    if (epilogue!=CUBLASLT_EPILOGUE_BIAS) return CUBLAS_STATUS_SUCCESS;
+    GET(CUBLASLT_MATMUL_DESC_COMPUTE_TYPE,compute);
+    GET(CUBLASLT_MATMUL_DESC_SCALE_TYPE,scale);
+    GET(CUBLASLT_MATMUL_DESC_TRANSC,trans_c);
+    GET(CUBLASLT_MATMUL_DESC_FILL_MODE,fill);
+    GET(CUBLASLT_MATMUL_DESC_BIAS_POINTER,plan->bias);
+    if (compute!=CUDA_R_32F || scale!=CUDA_R_32F || trans_c!=CUBLAS_OP_N || fill!=CUBLAS_FILL_MODE_FULL)
+        return CUBLAS_STATUS_SUCCESS;
+    status=bias_layout(s,d,&plan->d);
+    if (status==CUBLAS_STATUS_NOT_SUPPORTED) return CUBLAS_STATUS_SUCCESS;
+    if (status) return status;
+    if (c) {
+        status=bias_layout(s,c,&plan->c);
+        if (status==CUBLAS_STATUS_NOT_SUPPORTED) return CUBLAS_STATUS_SUCCESS;
+        if (status) return status;
+        if (plan->c.rows!=plan->d.rows || plan->c.cols!=plan->d.cols) return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    int values[3];
+    GET(CUBLASLT_MATMUL_DESC_POINTER_MODE,values[0]);
+    GET(CUBLASLT_MATMUL_DESC_TRANSA,values[1]);
+    GET(CUBLASLT_MATMUL_DESC_TRANSB,values[2]);
+#undef GET
+    status=LT(cublasLtMatmulDescCreate,&plan->plain,CUDA_R_32F);
+    if (status) return status;
+    const cublasLtMatmulDescAttributes_t attrs[]={CUBLASLT_MATMUL_DESC_POINTER_MODE,
+        CUBLASLT_MATMUL_DESC_TRANSA,CUBLASLT_MATMUL_DESC_TRANSB};
+    for (size_t i=0;i<sizeof(attrs)/sizeof(attrs[0]);++i) {
+        status=LT(cublasLtMatmulDescSetAttribute,plan->plain,attrs[i],&values[i],sizeof(values[i]));
+        if (status) { LT(cublasLtMatmulDescDestroy,plan->plain); plan->plain=NULL; return status; }
+    }
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+/* Each thread handles a row and walks columns if the matrix exceeds the
+ * grid's Y limit. src_ld=0 broadcasts the bias vector; add=0 copies C to D. */
+static const char bias_ptx[]=
+    ".version 6.4\n.target sm_53\n.address_size 64\n"
+    ".visible .entry remu_lt_bias(\n"
+    ".param .u64 dst, .param .u64 src, .param .u32 rows, .param .u32 cols,\n"
+    ".param .u64 dst_ld, .param .u64 src_ld, .param .u32 add) {\n"
+    ".reg .pred %p<3>; .reg .b32 %r<12>; .reg .b64 %rd<12>; .reg .f32 %f<3>;\n"
+    "ld.param.u64 %rd0,[dst]; ld.param.u64 %rd1,[src];\n"
+    "ld.param.u32 %r0,[rows]; ld.param.u32 %r1,[cols];\n"
+    "ld.param.u64 %rd2,[dst_ld]; ld.param.u64 %rd3,[src_ld]; ld.param.u32 %r2,[add];\n"
+    "mov.u32 %r3,%ctaid.x; mov.u32 %r4,%ntid.x; mov.u32 %r5,%tid.x;\n"
+    "mad.lo.u32 %r6,%r3,%r4,%r5; setp.ge.u32 %p0,%r6,%r0; @%p0 ret;\n"
+    "mov.u32 %r7,%ctaid.y; mov.u32 %r8,%nctaid.y; cvt.u64.u32 %rd4,%r6;\n"
+    "setp.eq.u32 %p1,%r2,0;\n"
+    "LOOP: setp.ge.u32 %p2,%r7,%r1; @%p2 ret; cvt.u64.u32 %rd5,%r7;\n"
+    "mad.lo.u64 %rd6,%rd5,%rd2,%rd4; shl.b64 %rd6,%rd6,2; add.u64 %rd7,%rd0,%rd6;\n"
+    "mad.lo.u64 %rd8,%rd5,%rd3,%rd4; shl.b64 %rd8,%rd8,2; add.u64 %rd9,%rd1,%rd8;\n"
+    "ld.global.f32 %f0,[%rd9]; @%p1 bra STORE;\n"
+    "ld.global.f32 %f1,[%rd7]; add.rn.f32 %f0,%f0,%f1;\n"
+    "STORE: st.global.f32 [%rd7],%f0; add.u32 %r7,%r7,%r8; bra LOOP;\n}\n";
+
+#define DRIVER(name,...) ({ __typeof__(&name) fn=dlsym(s->driver,#name); fn?fn(__VA_ARGS__):CUDA_ERROR_NOT_SUPPORTED; })
+static cublasStatus_t apply_bias(struct remu_blaslt_session *s,const struct bias_layout *layout,
+    uint64_t dst,uint64_t src,int64_t src_ld,unsigned add,void *stream)
+{
+    if (!s->bias_kernel) {
+        CUresult rc=DRIVER(cuModuleLoadData,&s->bias_module,bias_ptx);
+        if (rc) return CUBLAS_STATUS_EXECUTION_FAILED;
+        rc=DRIVER(cuModuleGetFunction,&s->bias_kernel,s->bias_module,"remu_lt_bias");
+        if (rc) { DRIVER(cuModuleUnload,s->bias_module); s->bias_module=NULL; return CUBLAS_STATUS_EXECUTION_FAILED; }
+    }
+    unsigned rows=(unsigned)layout->rows,cols=(unsigned)layout->cols;
+    int64_t dst_ld=layout->ld;
+    void *args[]={&dst,&src,&rows,&cols,&dst_ld,&src_ld,&add};
+    CUresult rc=DRIVER(cuLaunchKernel,s->bias_kernel,(rows+127)/128,cols<65535?cols:65535,1,
+        128,1,1,0,(CUstream)stream,args,NULL);
+    return rc?CUBLAS_STATUS_EXECUTION_FAILED:CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t bias_matmul(struct remu_blaslt_session *s,struct remu_compat_call *call,
+    const struct bias_plan *plan,void *handle,void *a,void *b,void *d,void *stream,
+    const void *alpha,const void *beta,cublasLtPointerMode_t mode,const cublasLtMatmulAlgo_t *algo)
+{
+    if (!plan->bias || !ARG(8) || (ARG(6) && !plan->c.rows) ||
+        (ARG(6)==ARG(8) && plan->c.ld!=plan->d.ld)) return CUBLAS_STATUS_INVALID_VALUE;
+    float host_beta=0;
+    if (mode==CUBLASLT_POINTER_MODE_HOST) memcpy(&host_beta,beta,sizeof(host_beta));
+    if (mode==CUBLASLT_POINTER_MODE_DEVICE || host_beta!=0) {
+        if (!ARG(6)) return CUBLAS_STATUS_INVALID_VALUE;
+        if (ARG(6)!=ARG(8)) {
+            cublasStatus_t status=apply_bias(s,&plan->d,ARG(8),ARG(6),plan->c.ld,0,stream);
+            if (status) return status;
+        }
+    }
+    cublasStatus_t status=LT(cublasLtMatmul,handle,plan->plain,alpha,PTR(2),a,PTR(4),b,beta,PTR(8),d,
+        PTR(8),d,algo,PTR(10),ARG(11),stream);
+    if (!status) status=apply_bias(s,&plan->d,ARG(8),(uintptr_t)plan->bias,0,1,stream);
+    return status;
+}
+#endif
+
 static int matmul(struct remu_blaslt_session *s,struct remu_compat_session *compat,struct remu_compat_call *call,size_t payload)
 {
     void *handle=lt_handle(s,compat,ARG(0)),*desc=native(s,ARG(1),LT_DESC);
@@ -128,8 +275,29 @@ static int matmul(struct remu_blaslt_session *s,struct remu_compat_session *comp
     if (ARG(16)!=width || ARG(17)!=(uint64_t)mode) { call->result=CUBLAS_STATUS_INVALID_VALUE; return 0; }
     const void *alpha=mode==CUBLASLT_POINTER_MODE_DEVICE?PTR(14):data.alpha;
     const void *beta=mode==CUBLASLT_POINTER_MODE_DEVICE?PTR(15):data.beta;
-    call->result=LT(cublasLtMatmul,handle,desc,alpha,PTR(2),a,PTR(4),b,beta,PTR(6),c,PTR(8),d,
-        ARG(13)?&data.algorithm:NULL,PTR(10),ARG(11),stream);
+    const cublasLtMatmulAlgo_t *algo=ARG(13)?&data.algorithm:NULL;
+#if CUDA_VERSION < 11000
+    struct bias_plan plan={0};
+    call->result=prepare_bias(s,desc,c,d,&plan);
+    if (call->result) return 0;
+    if (plan.plain) {
+        call->result=bias_matmul(s,call,&plan,handle,a,b,d,stream,alpha,beta,mode,algo);
+        LT(cublasLtMatmulDescDestroy,plan.plain);
+        if (!call->result && !s->reported_bias) {
+            fprintf(stderr,"REMu cuBLASLt bias epilogue compatibility completed\n"); s->reported_bias=1;
+        }
+    } else
+#endif
+    {
+        call->result=LT(cublasLtMatmul,handle,desc,alpha,PTR(2),a,PTR(4),b,beta,PTR(6),c,PTR(8),d,
+            algo,PTR(10),ARG(11),stream);
+        cublasLtEpilogue_t epilogue;
+        if (!call->result && !s->reported_bias &&
+            !LT(cublasLtMatmulDescGetAttribute,desc,CUBLASLT_MATMUL_DESC_EPILOGUE,&epilogue,sizeof(epilogue),NULL) &&
+            epilogue==CUBLASLT_EPILOGUE_BIAS) {
+            fprintf(stderr,"REMu cuBLASLt native bias epilogue completed\n"); s->reported_bias=1;
+        }
+    }
     if (!call->result && !s->reported) {
         fprintf(stderr,"REMu cuBLASLt matmul completed\n"); s->reported=1;
     }
@@ -164,21 +332,49 @@ static int algorithms(struct remu_blaslt_session *s,struct remu_compat_session *
         void *pref=native(s,ARG(6),LT_PREF);
         if (!pref || !ARG(7) || ARG(7)>REMU_COMPAT_PAYLOAD/sizeof(cublasLtMatmulHeuristicResult_t) ||
             payload!=ARG(7)*sizeof(cublasLtMatmulHeuristicResult_t)) return 0;
+#if CUDA_VERSION < 11000
+        struct bias_plan plan={0};
+        call->result=prepare_bias(s,desc,c,d,&plan);
+        if (call->result) return 0;
+        unsigned mask, plain_mask=CUBLASLT_EPILOGUE_DEFAULT;
+        if (plan.plain) {
+            call->result=LT(cublasLtMatmulPreferenceGetAttribute,pref,CUBLASLT_MATMUL_PREF_EPILOGUE_MASK,&mask,sizeof(mask),NULL);
+            if (!call->result) call->result=LT(cublasLtMatmulPreferenceSetAttribute,pref,CUBLASLT_MATMUL_PREF_EPILOGUE_MASK,&plain_mask,sizeof(plain_mask));
+            if (call->result) { LT(cublasLtMatmulDescDestroy,plan.plain); return 0; }
+            desc=plan.plain; c=d;
+        }
+#endif
         call->result=LT(cublasLtMatmulAlgoGetHeuristic,handle,desc,a,b,c,d,pref,(int)ARG(7),
             (cublasLtMatmulHeuristicResult_t *)call->payload,&count);
+#if CUDA_VERSION < 11000
+        if (plan.plain) {
+            cublasStatus_t restore=LT(cublasLtMatmulPreferenceSetAttribute,pref,CUBLASLT_MATMUL_PREF_EPILOGUE_MASK,&mask,sizeof(mask));
+            LT(cublasLtMatmulDescDestroy,plan.plain);
+            if (!call->result) call->result=restore;
+        }
+#endif
         if (!call->result) ARG(0)=count;
         return 0;
     }
     cublasLtMatmulHeuristicResult_t result={0};
     if (payload!=sizeof(result)) return 0;
     memcpy(&algo,call->payload,sizeof(algo));
+#if CUDA_VERSION < 11000
+    struct bias_plan plan={0};
+    call->result=prepare_bias(s,desc,c,d,&plan);
+    if (call->result) return 0;
+    if (plan.plain) { desc=plan.plain; c=d; }
+#endif
     call->result=LT(cublasLtMatmulAlgoCheck,handle,desc,a,b,c,d,&algo,&result);
+#if CUDA_VERSION < 11000
+    if (plan.plain) LT(cublasLtMatmulDescDestroy,plan.plain);
+#endif
     if (!call->result) memcpy(call->payload,&result,sizeof(result));
     return 0;
 }
 
 int remu_blaslt_dispatch(struct remu_blaslt_session **session,struct remu_compat_session *compat,
-    struct remu_compat_call *call,size_t payload,int has_context)
+    struct remu_compat_call *call,size_t payload,int has_context,void *driver)
 {
     call->result=CUBLAS_STATUS_INVALID_VALUE;
     if (!*session) {
@@ -196,6 +392,11 @@ int remu_blaslt_dispatch(struct remu_blaslt_session **session,struct remu_compat
         *session=s;
     }
     struct remu_blaslt_session *s=*session;
+#if CUDA_VERSION < 11000
+    s->driver=driver;
+#else
+    (void)driver;
+#endif
     if (call->operation==LT_VERSION || call->operation==LT_CUDART_VERSION) {
         size_t (*fn)(void)=dlsym(s->library,call->operation==LT_VERSION?"cublasLtGetVersion":"cublasLtGetCudartVersion");
         call->result=fn?CUBLAS_STATUS_SUCCESS:CUBLAS_STATUS_NOT_SUPPORTED;
@@ -278,5 +479,8 @@ void remu_blaslt_reset(struct remu_blaslt_session **session)
         s->objects=object->next;
         destroy(s,object); free(object);
     }
+#if CUDA_VERSION < 11000
+    if (s->bias_module) DRIVER(cuModuleUnload,s->bias_module);
+#endif
     dlclose(s->library); free(s); *session=NULL;
 }

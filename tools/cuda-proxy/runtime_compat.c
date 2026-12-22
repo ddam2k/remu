@@ -569,39 +569,41 @@ cublasStatus_t cublasGetVersion_v2(cublasHandle_t handle, int *version)
     if (status == CUBLAS_STATUS_SUCCESS) *version = (int)call.arg[0];
     return status;
 }
-static cublasStatus_t gemm(struct remu_compat_call *call, cublasHandle_t handle, const void *alpha, const void *beta, size_t scalar_size)
+static cublasStatus_t gemm(struct remu_compat_call *call, cublasHandle_t handle, const void *alpha, const void *beta,
+    size_t scalar_size, const struct remu_blas_strides *strides)
 {
     cublasPointerMode_t mode;
     cublasStatus_t result = cublasGetPointerMode_v2(handle, &mode);
     if (result != CUBLAS_STATUS_SUCCESS) return result;
     if (!alpha || !beta) return CUBLAS_STATUS_INVALID_VALUE;
+    size_t payload = 0;
     if (mode == CUBLAS_POINTER_MODE_DEVICE) {
         call->arg[17] = ptr_id(alpha); call->arg[18] = ptr_id(beta);
-        return blas_call(call, 0, 1);
+    } else {
+        if (!scalar_size || scalar_size > 16) return CUBLAS_STATUS_NOT_SUPPORTED;
+        memcpy(call->payload, alpha, scalar_size); memcpy(call->payload + 16, beta, scalar_size);
+        payload = 32;
     }
-    if (!scalar_size || scalar_size > 16) return CUBLAS_STATUS_NOT_SUPPORTED;
-    memcpy(call->payload, alpha, scalar_size); memcpy(call->payload + 16, beta, scalar_size);
-    return blas_call(call, 32, 1);
+    if (strides) {
+        memcpy(call->payload + 32, strides, sizeof(*strides));
+        payload = 32 + sizeof(*strides);
+    }
+    return blas_call(call, payload, 1);
 }
 cublasStatus_t cublasSgemm_v2(cublasHandle_t handle, cublasOperation_t ta, cublasOperation_t tb,
     int m, int n, int k, const float *alpha, const float *a, int lda, const float *b, int ldb,
     const float *beta, float *c, int ldc)
 {
     struct remu_compat_call call = {.operation=BLAS_SGEMM,.arg={ptr_id(handle),ta,tb,m,n,k,ptr_id(a),0,lda,ptr_id(b),0,ldb,ptr_id(c),0,ldc}};
-    return gemm(&call, handle, alpha, beta, sizeof(float));
+    return gemm(&call, handle, alpha, beta, sizeof(float), NULL);
 }
-cublasStatus_t cublasGemmEx(cublasHandle_t handle, cublasOperation_t ta, cublasOperation_t tb,
-    int m, int n, int k, const void *alpha, const void *a, cudaDataType_t at, int lda,
-    const void *b, cudaDataType_t bt, int ldb, const void *beta, void *c, cudaDataType_t ct,
-    int ldc,
 #if CUDA_VERSION >= 11000
-    cublasComputeType_t compute,
+typedef cublasComputeType_t remu_gemm_compute_t;
 #else
-    cudaDataType_t compute,
+typedef cudaDataType_t remu_gemm_compute_t;
 #endif
-    cublasGemmAlgo_t algo)
+static size_t gemm_scalar_size(remu_gemm_compute_t compute, cudaDataType_t ct)
 {
-    struct remu_compat_call call = {.operation=BLAS_GEMM_EX,.arg={ptr_id(handle),ta,tb,m,n,k,ptr_id(a),at,lda,ptr_id(b),bt,ldb,ptr_id(c),ct,ldc,compute,algo}};
     size_t scalar;
     switch (compute) {
 #if CUDA_VERSION >= 11000
@@ -615,8 +617,37 @@ cublasStatus_t cublasGemmEx(cublasHandle_t handle, cublasOperation_t ta, cublasO
     case CUDA_R_32F: case CUDA_C_32F: case CUDA_R_32I: scalar=4; break;
     case CUDA_R_64F: case CUDA_C_64F: scalar=8; break;
 #endif
-    default: return CUBLAS_STATUS_NOT_SUPPORTED;
+    default: return 0;
     }
     if (ct == CUDA_C_32F || ct == CUDA_C_64F) scalar *= 2;
-    return gemm(&call, handle, alpha, beta, scalar);
+    return scalar;
+}
+cublasStatus_t cublasGemmEx(cublasHandle_t handle, cublasOperation_t ta, cublasOperation_t tb,
+    int m, int n, int k, const void *alpha, const void *a, cudaDataType_t at, int lda,
+    const void *b, cudaDataType_t bt, int ldb, const void *beta, void *c, cudaDataType_t ct,
+    int ldc, remu_gemm_compute_t compute, cublasGemmAlgo_t algo)
+{
+    struct remu_compat_call call = {.operation=BLAS_GEMM_EX,.arg={ptr_id(handle),ta,tb,m,n,k,ptr_id(a),at,lda,ptr_id(b),bt,ldb,ptr_id(c),ct,ldc,compute,algo}};
+    size_t scalar=gemm_scalar_size(compute,ct);
+    return scalar?gemm(&call,handle,alpha,beta,scalar,NULL):CUBLAS_STATUS_NOT_SUPPORTED;
+}
+cublasStatus_t cublasSgemmStridedBatched(cublasHandle_t handle, cublasOperation_t ta, cublasOperation_t tb,
+    int m,int n,int k,const float *alpha,const float *a,int lda,long long stride_a,
+    const float *b,int ldb,long long stride_b,const float *beta,float *c,int ldc,long long stride_c,int count)
+{
+    struct remu_compat_call call={.operation=BLAS_SGEMM_STRIDED_BATCHED,
+        .arg={ptr_id(handle),ta,tb,m,n,k,ptr_id(a),0,lda,ptr_id(b),0,ldb,ptr_id(c),0,ldc,0,0,0,0,count}};
+    struct remu_blas_strides strides={stride_a,stride_b,stride_c};
+    return gemm(&call,handle,alpha,beta,sizeof(float),&strides);
+}
+cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t handle,cublasOperation_t ta,cublasOperation_t tb,
+    int m,int n,int k,const void *alpha,const void *a,cudaDataType_t at,int lda,long long stride_a,
+    const void *b,cudaDataType_t bt,int ldb,long long stride_b,const void *beta,void *c,cudaDataType_t ct,
+    int ldc,long long stride_c,int count,remu_gemm_compute_t compute,cublasGemmAlgo_t algo)
+{
+    struct remu_compat_call call={.operation=BLAS_GEMM_STRIDED_BATCHED_EX,
+        .arg={ptr_id(handle),ta,tb,m,n,k,ptr_id(a),at,lda,ptr_id(b),bt,ldb,ptr_id(c),ct,ldc,compute,algo,0,0,count}};
+    struct remu_blas_strides strides={stride_a,stride_b,stride_c};
+    size_t scalar=gemm_scalar_size(compute,ct);
+    return scalar?gemm(&call,handle,alpha,beta,scalar,&strides):CUBLAS_STATUS_NOT_SUPPORTED;
 }

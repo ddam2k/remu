@@ -66,17 +66,16 @@ class BlasLt:
         self.call("cublasLtDestroy", self.handle)
 
 
-def test_matmul():
-    # Native CUDA 10.2 on Tegra X1 supports in-place Lt GEMM. Modern CUDA
-    # additionally supports separate C and D buffers and the fused bias epilogue.
+def test_matmul(fused=False):
     legacy = int(torch.version.cuda.split(".")[0]) < 11
     torch.manual_seed(123)
     m, n, k = 16, 16, 16
     a, b = torch.randn(m, k), torch.randn(k, n)
     bias = torch.randn(m)
     ga, gb = a.t().contiguous().cuda(), b.t().contiguous().cuda()
-    gc = torch.empty(n, m, device="cuda")
-    gd = gc if legacy else torch.empty_like(gc)
+    initial = torch.randn(m, n)
+    gc = initial.t().contiguous().cuda()
+    gd = gc if legacy and not fused else torch.empty_like(gc)
     gbias = bias.cuda()
     lt = BlasLt(legacy)
     try:
@@ -88,9 +87,11 @@ def test_matmul():
         bd = lt.create("MatrixLayout", 0, k, n, k)
         cd = lt.create("MatrixLayout", 0, m, n, m)
         pref = lt.create("MatmulPreference")
-        if not legacy:
+        if fused:
             lt.set("MatmulDesc", op, 7, C.c_int(4))  # CUBLASLT_EPILOGUE_BIAS
             lt.set("MatmulDesc", op, 8, C.c_void_p(gbias.data_ptr()))
+            if legacy:
+                lt.set("MatmulPreference", pref, 11, C.c_uint32(4))  # EPILOGUE_MASK
         lt.set("MatmulPreference", pref, 1, C.c_size_t(0 if legacy else 1 << 20))
         results = (Heuristic * 8)()
         count = C.c_int()
@@ -103,8 +104,8 @@ def test_matmul():
         ids = (C.c_int * 32)()
         lt.call("cublasLtMatmulAlgoGetIds", lt.handle, lt.compute, 0, 0, 0, 0, 0, len(ids), ids, C.byref(count))
         assert count.value > 0
-        initial = Algorithm()
-        lt.call("cublasLtMatmulAlgoInit", lt.handle, lt.compute, 0, 0, 0, 0, 0, algo_id, C.byref(initial))
+        initialized_algo = Algorithm()
+        lt.call("cublasLtMatmulAlgoInit", lt.handle, lt.compute, 0, 0, 0, 0, 0, algo_id, C.byref(initialized_algo))
         tile = C.c_uint32()
         lt.call("cublasLtMatmulAlgoConfigGetAttribute", C.byref(result.algo), 1, C.byref(tile), C.sizeof(tile), C.byref(written))
         lt.call("cublasLtMatmulAlgoConfigSetAttribute", C.byref(result.algo), 1, C.byref(tile), C.sizeof(tile))
@@ -112,19 +113,24 @@ def test_matmul():
         lt.call("cublasLtMatmulAlgoCheck", lt.handle, op, ad, bd, cd, cd, C.byref(result.algo), C.byref(check))
         assert check.state == 0
         workspace = torch.empty(max(result.workspace, check.workspace), dtype=torch.uint8, device="cuda")
-        alpha, beta = C.c_float(1), C.c_float(0)
+        alpha, beta = C.c_float(0.75), C.c_float(0.5)
+        stream = torch.cuda.Stream()
+        torch.cuda.synchronize()
         lt.call("cublasLtMatmul", lt.handle, op, C.byref(alpha), ga.data_ptr(), ad, gb.data_ptr(), bd,
                 C.byref(beta), gc.data_ptr(), cd, gd.data_ptr(), cd, C.byref(result.algo), workspace.data_ptr(),
-                workspace.numel(), 0)
-        torch.cuda.synchronize()
-        expected = a @ b
-        if not legacy:
+                workspace.numel(), stream.cuda_stream)
+        stream.synchronize()
+        expected = 0.75 * (a @ b) + 0.5 * initial
+        if fused:
             expected += bias[:, None]
         torch.testing.assert_close(gd.t().cpu(), expected, rtol=0.005, atol=0.001)
-        print(f"PASS: cuBLASLt heuristic, algorithm configuration and {'GEMM' if legacy else 'bias GEMM'}", flush=True)
+        if gd is not gc:
+            torch.testing.assert_close(gc.t().cpu(), initial)
+        print(f"PASS: cuBLASLt heuristic, algorithm configuration and {'bias GEMM' if fused else 'GEMM'}", flush=True)
     finally:
         lt.close()
 
 
 if __name__ == "__main__":
     test_matmul()
+    test_matmul(fused=True)
