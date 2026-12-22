@@ -426,6 +426,9 @@ impl Network {
 }
 #[derive(Args)]
 struct Start {
+    /// Guest CPU architecture (ARM64 uses the direct-boot QEMU backend).
+    #[arg(long, value_enum, default_value = "x86_64")]
+    architecture: api::Architecture,
     #[arg(long)]
     node: Option<String>,
     /// Registered node that owns the boot files; copy them to the selected node.
@@ -1153,6 +1156,7 @@ impl Client {
                     .into();
                 }
                 request.boot = Some(Boot {
+                    architecture: start.architecture,
                     disk,
                     autostart: start
                         .autostart

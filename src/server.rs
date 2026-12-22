@@ -1,4 +1,6 @@
 pub(crate) mod artifacts;
+#[cfg(target_arch = "aarch64")]
+mod arm64;
 mod console_ws;
 mod forwards;
 mod ingress;
@@ -57,8 +59,9 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::{Notify, watch};
+use tokio::runtime::Handle;
 #[cfg(target_arch = "x86_64")]
-use tokio::{runtime::Handle, sync::Semaphore};
+use tokio::sync::Semaphore;
 
 const CONSOLE_CAPACITY: usize = 256 << 10;
 #[cfg(target_arch = "x86_64")]
@@ -285,12 +288,10 @@ pub async fn serve(
     token: Option<PathBuf>,
     iso_root: Option<PathBuf>,
 ) -> Result<()> {
-    ensure!(
-        cfg!(target_arch = "x86_64"),
-        "VM hosting requires x86-64 Linux; use --role networkonly on this node"
-    );
     #[cfg(target_arch = "x86_64")]
     kvm::open()?;
+    #[cfg(target_arch = "aarch64")]
+    arm64::available()?;
     serve_node(listen, root, token, iso_root, false).await
 }
 
@@ -671,6 +672,9 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         return Err(bad("network configuration is managed by the cluster"));
     }
     boot::validate(boot).map_err(bad)?;
+    validate_host_boot(boot).map_err(|error| conflict(&error.to_string()))?;
+    #[cfg(target_arch = "aarch64")]
+    arm64::validate_request(&request).map_err(bad)?;
     net::validate(&request, boot.no_network).map_err(bad)?;
     if let Some(entry) = app.0.guests.lock().unwrap().get(id) {
         return Ok((
@@ -724,7 +728,15 @@ async fn create(AxState(app): AxState<App>, headers: HeaderMap, body: Bytes) -> 
         .into_response())
 }
 
-#[cfg(target_arch = "x86_64")]
+fn validate_host_boot(boot: &api::Boot) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    let native = api::Architecture::X86_64;
+    #[cfg(target_arch = "aarch64")]
+    let native = api::Architecture::Aarch64;
+    ensure!(boot.architecture == native, "guest architecture does not match this node");
+    Ok(())
+}
+
 fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>)> {
     if app.0.network_only {
         return Err(conflict("VM hosting is disabled on this networkonly node"));
@@ -883,7 +895,11 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
         .spawn(move || {
             let _ = worker.worker.set(thread::current());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                work(&inner, &worker, request, lans, &runtime)
+                #[cfg(target_arch = "x86_64")]
+                let result = work(&inner, &worker, request, lans, &runtime);
+                #[cfg(target_arch = "aarch64")]
+                let result = arm64::work(&inner, &worker, request, lans, &runtime);
+                result
             }));
             let error = match result {
                 Ok(Ok(())) => None,
@@ -897,11 +913,6 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
         return Err(internal(error));
     }
     Ok((guest, entry))
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn start_guest(_app: &App, _request: Request, _id: &str) -> Http<(Guest, Arc<Entry>)> {
-    Err(conflict("VM hosting requires x86-64 Linux"))
 }
 
 async fn pause(
@@ -1318,6 +1329,9 @@ async fn unmount_iso(
 }
 
 async fn change_media(entry: Arc<Entry>, path: String) -> Http<Json<Guest>> {
+    if cfg!(target_arch = "aarch64") {
+        return Err(conflict("ARM64 backend does not support CD-ROM media changes"));
+    }
     let (reply, receive) = tokio::sync::oneshot::channel();
     {
         let mut state = entry.state.lock().unwrap();

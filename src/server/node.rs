@@ -56,8 +56,8 @@ pub(super) async fn tcp_probe(
     let (route, receipt) = RoutedTcp::new(ProxyStream::Local(server), probe.port);
     {
         let mut state = entry.state.lock().unwrap();
-        if state.info.state != VmState::Running {
-            return Err(conflict("VM is not running"));
+        if state.info.state != VmState::Running || state.info.lan.is_none() {
+            return Err(conflict("VM is not running with a LAN interface"));
         }
         state.routed.push_back(route);
     }
@@ -218,7 +218,7 @@ pub(super) async fn resources(
     Ok(Json(NodeSample {
         instance: app.0.instance.clone(),
         network_only: false,
-        container_vms: true,
+        container_vms: cfg!(target_arch = "x86_64"),
         total,
         memory_available_mib: memory_mib("MemAvailable:").map_err(internal)?,
         disk_free_bytes,
@@ -261,6 +261,7 @@ pub(super) async fn inspect(
 ) -> Http<Json<DiskDemand>> {
     app.auth(&headers)?;
     boot::validate(&boot).map_err(bad)?;
+    super::validate_host_boot(&boot).map_err(|error| conflict(&error.to_string()))?;
     crate::gpu::available(&boot.gpu_devices).map_err(|error| conflict(&format!("{error:#}")))?;
     if boot.dxg_proxy {
         crate::dxg::available().map_err(|error| conflict(&format!("{error:#}")))?;
@@ -313,6 +314,11 @@ pub(super) async fn inspect(
     }
     let path = Path::new(&boot.disk);
     let volumes = app.0.store.root.join("volumes");
+    if boot.architecture == crate::api::Architecture::Aarch64
+        && crate::disk::overlay::is_overlay(&volumes, path)
+    {
+        return Err(conflict("ARM64 requires a plain RAW disk"));
+    }
     if !boot.overlay_base.is_empty() || crate::disk::overlay::is_overlay(&volumes, path) {
         if boot.create_disk_gib != 0 {
             return Err(bad("overlays use the overlay size field"));

@@ -46,6 +46,24 @@ pub(crate) fn validate_gpu_config(
 }
 
 pub fn validate(b: &Boot) -> Result<()> {
+    if b.architecture == crate::api::Architecture::Aarch64 {
+        ensure!(
+            !b.kernel.is_empty() && b.no_network,
+            "ARM64 currently requires an explicit kernel and no_network"
+        );
+        ensure!(
+            b.bios.is_empty() && b.cdrom.is_empty() && b.seed.is_empty()
+                && b.cloud_init.is_none() && !b.fast_boot && b.order == "disk"
+                && b.overlay_base.is_empty() && b.overlay_size_bytes.is_none()
+                && b.data_disks.is_empty() && !crate::rbd::is_uri(&b.disk)
+                && (b.disk.is_empty() || b.disk_controller == "virtio-blk")
+                && b.autostart.is_none() && b.container_env.is_none()
+                && b.gpu_devices.is_empty() && !b.dxg_proxy && b.shared_folder.is_empty()
+                && !b.file_transfer && !b.guest_agent && !b.graphics && !b.serial_log
+                && !b.free_page_reporting && !b.memory_stats && !b.debug_firmware,
+            "ARM64 direct boot currently supports only a kernel, optional initrd, RAW virtio disk, and serial console"
+        );
+    }
     validate_gpu_config(
         &b.gpu_devices, b.dxg_proxy, b.dxg_vram_max_mib, b.dxg_vram_fixed_mib,
         b.free_page_reporting,
@@ -252,7 +270,8 @@ pub fn validate(b: &Boot) -> Result<()> {
 }
 
 pub fn can_snapshot(b: &Boot) -> bool {
-    b.gpu_devices.is_empty()
+    b.architecture == crate::api::Architecture::X86_64
+        && b.gpu_devices.is_empty()
         && (!b.dxg_proxy || crate::dxg::snapshot_available())
         && b.shared_folder.is_empty()
         && !b.file_transfer

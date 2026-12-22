@@ -223,9 +223,26 @@ impl Autostart {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Architecture {
+    #[default]
+    #[value(name = "x86_64")]
+    X86_64,
+    Aarch64,
+}
+
+impl Architecture {
+    fn is_x86_64(&self) -> bool {
+        *self == Self::X86_64
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Boot {
+    #[serde(skip_serializing_if = "Architecture::is_x86_64")]
+    pub architecture: Architecture,
     pub disk: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gpu_devices: Vec<String>,
@@ -291,6 +308,7 @@ pub struct Boot {
 impl Default for Boot {
     fn default() -> Self {
         Self {
+            architecture: Architecture::X86_64,
             disk: String::new(),
             gpu_devices: Vec::new(),
             dxg_proxy: false,
