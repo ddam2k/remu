@@ -62,7 +62,16 @@ sudo env REMU_CUDA_LIBRARY="$PWD/tools/cuda-proxy/libcuda.so.1" /tmp/cuda-probe
 
 ## ARM64 및 Jetson Nano 고려 사항
 
-GPU 워커 및 게스트 라이브러리의 C 코드는 64비트 Linux ABI와 동적 CUDA 로더를 사용한다. 장래 ARM64 VM 지원 시 같은 로컬 GPU 실행 구조를 사용할 수 있다. JetPack 4.6 계열의 CUDA 10.2 환경은 packed 커널 인자 API를 제공하므로 `cuFuncGetParamInfo`가 없는 경우에도 packed 버퍼를 이용한 커널 실행 경로를 사용할 수 있다. [JetPack 4.6.6](https://developer.nvidia.com/jetpack-sdk-466), [CUDA 10.2 Execution Control](https://docs.nvidia.com/cuda/archive/10.2/cuda-driver-api/group__CUDA__EXEC.html).
+ARM64 KVM은 `--dxg-proxy` 설정으로 VirtIO-MMIO GPU 장치를 추가하고 공유 memfd RAM과 VM별 로컬 CUDA 워커를 사용한다. Jetson Nano의 Tegra GPU에 접근할 수 있는 호스트에서 다음 환경을 설정한다. 게스트는 ARM64 Linux와 실행 커널에 맞는 `remu_dxg.ko` 모듈이 필요하다.
+
+```sh
+make -C tools/cuda-proxy
+export REMU_EXPERIMENTAL_DXG_PROXY=1
+export REMU_CUDA_DRIVER=/usr/lib/aarch64-linux-gnu/tegra/libcuda.so.1
+export REMU_CUDA_PROXY_WORKER="$PWD/tools/cuda-proxy/remu-cuda-worker"
+```
+
+JetPack 4.6 계열의 CUDA 10.2 환경은 packed 커널 인자 API를 제공하므로 `cuFuncGetParamInfo`가 없는 경우에도 packed 버퍼를 이용한 커널 실행 경로를 사용할 수 있다. [JetPack 4.6.6](https://developer.nvidia.com/jetpack-sdk-466), [CUDA 10.2 Execution Control](https://docs.nvidia.com/cuda/archive/10.2/cuda-driver-api/group__CUDA__EXEC.html).
 
 CUDA 10.2처럼 `cuFuncGetParamInfo`를 제공하지 않는 환경에선 `cuLaunchKernel`의 `extra` 인자로 CUDA packed parameter buffer를 제출한다.
 
@@ -71,7 +80,31 @@ sudo env REMU_CUDA_LIBRARY="$PWD/tools/cuda-proxy/libcuda.so.1" \
   REMU_CUDA_PACKED_ARGS=1 /tmp/cuda-probe
 ```
 
-ARM64 게스트 VMM 및 VirtIO 장치 연결은 추후 구현 대상이다. ARM64 워커와 라이브러리는 네이티브 컴파일을 사용하거나 대상 Linux sysroot를 갖춘 `aarch64-linux-gnu-gcc`로 `make CC=aarch64-linux-gnu-gcc`를 실행한다.
+ARM64 워커와 라이브러리는 네이티브 컴파일을 사용하거나 대상 Linux sysroot를 갖춘 `aarch64-linux-gnu-gcc`로 `make CC=aarch64-linux-gnu-gcc`를 실행한다. ARM64 CUDA VM에서는 메모리 스냅샷 및 WDDM VRAM 예약·제한을 사용할 수 없다. CUDA 13 Runtime/cuBLAS 호환 라이브러리는 Jetson Nano의 CUDA 10.2에서 사용할 수 없으므로 PyTorch는 명시적인 `torch.ops.remu_cuda.mm` 연산을 사용해 실제 GPU 행렬 곱을 시험한다.
+
+### Jetson Nano 검증
+
+게스트 커널 및 헤더의 버전이 일치해야 하며 `virtio_mmio`, `virtio_blk`, `crc32c_generic`, `ext4` 모듈을 포함하는 initramfs를 사용할 수 있다. Jetson Nano에서 다음 명령으로 두 512 MiB VM의 PTX 커널, 768 KiB 및 40 MiB 전송, 컨텍스트 동시 사용과 워커 회수를 검증한다.
+
+```sh
+sudo python3 tools/cuda-proxy/test-vm.py \
+  --kernel /fixtures/vmlinuz --module-file /fixtures/remu_dxg.ko \
+  --guest-initrd /fixtures/initramfs.cpio.gz --busybox /bin/busybox \
+  --remud "$PWD/target/release/remud" \
+  --driver /usr/lib/aarch64-linux-gnu/tegra/libcuda.so.1 \
+  --packed-only --memory-mib 512
+```
+
+PyTorch 시험에는 ARM64 Python과 PyTorch가 설치된 ext4 RAW 이미지가 필요하다. 이미지에는 `/usr/lib/wsl`, `/dev`, `/proc`, `/sys`, `/tmp` 디렉터리를 준비한다. 위 명령에서 메모리 설정을 1536 MiB로 변경하고 PyTorch 시험 옵션을 추가한다.
+
+```sh
+--pytorch-disk /fixtures/torch.raw --pytorch-python /usr/bin/python3 \
+--custom-only --memory-mib 1536
+```
+
+Jetson Nano 실기기에서 JetPack 4.6 (L4T R32.7.1), CUDA 10.2, NVIDIA Tegra X1, 게스트 Alpine Linux 6.12.123-0-virt로 검증했다. 2 vCPU/512 MiB VM 두 대의 packed PTX 실행, 768 KiB 및 40 MiB GPU 전송, 동시 컨텍스트 유지와 워커 회수가 통과했다. Jetson에서는 공유 스테이징 메모리가 pageable 모드로 동작했다.
+
+2 vCPU/1536 MiB ARM64 VM에서 Python 3.12 및 PyTorch 2.5.1 CPU 빌드의 `torch.ops.remu_cuda.mm` 사용자 정의 연산을 실행했다. 256×256과 1024×1024 FP32 행렬 곱의 직접 PTX 실행 및 동기화 시간은 각각 28.882 ms와 292.101 ms였으며 두 결과 모두 CPU `torch.mm`과 비교 검증을 통과했다. VM 종료 후 CUDA 워커도 회수되었다. 표준 `torch.cuda` 텐서 연산은 CUDA 10.2 호환 Runtime 계층의 추가 구현이 필요하다.
 
 ## 프로토콜
 
@@ -133,7 +166,7 @@ export REMU_CUDA_DRIVER=/usr/lib/wsl/lib/libcuda.so.1
 
 위 VM 시험 명령에 `--pytorch-disk /path/to/torch.raw --cuda-sdk /path/to/cuda-sdk --require-native-pytorch --native-only --native-ops`를 추가하면 표준 `torch.cuda`의 1024×1024 행렬 곱과 GPU 텐서 초기화, 덧셈, 행렬 곱을 검증한다. 원본 RAW 이미지는 임시 복제본으로 실행한다. `--native-only`를 생략하면 기존 `torch.ops.remu_cuda.mm` 사용자 정의 연산도 시험한다.
 
-node-b의 WSL2 VM에서 PyTorch 2.14.0+cu132로 표준 CUDA 텐서 연산이 통과했다. [실측 결과](../benchmarks/cuda-proxy-native-pytorch-20261221.md)를 참고한다. 기본 Driver API 빌드는 CUDA 13 SDK와 독립적으로 유지되며, Jetson Nano의 구형 CUDA Driver API 경로도 향후 검증할 수 있다.
+node-b의 WSL2 VM에서 PyTorch 2.14.0+cu132로 표준 CUDA 텐서 연산이 통과했다. [실측 결과](../benchmarks/cuda-proxy-native-pytorch-20261221.md)를 참고한다. 기본 Driver API 빌드는 CUDA 13 SDK와 독립적으로 유지되며 Jetson Nano에서도 위 packed 인자 CUDA Driver API 경로를 사용한다.
 
 ### 실행 중 CUDA 세션의 VRAM 스냅샷
 

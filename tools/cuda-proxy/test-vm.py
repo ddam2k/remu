@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import shlex
 import socket
@@ -23,16 +24,24 @@ def prepare(work, args):
     dxg = tools.parent / "dxg-proxy"
     module = work / "module"
     module.mkdir()
-    for file in ("Makefile", "remu_dxg.c"):
-        shutil.copy(dxg / file, module)
-    run("make", "-C", str(module), f"KDIR={args.headers}")
+    if args.module_file:
+        shutil.copy(args.module_file, module / "remu_dxg.ko")
+    else:
+        for file in ("Makefile", "remu_dxg.c"):
+            shutil.copy(dxg / file, module)
+        run("make", "-C", str(module), f"KDIR={args.headers}")
     if args.cuda_sdk:
         run("make", "-C", str(tools), "compat", f"CUDA_INCLUDE={args.cuda_sdk / 'include'}")
     else:
         run("make", "-C", str(tools))
     root = work / "root"
+    root.mkdir()
+    if args.guest_initrd:
+        from gzip import open as gzip_open
+        with gzip_open(args.guest_initrd, "rb") as archive:
+            run("cpio", "-id", "--quiet", cwd=root, input=archive.read())
     for directory in ("bin", "dev", "proc", "sys", "tmp"):
-        (root / directory).mkdir(parents=True)
+        (root / directory).mkdir(parents=True, exist_ok=True)
     shutil.copy(args.busybox, root / "bin/busybox")
     shutil.copy(module / "remu_dxg.ko", root)
     shutil.copy(tools / "libcuda.so.1", root)
@@ -50,6 +59,7 @@ def prepare(work, args):
 /bin/busybox mount -t devtmpfs devtmpfs /dev
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox modprobe virtio_mmio 2>/dev/null || true
 /bin/busybox insmod /remu_dxg.ko || exit 1
 export REMU_CUDA_LIBRARY=/libcuda.so.1
 export REMU_CUDA_HOLD_SECONDS=5
@@ -64,10 +74,12 @@ echo CUDA_PROXY_PARAMS_EXIT=$r
 /bin/busybox sleep 2
 /bin/busybox poweroff -f
 """)
+    if args.packed_only:
+        init.write_text(init.read_text().replace("/cuda-probe\nr=$?\necho CUDA_PROXY_PARAMS_EXIT=$r\n", ""))
     if args.vram_snapshot and not args.pytorch_disk:
         init.write_text(init.read_text().replace("export REMU_CUDA_LIBRARY=", "export REMU_CUDA_SNAPSHOT_PROBE=1\nexport REMU_CUDA_LIBRARY="))
     if args.pytorch_disk:
-        (root / "torch").mkdir()
+        (root / "torch").mkdir(exist_ok=True)
         wsl = root / "usr/lib/wsl"
         (wsl / "lib").mkdir(parents=True)
         shutil.copy(tools / ("libcuda-compat.so.1" if args.cuda_sdk else "libcuda.so.1"), wsl / "lib/libcuda.so.1")
@@ -84,6 +96,10 @@ bb=/bin/busybox
 "$bb" mount -t sysfs sysfs /sys
 "$bb" mkdir -p /dev/shm
 "$bb" mount -t tmpfs tmpfs /dev/shm
+"$bb" modprobe virtio_mmio 2>/dev/null || true
+"$bb" modprobe virtio_blk 2>/dev/null || true
+"$bb" modprobe crc32c_generic 2>/dev/null || true
+"$bb" modprobe ext4 2>/dev/null || true
 "$bb" insmod /remu_dxg.ko
 "$bb" mount -t ext4 -o ro,noload /dev/vda /torch
 "$bb" mount -o bind /usr/lib/wsl /torch/usr/lib/wsl
@@ -102,6 +118,8 @@ echo PYTORCH_NATIVE_EXIT=$?
 """
         if args.native_ops:
             torch_init = torch_init.replace("--size 1024", "--size 1024 --native-ops")
+        if args.custom_only:
+            torch_init = torch_init[:torch_init.index("if [ -f /usr/lib/wsl/lib/libremu-cuda-compat.so ];")]
         if args.vram_snapshot:
             torch_init += """LD_PRELOAD=/usr/lib/wsl/lib/libremu-cuda-compat.so "$bb" chroot /torch /usr/bin/python3.14 /usr/lib/wsl/gpu_pytorch_cuda_snapshot.py
 echo PYTORCH_SNAPSHOT_EXIT=$?
@@ -132,10 +150,17 @@ echo PYTORCH_CUSTOM_EXIT=$?
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("kernel", "headers", "busybox", "remud"):
+    for name in ("kernel", "busybox", "remud"):
         parser.add_argument("--" + name, required=True, type=Path)
+    module = parser.add_mutually_exclusive_group(required=True)
+    module.add_argument("--headers", type=Path)
+    module.add_argument("--module-file", type=Path, help="prebuilt remu_dxg.ko matching the guest kernel")
+    parser.add_argument("--guest-initrd", type=Path, help="gzip cpio containing guest kernel modules")
+    parser.add_argument("--packed-only", action="store_true", help="test packed argument launches on CUDA drivers before 12.4")
+    parser.add_argument("--custom-only", action="store_true", help="run the explicit PyTorch CUDA proxy operator only")
+    parser.add_argument("--memory-mib", type=int, help="VM memory in MiB")
     parser.add_argument("--driver", default="libcuda.so.1")
-    parser.add_argument("--pytorch-disk", type=Path, help="ext4 RAW test image with Python 3.14 and CUDA PyTorch")
+    parser.add_argument("--pytorch-disk", type=Path, help="ext4 RAW test image with Python and PyTorch")
     parser.add_argument("--pytorch-python", default="/usr/bin/python3.14", help="Python interpreter inside the PyTorch test image")
     parser.add_argument("--work-dir", type=Path, help="create a new test directory beneath this existing directory")
     parser.add_argument("--cuda-sdk", type=Path, help="native CUDA SDK include/ and lib/ directories for Runtime/cuBLAS compatibility")
@@ -147,6 +172,11 @@ def main():
     parser.add_argument("--cold-snapshot", action="store_true", help="stop a PyTorch VM, restore its full snapshot, and resume its original CUDA tensors")
     parser.add_argument("--cold-clones", type=int, choices=(1, 2), default=1, help="restore one or two VMs from the captured CUDA snapshot; two VMs test memory isolation at identical GPU addresses")
     args = parser.parse_args()
+    architecture = platform.machine()
+    if architecture == "aarch64" and (args.vram_snapshot or args.cold_snapshot):
+        parser.error("ARM64 CUDA proxy does not support VM GPU snapshots")
+    if args.custom_only and (not args.pytorch_disk or args.require_native_pytorch or args.native_only or args.native_ops or args.vram_snapshot or args.cold_snapshot):
+        parser.error("--custom-only requires --pytorch-disk and excludes native and snapshot tests")
     if args.require_native_pytorch and not args.pytorch_disk:
         parser.error("--require-native-pytorch requires --pytorch-disk")
     if args.native_only and not args.require_native_pytorch:
@@ -219,11 +249,13 @@ def main():
             for number in range(1 if torch_disk else 2):
                 vm = "vm-" + uuid.uuid4().hex
                 body = {"name": f"cuda-proxy-{number}", "boot": {
-                    "kernel": str(args.kernel), "initrd": initrd,
+                    "architecture": architecture, "kernel": str(args.kernel), "initrd": initrd,
                     "append": "console=ttyS0 rdinit=/init panic=-1", "memory_mib": 2048,
                     "cpus": 2, "dxg_proxy": True, "no_network": True}}
                 if torch_disk:
                     body["boot"].update(disk=str(torch_disk), disk_controller="virtio-blk", memory_mib=4096)
+                if args.memory_mib:
+                    body["boot"]["memory_mib"] = args.memory_mib
                 request("/v1/vms", body, {"x-remu-vm-id": vm, "x-remu-node-instance": resources["instance"]})
                 guests.append(vm)
             if args.cold_snapshot:
@@ -383,7 +415,8 @@ def main():
                 assert state == "stopped", (vm, state)
                 if torch_disk:
                     native = "PYTORCH_NATIVE_EXIT=0" in log
-                    print(f"Native torch.cuda test: {'PASS' if native else 'FAIL (see VM log)'}", flush=True)
+                    if not args.custom_only:
+                        print(f"Native torch.cuda test: {'PASS' if native else 'FAIL (see VM log)'}", flush=True)
                     if args.vram_snapshot:
                         assert "PYTORCH_SNAPSHOT_EXIT=0" in log, log[-6000:]
                         assert "PASS: PyTorch CUDA matrix multiplication resumed after VRAM restore" in log
@@ -393,18 +426,21 @@ def main():
                         assert log.count("PASS: PyTorch remu_cuda::mm CUDA computation") == 2, log[-3000:]
                         print("PASS: PyTorch custom operator, actual CUDA matrix multiplication", flush=True)
                     continue
-                assert "CUDA_PROXY_PACKED_EXIT=0" in log and "CUDA_PROXY_PARAMS_EXIT=0" in log, vm
-                assert log.count("PASS: pre-init driver version and supported entry point query") == 2, vm
-                assert log.count("PASS: CUDA GPU kernel executed and results verified") == 2, vm
-                assert log.count("PASS: 768 KiB CUDA roundtrip") == 2, vm
-                assert log.count("PASS: 40 MiB CUDA staging boundary roundtrip") == 2, vm
+                launches = 1 if args.packed_only else 2
+                assert "CUDA_PROXY_PACKED_EXIT=0" in log, vm
+                if not args.packed_only:
+                    assert "CUDA_PROXY_PARAMS_EXIT=0" in log, vm
+                assert log.count("PASS: pre-init driver version and supported entry point query") == launches, vm
+                assert log.count("PASS: CUDA GPU kernel executed and results verified") == launches, vm
+                assert log.count("PASS: 768 KiB CUDA roundtrip") == launches, vm
+                assert log.count("PASS: 40 MiB CUDA staging boundary roundtrip") == launches, vm
                 if args.vram_snapshot:
-                    assert log.count("PASS: 40 MiB legacy CUDA VRAM snapshot restored") == 2, vm
-                assert log.count("PASS: CUDA module and context released") == 2, vm
-                print(f"PASS {vm}: both launch forms, transfers and GPU computation", flush=True)
+                    assert log.count("PASS: 40 MiB legacy CUDA VRAM snapshot restored") == launches, vm
+                assert log.count("PASS: CUDA module and context released") == launches, vm
+                print(f"PASS {vm}: CUDA launches, transfers and GPU computation", flush=True)
             if not torch_disk:
                 assert concurrent, "VM contexts did not overlap"
-                print("PASS: concurrent CUDA contexts in two WSL2 REMu guests", flush=True)
+                print("PASS: concurrent CUDA contexts in two REMu guests", flush=True)
                 if args.vram_snapshot:
                     print("PASS: 40 MiB legacy VRAM snapshot and restore in both guests", flush=True)
             # Worker processes are children of the vCPU threads that start them.

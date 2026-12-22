@@ -60,11 +60,13 @@ pub fn validate(b: &Boot) -> Result<()> {
                 && (b.disk.is_empty() || b.disk_controller == "virtio-blk")
                 && (b.no_network || b.nic == "virtio-net")
                 && b.autostart.is_none() && b.container_env.is_none()
-                && b.gpu_devices.is_empty() && !b.dxg_proxy && b.shared_folder.is_empty()
+                && b.gpu_devices.is_empty() && b.shared_folder.is_empty()
                 && !b.file_transfer && !b.graphics && !b.serial_log
                 && !b.free_page_reporting && !b.memory_stats && !b.debug_firmware,
             "ARM64 supports Linux direct boot or UEFI RAW disk boot, virtio-net and serial console"
         );
+        ensure!(!b.dxg_proxy || (b.dxg_vram_max_mib == 0 && b.dxg_vram_fixed_mib == 0),
+            "ARM64 CUDA proxy does not support DXG VRAM reservation/limits");
     }
     validate_gpu_config(
         &b.gpu_devices, b.dxg_proxy, b.dxg_vram_max_mib, b.dxg_vram_fixed_mib,
@@ -274,7 +276,7 @@ pub fn validate(b: &Boot) -> Result<()> {
 pub fn can_snapshot(b: &Boot) -> bool {
     if b.architecture == crate::api::Architecture::Aarch64 {
         return !b.kernel.is_empty() && !b.disk.is_empty() && (b.no_network || b.nic == "virtio-net") && !b.guest_agent
-            && b.disk_controller == "virtio-blk" && b.overlay_base.is_empty()
+            && !b.dxg_proxy && b.disk_controller == "virtio-blk" && b.overlay_base.is_empty()
             && !crate::rbd::is_uri(&b.disk);
     }
     b.architecture == crate::api::Architecture::X86_64
@@ -1029,6 +1031,23 @@ mod rbd_tests {
         boot.dxg_vram_max_mib = 2048;
         assert!(validate(&boot).is_ok());
         boot.dxg_proxy = false;
+        assert!(validate(&boot).is_err());
+    }
+
+    #[test]
+    fn arm64_cuda_proxy_accepts_shared_ram_without_gpu_snapshots_or_vram_limits() {
+        let mut boot = Boot {
+            architecture: crate::api::Architecture::Aarch64,
+            kernel: "vmlinuz".into(),
+            disk: "test.raw".into(),
+            disk_controller: "virtio-blk".into(),
+            no_network: true,
+            dxg_proxy: true,
+            ..Boot::default()
+        };
+        validate(&boot).unwrap();
+        assert!(!can_snapshot(&boot));
+        boot.dxg_vram_max_mib = 32;
         assert!(validate(&boot).is_err());
     }
 

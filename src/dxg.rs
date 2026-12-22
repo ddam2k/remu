@@ -22,6 +22,7 @@ use worker::Worker;
 pub(crate) const HEADER: usize = 16;
 pub(crate) const MAX_MESSAGE: usize = 256 * 1024;
 pub(crate) const PCI_ID: u8 = 31 << 3;
+pub(crate) const VIRTIO_ID: u32 = 0xff00;
 const BAR_SIZE: u32 = 32;
 const VERSION: u32 = 1;
 const FENCE_BASE: u64 = 128 << 30;
@@ -36,7 +37,6 @@ const CHANGE_VIDEO_MEMORY_RESERVATION: u32 = 0xc0204716;
 const MIB: u64 = 1024 * 1024;
 
 pub(crate) fn available() -> Result<()> {
-    ensure!(cfg!(target_arch = "x86_64"), "GPU proxy VMM requires x86-64");
     ensure!(
         std::env::var_os("REMU_EXPERIMENTAL_DXG_PROXY").as_deref() == Some("1".as_ref()),
         "experimental DXG proxy requires REMU_EXPERIMENTAL_DXG_PROXY=1"
@@ -46,6 +46,7 @@ pub(crate) fn available() -> Result<()> {
     if let Some(path) = cuda::worker_path() {
         cuda::available(&path)?;
     } else {
+        ensure!(cfg!(target_arch = "x86_64"), "ARM64 GPU proxy requires a local CUDA worker");
         ensure!(
             std::path::Path::new("/dev/dxg").exists(),
             "WSL /dev/dxg is unavailable"
@@ -84,6 +85,19 @@ pub(crate) enum Backend {
 }
 
 impl Backend {
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn open_cuda() -> Result<Self> {
+        available()?;
+        let path = cuda::worker_path().context("ARM64 GPU proxy requires a local CUDA worker")?;
+        Ok(Self::Cuda(cuda::Proxy::new(path)?))
+    }
+
+    pub(crate) fn reset(&mut self) {
+        if let Self::Cuda(proxy) = self {
+            proxy.reset();
+        }
+    }
+
     pub(crate) fn request(&mut self, packet: &mut [u8], memory: &Memory) {
         match self {
             Self::Dxg(proxy) => proxy.request(packet, memory),
@@ -148,7 +162,7 @@ impl Device {
         p32(&mut pci, 0, 0x103f1af4);
         p32(&mut pci, 0x10, 0xc601);
         // Private experimental legacy VirtIO device type, 0xff00.
-        p32(&mut pci, 0x2c, 0xff001af4);
+        p32(&mut pci, 0x2c, VIRTIO_ID << 16 | 0x1af4);
         pci[4] = 5;
         pci[0xb] = 0x12;
         pci[0x3c] = 10;
@@ -209,9 +223,8 @@ impl Device {
             && width == 1
             && write
             && value == 0
-            && let Backend::Cuda(proxy) = &mut self.proxy
         {
-            proxy.reset();
+            self.proxy.reset();
         }
         let result = self.queue.io(
             Kind::Dxg,

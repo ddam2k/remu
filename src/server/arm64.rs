@@ -169,6 +169,7 @@ struct Peripheral {
     kind: Kind,
     transport: Transport,
     network: Option<net::Network>,
+    gpu: Option<crate::dxg::Backend>,
     mac: [u8; 6],
 }
 
@@ -211,10 +212,11 @@ impl Peripheral {
             0x000 => 0x7472_6976,
             0x004 => 1,
             0x008 => {
-                if matches!(self.kind, Kind::Block) {
-                    2
-                } else {
-                    1
+                match self.kind {
+                    Kind::Block => 2,
+                    Kind::Network => 1,
+                    Kind::Dxg => crate::dxg::VIRTIO_ID,
+                    _ => unreachable!("unsupported ARM64 MMIO peripheral"),
                 }
             }
             0x00c => 0x554d_4552,
@@ -259,11 +261,7 @@ impl Peripheral {
             }
             0x040 => {
                 if write && value != 0 {
-                    let queues = if matches!(self.kind, Kind::Block) {
-                        1
-                    } else {
-                        2
-                    };
+                    let queues = if matches!(self.kind, Kind::Network) { 2 } else { 1 };
                     ensure!(
                         t.queue < queues,
                         "invalid virtio MMIO queue index {}",
@@ -282,7 +280,16 @@ impl Peripheral {
                     legacy(8, 4, value, write)
                 }
             }
-            0x050 if write => legacy(16, 2, value, true),
+            0x050 if write => {
+                if let Some(gpu) = &mut self.gpu {
+                    if value == 0 {
+                        t.device.dxg_requests(ram, 4, gpu);
+                    }
+                    0
+                } else {
+                    legacy(16, 2, value, true)
+                }
+            }
             0x060 => u32::from(t.device.interrupt),
             0x064 if write => {
                 t.device.interrupt &= !(value as u8);
@@ -291,6 +298,9 @@ impl Peripheral {
             0x070 => {
                 let result = legacy(18, 1, value, write);
                 if write && value == 0 {
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.reset();
+                    }
                     // Linux sets the guest page size when probing the MMIO
                     // transport, before registering and resetting the device.
                     *t = Transport {
@@ -584,6 +594,8 @@ pub(super) fn work(
                 board::RAM_BASE,
                 &images.ram,
             )?
+        } else if boot.dxg_proxy {
+            Memory::contiguous_shared(boot.memory_mib as usize * (1 << 20), board::RAM_BASE)?
         } else {
             Memory::contiguous(boot.memory_mib as usize * (1 << 20), board::RAM_BASE)?
         };
@@ -620,6 +632,7 @@ pub(super) fn work(
             kind: Kind::Block,
             transport: Transport::default(),
             network: None,
+            gpu: None,
             mac: [0; 6],
         })];
         for port in &lans {
@@ -627,7 +640,19 @@ pub(super) fn work(
                 kind: Kind::Network,
                 transport: Transport::default(),
                 network: Some(net::Network::lan(port.clone())?),
+                gpu: None,
                 mac: port.mac(),
+            }));
+        }
+        if boot.dxg_proxy {
+            ensure!(board::VIRTIO_SPI + (devices.len() as u32) < board::VSOCK_SPI,
+                "ARM64 GPU proxy exceeds the available VirtIO interrupt slots");
+            devices.push(Some(Peripheral {
+                kind: Kind::Dxg,
+                transport: Transport::default(),
+                network: None,
+                gpu: Some(crate::dxg::Backend::open_cuda()?),
+                mac: [0; 6],
             }));
         }
         let mut uart = Uart::default();

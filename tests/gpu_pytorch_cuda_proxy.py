@@ -3,6 +3,7 @@
 import argparse
 import ctypes as C
 import os
+import struct
 import time
 
 import torch
@@ -45,6 +46,7 @@ class Driver:
     def __init__(self, library):
         self.lib = C.CDLL(library)
         self.bind("cuInit", C.c_uint)
+        self.bind("cuDriverGetVersion", C.POINTER(C.c_int))
         self.bind("cuDeviceGetName", C.c_char_p, C.c_int, C.c_int)
         self.bind("cuDevicePrimaryCtxRetain", C.POINTER(C.c_void_p), C.c_int)
         self.bind("cuDevicePrimaryCtxRelease_v2", C.c_int)
@@ -60,6 +62,9 @@ class Driver:
         self.bind("cuLaunchKernel", C.c_void_p, *([C.c_uint] * 7), C.c_void_p,
                   C.POINTER(C.c_void_p), C.POINTER(C.c_void_p))
         self.call("cuInit", 0)
+        version = C.c_int()
+        self.call("cuDriverGetVersion", C.byref(version))
+        self.packed_args = version.value < 12040
         name = C.create_string_buffer(256)
         self.call("cuDeviceGetName", name, len(name), 0)
         print(f"GPU: {name.value.decode()}", flush=True)
@@ -109,11 +114,18 @@ class Driver:
             a, b, out = pointers
             for pointer, tensor in zip((a, b), (left, right)):
                 self.call("cuMemcpyHtoD_v2", pointer, tensor.data_ptr(), tensor.numel() * tensor.element_size())
-            dimensions = [C.c_uint32(rows), C.c_uint32(cols), C.c_uint32(inner)]
-            args = (C.c_void_p * 6)(*[C.addressof(arg) for arg in [a, b, out, *dimensions]])
+            args = extra = None
+            if self.packed_args:
+                parameters = struct.pack("<QQQIII", a.value, b.value, out.value, rows, cols, inner)
+                packed = C.create_string_buffer(parameters)
+                length = C.c_size_t(len(parameters))
+                extra = (C.c_void_p * 5)(1, C.addressof(packed), 2, C.addressof(length), None)
+            else:
+                dimensions = [C.c_uint32(rows), C.c_uint32(cols), C.c_uint32(inner)]
+                args = (C.c_void_p * 6)(*[C.addressof(arg) for arg in [a, b, out, *dimensions]])
             start = time.monotonic()
             self.call("cuLaunchKernel", self.function, (cols + 15) // 16, (rows + 15) // 16, 1,
-                      16, 16, 1, 0, None, args, None)
+                      16, 16, 1, 0, None, args, extra)
             self.call("cuCtxSynchronize")
             print(f"CUDA matmul kernel {rows}x{inner}x{cols}: {(time.monotonic() - start)*1000:.3f} ms", flush=True)
             self.call("cuMemcpyDtoH_v2", output.data_ptr(), out, output.numel() * output.element_size())

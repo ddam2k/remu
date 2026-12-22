@@ -98,6 +98,14 @@ impl Memory {
         Ok(memory)
     }
 
+    #[cfg(any(target_arch = "aarch64", test))]
+    pub(crate) fn contiguous_shared(len: usize, guest_base: u64) -> Result<Self> {
+        ensure!(guest_base.checked_add(len as u64).is_some(), "guest RAM address overflow");
+        let mut memory = Self::new_shared(len, &[])?;
+        memory.guest_base = Some(guest_base);
+        Ok(memory)
+    }
+
     #[cfg(target_arch = "aarch64")]
     pub(crate) fn contiguous_from(len: usize, guest_base: u64, source: &File) -> Result<Self> {
         ensure!(guest_base.checked_add(len as u64).is_some(), "guest RAM address overflow");

@@ -107,6 +107,7 @@ fn tree(
     nics: usize,
     uefi: bool,
     agent: bool,
+    cuda: bool,
 ) -> Vec<u8> {
     let mut fdt = Fdt::default();
     fdt.begin("");
@@ -199,7 +200,7 @@ fn tree(
         fdt.string("clock-names", "apb_pclk");
         fdt.end();
     }
-    for index in 0..=nics {
+    for index in 0..=nics + usize::from(cuda) {
         if index == 0 && !block {
             continue;
         }
@@ -280,6 +281,7 @@ pub(crate) fn load(memory: &mut Memory, boot: &Boot, nics: usize) -> Result<(u64
             nics,
             true,
             boot.guest_agent,
+            boot.dxg_proxy,
         );
         ensure!(
             memory.write(RAM_BASE, &dt),
@@ -329,6 +331,7 @@ pub(crate) fn load(memory: &mut Memory, boot: &Boot, nics: usize) -> Result<(u64
         nics,
         false,
         boot.guest_agent,
+        boot.dxg_proxy,
     );
     ensure!(memory.write(dtb, &dt), "device tree does not fit guest RAM");
     Ok((entry, dtb))
@@ -341,7 +344,8 @@ mod tests {
 
     #[test]
     fn arm64_memory_and_device_tree_use_the_same_physical_layout() -> Result<()> {
-        let mut ram = Memory::contiguous(256 << 20, RAM_BASE)?;
+        let mut ram = Memory::contiguous_shared(256 << 20, RAM_BASE)?;
+        assert!(ram.shared_fd().is_some());
         assert_eq!(ram.slots(), vec![(RAM_BASE, 0, 256 << 20, false)]);
         assert!(ram.offset(0, 1).is_none());
         assert!(ram.offset(UART_BASE, 4).is_none());
@@ -353,6 +357,7 @@ mod tests {
             true,
             1,
             false,
+            true,
             true,
         );
         assert_eq!(
@@ -372,6 +377,7 @@ mod tests {
             "uart@9000000",
             "virtio_mmio@a000000",
             "virtio_mmio@a000200",
+            "virtio_mmio@a000400",
             "virtio_mmio@a010000",
         ] {
             assert!(dt.windows(node.len()).any(|bytes| bytes == node.as_bytes()));

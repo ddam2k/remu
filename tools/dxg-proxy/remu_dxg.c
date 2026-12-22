@@ -683,7 +683,7 @@ static int dxg_open(struct inode *inode, struct file *file)
 		client.opens++;
 	}
 	mutex_unlock(&client.lock);
-	return ret;
+	return ret ? ret : nonseekable_open(inode, file);
 }
 
 static int dxg_release(struct inode *inode, struct file *file)
@@ -732,7 +732,6 @@ static const struct file_operations dxg_fops = {
 	.open = dxg_open,
 	.release = dxg_release,
 	.unlocked_ioctl = dxg_ioctl,
-	.llseek = no_llseek,
 };
 
 static int dxg_probe(struct virtio_device *vdev)
