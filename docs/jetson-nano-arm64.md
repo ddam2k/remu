@@ -29,7 +29,7 @@ KVM 활성화에 따른 `CONFIG_PREEMPT_NOTIFIERS` 변경은 커널 모듈의 AB
 
 전용 커널 빌드의 WireGuard, nvgpu, overlay, br_netfilter, ip_tables, iptable_nat, zram 모듈을 `Module.symvers`와 대조한 결과 심볼 CRC 불일치는 없었습니다. 두 번째 후보를 선택한 후 반복 재부팅이 보고되었습니다. 기본 커널로 복구한 뒤 검사한 시스템 로그에는 전용 커널의 시작 기록이 없었고 `/sys/fs/pstore`도 비어 있었습니다. 이 시기에 LAN 케이블이 빠져 있었으므로 SSH 접속 실패만으로 부팅 실패의 원인을 확정할 수 없습니다.
 
-현재 extlinux의 기본 항목은 `primary`이며, 전용 커널과 initramfs를 기존 부트로더 DTB로 부팅하는 `remu-kvm-stockdtb`와 수정된 실제 DTB로 부팅하는 `remu-kvm-livedtb`를 별도 진단 항목으로 구성했습니다. 기존 커널의 `CONFIG_KEXEC` 지원을 이용한 전용 커널, 실제 DTB, initramfs의 메모리 로드와 언로드 검사도 통과했습니다. 일회성 kexec 실행 후 전원을 다시 켜면 기본 `primary` 항목을 선택할 수 있습니다. 후보에서 `/dev/kvm`, VGIC 및 ARM64 게스트 실행을 추가 검증해야 합니다.
+현재 extlinux의 기본 항목은 `primary`이며, 전용 커널과 initramfs를 기존 부트로더 DTB로 부팅하는 `remu-kvm-stockdtb`와 수정된 실제 DTB로 부팅하는 `remu-kvm-livedtb`를 별도 진단 항목으로 구성했습니다. 기존 커널의 `CONFIG_KEXEC` 지원을 이용한 전용 커널, 실제 DTB, initramfs의 메모리 로드와 언로드 검사도 통과했습니다. 첫 번째 `systemctl kexec` 실행은 systemd 237이 `/sbin/kexec`를 호출하는 특성 때문에 일반 재부팅으로 전환되었습니다. 해당 실행 파일을 임시 설치하여 재시도한 결과 pstore에 `kexec_core: Starting new kernel` 및 보조 CPU 종료 기록이 남았으나 이후 기본 커널로 다시 부팅했습니다. kexec를 통한 후보 커널 부팅은 검증하지 못했으며 전용 부트로더 진단 항목을 직접 선택해 `/dev/kvm`, VGIC 및 ARM64 게스트 실행을 검사해야 합니다.
 
 ## 실행
 
