@@ -483,7 +483,12 @@ int remu_compat_dispatch(struct remu_compat_session **session, unsigned char *bo
     s->driver = driver;
     if (call->operation >= DNN_VERSION) {
 #ifdef REMU_CUDNN_COMPAT
-        return remu_cudnn_dispatch(&s->cudnn,s,call,size-REMU_COMPAT_HEADER,has_context);
+        uint64_t arg0=call->arg[0],arg1=call->arg[1],arg2=call->arg[2],arg3=call->arg[3];
+        int result=remu_cudnn_dispatch(&s->cudnn,s,call,size-REMU_COMPAT_HEADER,has_context);
+        if (getenv("REMU_CUDNN_TRACE"))
+            fprintf(stderr,"REMu cuDNN RPC %u status %u (args %llu,%llu,%llu,%llu)\n",call->operation,call->result,
+                (unsigned long long)arg0,(unsigned long long)arg1,(unsigned long long)arg2,(unsigned long long)arg3);
+        return result;
 #else
         return 1;
 #endif

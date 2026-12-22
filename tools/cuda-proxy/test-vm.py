@@ -90,7 +90,7 @@ echo CUDA_PROXY_PARAMS_EXIT=$r
         if args.cuda_sdk:
             library = "libremu-cuda-cudnn-compat.so" if args.cudnn_sdk else "libremu-cuda-compat.so"
             shutil.copy(tools / library, wsl / "lib/libremu-cuda-compat.so")
-        for name in ("gpu_pytorch.py", "gpu_pytorch_cuda_proxy.py", "gpu_pytorch_cuda_snapshot.py", "gpu_pytorch_cuda_cold_snapshot.py", "gpu_pytorch_cnn.py"):
+        for name in ("gpu_pytorch.py", "gpu_pytorch_cuda_proxy.py", "gpu_pytorch_cuda_snapshot.py", "gpu_pytorch_cuda_cold_snapshot.py", "gpu_pytorch_cnn.py", "gpu_pytorch_resnet.py", "gpu_pytorch_cudnn_graph.py"):
             shutil.copy(tools.parent.parent / "tests" / name, wsl)
         torch_init = """#!/bin/busybox sh
 set -e
@@ -125,6 +125,14 @@ echo PYTORCH_NATIVE_EXIT=$?
         if args.cnn_training:
             torch_init += """LD_PRELOAD=/usr/lib/wsl/lib/libremu-cuda-compat.so TORCH_CUDNN_V8_API_DISABLED=1 REMU_CUDA_TRACE_MISSING=1 "$bb" chroot /torch /usr/bin/python3.14 /usr/lib/wsl/gpu_pytorch_cnn.py
 echo PYTORCH_CNN_EXIT=$?
+"""
+        if args.resnet_training:
+            if os.environ.get("REMU_CUDNN_TRACE"):
+                torch_init += "export REMU_CUDNN_TRACE=1\n"
+            torch_init += """LD_PRELOAD=/usr/lib/wsl/lib/libremu-cuda-compat.so REMU_CUDA_TRACE_MISSING=1 "$bb" chroot /torch /usr/bin/python3.14 /usr/lib/wsl/gpu_pytorch_resnet.py
+echo PYTORCH_RESNET_EXIT=$?
+LD_PRELOAD=/usr/lib/wsl/lib/libremu-cuda-compat.so "$bb" chroot /torch /usr/bin/python3.14 /usr/lib/wsl/gpu_pytorch_cudnn_graph.py
+echo PYTORCH_GRAPH_EXIT=$?
 """
         if args.custom_only:
             torch_init = torch_init[:torch_init.index("if [ -f /usr/lib/wsl/lib/libremu-cuda-compat.so ];")]
@@ -175,6 +183,7 @@ def main():
     parser.add_argument("--cuda-sdk", type=Path, help="native CUDA SDK include/ and lib/ directories for Runtime/cuBLAS compatibility")
     parser.add_argument("--cudnn-sdk", type=Path, help="native cuDNN SDK include/ and lib/ directories")
     parser.add_argument("--cnn-training", action="store_true", help="validate cuDNN convolution training against CPU results")
+    parser.add_argument("--resnet-training", action="store_true", help="validate ResNet-18 training and BatchNorm with native cuDNN")
     parser.add_argument("--reuse-pytorch-disk", action="store_true", help="use an already disposable RAW test image, mounted read-only inside the VM")
     parser.add_argument("--require-native-pytorch", action="store_true", help="fail if torch.cuda cannot initialize")
     parser.add_argument("--native-only", action="store_true", help="run only the standard torch.cuda test")
@@ -185,8 +194,8 @@ def main():
     args = parser.parse_args()
     if args.cudnn_sdk and not args.cuda_sdk:
         parser.error("--cudnn-sdk requires --cuda-sdk")
-    if args.cnn_training and (not args.cudnn_sdk or not args.require_native_pytorch or args.vram_snapshot or args.cold_snapshot):
-        parser.error("--cnn-training requires --cudnn-sdk and --require-native-pytorch without snapshots")
+    if (args.cnn_training or args.resnet_training) and (not args.cudnn_sdk or not args.require_native_pytorch or args.vram_snapshot or args.cold_snapshot):
+        parser.error("CNN and ResNet training require --cudnn-sdk and --require-native-pytorch without snapshots")
     architecture = platform.machine()
     if architecture == "aarch64" and (args.vram_snapshot or args.cold_snapshot):
         parser.error("ARM64 CUDA proxy does not support VM GPU snapshots")
@@ -426,7 +435,7 @@ def main():
                 print("PASS: restored CUDA worker reaped", flush=True)
                 return
             concurrent = False
-            deadline = time.monotonic() + (300 if torch_disk else 180)
+            deadline = time.monotonic() + (900 if args.resnet_training else 300 if torch_disk else 180)
             while time.monotonic() < deadline:
                 results = []
                 logs = []
@@ -456,6 +465,16 @@ def main():
                         for direction in ("forward", "backward-data", "backward-filter"):
                             assert f"REMu cuDNN convolution {direction} completed" in worker_log, worker_log[-6000:]
                         print("PASS: native cuDNN CNN training and host convolution calls", flush=True)
+                    if args.resnet_training:
+                        assert "PYTORCH_RESNET_EXIT=0" in log, log[-6000:]
+                        assert "PASS: ResNet-18 forward, backward, SGD, BatchNorm statistics and inference" in log, log[-6000:]
+                        worker_log = (work / "remud.log").read_text()
+                        for operation in ("forward-training", "backward", "inference"):
+                            assert f"REMu cuDNN BatchNorm {operation} completed" in worker_log, worker_log[-6000:]
+                        assert "PYTORCH_GRAPH_EXIT=0" in log, log[-6000:]
+                        assert "PASS: cuDNN backend convolution graph and GPU result" in log, log[-6000:]
+                        assert "REMu cuDNN graph execution completed" in worker_log, worker_log[-6000:]
+                        print("PASS: ResNet training, BatchNorm and host cuDNN calls", flush=True)
                     if args.vram_snapshot:
                         assert "PYTORCH_SNAPSHOT_EXIT=0" in log, log[-6000:]
                         assert "PASS: PyTorch CUDA matrix multiplication resumed after VRAM restore" in log

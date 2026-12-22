@@ -28,13 +28,25 @@ enum remu_compat_operation {
     DNN_SET_STREAM, DNN_GET_STREAM, DNN_SET_TENSOR, DNN_GET_TENSOR,
     DNN_SET_FILTER, DNN_GET_FILTER, DNN_SET_CONVOLUTION, DNN_SET_GROUP,
     DNN_SET_MATH, DNN_GET_MATH, DNN_ALGORITHM_COUNT, DNN_ALGORITHMS,
-    DNN_WORKSPACE, DNN_CONVOLUTION, DNN_SCALE_SIZE, DNN_BIAS
+    DNN_WORKSPACE, DNN_CONVOLUTION, DNN_SCALE_SIZE, DNN_BIAS,
+    DNN_BACKEND_INITIALIZE, DNN_BACKEND_FINALIZE, DNN_BACKEND_SET, DNN_BACKEND_GET,
+    DNN_BACKEND_EXECUTE, DNN_BN_DERIVE, DNN_BN_FORWARD, DNN_BN_INFERENCE, DNN_BN_BACKWARD,
+    DNN_BN_FORWARD_EX, DNN_BN_BACKWARD_EX, DNN_BN_FORWARD_WORKSPACE, DNN_BN_BACKWARD_WORKSPACE,
+    DNN_BN_RESERVE_SIZE
 };
-enum remu_dnn_object_kind { DNN_HANDLE = 1, DNN_TENSOR, DNN_FILTER, DNN_CONV };
+enum remu_dnn_object_kind { DNN_HANDLE = 1, DNN_TENSOR, DNN_FILTER, DNN_CONV, DNN_BACKEND };
 enum remu_dnn_direction { DNN_FORWARD = 1, DNN_BACKWARD_DATA, DNN_BACKWARD_FILTER };
 #define REMU_DNN_MAX_DIMS 8
 struct remu_dnn_dims {
     int32_t first[REMU_DNN_MAX_DIMS], second[REMU_DNN_MAX_DIMS], third[REMU_DNN_MAX_DIMS];
+};
+struct remu_dnn_bn {
+    uint64_t handle, x_desc, x, y_desc, y, dy_desc, dy, dx_desc, dx, param_desc;
+    uint64_t scale, bias, running_mean, running_variance, saved_mean, saved_inv_variance;
+    uint64_t dscale, dbias, workspace, workspace_size, reserve, reserve_size;
+    uint32_t mode, ops;
+    double average, epsilon;
+    unsigned char alpha[8], beta[8], alpha_param[8], beta_param[8];
 };
 /* Implemented by the existing libcuda proxy. Returns a CUDA Driver result;
  * call.result is the real Runtime/cuBLAS API result on successful transport. */

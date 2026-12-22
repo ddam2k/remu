@@ -1,6 +1,7 @@
 /* Native cuDNN objects are owned by a single CUDA worker. Guest handles are
  * session-local identifiers. Only GPU addresses and fixed-width data cross RPC. */
 #include "cudnn_service.h"
+#include "cudnn_backend.h"
 #include <cudnn.h>
 #include <dlfcn.h>
 #include <stdio.h>
@@ -13,6 +14,7 @@ struct dnn_object {
     enum remu_dnn_object_kind kind;
     void *native;
     cudnnDataType_t data_type;
+    cudnnBackendDescriptorType_t backend_type;
     struct dnn_object *next;
 };
 struct remu_cudnn_session {
@@ -43,6 +45,12 @@ static cudnnStatus_t create_object(struct remu_cudnn_session *s,struct dnn_objec
     CREATE(DNN_TENSOR,cudnnTensorDescriptor_t,cudnnCreateTensorDescriptor)
     CREATE(DNN_FILTER,cudnnFilterDescriptor_t,cudnnCreateFilterDescriptor)
     CREATE(DNN_CONV,cudnnConvolutionDescriptor_t,cudnnCreateConvolutionDescriptor)
+    case DNN_BACKEND: {
+        cudnnBackendDescriptor_t native=NULL;
+        cudnnStatus_t status=DNN(cudnnBackendCreateDescriptor,object->backend_type,&native);
+        object->native=native;
+        return status;
+    }
     default: return CUDNN_STATUS_BAD_PARAM;
     }
 #undef CREATE
@@ -55,6 +63,7 @@ static cudnnStatus_t destroy_object(struct remu_cudnn_session *s,struct dnn_obje
     case DNN_TENSOR: return DNN(cudnnDestroyTensorDescriptor,object->native);
     case DNN_FILTER: return DNN(cudnnDestroyFilterDescriptor,object->native);
     case DNN_CONV: return DNN(cudnnDestroyConvolutionDescriptor,object->native);
+    case DNN_BACKEND: return DNN(cudnnBackendDestroyDescriptor,object->native);
     default: return CUDNN_STATUS_BAD_PARAM;
     }
 }
@@ -66,6 +75,129 @@ static unsigned scale_size(const struct dnn_object *object)
     case CUDNN_DATA_FLOAT: case CUDNN_DATA_HALF: case CUDNN_DATA_BFLOAT16: return sizeof(float);
     default: return 0;
     }
+}
+
+static uint64_t native_id(struct remu_cudnn_session *s,void *pointer,enum remu_dnn_object_kind kind)
+{
+    for (struct dnn_object *object=s->objects;object;object=object->next)
+        if (object->native==pointer && object->kind==kind) return object->id;
+    return 0;
+}
+
+static int backend_attribute(struct remu_cudnn_session *s,struct dnn_object *object,
+    struct remu_compat_call *call,size_t payload)
+{
+    cudnnBackendAttributeName_t name=ARG(1);
+    cudnnBackendAttributeType_t type=ARG(2);
+    uint64_t count=ARG(3);
+    size_t width=remu_backend_element_size(type);
+    if (!width || count>REMU_COMPAT_PAYLOAD/width || payload!=count*width) return 0;
+    if (type==CUDNN_TYPE_VOID_PTR && !remu_backend_device_pointer_attr(name)) {
+        call->result=CUDNN_STATUS_NOT_SUPPORTED; return 0;
+    }
+    enum remu_dnn_object_kind kind=type==CUDNN_TYPE_HANDLE?DNN_HANDLE:
+        type==CUDNN_TYPE_BACKEND_DESCRIPTOR?DNN_BACKEND:0;
+    /* Native getAttribute expects pre-created output descriptors for descriptor
+     * arrays. Translate those IDs as well as all input handle arrays. */
+    union { void *pointers[REMU_COMPAT_PAYLOAD/sizeof(void *)]; unsigned char bytes[REMU_COMPAT_PAYLOAD]; } values;
+    memcpy(values.bytes,call->payload,payload);
+    if (kind && (call->operation==DNN_BACKEND_SET || kind==DNN_BACKEND)) {
+        for (size_t i=0;i<count;++i) {
+            uint64_t id;
+            memcpy(&id,call->payload+i*sizeof(id),sizeof(id));
+            struct dnn_object *child=find(s,id,kind);
+            if (!child) return 0;
+            values.pointers[i]=child->native;
+        }
+    }
+    if (call->operation==DNN_BACKEND_SET)
+        RETURN(cudnnBackendSetAttribute,object->native,name,type,(int64_t)count,count?values.bytes:NULL);
+    int64_t actual=0;
+    call->result=DNN(cudnnBackendGetAttribute,object->native,name,type,(int64_t)count,&actual,count?values.bytes:NULL);
+    if (call->result) return 0;
+    if (actual<0) { call->result=CUDNN_STATUS_INTERNAL_ERROR; return 0; }
+    size_t returned=(uint64_t)actual<count?(size_t)actual:(size_t)count;
+    if (kind) {
+        for (size_t i=0;i<returned;++i) {
+            uint64_t id=native_id(s,values.pointers[i],kind);
+            if (!id && values.pointers[i]) { call->result=CUDNN_STATUS_NOT_SUPPORTED; return 0; }
+            memcpy(call->payload+i*sizeof(id),&id,sizeof(id));
+        }
+    } else memcpy(call->payload,values.bytes,returned*width);
+    ARG(0)=actual;
+    return 0;
+}
+
+static int batchnorm(struct remu_cudnn_session *s,struct remu_compat_call *call,size_t payload)
+{
+    struct remu_dnn_bn bn;
+    if (payload!=sizeof(bn)) return 0;
+    memcpy(&bn,call->payload,sizeof(bn));
+    if (bn.ops!=CUDNN_BATCHNORM_OPS_BN) { call->result=CUDNN_STATUS_NOT_SUPPORTED; return 0; }
+    struct dnn_object *handle=find(s,bn.handle,DNN_HANDLE),*x=find(s,bn.x_desc,DNN_TENSOR);
+    struct dnn_object *y=find(s,bn.y_desc,DNN_TENSOR),*dy=find(s,bn.dy_desc,DNN_TENSOR);
+    struct dnn_object *dx=find(s,bn.dx_desc,DNN_TENSOR),*param=find(s,bn.param_desc,DNN_TENSOR);
+    if (!handle || !x || (bn.y_desc && !y) || (bn.dy_desc && !dy) || (bn.dx_desc && !dx) ||
+        (bn.param_desc && !param)) return 0;
+    void *h=handle->native,*xd=x->native,*yd=y?y->native:NULL,*dyd=dy?dy->native:NULL;
+    void *dxd=dx?dx->native:NULL,*pd=param?param->native:NULL;
+    cudnnBatchNormMode_t mode=bn.mode;
+    cudnnBatchNormOps_t ops=bn.ops;
+    size_t size;
+#define P(field) ((void *)(uintptr_t)bn.field)
+    switch (call->operation) {
+    case DNN_BN_FORWARD_WORKSPACE:
+        if (!yd || !pd) return 0;
+        call->result=DNN(cudnnGetBatchNormalizationForwardTrainingExWorkspaceSize,h,mode,ops,xd,NULL,yd,pd,NULL,&size);
+        if (!call->result) ARG(0)=size;
+        return 0;
+    case DNN_BN_BACKWARD_WORKSPACE:
+        if (!dyd || !dxd || !pd) return 0;
+        call->result=DNN(cudnnGetBatchNormalizationBackwardExWorkspaceSize,h,mode,ops,xd,yd,dyd,NULL,dxd,pd,NULL,&size);
+        if (!call->result) ARG(0)=size;
+        return 0;
+    case DNN_BN_RESERVE_SIZE:
+        call->result=DNN(cudnnGetBatchNormalizationTrainingExReserveSpaceSize,h,mode,ops,NULL,xd,&size);
+        if (!call->result) ARG(0)=size;
+        return 0;
+    case DNN_BN_FORWARD:
+        if (!yd || !pd) return 0;
+        call->result=DNN(cudnnBatchNormalizationForwardTraining,h,mode,bn.alpha,bn.beta,xd,P(x),yd,P(y),pd,
+            P(scale),P(bias),bn.average,P(running_mean),P(running_variance),bn.epsilon,P(saved_mean),P(saved_inv_variance));
+        break;
+    case DNN_BN_FORWARD_EX:
+        if (!yd || !pd) return 0;
+        call->result=DNN(cudnnBatchNormalizationForwardTrainingEx,h,mode,ops,bn.alpha,bn.beta,xd,P(x),NULL,NULL,yd,P(y),pd,
+            P(scale),P(bias),bn.average,P(running_mean),P(running_variance),bn.epsilon,P(saved_mean),P(saved_inv_variance),
+            NULL,P(workspace),bn.workspace_size,P(reserve),bn.reserve_size);
+        break;
+    case DNN_BN_INFERENCE:
+        if (!yd || !pd) return 0;
+        call->result=DNN(cudnnBatchNormalizationForwardInference,h,mode,bn.alpha,bn.beta,xd,P(x),yd,P(y),pd,
+            P(scale),P(bias),P(running_mean),P(running_variance),bn.epsilon);
+        break;
+    case DNN_BN_BACKWARD:
+        if (!dyd || !dxd || !pd) return 0;
+        call->result=DNN(cudnnBatchNormalizationBackward,h,mode,bn.alpha,bn.beta,bn.alpha_param,bn.beta_param,
+            xd,P(x),dyd,P(dy),dxd,P(dx),pd,P(scale),P(dscale),P(dbias),bn.epsilon,P(saved_mean),P(saved_inv_variance));
+        break;
+    case DNN_BN_BACKWARD_EX:
+        if (!dyd || !dxd || !pd) return 0;
+        call->result=DNN(cudnnBatchNormalizationBackwardEx,h,mode,ops,bn.alpha,bn.beta,bn.alpha_param,bn.beta_param,
+            xd,P(x),yd,P(y),dyd,P(dy),NULL,NULL,dxd,P(dx),pd,P(scale),P(bias),P(dscale),P(dbias),
+            bn.epsilon,P(saved_mean),P(saved_inv_variance),NULL,P(workspace),bn.workspace_size,P(reserve),bn.reserve_size);
+        break;
+    }
+#undef P
+    if (!call->result) {
+        unsigned bit=call->operation==DNN_BN_INFERENCE?128u:
+            (call->operation==DNN_BN_BACKWARD || call->operation==DNN_BN_BACKWARD_EX)?64u:32u;
+        if (!(s->reported&bit)) {
+            fprintf(stderr,"REMu cuDNN BatchNorm %s completed\n",bit==128u?"inference":bit==64u?"backward":"forward-training");
+            s->reported|=bit;
+        }
+    }
+    return 0;
 }
 
 static int convolution(struct remu_cudnn_session *s,struct remu_compat_call *call,size_t payload)
@@ -155,6 +287,7 @@ int remu_cudnn_dispatch(struct remu_cudnn_session **session,struct remu_compat_s
         struct dnn_object *object=calloc(1,sizeof(*object));
         if (!object) { call->result=CUDNN_STATUS_ALLOC_FAILED; return 0; }
         object->kind=ARG(0);
+        object->backend_type=ARG(1);
         call->result=create_object(s,object);
         if (call->result) free(object);
         else { object->id=++s->next_id; object->next=s->objects; s->objects=object; ++s->count; ARG(0)=object->id; }
@@ -171,6 +304,8 @@ int remu_cudnn_dispatch(struct remu_cudnn_session **session,struct remu_compat_s
     }
     if (call->operation==DNN_ALGORITHMS || call->operation==DNN_WORKSPACE || call->operation==DNN_CONVOLUTION)
         return convolution(s,call,payload);
+    if (call->operation>=DNN_BN_FORWARD && call->operation<=DNN_BN_RESERVE_SIZE)
+        return batchnorm(s,call,payload);
     struct dnn_object *object=find(s,ARG(0),0);
     if (!object) return 0;
     struct remu_dnn_dims dims;
@@ -178,6 +313,36 @@ int remu_cudnn_dispatch(struct remu_cudnn_session **session,struct remu_compat_s
     cudnnDataType_t type;
     cudnnTensorFormat_t format;
     switch (call->operation) {
+    case DNN_BN_DERIVE: {
+        struct dnn_object *input=find(s,ARG(1),DNN_TENSOR);
+        if (object->kind!=DNN_TENSOR || !input) return 0;
+        call->result=DNN(cudnnDeriveBNTensorDescriptor,object->native,input->native,(cudnnBatchNormMode_t)ARG(2));
+        if (!call->result) {
+            struct remu_dnn_dims values;
+            call->result=DNN(cudnnGetTensorNdDescriptor,object->native,REMU_DNN_MAX_DIMS,&type,&count,values.first,values.second);
+            if (!call->result) object->data_type=type;
+        }
+        return 0;
+    }
+    case DNN_BACKEND_INITIALIZE:
+        if (object->kind==DNN_BACKEND) RETURN(cudnnBackendInitialize,object->native);
+        return 0;
+    case DNN_BACKEND_FINALIZE:
+        if (object->kind==DNN_BACKEND) RETURN(cudnnBackendFinalize,object->native);
+        return 0;
+    case DNN_BACKEND_SET:
+    case DNN_BACKEND_GET:
+        if (object->kind==DNN_BACKEND) return backend_attribute(s,object,call,payload);
+        return 0;
+    case DNN_BACKEND_EXECUTE: {
+        struct dnn_object *plan=find(s,ARG(1),DNN_BACKEND),*variant=find(s,ARG(2),DNN_BACKEND);
+        if (object->kind!=DNN_HANDLE || !plan || !variant) return 0;
+        call->result=DNN(cudnnBackendExecute,object->native,plan->native,variant->native);
+        if (!call->result && !(s->reported & 16u)) {
+            fprintf(stderr,"REMu cuDNN graph execution completed\n"); s->reported|=16u;
+        }
+        return 0;
+    }
     case DNN_SET_STREAM: {
         void *stream;
         if (object->kind!=DNN_HANDLE || !remu_compat_stream(compat,ARG(1),&stream)) return 0;
@@ -248,6 +413,7 @@ int remu_cudnn_dispatch(struct remu_cudnn_session **session,struct remu_compat_s
         if (!scalar || payload!=2*scalar) return 0;
         if (ARG(1)==0) RETURN(cudnnAddTensor,object->native,call->payload,a->native,PTR(4),call->payload+scalar,b->native,PTR(5));
         if (ARG(1)==1) RETURN(cudnnConvolutionBackwardBias,object->native,call->payload,a->native,PTR(4),call->payload+scalar,b->native,PTR(5));
+        if (ARG(1)==2) RETURN(cudnnTransformTensor,object->native,call->payload,a->native,PTR(4),call->payload+scalar,b->native,PTR(5));
         return 0;
     }
     default: call->result=CUDNN_STATUS_NOT_SUPPORTED; return 0;

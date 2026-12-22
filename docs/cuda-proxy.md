@@ -160,7 +160,7 @@ Jetson Nano Tegra X1 실기기에서 2 vCPU/2048 MiB ARM64 Linux 6.12.123 VM, CU
 - VM별 로컬 GPU 워커, 32 MiB 데이터 스테이징 및 커널 호출·동기화용 공유 제어 메모리
 - 지원 Driver API 부분집합의 `cuGetProcAddress` 함수 조회 및 초기화 전 드라이버 버전 조회
 
-선택적으로 CUDA 13 또는 CUDA 10.2 SDK 기반 Runtime/Driver 호환 라이브러리를 빌드할 수 있다. 이 경로에서는 PyTorch의 장치 조회, primary context, 스트림·이벤트, CUDA fatbin 로딩 및 커널 실행, FP32 cuBLAS 행렬 곱을 지원한다. CUDA 13 빌드는 GPU 가상 메모리 API도 제공한다. 별도 cuDNN 8/9 호환 빌드는 컨볼루션 순전파·역전파와 CNN 학습을 지원한다. CUDA Graph, IPC 메모리 공유, NCCL, cuDNN Graph API, BatchNorm 등 다른 cuDNN 연산 및 컨테이너 VM CUDA 런타임 자동 구성은 추가 구현 대상이다. 기존 DXG 방식의 GPU-P 기능은 [WSL GPU-P 문서](gpu-p-wsl.md)를 참고한다.
+선택적으로 CUDA 13 또는 CUDA 10.2 SDK 기반 Runtime/Driver 호환 라이브러리를 빌드할 수 있다. 이 경로에서는 PyTorch의 장치 조회, primary context, 스트림·이벤트, CUDA fatbin 로딩 및 커널 실행, FP32 cuBLAS 행렬 곱을 지원한다. CUDA 13 빌드는 GPU 가상 메모리 API도 제공한다. 별도 cuDNN 8/9 호환 빌드는 legacy 컨볼루션, cuDNN backend Graph API, BatchNorm 학습·추론 및 ResNet 학습을 지원한다. CUDA Graph, IPC 메모리 공유, NCCL, fused BatchNorm activation 등 다른 cuDNN 연산 및 컨테이너 VM CUDA 런타임 자동 구성은 추가 구현 대상이다. 기존 DXG 방식의 GPU-P 기능은 [WSL GPU-P 문서](gpu-p-wsl.md)를 참고한다.
 
 ## cuDNN CNN 학습
 
@@ -174,7 +174,7 @@ export REMU_CUDNN_LIBRARY=/path/to/cudnn/lib/libcudnn.so.9
 export LD_LIBRARY_PATH=/path/to/cudnn/lib:/path/to/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 ```
 
-Jetson에서는 `libcudnn.so.8`과 CUDA 10.2를 사용한다. 기존 `REMU_CUDA_DRIVER`, `REMU_CUDART_LIBRARY`, `REMU_CUBLAS_LIBRARY` 설정도 필요하다. 게스트의 `libcuda.so.1`에는 `libcuda-compat.so.1`을 사용하고, `libremu-cuda-cudnn-compat.so`를 `LD_PRELOAD`로 지정한다. PyTorch의 컨볼루션에는 cuDNN legacy API 경로를 사용하도록 게스트 환경에서 `TORCH_CUDNN_V8_API_DISABLED=1`을 지정한다.
+Jetson에서는 `libcudnn.so.8`과 CUDA 10.2를 사용한다. 기존 `REMU_CUDA_DRIVER`, `REMU_CUDART_LIBRARY`, `REMU_CUBLAS_LIBRARY` 설정도 필요하다. 게스트의 `libcuda.so.1`에는 `libcuda-compat.so.1`을 사용하고, `libremu-cuda-cudnn-compat.so`를 `LD_PRELOAD`로 지정한다. Legacy API 경로를 별도로 시험할 때는 `TORCH_CUDNN_V8_API_DISABLED=1`을 지정한다. ResNet 시험은 PyTorch의 기본 cuDNN 선택 경로를 사용한다.
 
 cuDNN 핸들, 텐서·필터·컨볼루션 디스크립터는 VM별 워커에서 관리한다. 게스트에는 세션별 식별자만 전달하며, 알고리즘과 작업 메모리 크기 조회, 스트림 연결, 컨볼루션 순전파, 입력 및 필터 역전파, bias 연산에 호스트 cuDNN을 사용한다. CPU 스칼라 조회에 필요한 page-locked 게스트 메모리는 `cudaHostAlloc`과 `cudaFreeHost`로 관리하고 CPU↔GPU 복사는 공유 스테이징으로 동기 전송한다. CUDA VM 스냅샷은 cuDNN 객체 상태가 생성된 세션에서 지원하지 않는다.
 
@@ -190,6 +190,25 @@ cuDNN 핸들, 텐서·필터·컨볼루션 디스크립터는 VM별 워커에서
 | --- | --- | --- | --- |
 | RTX 4060 Laptop GPU (WSL2) | x86-64, 2 vCPU, 4096 MiB | 13.2 / 9.24.0 | 2.14.0+cu132 |
 | Tegra X1 (Jetson Nano) | ARM64, 2 vCPU, 2048 MiB | 10.2 / 8.2.1 | 1.10.0 |
+
+### cuDNN Graph API 및 ResNet 학습
+
+Backend 디스크립터 생성·초기화·속성 설정 및 조회·finalize·execute·해제를 워커에서 실행한다. 핸들 및 중첩 디스크립터 배열은 VM별 식별자로 변환하고 variant pack에는 GPU 데이터 및 작업 메모리 주소를 사용한다. 4096바이트 이하의 속성 배열을 전달하며, 호스트 포인터와 임의의 콜백을 전달하는 속성은 지원하지 않는다.
+
+BatchNorm은 legacy 및 Ex 순전파 학습, 역전파, 추론, 디스크립터 파생, workspace 및 reserve space 크기 조회를 지원한다. Ex API는 `CUDNN_BATCHNORM_OPS_BN`을 사용하며, 별도 activation이나 add-activation 융합 연산은 추가 구현 대상이다.
+
+CNN 시험의 `--cnn-training` 대신 `--resnet-training`을 지정한다. `tests/gpu_pytorch_resnet.py`는 작은 이미지용 ResNet-18의 8개 residual block(초기 채널 8, 단계별 8/16/32/64), Conv2d, BatchNorm2d, ReLU, 평균 풀링 및 선형 분류기를 사용한다. 분류기는 기존 cuBLAS GEMM과 bias 덧셈으로 실행한다. 2×3×16×16 입력과 10개 클래스에 대해 SGD 두 단계의 출력, CrossEntropy 손실, gradient, 가중치 및 BatchNorm running statistics를 CPU와 비교하고 eval 추론까지 검증한다. 이후 `tests/gpu_pytorch_cudnn_graph.py`에서 PyTorch CUDA 텐서로 별도 backend convolution graph를 구성하고 GPU 출력과 CPU 결과를 비교한다.
+
+```sh
+--cudnn-sdk /path/to/cudnn-sdk --resnet-training --require-native-pytorch --native-only
+```
+
+| 호스트 GPU | CUDA / cuDNN / PyTorch | ResNet 학습 및 BatchNorm | Backend graph | SGD 손실 (1단계 → 2단계) |
+| --- | --- | --- | --- | --- |
+| RTX 4060 Laptop GPU (x86-64 WSL2 KVM) | 13.2 / 9.24.0 / 2.14.0+cu132 | PASS | PASS | 2.277527 → 1.633544 |
+| Jetson Nano Tegra X1 (ARM64 KVM) | 10.2 / 8.2.1 / 1.10.0 | PASS | PASS | 2.277527 → 1.633544 |
+
+두 환경 모두 `PYTORCH_RESNET_EXIT=0`, `PYTORCH_GRAPH_EXIT=0` 및 VM 종료 후 워커 회수를 확인했다. PC의 ResNet 컨볼루션은 PyTorch가 생성한 cuDNN backend graph로 실행되었으며, Jetson의 PyTorch 1.10.0은 legacy 컨볼루션을 사용했다. 두 장비에서 별도 backend graph 실행 및 BatchNorm 학습·역전파·추론의 호스트 워커 로그도 확인했다.
 
 ## node-b 실기 검증
 
