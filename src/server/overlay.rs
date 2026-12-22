@@ -194,29 +194,25 @@ fn name(cluster: &str, vni: u32, kind: char) -> String {
 
 fn link_kind(device: &str) -> Result<Option<String>> {
     let output = Command::new("ip")
-        .args(["-d", "link", "show", "dev", device])
+        .args(["-j", "-d", "link", "show", "dev", device])
         .output()?;
     if !output.status.success() {
         return Ok(None);
     }
-    let details = String::from_utf8(output.stdout)?;
-    let kind = details
-        .lines()
-        .skip(1)
-        .map(str::trim_start)
-        .find_map(|line| {
-            if line.starts_with("vxlan id ") {
-                Some("vxlan")
-            } else if line.starts_with("bridge forward_delay ") {
-                Some("bridge")
-            } else if line.starts_with("tun type tap ") {
-                Some("tap")
-            } else {
-                None
-            }
-        })
-        .unwrap_or("unknown");
-    Ok(Some(kind.to_owned()))
+    let links: Vec<Value> = serde_json::from_slice(&output.stdout)?;
+    let link = links.first().context("missing network link details")?;
+    Ok(Some(classify_link(link).to_owned()))
+}
+
+fn classify_link(link: &Value) -> &str {
+    let kind = link["linkinfo"]["info_kind"].as_str().unwrap_or("unknown");
+    // Linux 4.9 reports the TUN driver without IFLA_TUN_TYPE. A TAP
+    // is an Ethernet link, while a layer-3 TUN has a different link type.
+    if kind == "tun" && link["link_type"] == "ether" {
+        "tap"
+    } else {
+        kind
+    }
 }
 
 fn open_tap(name: &str) -> Result<File> {
@@ -406,6 +402,16 @@ mod tests {
     fn names_fit_linux_interface_limit() {
         assert!(name("cluster-xyz", 16_777_215, 'v').len() <= 15);
         assert_ne!(name("a", 1, 'v'), name("a", 2, 'v'));
+    }
+
+    #[test]
+    fn recognizes_tap_on_older_kernels() {
+        let tap = serde_json::json!({"link_type": "ether", "linkinfo": {"info_kind": "tun", "info_data": {}}});
+        assert_eq!(classify_link(&tap), "tap");
+        let tun = serde_json::json!({"link_type": "none", "linkinfo": {"info_kind": "tun"}});
+        assert_eq!(classify_link(&tun), "tun");
+        let veth = serde_json::json!({"link_type": "ether", "linkinfo": {"info_kind": "veth"}});
+        assert_eq!(classify_link(&veth), "veth");
     }
 
     #[test]
