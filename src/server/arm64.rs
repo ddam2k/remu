@@ -431,12 +431,22 @@ fn mmio(
     devices: &mut [Option<Peripheral>],
     uart: &mut Uart,
     firmware: Option<&mut firmware::Firmware>,
+    vsock: Option<&mut crate::vsock::Device>,
     start: Instant,
     address: u64,
     bytes: &mut [u8],
     write: bool,
 ) -> Result<()> {
     if firmware.is_some_and(|firmware| firmware.io(uart, address, bytes, write)) {
+        return Ok(());
+    }
+    if (board::VSOCK_BASE..board::VSOCK_BASE + board::VIRTIO_STRIDE).contains(&address) {
+        if let Some(vsock) = vsock {
+            return vsock.mmio_transport((address - board::VSOCK_BASE) as usize, bytes, write, ram);
+        }
+        if !write {
+            bytes.fill(0);
+        }
         return Ok(());
     }
     if (board::UART_BASE..board::UART_BASE + 32).contains(&address) {
@@ -510,6 +520,11 @@ pub(super) fn work(
             .map(|index| create_cpu(&vm, index, pc, dtb))
             .collect::<Result<Vec<_>>>()?;
         let _gic = create_gic(&vm)?;
+        let mut vsock = boot
+            .guest_agent
+            .then(crate::vsock::Device::new)
+            .transpose()?;
+        let mut vsock_irq = false;
         let mut devices = vec![disk.as_ref().map(|_| Peripheral {
             kind: Kind::Block,
             transport: Transport::default(),
@@ -544,6 +559,7 @@ pub(super) fn work(
                 .flatten()
                 .filter_map(|device| device.network.as_ref().map(net::Network::monitor))
                 .collect();
+            state.agent_cid = vsock.as_ref().map(crate::vsock::Device::cid);
             state.info.state = State::Running;
             entry.changed.notify_all();
         }
@@ -622,6 +638,10 @@ pub(super) fn work(
                 if let Some(firmware) = &mut firmware {
                     update_irq(&vm, board::RTC_SPI, firmware.poll()?, &mut rtc_irq)?;
                 }
+                if let Some(vsock) = &mut vsock {
+                    vsock.poll();
+                    update_irq(&vm, board::VSOCK_SPI, vsock.interrupt(), &mut vsock_irq)?;
+                }
                 for (index, device) in devices.iter_mut().enumerate() {
                     if let Some(device) = device {
                         if let Some(network) = &mut device.network {
@@ -658,6 +678,7 @@ pub(super) fn work(
                         &mut devices,
                         &mut uart,
                         firmware.as_mut(),
+                        vsock.as_mut(),
                         start,
                         address,
                         &mut reply[..len],
@@ -670,6 +691,7 @@ pub(super) fn work(
                             &mut devices,
                             &mut uart,
                             firmware.as_mut(),
+                            vsock.as_mut(),
                             start,
                             address,
                             &mut bytes,
@@ -683,6 +705,7 @@ pub(super) fn work(
                 waiting[index] = Some(reply);
             }
         });
+        entry.state.lock().unwrap().agent_cid = None;
         if let Some(firmware) = &mut firmware {
             firmware.flush()?;
         }

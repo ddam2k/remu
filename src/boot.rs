@@ -61,7 +61,7 @@ pub fn validate(b: &Boot) -> Result<()> {
                 && (b.no_network || b.nic == "virtio-net")
                 && b.autostart.is_none() && b.container_env.is_none()
                 && b.gpu_devices.is_empty() && !b.dxg_proxy && b.shared_folder.is_empty()
-                && !b.file_transfer && !b.guest_agent && !b.graphics && !b.serial_log
+                && !b.file_transfer && !b.graphics && !b.serial_log
                 && !b.free_page_reporting && !b.memory_stats && !b.debug_firmware,
             "ARM64 supports Linux direct boot or UEFI RAW disk boot, virtio-net and serial console"
         );

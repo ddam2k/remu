@@ -19,6 +19,8 @@ pub(crate) const FLASH_SIZE: u64 = 64 << 20;
 pub(crate) const FW_CFG_BASE: u64 = 0x0902_0000;
 pub(crate) const RTC_BASE: u64 = 0x0901_0000;
 pub(crate) const RTC_SPI: u32 = 2;
+pub(crate) const VSOCK_BASE: u64 = 0x0a01_0000;
+pub(crate) const VSOCK_SPI: u32 = 31;
 
 #[derive(Default)]
 struct Fdt {
@@ -104,6 +106,7 @@ fn tree(
     block: bool,
     nics: usize,
     uefi: bool,
+    agent: bool,
 ) -> Vec<u8> {
     let mut fdt = Fdt::default();
     fdt.begin("");
@@ -207,6 +210,13 @@ fn tree(
         fdt.cells("interrupts", &[0, VIRTIO_SPI + index as u32, 4]);
         fdt.end();
     }
+    if agent {
+        fdt.begin(&format!("virtio_mmio@{VSOCK_BASE:x}"));
+        fdt.string("compatible", "virtio,mmio");
+        fdt.reg(&[(VSOCK_BASE, VIRTIO_STRIDE)]);
+        fdt.cells("interrupts", &[0, VSOCK_SPI, 4]);
+        fdt.end();
+    }
     fdt.end();
     fdt.finish()
 }
@@ -261,7 +271,16 @@ fn kernel_image(path: &str, limit: usize) -> Result<Vec<u8>> {
 
 pub(crate) fn load(memory: &mut Memory, boot: &Boot, nics: usize) -> Result<(u64, u64)> {
     if boot.kernel.is_empty() && boot.firmware == "uefi" {
-        let dt = tree(memory.len as u64, boot.cpus, "", None, true, nics, true);
+        let dt = tree(
+            memory.len as u64,
+            boot.cpus,
+            "",
+            None,
+            true,
+            nics,
+            true,
+            boot.guest_agent,
+        );
         ensure!(
             memory.write(RAM_BASE, &dt),
             "UEFI device tree does not fit guest RAM"
@@ -309,6 +328,7 @@ pub(crate) fn load(memory: &mut Memory, boot: &Boot, nics: usize) -> Result<(u64
         !boot.disk.is_empty(),
         nics,
         false,
+        boot.guest_agent,
     );
     ensure!(memory.write(dtb, &dt), "device tree does not fit guest RAM");
     Ok((entry, dtb))
@@ -325,7 +345,16 @@ mod tests {
         assert_eq!(ram.slots(), vec![(RAM_BASE, 0, 256 << 20, false)]);
         assert!(ram.offset(0, 1).is_none());
         assert!(ram.offset(UART_BASE, 4).is_none());
-        let dt = tree(ram.len as u64, 4, "console=ttyS0", None, true, 1, false);
+        let dt = tree(
+            ram.len as u64,
+            4,
+            "console=ttyS0",
+            None,
+            true,
+            1,
+            false,
+            true,
+        );
         assert_eq!(
             u32::from_be_bytes(dt[0..4].try_into().unwrap()),
             0xd00d_feed
@@ -343,6 +372,7 @@ mod tests {
             "uart@9000000",
             "virtio_mmio@a000000",
             "virtio_mmio@a000200",
+            "virtio_mmio@a010000",
         ] {
             assert!(dt.windows(node.len()).any(|bytes| bytes == node.as_bytes()));
         }

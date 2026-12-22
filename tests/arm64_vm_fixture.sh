@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run on ARM64 with busybox-static, cpio, gzip, curl and CA certificates installed.
-# An optional matching Alpine linux-virt APK supplies all modules for UEFI tests (requires depmod).
+# An optional matching Alpine linux-virt APK supplies modules for UEFI/agent tests (requires depmod).
+# A third argument optionally installs a statically linked ARM64 guest agent.
 set -eu
 output=${1:?Usage: arm64_vm_fixture.sh OUTPUT_DIRECTORY}
 test "$(uname -m)" = aarch64
@@ -26,6 +27,9 @@ else
     (cd "$stage/alpine" && gzip -dc "$stage/alpine-initramfs" | cpio -id --quiet)
 fi
 cp -a "$stage/alpine/lib" "$stage/guest/"
+if [ -n "${3:-}" ]; then
+    install -m 0755 "$3" "$stage/guest/bin/remu-guest-agent"
+fi
 cat >"$stage/guest/bin/remu-dhcp" <<'DHCP'
 #!/bin/sh
 case "$1" in
@@ -58,8 +62,15 @@ if [ -d /sys/firmware/efi ]; then
         echo REMU_ARM64_UEFI_VAR_PERSISTED
     fi
 fi
+if [ -x /bin/remu-guest-agent ]; then
+    /bin/busybox modprobe vmw_vsock_virtio_transport
+fi
+echo 4 >/proc/sys/kernel/printk
 echo "REMU_ARM64_GUEST_READY $(/bin/busybox uname -m)"
 echo "REMU_ARM64_CPU_ONLINE $(/bin/busybox grep -c '^processor' /proc/cpuinfo)"
+if [ -x /bin/remu-guest-agent ]; then
+    /bin/remu-guest-agent serve &
+fi
 if [ -b /dev/vda ]; then
     echo REMU_ARM64_DISK_READY
     if /bin/busybox dd if=/dev/vda bs=512 count=1 2>/dev/null | /bin/busybox grep -a -q REMU_ARM64_DISK_DATA; then
@@ -78,12 +89,14 @@ while IFS= read -r line; do
         cpucheck)
             count=$(/bin/busybox grep -c '^processor' /proc/cpuinfo)
             cpu=0
+            jobs=
             while [ "$cpu" -lt "$count" ]; do
                 mask=$(/bin/busybox printf '%x' "$((1 << cpu))")
                 /bin/busybox taskset "$mask" /bin/busybox awk '{print "REMU_ARM64_CPU_WORK", $39}' /proc/self/stat &
+                jobs="$jobs $!"
                 cpu=$((cpu + 1))
             done
-            wait ;;
+            for job in $jobs; do wait "$job"; done ;;
         disk)
             printf REMU_ARM64_DISK_DATA | /bin/busybox dd of=/dev/vda bs=512 count=1 conv=sync 2>/dev/null
             /bin/busybox sync

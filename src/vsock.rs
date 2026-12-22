@@ -176,6 +176,83 @@ impl Device {
             }
         }
     }
+
+    /// Modern VirtIO MMIO registers backed by the same vhost queues as PCI.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn mmio_transport(
+        &mut self,
+        offset: usize,
+        data: &mut [u8],
+        write: bool,
+        memory: &Memory,
+    ) -> Result<()> {
+        if offset >= 0x100 {
+            return self.mmio(0x3000 + offset - 0x100, data, write, memory);
+        }
+        if data.len() != 4 {
+            if !write {
+                data.fill(0);
+            }
+            return Ok(());
+        }
+        if write {
+            let value = u32::from_le_bytes(data.try_into().unwrap());
+            let register = match offset {
+                0x014 => Some((0, 4)),
+                0x020 => Some((12, 4)),
+                0x024 => Some((8, 4)),
+                0x030 => Some((0x16, 2)),
+                0x038 => Some((0x18, 2)),
+                0x044 => Some((0x1c, 2)),
+                0x070 => Some((0x14, 1)),
+                0x080 => Some((0x20, 4)),
+                0x084 => Some((0x24, 4)),
+                0x090 => Some((0x28, 4)),
+                0x094 => Some((0x2c, 4)),
+                0x0a0 => Some((0x30, 4)),
+                0x0a4 => Some((0x34, 4)),
+                0x050 => {
+                    if self.active && value < 2 {
+                        self.kick[value as usize].write(1)?;
+                    }
+                    None
+                }
+                0x064 => {
+                    if value & 1 != 0 {
+                        self.interrupt = false;
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some((register, width)) = register {
+                ensure!(
+                    width != 2 || value <= u32::from(u16::MAX),
+                    "vsock MMIO register value exceeds queue range"
+                );
+                self.common(register, &mut data[..width], true, memory)?;
+            }
+        } else {
+            let queue = self.queues.get(self.queue_select as usize);
+            let value = match offset {
+                0x000 => 0x7472_6976,
+                0x004 => 2,
+                0x008 => 19,
+                0x00c => 0x554d_4552,
+                0x010 if self.feature_select < 2 => {
+                    (self.features >> (self.feature_select * 32)) as u32
+                }
+                0x034 => queue.map_or(0, |_| u32::from(MAX_QUEUE)),
+                0x044 => u32::from(queue.is_some_and(|queue| queue.enabled)),
+                0x060 => u32::from(self.interrupt),
+                0x070 => u32::from(self.status),
+                _ => 0,
+            };
+            data.copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    }
+
     pub fn mmio(
         &mut self,
         offset: usize,

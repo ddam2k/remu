@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--kernel")
     parser.add_argument("--initrd")
     parser.add_argument("--uefi", action="store_true", help="boot an existing ARM64 EFI system disk")
+    parser.add_argument("--guest-agent", action="store_true")
     parser.add_argument("--cpus", type=int, default=1)
     parser.add_argument("--disk", help="new RAW disk path on the node (1 GiB sparse)")
     args = parser.parse_args()
@@ -60,7 +61,7 @@ def main():
     headers["x-remu-vm-id"] = "vm-" + uuid.uuid4().hex
     vm = "/v1/vms/" + headers["x-remu-vm-id"]
     boot = {"architecture": "aarch64", "cpus": args.cpus, "memory_mib": 512 if args.uefi else 256,
-            "no_network": True}
+            "no_network": True, "guest_agent": args.guest_agent}
     if args.uefi:
         boot["firmware"] = "uefi"
     else:
@@ -72,7 +73,7 @@ def main():
     api("/v1/node/inspect", boot)
     wrong_architecture = dict(boot, architecture="x86_64")
     api("/v1/node/inspect", wrong_architecture, expected=409)
-    api("/v1/node/inspect", dict(boot, guest_agent=True), expected=400)
+    api("/v1/node/inspect", dict(boot, graphics=True), expected=400)
     api("/v1/node/inspect", dict(boot, cpus=9), expected=400)
     print("PASS architecture and unsupported-feature validation", flush=True)
 
@@ -83,6 +84,18 @@ def main():
     try:
         marker = b"REMU_ARM64_GUEST_READY aarch64"
         wait_for(lambda guest: marker in console(), "ARM64 Linux boot and serial output")
+        def agent_hello():
+            try:
+                result = api(vm + "/agent")
+                assert result["protocol"] == 1 and result["architecture"] == "aarch64", result
+                return result["boot_id"]
+            except AssertionError:
+                return None
+
+        if args.guest_agent:
+            wait_for(lambda guest: agent_hello(), "ARM64 guest-agent vsock hello")
+            boot_id = agent_hello()
+            assert boot_id
         if args.uefi:
             wait_for(lambda guest: b"REMU_ARM64_UEFI_BOOTED" in console(), "UEFI Linux boot")
             api(vm + "/console", b"uefivar\n", expected=204, raw=True)
@@ -101,6 +114,8 @@ def main():
             wait_for(lambda guest: b"REMU_ARM64_DISK_RW" in console(), "RAW disk read and write")
         api(vm + "/pause", {}, expected=202)
         wait_for(lambda guest: guest["state"] == "paused", "pause")
+        if args.guest_agent:
+            api(vm + "/agent", expected=409)
         api(vm + "/resume", {}, expected=202)
         wait_for(lambda guest: guest["state"] == "running", "resume")
         api(vm + "/console", b"ping\n", expected=204, raw=True)
@@ -108,7 +123,16 @@ def main():
         api(vm + "/snapshots", {}, expected=409)
         api(vm + "/reboot", {}, expected=202)
         wait_for(lambda guest: console().count(marker) >= 2, "reboot")
-        wait_for(lambda guest: console().count(online) >= 2, "all vCPUs online after reboot")
+        if args.guest_agent:
+            def agent_restarted():
+                new_id = agent_hello()
+                return new_id and new_id != boot_id
+            wait_for(lambda guest: agent_restarted(), "guest agent reconnects after reboot")
+        api(vm + "/console", b"cpucheck\n", expected=204, raw=True)
+        def all_cpus_worked_after_reboot():
+            data = console()
+            return all(data.count(f"REMU_ARM64_CPU_WORK {cpu}".encode()) >= 2 for cpu in range(args.cpus))
+        wait_for(lambda guest: all_cpus_worked_after_reboot(), "all vCPUs execute tasks after reboot")
         if args.uefi:
             wait_for(lambda guest: b"REMU_ARM64_UEFI_VAR_PERSISTED" in console(), "UEFI variable persistence across reboot")
         if args.disk and not args.uefi:

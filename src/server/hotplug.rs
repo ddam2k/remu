@@ -328,6 +328,9 @@ pub(super) async fn attach(
     Json(volume): Json<Volume>,
 ) -> Http<Json<Attachment>> {
     verify_instance(&app, &headers)?;
+    if cfg!(target_arch = "aarch64") {
+        return Err(conflict("ARM64 disk hotplug requires a hotpluggable device bus"));
+    }
     validate(&volume)?;
     let entry = app.guest(&headers, &vm)?;
     let _operation = entry.hotplug_lock.lock().await;
@@ -385,6 +388,9 @@ pub(super) async fn detach(
     UrlPath((vm, slot)): UrlPath<(String, u8)>,
 ) -> Http<Json<Attachment>> {
     verify_instance(&app, &headers)?;
+    if cfg!(target_arch = "aarch64") {
+        return Err(conflict("ARM64 disk hotplug requires a hotpluggable device bus"));
+    }
     let entry = app.guest(&headers, &vm)?;
     let _operation = entry.hotplug_lock.lock().await;
     let cid = ready(&entry)?;

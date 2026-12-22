@@ -49,6 +49,7 @@ ARM64 호스트의 `/dev/kvm`이 있는 상태에서 저장소의 `release/arm64
 sudo docker build --network host -t remu:arm64 .
 sudo docker run -d --name remud-jetson-vm --restart unless-stopped \
   --network host --device /dev/kvm:/dev/kvm --device /dev/net/tun:/dev/net/tun \
+  --device /dev/vhost-vsock:/dev/vhost-vsock \
   --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges:true \
   -v remu-jetson-vm-state:/var/lib/remu -v /path/to/guest-files:/fixtures:ro \
@@ -72,6 +73,8 @@ remu vm start --node jetson --name arm-uefi --architecture aarch64 \
   --firmware uefi --disk /var/lib/remu/arm64-uefi.raw \
   --disk-controller virtio-blk --no-network --mem 512 --cpus 4
 ```
+
+Guest Agent는 modern VirtIO-MMIO vsock을 통해 호스트의 `/dev/vhost-vsock`에 직접 연결합니다. VM 시작 시 `--guest-agent`를 지정하고, ARM64 배포 패키지의 정적 링크 `remu-guest-agent`를 게스트에 설치합니다. 게스트의 Linux 커널에서 VirtIO vsock 전송 모듈을 활성화한 다음 `remu-guest-agent serve`를 실행합니다. Jetson에서 4 vCPU Linux 직접 부팅과 2 vCPU UEFI 부팅 각각에 대해 ARM64 게스트 에이전트의 hello, 부팅 ID 및 VM 재부팅 후 재연결을 확인했습니다. UEFI 변수와 다중 vCPU 및 디스크 회귀 시험도 통과했습니다. PCI 디스크 핫플러그와 이에 의존하는 개발 볼륨 기능은 ARM64 MMIO 장치 버스에서 추가 구현이 필요합니다.
 
 KVM이 꺼진 호스트에서는 [ARM64 설치 가이드](../release/arm64/INSTALL.ko.md)의 `networkonly` 역할을 사용할 수 있습니다. WireGuard underlay MTU가 1420인 경우 VXLAN LAN MTU는 1370 이하로 설정합니다. Docker의 FORWARD 정책이 DROP이고 bridge netfilter가 활성화된 호스트는 실제 사용하는 remu 브리지 내부 전달을 방화벽에서 허용해야 할 수 있습니다.
 
@@ -124,6 +127,6 @@ Jetson에서 EDK II 펌웨어를 통해 ARM64 Alpine Linux의 EFI 부팅, EFI �
 | ARM64 UEFI | EDK II, RAW virtio-blk EFI 시스템 파티션 및 EFI 변수 저장 실기기 검증 완료 |
 | OCI 이미지 기반 VM | OCI `linux/arm64` 선택 및 ARM64 게스트 프로그램 빌드 필요 |
 | qcow2/RBD, CephFS, 파일 전송, 그래픽, 핫플러그 | 기존 스토리지/네트워크 로직과 ARM 장치 통합 필요 |
-| Guest agent | ARM64 virtio-vsock 장치 연결 및 호스트 커널 검증 필요 |
+| Guest agent | VirtIO-MMIO vsock 호스트/게스트 hello와 재부팅 후 재연결 실기기 검증 완료 |
 | 메모리 스냅샷, RAM CoW, HA, 서비스 그룹 | ARM64 vCPU/GIC/타이머/장치 상태 저장 및 복구 구현, 아키텍처별 호환성 정책 필요 |
 | GPU passthrough 및 GPU-P | Tegra GPU는 nvhost 기반 SoC 플랫폼 장치이므로 기존 PCI VFIO 또는 Windows DXG 방식을 그대로 적용할 수 없음 |
