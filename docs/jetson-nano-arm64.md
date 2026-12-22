@@ -19,15 +19,17 @@ remu의 ARM64 실행 경로는 Linux KVM에 직접 연결하며, ARM64 Linux 커
 
 NVIDIA R32.7.1 기반 커널 소스 및 GCC 7.3.1 크로스 컴파일러는 [NVIDIA 릴리스 페이지](https://developer.nvidia.com/embedded/linux-tegra-r3271)에서 제공합니다. 기존 장비의 `/proc/config.gz`를 사용하고 `CONFIG_KVM=y`, `CONFIG_VSOCKETS=y`, `CONFIG_VHOST_VSOCK=y`로 변경해 후보 `Image`를 빌드할 수 있습니다. 기존 부팅 이미지를 보존하여 별도의 extlinux 항목에서 후보를 검증합니다.
 
-Tegra210의 기본 장치 트리는 GIC-400의 가상화 인터페이스와 maintenance interrupt를 생략합니다. KVM에서 VGIC를 사용하려면 장비의 정확한 보드 DTB를 확인하고 이 리소스를 추가해야 합니다. [Jetson Nano KVM 장치 트리 사례](https://forums.developer.nvidia.com/t/getting-kvm-to-work-on-nvidia-jetson-nano/183484/)를 참고하세요. 최초 실기기 부팅 시 KVM 활성화 커널을 기존 DTB와 함께 선택했고 원격 접속이 복구되지 않았습니다. 기존 `/boot/Image`와 `primary` 부팅 항목은 유지했습니다. 후보 커널과 수정 DTB를 함께 검증해야 합니다.
+Tegra210의 기본 장치 트리는 GIC-400의 가상화 인터페이스와 maintenance interrupt를 생략합니다. KVM에서 VGIC를 사용하려면 장비의 정확한 보드 DTB를 확인하고 이 리소스를 추가해야 합니다. [Jetson Nano KVM 장치 트리 사례](https://forums.developer.nvidia.com/t/getting-kvm-to-work-on-nvidia-jetson-nano/183484/)를 참고하세요. 최초 실기기 부팅 시 기존 DTB를 지정한 KVM 활성화 커널이 `kvm [1]: Hyp mode initialized successfully`를 기록했습니다. 이후 nvgpu, x_tables, overlay, zram 등의 모듈에서 `disagrees about version of symbol module_layout` 오류가 발생했습니다. 기존 `/boot/Image`와 `primary` 부팅 항목은 보존했습니다.
 
 R32.7.1 소스에서 Nano 보드별 GIC 지원 DTB 후보를 컴파일했습니다. 실제 보드의 DTS 모델을 먼저 확인하여 해당 DTB만 사용해야 합니다. 원격 연결을 복구할 때는 부팅 메뉴의 `primary` 항목을 선택하거나 SD 카드의 `/boot/extlinux/extlinux.conf`에서 기본 항목을 `primary`로 복구합니다. 원래 extlinux 설정은 `/boot/extlinux/extlinux.conf.remu-original`에도 저장했습니다.
 
 KVM 활성화에 따른 `CONFIG_PREEMPT_NOTIFIERS` 변경은 커널 모듈의 ABI에 영향을 줍니다. 실기기에서 기존 WireGuard, nvgpu, overlay, netfilter 모듈과 후보 커널의 심볼 CRC가 일치하지 않는 것을 확인했습니다. `LOCALVERSION=-tegra-remu-kvm`으로 `Image`와 `modules`를 함께 빌드하고, 장비의 기존 WireGuard 소스도 새 커널의 `Module.symvers`에 맞추어 다시 빌드했습니다. 후보 모듈은 `/lib/modules/4.9.253-tegra-remu-kvm`에 별도로 설치하여 기본 커널 모듈을 보존합니다.
 
-확인된 B00 보드의 기존 DTB를 복사해 GIC-400의 CPU, 가상화 제어, 가상 CPU 인터페이스 영역과 maintenance interrupt를 추가했습니다. 후보 extlinux 항목에는 전용 커널, 전용 initramfs, 이 DTB를 함께 지정합니다. WireGuard의 자동 시작과 부팅 후 5분 내 미확인 시 기본 항목을 복구하는 타이머를 준비했습니다.
+확인된 B00 보드의 DTB에 GIC-400의 CPU, 가상화 제어, 가상 CPU 인터페이스 영역과 maintenance interrupt를 추가했습니다. 초기 후보에는 수정한 정적 DTB를 지정했습니다. 다음 후보의 DTB는 부팅 중 펌웨어가 메모리 영역과 기타 노드를 보정한 `/sys/firmware/fdt`를 복사해 수정했습니다. 이전 부팅의 initramfs 주소 속성을 제거하고 새 initramfs와 함께 로드할 수 있도록 했습니다.
 
-전용 커널 빌드의 WireGuard, nvgpu, overlay, br_netfilter, ip_tables, iptable_nat, zram 모듈을 `Module.symvers`와 대조한 결과 심볼 CRC 불일치는 없었습니다. 그러나 실제 두 번째 후보 부팅에서는 반복 재부팅이 보고되었고 SSH 연결이 복구되지 않았습니다. `primary kernel`로 먼저 복구한 후 부팅 로그를 확인해야 합니다. 이 시점에서 KVM 초기화 또는 ARM64 게스트 실행 성공은 확인되지 않았습니다.
+전용 커널 빌드의 WireGuard, nvgpu, overlay, br_netfilter, ip_tables, iptable_nat, zram 모듈을 `Module.symvers`와 대조한 결과 심볼 CRC 불일치는 없었습니다. 두 번째 후보를 선택한 후 반복 재부팅이 보고되었습니다. 기본 커널로 복구한 뒤 검사한 시스템 로그에는 전용 커널의 시작 기록이 없었고 `/sys/fs/pstore`도 비어 있었습니다. 이 시기에 LAN 케이블이 빠져 있었으므로 SSH 접속 실패만으로 부팅 실패의 원인을 확정할 수 없습니다.
+
+현재 extlinux의 기본 항목은 `primary`이며, 전용 커널과 initramfs를 기존 부트로더 DTB로 부팅하는 `remu-kvm-stockdtb`와 수정된 실제 DTB로 부팅하는 `remu-kvm-livedtb`를 별도 진단 항목으로 구성했습니다. 기존 커널의 `CONFIG_KEXEC` 지원을 이용한 전용 커널, 실제 DTB, initramfs의 메모리 로드와 언로드 검사도 통과했습니다. 일회성 kexec 실행 후 전원을 다시 켜면 기본 `primary` 항목을 선택할 수 있습니다. 후보에서 `/dev/kvm`, VGIC 및 ARM64 게스트 실행을 추가 검증해야 합니다.
 
 ## 실행
 
