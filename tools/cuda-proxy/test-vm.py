@@ -212,8 +212,16 @@ def main():
     env.pop("REMU_CUDA_PROXY_SOCKET", None)
     if args.cuda_sdk:
         native = args.cuda_sdk.resolve() / "lib"
-        env["REMU_CUDART_LIBRARY"] = str(native / "libcudart.so.13")
-        env["REMU_CUBLAS_LIBRARY"] = str(native / "libcublas.so.13")
+        if not native.is_dir():
+            native = args.cuda_sdk.resolve() / "lib64"
+        for runtime, blas in (("libcudart.so.13", "libcublas.so.13"),
+                              ("libcudart.so.10.2", "libcublas.so.10")):
+            if (native / runtime).is_file() and (native / blas).is_file():
+                env["REMU_CUDART_LIBRARY"] = str(native / runtime)
+                env["REMU_CUBLAS_LIBRARY"] = str(native / blas)
+                break
+        else:
+            parser.error("CUDA SDK must contain matching libcudart and libcublas libraries")
     if args.cold_snapshot:
         env["REMU_CUDA_COLD_SNAPSHOT"] = "1"
     else:

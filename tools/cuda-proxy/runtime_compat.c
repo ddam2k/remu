@@ -5,7 +5,11 @@
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <cublas_v2.h>
+#if CUDA_VERSION < 11000
+typedef cudaDataType cudaDataType_t;
+#else
 #include <cublasLt.h>
+#endif
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -338,17 +342,23 @@ cudaError_t cudaStreamIsCapturing(cudaStream_t stream, enum cudaStreamCaptureSta
     return result;
 }
 cudaError_t cudaStreamGetCaptureInfo(cudaStream_t stream, enum cudaStreamCaptureStatus *status,
+#if CUDA_VERSION >= 11000
     unsigned long long *id, cudaGraph_t *graph, const cudaGraphNode_t **dependencies,
     const cudaGraphEdgeData **edge_data, size_t *num_dependencies)
+#else
+    unsigned long long *id)
+#endif
 {
     cudaError_t result = cudaStreamIsCapturing(stream, status);
     if (result != cudaSuccess) return result;
     if (*status != cudaStreamCaptureStatusNone) return remember(cudaErrorNotSupported);
     if (id) *id = 0;
+#if CUDA_VERSION >= 11000
     if (graph) *graph = NULL;
     if (dependencies) *dependencies = NULL;
     if (edge_data) *edge_data = NULL;
     if (num_dependencies) *num_dependencies = 0;
+#endif
     return cudaSuccess;
 }
 cudaError_t cudaThreadExchangeStreamCaptureMode(enum cudaStreamCaptureMode *mode)
@@ -409,6 +419,7 @@ const char *cudaGetErrorName(cudaError_t error)
     const char *(*native)(cudaError_t) = dlsym(RTLD_NEXT, "cudaGetErrorName");
     return native ? native(error) : "cudaErrorUnknown";
 }
+#if CUDA_VERSION >= 11000
 cudaError_t cudaGetDriverEntryPointByVersion(const char *symbol, void **function, unsigned version,
     unsigned long long flags, enum cudaDriverEntryPointQueryResult *status)
 {
@@ -417,6 +428,7 @@ cudaError_t cudaGetDriverEntryPointByVersion(const char *symbol, void **function
     if (status) *status = (enum cudaDriverEntryPointQueryResult)query;
     return remember(driver_result(result));
 }
+#endif
 
 cublasStatus_t cublasCreate_v2(cublasHandle_t *handle)
 {
@@ -517,16 +529,28 @@ cublasStatus_t cublasSgemm_v2(cublasHandle_t handle, cublasOperation_t ta, cubla
 cublasStatus_t cublasGemmEx(cublasHandle_t handle, cublasOperation_t ta, cublasOperation_t tb,
     int m, int n, int k, const void *alpha, const void *a, cudaDataType_t at, int lda,
     const void *b, cudaDataType_t bt, int ldb, const void *beta, void *c, cudaDataType_t ct,
-    int ldc, cublasComputeType_t compute, cublasGemmAlgo_t algo)
+    int ldc,
+#if CUDA_VERSION >= 11000
+    cublasComputeType_t compute,
+#else
+    cudaDataType_t compute,
+#endif
+    cublasGemmAlgo_t algo)
 {
     struct remu_compat_call call = {.operation=BLAS_GEMM_EX,.arg={ptr_id(handle),ta,tb,m,n,k,ptr_id(a),at,lda,ptr_id(b),bt,ldb,ptr_id(c),ct,ldc,compute,algo}};
     size_t scalar;
     switch (compute) {
+#if CUDA_VERSION >= 11000
     case CUBLAS_COMPUTE_16F: case CUBLAS_COMPUTE_16F_PEDANTIC: scalar=2; break;
     case CUBLAS_COMPUTE_32F: case CUBLAS_COMPUTE_32F_PEDANTIC: case CUBLAS_COMPUTE_32F_FAST_16F:
     case CUBLAS_COMPUTE_32F_FAST_16BF: case CUBLAS_COMPUTE_32F_FAST_TF32:
     case CUBLAS_COMPUTE_32I: case CUBLAS_COMPUTE_32I_PEDANTIC: scalar=4; break;
     case CUBLAS_COMPUTE_64F: case CUBLAS_COMPUTE_64F_PEDANTIC: scalar=8; break;
+#else
+    case CUDA_R_16F: scalar=2; break;
+    case CUDA_R_32F: case CUDA_C_32F: case CUDA_R_32I: scalar=4; break;
+    case CUDA_R_64F: case CUDA_C_64F: scalar=8; break;
+#endif
     default: return CUBLAS_STATUS_NOT_SUPPORTED;
     }
     if (ct == CUDA_C_32F || ct == CUDA_C_64F) scalar *= 2;

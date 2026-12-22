@@ -80,7 +80,7 @@ sudo env REMU_CUDA_LIBRARY="$PWD/tools/cuda-proxy/libcuda.so.1" \
   REMU_CUDA_PACKED_ARGS=1 /tmp/cuda-probe
 ```
 
-ARM64 워커와 라이브러리는 네이티브 컴파일을 사용하거나 대상 Linux sysroot를 갖춘 `aarch64-linux-gnu-gcc`로 `make CC=aarch64-linux-gnu-gcc`를 실행한다. ARM64 CUDA VM에서는 메모리 스냅샷 및 WDDM VRAM 예약·제한을 사용할 수 없다. CUDA 13 Runtime/cuBLAS 호환 라이브러리는 Jetson Nano의 CUDA 10.2에서 사용할 수 없으므로 PyTorch는 명시적인 `torch.ops.remu_cuda.mm` 연산을 사용해 실제 GPU 행렬 곱을 시험한다.
+ARM64 워커와 라이브러리는 네이티브 컴파일을 사용하거나 대상 Linux sysroot를 갖춘 `aarch64-linux-gnu-gcc`로 `make CC=aarch64-linux-gnu-gcc`를 실행한다. ARM64 CUDA VM에서는 메모리 스냅샷 및 WDDM VRAM 예약·제한을 사용할 수 없다. Jetson Nano에서는 CUDA 10.2 Runtime/cuBLAS 호환 빌드로 표준 CUDA PyTorch를 실행하거나 기본 Driver API로 `torch.ops.remu_cuda.mm` 연산을 사용할 수 있다.
 
 ### Jetson Nano 검증
 
@@ -104,7 +104,38 @@ PyTorch 시험에는 ARM64 Python과 PyTorch가 설치된 ext4 RAW 이미지가 
 
 Jetson Nano 실기기에서 JetPack 4.6 (L4T R32.7.1), CUDA 10.2, NVIDIA Tegra X1, 게스트 Alpine Linux 6.12.123-0-virt로 검증했다. 2 vCPU/512 MiB VM 두 대의 packed PTX 실행, 768 KiB 및 40 MiB GPU 전송, 동시 컨텍스트 유지와 워커 회수가 통과했다. Jetson에서는 공유 스테이징 메모리가 pageable 모드로 동작했다.
 
-2 vCPU/1536 MiB ARM64 VM에서 Python 3.12 및 PyTorch 2.5.1 CPU 빌드의 `torch.ops.remu_cuda.mm` 사용자 정의 연산을 실행했다. 256×256과 1024×1024 FP32 행렬 곱의 직접 PTX 실행 및 동기화 시간은 각각 28.882 ms와 292.101 ms였으며 두 결과 모두 CPU `torch.mm`과 비교 검증을 통과했다. VM 종료 후 CUDA 워커도 회수되었다. 표준 `torch.cuda` 텐서 연산은 CUDA 10.2 호환 Runtime 계층의 추가 구현이 필요하다.
+2 vCPU/1536 MiB ARM64 VM에서 Python 3.12 및 PyTorch 2.5.1 CPU 빌드의 `torch.ops.remu_cuda.mm` 사용자 정의 연산을 실행했다. 256×256과 1024×1024 FP32 행렬 곱의 직접 PTX 실행 및 동기화 시간은 각각 28.882 ms와 292.101 ms였으며 두 결과 모두 CPU `torch.mm`과 비교 검증을 통과했다. VM 종료 후 CUDA 워커도 회수되었다.
+
+### Jetson CUDA 10.2 표준 PyTorch
+
+Jetson의 CUDA 10.2 헤더로 호스트 워커와 게스트 라이브러리를 빌드한다. SDK 계열을 바꿀 때에는 이전 빌드 결과를 정리한다.
+
+```sh
+make -C tools/cuda-proxy clean
+make -C tools/cuda-proxy compat CUDA_INCLUDE=/usr/local/cuda-10.2/include
+export REMU_EXPERIMENTAL_DXG_PROXY=1
+export REMU_CUDA_PROXY_WORKER="$PWD/tools/cuda-proxy/remu-cuda-worker-compat"
+export REMU_CUDA_DRIVER=/usr/lib/aarch64-linux-gnu/tegra/libcuda.so.1
+export REMU_CUDART_LIBRARY=/usr/local/cuda-10.2/lib64/libcudart.so.10.2
+export REMU_CUBLAS_LIBRARY=/usr/local/cuda-10.2/lib64/libcublas.so.10
+```
+
+게스트 ext4 RAW 이미지에는 Ubuntu 18.04 ARM64, Python 3.6, CUDA 10.2 의존 라이브러리 및 [NVIDIA JetPack 4용 CUDA PyTorch 1.10.0 휠](https://forums.developer.nvidia.com/t/pytorch-for-jetson/72048)을 준비한다. `cuobjdump`는 CUDA 10.2 SDK에서 게스트의 `/usr/local/cuda/bin/cuobjdump`로 복사한다. 다른 위치를 사용하는 경우 게스트의 `REMU_CUOBJDUMP` 환경 변수에 절대 경로를 지정한다.
+
+호환 계층은 `libcudart.so.10.2`와 `libcublas.so.10` 심볼 버전을 제공하며, `cuFuncGetParamInfo`가 없는 경우 게스트의 `cuobjdump`로 fatbin에 포함된 GPU 아키텍처별 커널 인자의 ordinal, offset, size를 조회한다. 함수별 인자 배치를 캐시하고 packed CUDA Driver API 호출로 전달한다. CUDA 10.2의 일반 디바이스 메모리 할당, 스트림 및 이벤트, FP32 cuBLAS GEMM에 기존 VM별 워커와 공유 RAM 전송을 사용한다.
+
+```sh
+sudo python3 tools/cuda-proxy/test-vm.py \
+  --kernel /fixtures/vmlinuz --module-file /fixtures/remu_dxg.ko \
+  --guest-initrd /fixtures/initramfs.cpio.gz --busybox /bin/busybox \
+  --remud "$PWD/target/release/remud" \
+  --driver /usr/lib/aarch64-linux-gnu/tegra/libcuda.so.1 \
+  --cuda-sdk /usr/local/cuda-10.2 --pytorch-disk /fixtures/torch10.raw \
+  --pytorch-python /usr/bin/python3.6 --memory-mib 2048 \
+  --require-native-pytorch --native-only --native-ops
+```
+
+Jetson Nano Tegra X1 실기기에서 2 vCPU/2048 MiB ARM64 Linux 6.12.123 VM, CUDA 10.2, PyTorch 1.10.0 (CUDA 빌드)로 `torch.cuda.is_available()`, GPU 장치 1개 조회, 1024×1024 FP32 행렬 곱, GPU 텐서 초기화와 덧셈, 동기화, CPU 결과 비교 및 VM 종료 후 워커 회수를 검증했다. 기본 스트림과 별도 `torch.cuda.Stream`에서 256×256 행렬 연산을 수행했고 `torch.cuda.Event` 기록, 동기화 및 경과 시간 조회도 통과했다. 최종 시험에서 `PYTORCH_NATIVE_EXIT=0`, 이벤트 구간 5.559 ms를 확인했으며 CUDA 13 호환 라이브러리도 빌드 검증을 통과했다.
 
 ## 프로토콜
 
@@ -129,7 +160,7 @@ Jetson Nano 실기기에서 JetPack 4.6 (L4T R32.7.1), CUDA 10.2, NVIDIA Tegra X
 - VM별 로컬 GPU 워커, 32 MiB 데이터 스테이징 및 커널 호출·동기화용 공유 제어 메모리
 - 지원 Driver API 부분집합의 `cuGetProcAddress` 함수 조회 및 초기화 전 드라이버 버전 조회
 
-선택적으로 CUDA 13 SDK 기반 Runtime/Driver 호환 라이브러리를 빌드할 수 있다. 이 경로에서는 PyTorch의 장치 조회, primary context, GPU 가상 메모리, 스트림·이벤트, CUDA fatbin 로딩 및 커널 실행, FP32 cuBLAS 행렬 곱을 지원한다. CUDA Graph, IPC 메모리 공유, NCCL, cuDNN, 전체 CUDA API 호환성 및 컨테이너 VM CUDA 런타임 자동 구성은 추가 구현 대상이다. 기존 DXG 방식의 GPU-P 기능은 [WSL GPU-P 문서](gpu-p-wsl.md)를 참고한다.
+선택적으로 CUDA 13 또는 CUDA 10.2 SDK 기반 Runtime/Driver 호환 라이브러리를 빌드할 수 있다. 이 경로에서는 PyTorch의 장치 조회, primary context, 스트림·이벤트, CUDA fatbin 로딩 및 커널 실행, FP32 cuBLAS 행렬 곱을 지원한다. CUDA 13 빌드는 GPU 가상 메모리 API도 제공한다. CUDA Graph, IPC 메모리 공유, NCCL, cuDNN, 전체 CUDA API 호환성 및 컨테이너 VM CUDA 런타임 자동 구성은 추가 구현 대상이다. 기존 DXG 방식의 GPU-P 기능은 [WSL GPU-P 문서](gpu-p-wsl.md)를 참고한다.
 
 ## node-b 실기 검증
 

@@ -130,7 +130,7 @@ Jetson에서 EDK II 펌웨어를 통해 ARM64 Alpine Linux의 EFI 부팅, EFI �
 | Guest agent | VirtIO-MMIO vsock 호스트/게스트 hello와 재부팅 후 재연결 실기기 검증 완료 |
 | 메모리 스냅샷 | ARM64 Linux 직접 부팅, RAW virtio-blk 및 virtio-net LAN의 전체·증분 스냅샷 및 복구 실기기 검증 완료 |
 | HA, 서비스 그룹 | ARM64 배치 필터 및 노드 간 전체·증분 실행 상태 복제, 수동 장애 복구 지원. 서비스 그룹 자동 장애 전환 및 호스트 펜싱은 추가 구현 필요 |
-| CUDA GPU 프록시 | VirtIO-MMIO CUDA Driver API, VM별 로컬 Tegra 워커, CUDA 10.2 packed 커널 실행 및 공유 메모리 전송 지원 ([CUDA 프록시](cuda-proxy.md)) |
+| CUDA GPU 프록시 | VirtIO-MMIO CUDA Driver API, VM별 로컬 Tegra 워커, CUDA 10.2 Runtime/cuBLAS 호환 계층 및 표준 `torch.cuda` PyTorch 1.10.0 검증 완료 ([CUDA 프록시](cuda-proxy.md)) |
 | GPU passthrough 및 GPU-P | Tegra GPU는 nvhost 기반 SoC 플랫폼 장치이므로 기존 PCI VFIO 또는 Windows DXG 방식을 그대로 적용할 수 없음 |
 
 ### ARM64 스냅샷 검증

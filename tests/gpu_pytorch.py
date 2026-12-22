@@ -31,6 +31,16 @@ def main():
             torch.cuda.synchronize(device)
             torch.testing.assert_close(c.cpu(), torch.full((256, 256), 1536.0))
             print("PASS: CUDA tensor initialization, addition and matrix multiplication", flush=True)
+            stream = torch.cuda.Stream(device=device)
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            with torch.cuda.stream(stream):
+                start.record()
+                result = (a + b) @ b
+                end.record()
+            end.synchronize()
+            torch.testing.assert_close(result.cpu(), torch.full((256, 256), 1536.0))
+            print(f"PASS: CUDA stream and events ({start.elapsed_time(end):.3f} ms)", flush=True)
 
 
 if __name__ == "__main__":

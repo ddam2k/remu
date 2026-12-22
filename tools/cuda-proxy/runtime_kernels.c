@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if CUDA_VERSION < 11000
+#include "legacy_params.h"
+#endif
 
 cudaError_t remu_runtime_ensure_context(void);
 cudaError_t remu_runtime_driver_result(CUresult result);
@@ -27,6 +30,9 @@ struct function_registration {
     char *name;
     struct image_registration *image;
     CUfunction function;
+#if CUDA_VERSION < 11000
+    struct remu_legacy_layout *layout;
+#endif
     struct function_registration *next;
 };
 #define REGISTRY_BUCKETS 8192
@@ -111,7 +117,11 @@ void __cudaUnregisterFatBinary(void **handle)
             while (*function) {
                 if ((*function)->image==image) {
                     struct function_registration *found=*function;
-                    *function=found->next; free(found->name); free(found);
+                    *function=found->next; free(found->name);
+#if CUDA_VERSION < 11000
+                    free(found->layout);
+#endif
+                    free(found);
                 } else function=&(*function)->next;
             }
         }
@@ -149,6 +159,7 @@ static cudaError_t resolve_function(const void *key, CUfunction *function)
     return remu_runtime_driver_result(result);
 }
 
+#if CUDA_VERSION >= 11000
 cudaError_t __cudaGetKernel(cudaKernel_t *kernel,const void *function)
 {
     if (!kernel) return remu_runtime_error(cudaErrorInvalidValue);
@@ -168,17 +179,47 @@ cudaError_t __cudaLaunchKernel(cudaKernel_t kernel,dim3 grid,dim3 block,void **a
 { return launch_function((CUfunction)kernel,grid,block,args,shared,stream); }
 cudaError_t __cudaLaunchKernel_ptsz(cudaKernel_t kernel,dim3 grid,dim3 block,void **args,size_t shared,cudaStream_t stream)
 { return launch_function((CUfunction)kernel,grid,block,args,shared,stream?stream:cudaStreamPerThread); }
+#endif
 cudaError_t cudaLaunchKernel(const void *key,dim3 grid,dim3 block,void **args,size_t shared,cudaStream_t stream)
 {
     CUfunction function;
     cudaError_t status=resolve_function(key,&function);
-    return status ? status : launch_function(function,grid,block,args,shared,stream);
+    if (status) return status;
+#if CUDA_VERSION < 11000
+    if (shared > UINT32_MAX) return remu_runtime_error(cudaErrorInvalidValue);
+    unsigned char packed[REMU_LEGACY_MAX_BYTES];
+    size_t size;
+    pthread_mutex_lock(&registry_lock);
+    struct function_registration *entry=find_function(key);
+    CUresult result=CUDA_ERROR_INVALID_HANDLE;
+    if (entry) {
+        if (!entry->layout) {
+            int device, major, minor;
+            result=cuCtxGetDevice(&device);
+            if (!result) result=cuDeviceGetAttribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,device);
+            if (!result) result=cuDeviceGetAttribute(&minor,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,device);
+            if (!result) {
+                entry->layout=remu_legacy_read_layout(entry->image->image,entry->image->size,entry->name,major,minor);
+                if (!entry->layout) result=CUDA_ERROR_NOT_SUPPORTED;
+            }
+        } else result=CUDA_SUCCESS;
+        if (!result) result=remu_legacy_pack(entry->layout,args,packed,&size);
+    }
+    pthread_mutex_unlock(&registry_lock);
+    if (result) return remu_runtime_driver_result(result);
+    void *extra[]={CU_LAUNCH_PARAM_BUFFER_POINTER,packed,CU_LAUNCH_PARAM_BUFFER_SIZE,&size,CU_LAUNCH_PARAM_END};
+    return remu_runtime_driver_result(cuLaunchKernel(function,grid.x,grid.y,grid.z,block.x,block.y,block.z,(unsigned)shared,(CUstream)stream,NULL,extra));
+#else
+    return launch_function(function,grid,block,args,shared,stream);
+#endif
 }
+#if CUDA_VERSION >= 11000
 cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t *config,const void *key,void **args)
 {
     if (!config || config->numAttrs) return remu_runtime_error(cudaErrorNotSupported);
     return cudaLaunchKernel(key,config->gridDim,config->blockDim,args,config->dynamicSmemBytes,config->stream);
 }
+#endif
 struct launch_config { dim3 grid, block; size_t shared; cudaStream_t stream; };
 static _Thread_local struct launch_config configs[16];
 static _Thread_local unsigned config_depth;
@@ -200,6 +241,7 @@ cudaError_t cudaFuncSetAttribute(const void *key,enum cudaFuncAttribute attribut
     CUfunction function; cudaError_t result=resolve_function(key,&function);
     return result?result:remu_runtime_driver_result(cuFuncSetAttribute(function,(CUfunction_attribute)attribute,value));
 }
+#if CUDA_VERSION >= 11000
 cudaError_t cudaKernelSetAttributeForDevice(cudaKernel_t kernel,enum cudaFuncAttribute attribute,int value,int device)
 {
     int current; cudaError_t result=cudaGetDevice(&current);
@@ -207,6 +249,7 @@ cudaError_t cudaKernelSetAttributeForDevice(cudaKernel_t kernel,enum cudaFuncAtt
     if (current!=device) return remu_runtime_error(cudaErrorInvalidDevice);
     return cudaFuncSetAttribute(kernel,attribute,value);
 }
+#endif
 cudaError_t cudaFuncGetAttributes(struct cudaFuncAttributes *attributes,const void *key)
 {
     if (!attributes) return remu_runtime_error(cudaErrorInvalidValue);

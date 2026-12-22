@@ -21,6 +21,10 @@ CUresult CUDAAPI cuDevicePrimaryCtxSetFlags_v2(CUdevice device, unsigned flags)
     struct remu_compat_call call={.operation=DRV_PRIMARY_FLAGS,.arg={(uint64_t)device,flags}};
     return driver_call(&call,0);
 }
+#if CUDA_VERSION < 11000
+CUresult CUDAAPI cuDevicePrimaryCtxSetFlags(CUdevice device, unsigned flags)
+{ return cuDevicePrimaryCtxSetFlags_v2(device, flags); }
+#endif
 CUresult CUDAAPI cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *size, CUdeviceptr pointer)
 {
     struct remu_compat_call call={.operation=DRV_ADDRESS_RANGE,.arg={pointer}};
@@ -28,6 +32,7 @@ CUresult CUDAAPI cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *size, CUdevi
     if (!result) { if(base) *base=call.arg[0]; if(size) *size=call.arg[1]; }
     return result;
 }
+#if CUDA_VERSION >= 11000
 CUresult CUDAAPI cuMemAddressReserve(CUdeviceptr *pointer, size_t size, size_t alignment, CUdeviceptr address, unsigned long long flags)
 {
     if (!pointer) return CUDA_ERROR_INVALID_VALUE;
@@ -102,6 +107,7 @@ CUresult CUDAAPI cuMemExportToShareableHandle(void *out, CUmemGenericAllocationH
 { (void)out; (void)handle; (void)type; (void)flags; return CUDA_ERROR_NOT_SUPPORTED; }
 CUresult CUDAAPI cuMemImportFromShareableHandle(CUmemGenericAllocationHandle *handle, void *os_handle, CUmemAllocationHandleType type)
 { (void)handle; (void)os_handle; (void)type; return CUDA_ERROR_NOT_SUPPORTED; }
+#endif
 CUresult CUDAAPI cuMemsetD32Async(CUdeviceptr pointer, unsigned value, size_t count, CUstream stream)
 {
     struct remu_compat_call call={.operation=DRV_MEMSET32_ASYNC,.arg={pointer,value,count,(uintptr_t)stream}};
@@ -112,6 +118,10 @@ CUresult CUDAAPI cuStreamWriteValue32_v2(CUstream stream, CUdeviceptr pointer, c
     struct remu_compat_call call={.operation=DRV_STREAM_WRITE32,.arg={(uintptr_t)stream,pointer,value,flags}};
     return driver_call(&call,0);
 }
+#if CUDA_VERSION < 11000
+CUresult CUDAAPI cuStreamWriteValue32(CUstream stream, CUdeviceptr pointer, cuuint32_t value, unsigned flags)
+{ return cuStreamWriteValue32_v2(stream, pointer, value, flags); }
+#endif
 static _Thread_local CUcontext context_stack[64];
 static _Thread_local unsigned stack_depth;
 CUresult CUDAAPI cuCtxPushCurrent_v2(CUcontext context)
@@ -139,6 +149,7 @@ void *remu_driver_compat_lookup(const char *name, int version, uint64_t flags)
     LOOK(cuDevicePrimaryCtxGetState,cuDevicePrimaryCtxGetState,7000,0);
     LOOK(cuDevicePrimaryCtxSetFlags,cuDevicePrimaryCtxSetFlags_v2,7000,0);
     LOOK(cuMemGetAddressRange,cuMemGetAddressRange_v2,3020,0);
+#if CUDA_VERSION >= 11000
     LOOK(cuMemAddressReserve,cuMemAddressReserve,10020,0);
     LOOK(cuMemAddressFree,cuMemAddressFree,10020,0);
     LOOK(cuMemCreate,cuMemCreate,10020,0);
@@ -151,6 +162,7 @@ void *remu_driver_compat_lookup(const char *name, int version, uint64_t flags)
     LOOK(cuMemGetAllocationPropertiesFromHandle,cuMemGetAllocationPropertiesFromHandle,10020,0);
     LOOK(cuMemExportToShareableHandle,cuMemExportToShareableHandle,10020,0);
     LOOK(cuMemImportFromShareableHandle,cuMemImportFromShareableHandle,10020,0);
+#endif
     LOOK(cuMemsetD32Async,cuMemsetD32Async,3020,1);
     LOOK(cuStreamWriteValue32,cuStreamWriteValue32_v2,8000,1);
     LOOK(cuCtxPushCurrent,cuCtxPushCurrent_v2,4000,0);

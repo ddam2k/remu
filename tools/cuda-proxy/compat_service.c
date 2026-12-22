@@ -5,7 +5,11 @@
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <cublas_v2.h>
+#if CUDA_VERSION < 11000
+typedef cudaDataType cudaDataType_t;
+#else
 #include <cublasLt.h>
+#endif
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,9 +22,11 @@ struct remu_compat_session {
     cudaEvent_t events[MAX_OBJECTS];
     cublasHandle_t handles[MAX_OBJECTS];
     unsigned next_stream, next_event, next_handle;
+#if CUDA_VERSION >= 11000
     CUmemGenericAllocationHandle memory_handles[MAX_OBJECTS];
     unsigned char memory_live[MAX_OBJECTS];
     unsigned next_memory;
+#endif
     int used_virtual_memory;
 };
 
@@ -36,6 +42,7 @@ int remu_compat_snapshot_supported(const struct remu_compat_session *s)
 int remu_compat_vmm_allocate(void *driver, int device, uint64_t requested, size_t bytes,
                              uint64_t *address, size_t *mapped)
 {
+#if CUDA_VERSION >= 11000
     __typeof__(&cuMemGetAllocationGranularity) granularity = dlsym(driver, "cuMemGetAllocationGranularity");
     __typeof__(&cuMemAddressReserve) reserve = dlsym(driver, "cuMemAddressReserve");
     __typeof__(&cuMemAddressFree) free_address = dlsym(driver, "cuMemAddressFree");
@@ -69,15 +76,24 @@ int remu_compat_vmm_allocate(void *driver, int device, uint64_t requested, size_
     *address = pointer;
     *mapped = size;
     return CUDA_SUCCESS;
+#else
+    (void)driver; (void)device; (void)requested; (void)bytes; (void)address; (void)mapped;
+    return CUDA_ERROR_NOT_SUPPORTED;
+#endif
 }
 
 int remu_compat_vmm_free(void *driver, uint64_t address, size_t mapped)
 {
+#if CUDA_VERSION >= 11000
     __typeof__(&cuMemUnmap) unmap = dlsym(driver, "cuMemUnmap");
     __typeof__(&cuMemAddressFree) free_address = dlsym(driver, "cuMemAddressFree");
     if (!unmap || !free_address) return CUDA_ERROR_NOT_SUPPORTED;
     CUresult rc = unmap(address, mapped);
     return rc ? rc : free_address(address, mapped);
+#else
+    (void)driver; (void)address; (void)mapped;
+    return CUDA_ERROR_NOT_SUPPORTED;
+#endif
 }
 
 #define RUNTIME(name, ...) ({ __typeof__(&name) fn = dlsym(s->runtime, #name); \
@@ -248,9 +264,13 @@ static int blas_call(struct remu_compat_session *s, struct remu_compat_call *cal
     int version;
     call->result = CUBLAS_STATUS_INVALID_VALUE;
     if (call->operation == BLAS_LT_VERSION) {
+#if CUDA_VERSION >= 11000
         __typeof__(&cublasLtGetVersion) fn = dlsym(s->blas, "cublasLtGetVersion");
         if (fn) { ARG(0) = fn(); call->result = CUBLAS_STATUS_SUCCESS; }
         else call->result = CUBLAS_STATUS_NOT_SUPPORTED;
+#else
+        call->result = CUBLAS_STATUS_NOT_SUPPORTED;
+#endif
         return 0;
     }
     if (!has_context) { call->result = CUBLAS_STATUS_NOT_INITIALIZED; return 0; }
@@ -279,7 +299,11 @@ static int blas_call(struct remu_compat_session *s, struct remu_compat_call *cal
         call->result = CUBLAS_STATUS_INTERNAL_ERROR;
         return 0;
     case BLAS_SET_WORKSPACE:
+#if CUDA_VERSION >= 11000
         B(cublasSetWorkspace_v2, handle, (void *)(uintptr_t)ARG(1), (size_t)ARG(2));
+#else
+        call->result = CUBLAS_STATUS_NOT_SUPPORTED; return 0;
+#endif
     case BLAS_SET_MATH:
         B(cublasSetMathMode, handle, (cublasMath_t)ARG(1));
     case BLAS_GET_MATH:
@@ -293,7 +317,11 @@ static int blas_call(struct remu_compat_session *s, struct remu_compat_call *cal
         if (!call->result) ARG(0) = mode;
         return 0;
     case BLAS_SET_SM_COUNT:
+#if CUDA_VERSION >= 11000
         B(cublasSetSmCountTarget, handle, (int)ARG(1));
+#else
+        call->result = CUBLAS_STATUS_NOT_SUPPORTED; return 0;
+#endif
     case BLAS_GET_VERSION:
         call->result = BLAS(cublasGetVersion_v2, handle, &version);
         if (!call->result) ARG(0) = version;
@@ -319,24 +347,36 @@ static int blas_call(struct remu_compat_session *s, struct remu_compat_call *cal
           (int)ARG(3), (int)ARG(4), (int)ARG(5), alpha, (const void *)(uintptr_t)ARG(6),
           (cudaDataType_t)ARG(7), (int)ARG(8), (const void *)(uintptr_t)ARG(9),
           (cudaDataType_t)ARG(10), (int)ARG(11), beta, (void *)(uintptr_t)ARG(12),
-          (cudaDataType_t)ARG(13), (int)ARG(14), (cublasComputeType_t)ARG(15), (cublasGemmAlgo_t)ARG(16));
+          (cudaDataType_t)ARG(13), (int)ARG(14),
+#if CUDA_VERSION >= 11000
+          (cublasComputeType_t)ARG(15),
+#else
+          (cudaDataType_t)ARG(15),
+#endif
+          (cublasGemmAlgo_t)ARG(16));
     }
     default: call->result = CUBLAS_STATUS_NOT_SUPPORTED; return 0;
     }
 }
 
+#if CUDA_VERSION >= 11000
 static int memory_from_id(struct remu_compat_session *s, uint64_t id, CUmemGenericAllocationHandle *handle)
 {
     if (!id || id > s->next_memory || !s->memory_live[id - 1]) return 0;
     *handle = s->memory_handles[id - 1];
     return 1;
 }
+#endif
 
 static int driver_call(struct remu_compat_session *s, struct remu_compat_call *call, size_t payload)
 {
     CUdeviceptr pointer;
     size_t bytes;
+#if CUDA_VERSION >= 11000
     CUmemGenericAllocationHandle handle;
+#else
+    (void)payload;
+#endif
     cudaStream_t stream;
     unsigned flags;
     int active;
@@ -347,11 +387,16 @@ static int driver_call(struct remu_compat_session *s, struct remu_compat_call *c
         if (!call->result) { ARG(0) = flags; ARG(1) = active; }
         return 0;
     case DRV_PRIMARY_FLAGS:
+#if CUDA_VERSION >= 11000
         D(cuDevicePrimaryCtxSetFlags_v2, (CUdevice)ARG(0), (unsigned)ARG(1));
+#else
+        D(cuDevicePrimaryCtxSetFlags, (CUdevice)ARG(0), (unsigned)ARG(1));
+#endif
     case DRV_ADDRESS_RANGE:
         call->result = DRIVER(cuMemGetAddressRange_v2, &pointer, &bytes, (CUdeviceptr)ARG(0));
         if (!call->result) { ARG(0) = pointer; ARG(1) = bytes; }
         return 0;
+#if CUDA_VERSION >= 11000
     case DRV_ADDRESS_RESERVE:
         call->result = DRIVER(cuMemAddressReserve, &pointer, (size_t)ARG(0), (size_t)ARG(1), (CUdeviceptr)ARG(2), (unsigned long long)ARG(3));
         if (!call->result) ARG(0) = pointer;
@@ -401,12 +446,17 @@ static int driver_call(struct remu_compat_session *s, struct remu_compat_call *c
         if (!call->result) { prop.win32HandleMetaData = NULL; memcpy(call->payload, &prop, sizeof(prop)); }
         return 0;
     }
+#endif
     case DRV_MEMSET32_ASYNC:
         if (!stream_from_id(s, ARG(3), &stream)) return 0;
         D(cuMemsetD32Async, (CUdeviceptr)ARG(0), (unsigned)ARG(1), (size_t)ARG(2), (CUstream)stream);
     case DRV_STREAM_WRITE32:
         if (!stream_from_id(s, ARG(0), &stream)) return 0;
+#if CUDA_VERSION >= 11000
         D(cuStreamWriteValue32_v2, (CUstream)stream, (CUdeviceptr)ARG(1), (cuuint32_t)ARG(2), (unsigned)ARG(3));
+#else
+        D(cuStreamWriteValue32, (CUstream)stream, (CUdeviceptr)ARG(1), (cuuint32_t)ARG(2), (unsigned)ARG(3));
+#endif
     default: call->result = CUDA_ERROR_NOT_SUPPORTED; return 0;
     }
 }
@@ -446,9 +496,11 @@ void remu_compat_reset(struct remu_compat_session **session)
         for (unsigned i = 0; i < s->next_stream; ++i)
             if (s->streams[i]) RUNTIME(cudaStreamDestroy, s->streams[i]);
     }
+#if CUDA_VERSION >= 11000
     if (s->driver)
         for (unsigned i = 0; i < s->next_memory; ++i)
             if (s->memory_live[i]) DRIVER(cuMemRelease, s->memory_handles[i]);
+#endif
     if (s->blas) dlclose(s->blas);
     if (s->runtime) dlclose(s->runtime);
     free(s);
