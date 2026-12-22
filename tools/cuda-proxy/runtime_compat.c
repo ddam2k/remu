@@ -15,6 +15,7 @@ typedef cudaDataType cudaDataType_t;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t allocation_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -26,6 +27,14 @@ static _Thread_local cudaError_t last_error;
 static _Thread_local enum cudaStreamCaptureMode capture_mode = cudaStreamCaptureModeGlobal;
 struct allocation { uintptr_t address; size_t size; struct allocation *next; };
 static struct allocation *allocations;
+struct host_allocation {
+    void *address;
+    size_t size;
+    unsigned flags;
+    int device;
+    struct host_allocation *next;
+};
+static struct host_allocation *host_allocations;
 
 static cudaError_t remember(cudaError_t error)
 {
@@ -221,6 +230,56 @@ cudaError_t cudaFree(void *pointer)
     }
     return remember(result);
 }
+
+/* Page-locked guest allocations can use the existing synchronous staging
+ * transfer path. GPU mappings of guest host pointers are unsupported. */
+cudaError_t cudaHostAlloc(void **pointer,size_t size,unsigned flags)
+{
+    if (!pointer) return remember(cudaErrorInvalidValue);
+    *pointer=NULL;
+    if (flags & ~cudaHostAllocPortable) return remember(cudaErrorNotSupported);
+    if (!size) return cudaSuccess;
+    cudaError_t result=ensure_context();
+    if (result) return remember(result);
+    struct host_allocation *allocation=malloc(sizeof(*allocation));
+    if (!allocation) return remember(cudaErrorMemoryAllocation);
+    void *address=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (address==MAP_FAILED) { free(allocation); return remember(cudaErrorMemoryAllocation); }
+    if (mlock(address,size)) { munmap(address,size); free(allocation); return remember(cudaErrorMemoryAllocation); }
+    *allocation=(struct host_allocation){address,size,flags,selected_device,NULL};
+    pthread_mutex_lock(&allocation_lock);
+    allocation->next=host_allocations; host_allocations=allocation;
+    pthread_mutex_unlock(&allocation_lock);
+    *pointer=address;
+    return cudaSuccess;
+}
+cudaError_t cudaMallocHost(void **pointer,size_t size)
+{ return cudaHostAlloc(pointer,size,cudaHostAllocDefault); }
+cudaError_t cudaFreeHost(void *pointer)
+{
+    if (!pointer) return cudaSuccess;
+    pthread_mutex_lock(&allocation_lock);
+    struct host_allocation **link=&host_allocations;
+    while (*link && (*link)->address!=pointer) link=&(*link)->next;
+    if (!*link) { pthread_mutex_unlock(&allocation_lock); return remember(cudaErrorInvalidValue); }
+    struct host_allocation *found=*link;
+    if (munmap(found->address,found->size)) { pthread_mutex_unlock(&allocation_lock); return remember(cudaErrorInvalidValue); }
+    *link=found->next;
+    pthread_mutex_unlock(&allocation_lock);
+    free(found);
+    return cudaSuccess;
+}
+cudaError_t cudaHostGetFlags(unsigned *flags,void *pointer)
+{
+    if (!flags || !pointer) return remember(cudaErrorInvalidValue);
+    cudaError_t result=cudaErrorInvalidValue;
+    pthread_mutex_lock(&allocation_lock);
+    for (struct host_allocation *a=host_allocations;a;a=a->next) {
+        if (a->address==pointer) { *flags=a->flags; result=cudaSuccess; break; }
+    }
+    pthread_mutex_unlock(&allocation_lock);
+    return remember(result);
+}
 static enum cudaMemcpyKind resolve_kind(enum cudaMemcpyKind kind, void *dst, const void *src)
 {
     if (kind != cudaMemcpyDefault) return kind;
@@ -284,6 +343,16 @@ cudaError_t cudaPointerGetAttributes(struct cudaPointerAttributes *attributes, c
         attributes->type = cudaMemoryTypeUnregistered;
         attributes->device = -1;
         attributes->hostPointer = (void *)pointer;
+        uintptr_t address=(uintptr_t)pointer;
+        pthread_mutex_lock(&allocation_lock);
+        for (struct host_allocation *a=host_allocations;a;a=a->next) {
+            if (address>=(uintptr_t)a->address && address-(uintptr_t)a->address<a->size) {
+                attributes->type=cudaMemoryTypeHost;
+                attributes->device=a->device;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&allocation_lock);
         return cudaSuccess;
     }
     struct remu_compat_call call = {.operation=RT_POINTER_ATTRIBUTES,.arg={ptr_id(pointer)}};

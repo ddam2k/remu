@@ -160,7 +160,36 @@ Jetson Nano Tegra X1 실기기에서 2 vCPU/2048 MiB ARM64 Linux 6.12.123 VM, CU
 - VM별 로컬 GPU 워커, 32 MiB 데이터 스테이징 및 커널 호출·동기화용 공유 제어 메모리
 - 지원 Driver API 부분집합의 `cuGetProcAddress` 함수 조회 및 초기화 전 드라이버 버전 조회
 
-선택적으로 CUDA 13 또는 CUDA 10.2 SDK 기반 Runtime/Driver 호환 라이브러리를 빌드할 수 있다. 이 경로에서는 PyTorch의 장치 조회, primary context, 스트림·이벤트, CUDA fatbin 로딩 및 커널 실행, FP32 cuBLAS 행렬 곱을 지원한다. CUDA 13 빌드는 GPU 가상 메모리 API도 제공한다. CUDA Graph, IPC 메모리 공유, NCCL, cuDNN, 전체 CUDA API 호환성 및 컨테이너 VM CUDA 런타임 자동 구성은 추가 구현 대상이다. 기존 DXG 방식의 GPU-P 기능은 [WSL GPU-P 문서](gpu-p-wsl.md)를 참고한다.
+선택적으로 CUDA 13 또는 CUDA 10.2 SDK 기반 Runtime/Driver 호환 라이브러리를 빌드할 수 있다. 이 경로에서는 PyTorch의 장치 조회, primary context, 스트림·이벤트, CUDA fatbin 로딩 및 커널 실행, FP32 cuBLAS 행렬 곱을 지원한다. CUDA 13 빌드는 GPU 가상 메모리 API도 제공한다. 별도 cuDNN 8/9 호환 빌드는 컨볼루션 순전파·역전파와 CNN 학습을 지원한다. CUDA Graph, IPC 메모리 공유, NCCL, cuDNN Graph API, BatchNorm 등 다른 cuDNN 연산 및 컨테이너 VM CUDA 런타임 자동 구성은 추가 구현 대상이다. 기존 DXG 방식의 GPU-P 기능은 [WSL GPU-P 문서](gpu-p-wsl.md)를 참고한다.
+
+## cuDNN CNN 학습
+
+CUDA SDK와 같은 호스트 환경에서 동작하는 cuDNN SDK 헤더 및 공유 라이브러리를 준비한다. 게스트에 설치한 PyTorch의 CUDA 및 cuDNN ABI 계열과 일치시킨다. 아래 빌드는 기존 CUDA Runtime/cuBLAS 호환 기능과 cuDNN 컨볼루션 RPC를 함께 제공한다. cuDNN 8과 9에 각각 올바른 심볼 버전을 사용한다.
+
+```sh
+make -C tools/cuda-proxy cudnn \
+  CUDA_INCLUDE=/path/to/cuda/include CUDNN_INCLUDE=/path/to/cudnn/include
+export REMU_CUDA_PROXY_WORKER="$PWD/tools/cuda-proxy/remu-cuda-worker-cudnn"
+export REMU_CUDNN_LIBRARY=/path/to/cudnn/lib/libcudnn.so.9
+export LD_LIBRARY_PATH=/path/to/cudnn/lib:/path/to/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+```
+
+Jetson에서는 `libcudnn.so.8`과 CUDA 10.2를 사용한다. 기존 `REMU_CUDA_DRIVER`, `REMU_CUDART_LIBRARY`, `REMU_CUBLAS_LIBRARY` 설정도 필요하다. 게스트의 `libcuda.so.1`에는 `libcuda-compat.so.1`을 사용하고, `libremu-cuda-cudnn-compat.so`를 `LD_PRELOAD`로 지정한다. PyTorch의 컨볼루션에는 cuDNN legacy API 경로를 사용하도록 게스트 환경에서 `TORCH_CUDNN_V8_API_DISABLED=1`을 지정한다.
+
+cuDNN 핸들, 텐서·필터·컨볼루션 디스크립터는 VM별 워커에서 관리한다. 게스트에는 세션별 식별자만 전달하며, 알고리즘과 작업 메모리 크기 조회, 스트림 연결, 컨볼루션 순전파, 입력 및 필터 역전파, bias 연산에 호스트 cuDNN을 사용한다. CPU 스칼라 조회에 필요한 page-locked 게스트 메모리는 `cudaHostAlloc`과 `cudaFreeHost`로 관리하고 CPU↔GPU 복사는 공유 스테이징으로 동기 전송한다. CUDA VM 스냅샷은 cuDNN 객체 상태가 생성된 세션에서 지원하지 않는다.
+
+앞의 PyTorch VM 시험 명령에 cuDNN의 `include/` 및 `lib/`를 포함한 경로를 지정하고 다음 옵션을 추가하면 `tests/gpu_pytorch_cnn.py`를 실행한다. 2개의 Conv2d 레이어와 ReLU로 구성한 CNN에 두 번의 SGD 학습을 적용한다. GPU 순전파 출력, 손실, 입력과 파라미터의 gradient, 업데이트된 가중치를 CPU 결과와 비교하고, 호스트 워커 로그에서 cuDNN 순전파와 두 종류의 역전파 성공 여부를 검사한다.
+
+```sh
+--cudnn-sdk /path/to/cudnn-sdk --cnn-training --require-native-pytorch --native-only
+```
+
+실기 검증은 다음 두 환경에서 완료했다. 두 장비 모두 SGD 단계의 손실이 1.053520 및 1.046429였으며 CPU/GPU 출력, 입력 gradient, 파라미터 gradient 및 갱신된 가중치가 일치했다. 세 종류의 호스트 cuDNN 컨볼루션 호출과 VM 종료 후 워커 회수를 확인했고 `PYTORCH_CNN_EXIT=0`으로 종료했다.
+
+| 호스트 GPU | 게스트 VM | CUDA/cuDNN | CUDA PyTorch |
+| --- | --- | --- | --- |
+| RTX 4060 Laptop GPU (WSL2) | x86-64, 2 vCPU, 4096 MiB | 13.2 / 9.24.0 | 2.14.0+cu132 |
+| Tegra X1 (Jetson Nano) | ARM64, 2 vCPU, 2048 MiB | 10.2 / 8.2.1 | 1.10.0 |
 
 ## node-b 실기 검증
 

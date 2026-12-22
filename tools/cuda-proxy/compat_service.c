@@ -14,6 +14,9 @@ typedef cudaDataType cudaDataType_t;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef REMU_CUDNN_COMPAT
+#include "cudnn_service.h"
+#endif
 
 #define MAX_OBJECTS 4096u
 struct remu_compat_session {
@@ -28,13 +31,20 @@ struct remu_compat_session {
     unsigned next_memory;
 #endif
     int used_virtual_memory;
+#ifdef REMU_CUDNN_COMPAT
+    struct remu_cudnn_session *cudnn;
+#endif
 };
 
 /* VMM mappings and allocation handles need their own checkpoint format.
  * Until implemented, refuse a legacy inventory for a context that used them. */
 int remu_compat_snapshot_supported(const struct remu_compat_session *s)
 {
-    return !s || !s->used_virtual_memory;
+    return !s || (!s->used_virtual_memory
+#ifdef REMU_CUDNN_COMPAT
+        && !s->cudnn
+#endif
+    );
 }
 
 /* Snapshot-capable allocations reserve an address independently of physical
@@ -471,6 +481,13 @@ int remu_compat_dispatch(struct remu_compat_session **session, unsigned char *bo
     }
     struct remu_compat_session *s = *session;
     s->driver = driver;
+    if (call->operation >= DNN_VERSION) {
+#ifdef REMU_CUDNN_COMPAT
+        return remu_cudnn_dispatch(&s->cudnn,s,call,size-REMU_COMPAT_HEADER,has_context);
+#else
+        return 1;
+#endif
+    }
     if (call->operation >= DRV_PRIMARY_STATE) return driver_call(s, call, size - REMU_COMPAT_HEADER);
     if (call->operation >= BLAS_CREATE) {
         if (!s->blas) s->blas = open_library("REMU_CUBLAS_LIBRARY");
@@ -486,6 +503,9 @@ void remu_compat_reset(struct remu_compat_session **session)
 {
     struct remu_compat_session *s = *session;
     if (!s) return;
+#ifdef REMU_CUDNN_COMPAT
+    remu_cudnn_reset(&s->cudnn);
+#endif
     if (s->blas) {
         for (unsigned i = 0; i < s->next_handle; ++i)
             if (s->handles[i]) BLAS(cublasDestroy_v2, s->handles[i]);

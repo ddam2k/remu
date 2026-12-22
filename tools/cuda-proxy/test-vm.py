@@ -30,7 +30,10 @@ def prepare(work, args):
         for file in ("Makefile", "remu_dxg.c"):
             shutil.copy(dxg / file, module)
         run("make", "-C", str(module), f"KDIR={args.headers}")
-    if args.cuda_sdk:
+    if args.cudnn_sdk:
+        run("make", "-C", str(tools), "cudnn", f"CUDA_INCLUDE={args.cuda_sdk / 'include'}",
+            f"CUDNN_INCLUDE={args.cudnn_sdk / 'include'}")
+    elif args.cuda_sdk:
         run("make", "-C", str(tools), "compat", f"CUDA_INCLUDE={args.cuda_sdk / 'include'}")
     else:
         run("make", "-C", str(tools))
@@ -85,8 +88,9 @@ echo CUDA_PROXY_PARAMS_EXIT=$r
         shutil.copy(tools / ("libcuda-compat.so.1" if args.cuda_sdk else "libcuda.so.1"), wsl / "lib/libcuda.so.1")
         (wsl / "lib/libcuda.so").symlink_to("libcuda.so.1")
         if args.cuda_sdk:
-            shutil.copy(tools / "libremu-cuda-compat.so", wsl / "lib")
-        for name in ("gpu_pytorch.py", "gpu_pytorch_cuda_proxy.py", "gpu_pytorch_cuda_snapshot.py", "gpu_pytorch_cuda_cold_snapshot.py"):
+            library = "libremu-cuda-cudnn-compat.so" if args.cudnn_sdk else "libremu-cuda-compat.so"
+            shutil.copy(tools / library, wsl / "lib/libremu-cuda-compat.so")
+        for name in ("gpu_pytorch.py", "gpu_pytorch_cuda_proxy.py", "gpu_pytorch_cuda_snapshot.py", "gpu_pytorch_cuda_cold_snapshot.py", "gpu_pytorch_cnn.py"):
             shutil.copy(tools.parent.parent / "tests" / name, wsl)
         torch_init = """#!/bin/busybox sh
 set -e
@@ -118,6 +122,10 @@ echo PYTORCH_NATIVE_EXIT=$?
 """
         if args.native_ops:
             torch_init = torch_init.replace("--size 1024", "--size 1024 --native-ops")
+        if args.cnn_training:
+            torch_init += """LD_PRELOAD=/usr/lib/wsl/lib/libremu-cuda-compat.so TORCH_CUDNN_V8_API_DISABLED=1 REMU_CUDA_TRACE_MISSING=1 "$bb" chroot /torch /usr/bin/python3.14 /usr/lib/wsl/gpu_pytorch_cnn.py
+echo PYTORCH_CNN_EXIT=$?
+"""
         if args.custom_only:
             torch_init = torch_init[:torch_init.index("if [ -f /usr/lib/wsl/lib/libremu-cuda-compat.so ];")]
         if args.vram_snapshot:
@@ -145,7 +153,8 @@ echo PYTORCH_CUSTOM_EXIT=$?
         listing = subprocess.check_output(["find", ".", "-print0"], cwd=root)
         run("cpio", "--null", "--quiet", "-o", "-H", "newc", cwd=root, input=listing, stdout=out)
     run("gzip", str(archive))
-    return tools / ("remu-cuda-worker-compat" if args.cuda_sdk else "remu-cuda-worker"), str(archive) + ".gz"
+    worker = "remu-cuda-worker-cudnn" if args.cudnn_sdk else "remu-cuda-worker-compat" if args.cuda_sdk else "remu-cuda-worker"
+    return tools / worker, str(archive) + ".gz"
 
 
 def main():
@@ -164,6 +173,8 @@ def main():
     parser.add_argument("--pytorch-python", default="/usr/bin/python3.14", help="Python interpreter inside the PyTorch test image")
     parser.add_argument("--work-dir", type=Path, help="create a new test directory beneath this existing directory")
     parser.add_argument("--cuda-sdk", type=Path, help="native CUDA SDK include/ and lib/ directories for Runtime/cuBLAS compatibility")
+    parser.add_argument("--cudnn-sdk", type=Path, help="native cuDNN SDK include/ and lib/ directories")
+    parser.add_argument("--cnn-training", action="store_true", help="validate cuDNN convolution training against CPU results")
     parser.add_argument("--reuse-pytorch-disk", action="store_true", help="use an already disposable RAW test image, mounted read-only inside the VM")
     parser.add_argument("--require-native-pytorch", action="store_true", help="fail if torch.cuda cannot initialize")
     parser.add_argument("--native-only", action="store_true", help="run only the standard torch.cuda test")
@@ -172,6 +183,10 @@ def main():
     parser.add_argument("--cold-snapshot", action="store_true", help="stop a PyTorch VM, restore its full snapshot, and resume its original CUDA tensors")
     parser.add_argument("--cold-clones", type=int, choices=(1, 2), default=1, help="restore one or two VMs from the captured CUDA snapshot; two VMs test memory isolation at identical GPU addresses")
     args = parser.parse_args()
+    if args.cudnn_sdk and not args.cuda_sdk:
+        parser.error("--cudnn-sdk requires --cuda-sdk")
+    if args.cnn_training and (not args.cudnn_sdk or not args.require_native_pytorch or args.vram_snapshot or args.cold_snapshot):
+        parser.error("--cnn-training requires --cudnn-sdk and --require-native-pytorch without snapshots")
     architecture = platform.machine()
     if architecture == "aarch64" and (args.vram_snapshot or args.cold_snapshot):
         parser.error("ARM64 CUDA proxy does not support VM GPU snapshots")
@@ -222,6 +237,15 @@ def main():
                 break
         else:
             parser.error("CUDA SDK must contain matching libcudart and libcublas libraries")
+    if args.cudnn_sdk:
+        native_dnn = args.cudnn_sdk.resolve() / "lib"
+        for library in ("libcudnn.so.9", "libcudnn.so.8"):
+            if (native_dnn / library).is_file():
+                env["REMU_CUDNN_LIBRARY"] = str(native_dnn / library)
+                break
+        else:
+            parser.error("cuDNN SDK must contain libcudnn.so.8 or libcudnn.so.9")
+        env["LD_LIBRARY_PATH"] = str(native_dnn) + ":" + str(native) + ":" + env.get("LD_LIBRARY_PATH", "")
     if args.cold_snapshot:
         env["REMU_CUDA_COLD_SNAPSHOT"] = "1"
     else:
@@ -425,6 +449,13 @@ def main():
                     native = "PYTORCH_NATIVE_EXIT=0" in log
                     if not args.custom_only:
                         print(f"Native torch.cuda test: {'PASS' if native else 'FAIL (see VM log)'}", flush=True)
+                    if args.cnn_training:
+                        assert "PYTORCH_CNN_EXIT=0" in log, log[-6000:]
+                        assert "PASS: cuDNN CNN forward, backward gradients and SGD weights" in log, log[-6000:]
+                        worker_log = (work / "remud.log").read_text()
+                        for direction in ("forward", "backward-data", "backward-filter"):
+                            assert f"REMu cuDNN convolution {direction} completed" in worker_log, worker_log[-6000:]
+                        print("PASS: native cuDNN CNN training and host convolution calls", flush=True)
                     if args.vram_snapshot:
                         assert "PYTORCH_SNAPSHOT_EXIT=0" in log, log[-6000:]
                         assert "PASS: PyTorch CUDA matrix multiplication resumed after VRAM restore" in log
