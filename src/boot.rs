@@ -965,7 +965,7 @@ pub fn read_vars(b: &Boot) -> Result<Vec<u8>> {
     Ok(VARS.to_vec())
 }
 
-fn rbd_vars_key(uri: &str) -> String {
+pub(crate) fn rbd_vars_key(uri: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(uri.as_bytes());
     format!(

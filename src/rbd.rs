@@ -3,11 +3,13 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::{
     env,
-    ffi::{CString, c_char, c_int, c_void},
+    ffi::{CStr, CString, c_char, c_int, c_void},
     io, ptr,
 };
 
 type Handle = *mut c_void;
+const RBD_IMAGE_OPTION_FEATURES: c_int = 1;
+const RBD_IMAGE_OPTION_CLONE_FORMAT: c_int = 12;
 
 #[repr(C)]
 #[derive(Default)]
@@ -41,6 +43,7 @@ unsafe extern "C" {
         offset: u64,
     ) -> c_int;
     fn rados_write_full(io: Handle, name: *const c_char, data: *const c_char, len: usize) -> c_int;
+    fn rados_remove(io: Handle, name: *const c_char) -> c_int;
 }
 
 #[link(name = "librbd.so.1", kind = "dylib", modifiers = "+verbatim")]
@@ -85,6 +88,28 @@ unsafe extern "C" {
     fn rbd_list(io: Handle, names: *mut c_char, size: *mut usize) -> c_int;
     fn rbd_remove(io: Handle, name: *const c_char) -> c_int;
     fn rbd_resize(image: Handle, size: u64) -> c_int;
+    fn rbd_snap_create(image: Handle, name: *const c_char) -> c_int;
+    fn rbd_snap_remove(image: Handle, name: *const c_char) -> c_int;
+    fn rbd_image_options_create(options: *mut Handle);
+    fn rbd_image_options_destroy(options: Handle);
+    fn rbd_image_options_set_uint64(options: Handle, name: c_int, value: u64) -> c_int;
+    fn rbd_clone3(
+        parent_io: Handle,
+        parent: *const c_char,
+        snapshot: *const c_char,
+        child_io: Handle,
+        child: *const c_char,
+        options: Handle,
+    ) -> c_int;
+    fn rbd_get_parent_info(
+        image: Handle,
+        pool: *mut c_char,
+        pool_len: usize,
+        name: *mut c_char,
+        name_len: usize,
+        snap: *mut c_char,
+        snap_len: usize,
+    ) -> c_int;
 }
 
 fn check(code: c_int) -> io::Result<()> {
@@ -251,6 +276,15 @@ impl Pool {
             .context("write Ceph object")
     }
 
+    fn remove_object(&self, name: &str) -> Result<()> {
+        let name = CString::new(name)?;
+        let result = unsafe { rados_remove(self.io, name.as_ptr()) };
+        if result == -libc::ENOENT {
+            return Ok(());
+        }
+        check(result).context("remove Ceph object")
+    }
+
     fn open_image(&self, name: &str, writable: bool) -> Result<ImageRef> {
         let name = CString::new(name)?;
         let mut image = ptr::null_mut();
@@ -282,6 +316,30 @@ impl ImageRef {
         check(unsafe { rbd_get_size(self.0, &mut size) })?;
         ensure!(size >= 512 && size % 512 == 0, "invalid RBD image size");
         Ok(size)
+    }
+
+    fn parent(&self) -> Result<Option<String>> {
+        let mut pool = [0u8; 256];
+        let mut name = [0u8; 256];
+        let mut snap = [0u8; 256];
+        let result = unsafe {
+            rbd_get_parent_info(
+                self.0,
+                pool.as_mut_ptr().cast(),
+                pool.len(),
+                name.as_mut_ptr().cast(),
+                name.len(),
+                snap.as_mut_ptr().cast(),
+                snap.len(),
+            )
+        };
+        if result == -libc::ENOENT {
+            return Ok(None);
+        }
+        check(result).context("get RBD parent")?;
+        let pool = CStr::from_bytes_until_nul(&pool)?.to_str()?;
+        let name = CStr::from_bytes_until_nul(&name)?.to_str()?;
+        Ok(Some(format!("rbd:{pool}/{name}")))
     }
 }
 impl Drop for ImageRef {
@@ -416,11 +474,104 @@ pub fn create(uri: &str, size: u64) -> Result<()> {
     pool.create_image(image, size)
 }
 
+struct CloneOptions(Handle);
+
+impl CloneOptions {
+    fn new() -> Result<Self> {
+        let mut options = ptr::null_mut();
+        unsafe { rbd_image_options_create(&mut options) };
+        let options = Self(options);
+        // Keep the same image features as other remu-managed disks. Clone format
+        // 2 allows removal of the temporary snapshot while the child retains it.
+        check(unsafe {
+            rbd_image_options_set_uint64(options.0, RBD_IMAGE_OPTION_FEATURES, 1 | 4)
+        })?;
+        check(unsafe {
+            rbd_image_options_set_uint64(options.0, RBD_IMAGE_OPTION_CLONE_FORMAT, 2)
+        })?;
+        Ok(options)
+    }
+}
+
+impl Drop for CloneOptions {
+    fn drop(&mut self) {
+        unsafe { rbd_image_options_destroy(self.0) };
+    }
+}
+
+pub fn clone_managed(source: &str, name: &str, size: u64) -> Result<ManagedImage> {
+    let source_uri = format!("rbd:remu-vm/{source}");
+    let uri = format!("rbd:remu-vm/{name}");
+    parse(&source_uri)?;
+    parse(&uri)?;
+    ensure!(source != name, "RBD clone must have a different name");
+    let parent = Image::open(&source_uri)?;
+    ensure!(
+        parent.len <= size && size <= crate::disk::MAX_DISK && size % 512 == 0,
+        "RBD clone size must be at least the source size and at most 128 GiB"
+    );
+    parent.flush()?;
+    let pool = &parent._pool;
+    let source_name = CString::new(source)?;
+    let child_name = CString::new(name)?;
+    let options = CloneOptions::new()?;
+    let snapshot = CString::new(format!("remu-linked-{}", crate::api::random_id()?))?;
+    check(unsafe { rbd_snap_create(parent.image.0, snapshot.as_ptr()) })
+        .context("create RBD clone snapshot")?;
+    let cloned = check(unsafe {
+        rbd_clone3(
+            pool.io,
+            source_name.as_ptr(),
+            snapshot.as_ptr(),
+            pool.io,
+            child_name.as_ptr(),
+            options.0,
+        )
+    })
+    .context("create linked RBD clone");
+    // Ceph keeps a clone-format-2 snapshot in its trash until the last child is
+    // removed, so no separate user-facing snapshot or protection is necessary.
+    let snapshot_removed = check(unsafe { rbd_snap_remove(parent.image.0, snapshot.as_ptr()) })
+        .context("release temporary RBD clone snapshot");
+    if let Err(error) = cloned {
+        snapshot_removed.with_context(|| format!("{error:#}"))?;
+        return Err(error);
+    }
+    let finish = (|| -> Result<ManagedImage> {
+        snapshot_removed?;
+        if size > parent.len {
+            pool.resize_image(name, size)?;
+        }
+        let source_boot = crate::api::Boot {
+            disk: source_uri,
+            ..Default::default()
+        };
+        let child_boot = crate::api::Boot {
+            disk: uri,
+            ..Default::default()
+        };
+        crate::boot::write_rbd_vars(&child_boot, &crate::boot::read_vars(&source_boot)?)?;
+        managed_image(name)
+    })();
+    if finish.is_err() {
+        pool.remove_image(name)
+            .context("remove unfinished RBD clone")?;
+        let result = unsafe { rbd_snap_remove(parent.image.0, snapshot.as_ptr()) };
+        if result != -libc::ENOENT {
+            check(result).context("remove unfinished RBD clone snapshot")?;
+        }
+        pool.remove_object(&crate::boot::rbd_vars_key(&format!("rbd:remu-vm/{name}")))?;
+    }
+    finish
+}
+
 #[derive(Serialize)]
 pub struct ManagedImage {
     pub name: String,
     pub uri: String,
     pub size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 pub fn list_managed() -> Result<Vec<ManagedImage>> {
@@ -428,11 +579,12 @@ pub fn list_managed() -> Result<Vec<ManagedImage>> {
     pool.list_images()?
         .into_iter()
         .map(|name| {
-            let size_bytes = pool.image_size(&name)?;
+            let image = pool.open_image(&name, false)?;
             Ok(ManagedImage {
                 uri: format!("rbd:remu-vm/{name}"),
                 name,
-                size_bytes,
+                size_bytes: image.size()?,
+                parent: image.parent()?,
             })
         })
         .collect()
@@ -441,10 +593,13 @@ pub fn list_managed() -> Result<Vec<ManagedImage>> {
 pub fn managed_image(name: &str) -> Result<ManagedImage> {
     let uri = format!("rbd:remu-vm/{name}");
     parse(&uri)?;
+    let pool = Pool::open("remu-vm")?;
+    let image = pool.open_image(name, false)?;
     Ok(ManagedImage {
         name: name.into(),
         uri: uri.clone(),
-        size_bytes: inspect(&uri)?,
+        size_bytes: image.size()?,
+        parent: image.parent()?,
     })
 }
 
@@ -458,7 +613,29 @@ pub fn resize_managed(name: &str, size: u64) -> Result<ManagedImage> {
 pub fn remove_managed(name: &str) -> Result<()> {
     let uri = format!("rbd:remu-vm/{name}");
     parse(&uri)?;
-    Pool::open("remu-vm")?.remove_image(name)
+    let pool = Pool::open("remu-vm")?;
+    for other in pool.list_images()? {
+        if other == name {
+            continue;
+        }
+        let image = match pool.open_image(&other, false) {
+            Ok(image) => image,
+            Err(error)
+                if error
+                    .root_cause()
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if image.parent()?.as_deref() == Some(uri.as_str()) {
+            bail!("RBD image has dependent linked clones");
+        }
+    }
+    pool.remove_image(name)?;
+    pool.remove_object(&crate::boot::rbd_vars_key(&uri))
 }
 
 #[cfg(test)]

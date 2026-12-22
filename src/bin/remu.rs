@@ -295,6 +295,14 @@ enum DiskCommand {
         node: Option<String>,
         path: PathBuf,
     },
+    /// Create a linked clone of a stopped managed RBD image.
+    Clone {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        size: u16,
+        path: String,
+    },
     /// Register container-base from the Ubuntu UKI base on this node.
     ContainerBase { volumes: PathBuf },
 }
@@ -569,6 +577,33 @@ fn main() -> Result<()> {
                 "container base registration is a host operation"
             );
             println!("{}", disk::container::register_base(&volumes)?.display());
+            Ok(())
+        }
+        Command::Disk(DiskCommand::Clone { source, size, path }) => {
+            let (source_pool, source_name) = rbd::parse(&source)?;
+            let (pool, name) = rbd::parse(&path)?;
+            ensure!(
+                source_pool == "remu-vm" && pool == "remu-vm",
+                "RBD clones require the remu-vm pool"
+            );
+            ensure!(
+                (1..=128).contains(&size),
+                "RBD disk capacity must be 1–128 GiB"
+            );
+            if options.user_api || options.group.is_some() {
+                ensure!(
+                    options.group.is_some(),
+                    "--group is required for managed disk cloning"
+                );
+                let result: serde_json::Value = client()?.post(
+                    "/v1/storage/rbd",
+                    &serde_json::json!({"name":name,"size_gib":size,"clone_from":source_name}),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                let image = rbd::clone_managed(source_name, name, u64::from(size) << 30)?;
+                println!("{}", serde_json::to_string_pretty(&image)?);
+            }
             Ok(())
         }
         Command::OvmfLicense => {

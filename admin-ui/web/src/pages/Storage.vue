@@ -47,6 +47,7 @@ const createDialog = ref(null), creation = ref(''), createError = ref('')
 const createName = ref(''), createSize = ref(8), createFile = ref(null)
 const createGroup=ref(groupAccess.selected), createVisibility=ref('private'), createNode=ref('')
 const createNodes=ref([]), createRaw=ref([]), createQuota=ref(null), createQCOW2=ref(false)
+const createRbd=ref([]), rbdCloneFrom=ref('')
 let nodeOptionsVersion=0, rawOptionsVersion=0
 const localCreation=computed(()=>['raw','overlay','docker','qcow2'].includes(creation.value))
 const createHeaders=()=>createGroup.value?{'X-Remu-Group':createGroup.value,'X-Remu-View-Group':createGroup.value,'X-Remu-Visibility':createVisibility.value}:{}
@@ -66,12 +67,14 @@ const creationRequest=computed(()=>({cpus:0,memory_mib:0,vms:0,disk_bytes:creati
 async function loadCreationNodes(){
   const version=++nodeOptionsVersion
   ++rawOptionsVersion
-  createQuota.value=null;createNodes.value=[];createRaw.value=[]
+  createQuota.value=null;createNodes.value=[];createRaw.value=[];createRbd.value=[]
   if(groupAccess.enabled&&!createGroup.value){createNode.value='';return}
   try{
-    const [list,quota]=await Promise.all([remu('nodes',{headers:createHeaders()}),createGroup.value?request(`/groups/${encodeURIComponent(createGroup.value)}/quota`):null])
+    const [list,quota,images]=await Promise.all([remu('nodes',{headers:createHeaders()}),createGroup.value?request(`/groups/${encodeURIComponent(createGroup.value)}/quota`):null,creation.value==='rbd'?remu('storage/rbd',{headers:createHeaders()}):[]])
     if(version!==nodeOptionsVersion)return
     createQuota.value=quota
+    createRbd.value=images.filter(item=>!groupAccess.enabled||item.group_use===true)
+    if(!createRbd.value.some(item=>item.name===rbdCloneFrom.value))rbdCloneFrom.value=''
     createNodes.value=list.filter(n=>n.placement_allowed!==false&&n.state==='ready'&&!n.network_only)
     if(!createNodes.value.some(n=>n.name===createNode.value))createNode.value=createNodes.value.some(n=>n.name===node.value)?node.value:createNodes.value[0]?.name||''
     await loadCreationRaw()
@@ -107,6 +110,8 @@ const rawBases = computed(() => (creation.value?createRaw.value:raw.value).filte
 const containerBase = computed(() => ['container-base', 'ubuntu-24.04-uki-base', 'ubuntu-oci-24-04-uki-base']
   .map(name => rawBases.value.find(item => (item.display_name||item.name) === name)).find(Boolean))
 const selectedRawBase = computed(() => rawBases.value.find(item => item.name === rawBase.value))
+const selectedRbdBase = computed(() => createRbd.value.find(item => item.name === rbdCloneFrom.value))
+watch(selectedRbdBase, item => { if (item) createSize.value = Math.ceil(item.size_bytes / bytesPerGiB) })
 const snapshotKey = item => `${item.node}/${item.id}`
 const selectedSnapshot = computed(() => snapshots.value.find(item => snapshotKey(item) === snapshotChoice.value))
 const snapshotDemand = useSnapshotDemand(selectedSnapshot, createGroup)
@@ -239,6 +244,7 @@ async function openCreate(kind) {
   creation.value = kind
   createGroup.value=groupAccess.selected;createVisibility.value='private';createNode.value=node.value
   createName.value = ''; createFile.value = null; createError.value = ''
+  rbdCloneFrom.value = ''
   sharePermissions.value = { ...defaultSharePermissions }
   dockerImage.value = ''; dockerEnv.value = ''
   createSize.value = kind === 'overlay' ? '' : kind === 'docker' ? Math.max(8, Math.ceil((containerBase.value?.size_bytes || 0) / bytesPerGiB)) : 8
@@ -299,6 +305,7 @@ async function submitCreate() {
     return
   }
   const body = kind === 'cephfs' ? { name, ...sharePermissions.value, ...(groupAccess.enabled?{quota_bytes:Number(createSize.value)*bytesPerGiB}:{}) } : { name, size_gib: Number(createSize.value) }
+  if (kind === 'rbd' && rbdCloneFrom.value) body.clone_from = rbdCloneFrom.value
   const collection = kind === 'raw' ? `storage/raw/${encodeURIComponent(createNode.value)}` : `storage/${kind}`
   await change(() => remu(collection, { method: 'POST', headers:createHeaders(), body }),
     kind === 'cephfs' ? `${name} 생성 및 연결 확인 완료` : `${name} 생성 완료`, true)
@@ -392,7 +399,7 @@ function removeIso(item) {
 
   <section v-show="tab === 'rbd' && listReady.rbd" class="panel"><div class="panel-head storage-panel-head"><div><div class="eyebrow">CEPH BLOCK</div><h2>RBD 이미지</h2></div><div v-if="canEdit" class="actions"><RouterLink class="button" :to="vmLink({storage:'rbd'})">RBD VM 생성</RouterLink><button class="primary" type="button" :disabled="busy" @click="openCreate('rbd')">RBD 생성</button></div></div>
     <p class="storage-description"><code>remu-vm</code> 풀의 이미지를 생성하고 VM 부트 또는 데이터 디스크로 할당합니다.</p>
-    <div v-if="!visibleItems(rbd).length" class="empty">관리형 RBD 이미지가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>크기</th><th>URI</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(rbd)" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td>{{ gib(item.size_bytes) }}</td><td class="mono">{{ item.uri }}</td><td><StorageVMs :items="attachedVMs('rbd', item.uri)" /></td><td><div class="actions"><ResourceShare kind="rbd" :item="item" @changed="load" /><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'rbd',bootRbd:item.uri})">부트로 사용</RouterLink><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'rbd',dataRbd:item.uri})">데이터로 사용</RouterLink><button v-if="canResource(item,'manage')" class="button small" :disabled="busy" @click="beginResize('rbd',item)">확장</button><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('rbd',item)">삭제</button></div></td></tr></tbody></table></div>
+    <div v-if="!visibleItems(rbd).length" class="empty">관리형 RBD 이미지가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>크기</th><th>URI</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(rbd)" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small><small v-if="item.parent">Linked Clone · {{ item.parent }}</small></td><td>{{ gib(item.size_bytes) }}</td><td class="mono">{{ item.uri }}</td><td><StorageVMs :items="attachedVMs('rbd', item.uri)" /></td><td><div class="actions"><ResourceShare kind="rbd" :item="item" @changed="load" /><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'rbd',bootRbd:item.uri})">부트로 사용</RouterLink><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'rbd',dataRbd:item.uri})">데이터로 사용</RouterLink><button v-if="canResource(item,'manage')" class="button small" :disabled="busy" @click="beginResize('rbd',item)">확장</button><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('rbd',item)">삭제</button></div></td></tr></tbody></table></div>
   </section>
 
   <section v-show="tab === 'cephfs' && listReady.cephfs" class="panel"><div class="panel-head storage-panel-head"><div><div class="eyebrow">CEPH FILESYSTEM</div><h2>CephFS 공유 폴더</h2></div><div v-if="canEdit" class="actions"><RouterLink class="button" :to="vmLink({storage:'cephfs'})">CephFS VM 생성</RouterLink><button class="primary" type="button" :disabled="busy" @click="openCreate('cephfs')">폴더 생성</button></div></div>
@@ -429,8 +436,14 @@ function removeIso(item) {
           <input v-model.trim="sharePermissions.mode" type="text" inputmode="numeric" pattern="[0-7]{3,4}" maxlength="4" :disabled="busy" required>
         </label>
       </div>
+      <label v-if="creation === 'rbd'">원본 RBD 이미지
+        <select v-model="rbdCloneFrom" :disabled="busy">
+          <option value="">새 빈 이미지</option>
+          <option v-for="image in createRbd" :key="image.name" :value="image.name">Linked Clone · {{ image.display_name || image.name }} · {{ gib(image.size_bytes) }}</option>
+        </select>
+      </label>
       <label v-if="creation === 'raw' || creation === 'rbd'">크기 (GiB)
-        <input v-model.number="createSize" type="number" min="1" :max="maxSizeGiB" :disabled="busy" required>
+        <input v-model.number="createSize" type="number" :min="selectedRbdBase ? Math.ceil(selectedRbdBase.size_bytes / bytesPerGiB) : 1" :max="maxSizeGiB" :disabled="busy" required>
       </label>
       <template v-if="creation === 'docker'">
         <p class="muted">베이스 RAW · <code>container-base</code><template v-if="containerBase && containerBase.name !== 'container-base'"> · 첫 가져오기에서 등록</template></p>

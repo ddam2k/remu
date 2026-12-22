@@ -100,6 +100,8 @@ VM 생성 시 `boot.overlay_base`에 기존 관리형 RAW 오버레이의 이름
 
 다단 체인을 저장한 볼륨 디렉터리는 이 형식을 지원하는 `remud`로 관리한다. QCOW2 내보내기로 다단 디스크의 전체 내용을 독립 이미지로 보관할 수 있다.
 
+`POST /v1/storage/rbd`에 `{"name":"vm-root","size_gib":32,"clone_from":"ubuntu-base"}`를 보내면 사용 중이지 않은 원본 RBD 이미지의 Linked Clone을 만든다. `clone_from`을 생략하면 빈 이미지를 생성한다. 클론 크기는 원본 이상이고 최대 128 GiB이며 생성 및 조회 응답에는 부모 이미지의 `parent` URI가 포함된다. 클론의 `uri`는 일반 RBD 이미지와 동일하게 VM에 연결하고, 부모 이미지에 클론이 남아 있으면 삭제를 거부한다. 그룹 사용자는 원본의 사용 권한이 필요하며 새 이미지의 논리 크기를 그룹 할당량에 반영한다.
+
 컨트롤러는 RAW와 CephFS 요청을 인증된 노드 API에 전달하고 RBD는 librbd로 직접 처리한다. 내부 노드 API는 `/v1/node/storage/raw[/{name}]`, `/v1/node/storage/cephfs[/{name}]`이며 브라우저에 직접 노출하지 않는다.
 
 ISO 이름은 영숫자·`-`·`_` 1~48자다. `PUT /v1/storage/iso/{name}/chunks/{offset}`에 `application/octet-stream`으로 최대 8 MiB씩 순서대로 올린다. offset은 1 MiB 배수이며 0부터 시작한다. 기존 1 MiB 청크도 사용할 수 있다. 재전송한 청크가 이미 저장된 구간과 겹치면 해당 바이트가 같은지 확인한 후 나머지를 기록한다. 공유 ISO 경로가 설정된 combined 컨트롤러는 로컬 노드를 먼저 사용한다. 완료 후 `POST /v1/storage/iso/{name}/complete`에 `{"size_bytes":65536}`을 보내 등록한다. ISO 9660 헤더, 2048바이트 정렬, 최대 16 GiB를 검사한다. 업로드만 취소하려면 `DELETE /v1/storage/iso/{name}/upload`를 호출한다. 임시 파일이 없어도 `204`를 반환하며, 등록된 ISO는 이 경로에서 삭제하지 않는다. 사용 중인 ISO는 삭제할 수 없다. `--iso-root`를 지정한 노드는 이 경로가 CephFS가 아니면 ISO 작업에 `503`을 반환한다.

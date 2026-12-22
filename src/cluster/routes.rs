@@ -520,6 +520,8 @@ async fn snapshot_delete(
 struct StorageCreate {
     name: String,
     size_gib: u16,
+    #[serde(default)]
+    clone_from: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -584,7 +586,23 @@ async fn rbd_create(
     if !(1..=128).contains(&body.size_gib) {
         return Err(bad("size_gib must be 1–128"));
     }
+    let _source = if let Some(source) = &body.clone_from {
+        let source_uri = managed_rbd_name(source)?;
+        if source_uri == uri {
+            return Err(bad("RBD clone must have a different name"));
+        }
+        let lock = hotplug::lock_volume(&controller, &source_uri).await?;
+        if rbd_in_use(&controller, &source_uri).await? {
+            return Err(conflict("RBD clone source is assigned to an active VM"));
+        }
+        Some(lock)
+    } else {
+        None
+    };
     let image = tokio::task::spawn_blocking(move || {
+        if let Some(source) = body.clone_from {
+            return crate::rbd::clone_managed(&source, &body.name, u64::from(body.size_gib) << 30);
+        }
         crate::rbd::create(&uri, u64::from(body.size_gib) << 30)?;
         crate::rbd::managed_image(&body.name)
     })

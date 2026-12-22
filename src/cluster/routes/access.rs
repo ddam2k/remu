@@ -4886,6 +4886,13 @@ async fn validate_named_references(
     let mut refs = Vec::new();
     let policy = network_policy(client, cluster, group).await?;
     match kind {
+        "rbd" => {
+            if let Some(source) = payload["clone_from"].as_str() {
+                refs.push(
+                    use_dependency(client, cluster, context, group, "rbd", source).await?,
+                );
+            }
+        }
         "network" => {
             if payload["nat"]["enabled"].as_bool() == Some(true)
                 && !context.actor.admin
