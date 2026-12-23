@@ -14,11 +14,14 @@ const cached = cachedRemu(id.value?`network-forwards/${encodeURIComponent(id.val
 const items = ref(id.value?[]:cached??[])
 const detail = ref(id.value?cached??null:null)
 const loading = ref(cached===undefined), refreshing = ref(false), removing = ref(false)
-const editor = ref(false), search = ref('')
+const editor = ref(false)
+const search=computed({get:()=>String(route.query.q||''),set:value=>router.replace({query:{...route.query,q:value||undefined}})})
 const error = ref(''), notice = ref('')
 let timer
 
 const itemPath = name => `${basePath}/${encodeURIComponent(name)}`
+const listLink=computed(()=>({path:basePath,query:{q:route.query.q}}))
+const detailLink=name=>({path:itemPath(name),query:{q:route.query.q}})
 const external = rule => `${(rule.protocol||'').toUpperCase()} ${rule.external_port}`
 const targetType = rule => rule.target?.type === 'service_group' ? '서비스 그룹' : 'LAN IP'
 const targetAddress = rule => rule.target?.type === 'service_group'
@@ -80,7 +83,7 @@ async function saved(rule) {
     notice.value = '대상을 저장했습니다. 노드별 적용 상태를 확인하세요.'
     return
   }
-  await router.push(itemPath(rule.name))
+  await router.push(detailLink(rule.name))
 }
 
 async function remove() {
@@ -89,7 +92,7 @@ async function remove() {
   error.value = ''
   try {
     await remu(itemPath(id.value).slice(1), { method: 'DELETE' })
-    await router.push(basePath)
+    await router.push(listLink.value)
   } catch (e) {
     error.value = e.message
   } finally {
@@ -121,7 +124,7 @@ onUnmounted(() => clearInterval(timer))
 
   <template v-else-if="id">
     <div class="detail-actions">
-      <RouterLink class="button" :to="basePath">← 목록</RouterLink>
+      <RouterLink class="button" :to="listLink">← 목록</RouterLink>
       <div v-if="detail && !detail.deleting" class="actions"><ResourceShare kind="forward" :item="detail" @changed="load" />
         <button v-if="canResource(detail,'manage')" class="primary" :disabled="removing || refreshing" @click="openEditor">대상 수정</button>
         <button v-if="canResource(detail,'delete')" class="danger" :disabled="removing || refreshing" @click="remove">삭제</button>
@@ -180,7 +183,7 @@ onUnmounted(() => clearInterval(timer))
         <thead><tr><th scope="col">규칙 이름</th><th scope="col">수신 포트</th><th scope="col">전달 대상</th><th scope="col">상태</th></tr></thead>
         <tbody>
           <tr v-for="rule in filtered" :key="rule.name">
-            <td><RouterLink class="forward-link" :to="itemPath(rule.name)">{{ rule.display_name||rule.name }}</RouterLink><small v-if="groupAccess.enabled">{{resourceLabel(rule)}}</small></td>
+            <td><RouterLink class="forward-link" :to="detailLink(rule.name)">{{ rule.display_name||rule.name }}</RouterLink><small v-if="groupAccess.enabled">{{resourceLabel(rule)}}</small></td>
             <td class="mono">{{ external(rule) }}</td>
             <td><strong>{{ targetAddress(rule) }}</strong><small>{{ rule.target?.lan || targetType(rule) }}</small></td>
             <td><span :class="['badge', ruleState(rule).tone]">{{ ruleState(rule).label }}</span><small>{{ readyNodes(rule) }}/{{ (rule.nodes||[]).length }}개 노드 적용</small></td>

@@ -1,16 +1,29 @@
 <script setup>
-import { computed,onMounted,ref,watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed,nextTick,onMounted,onUnmounted,ref,watch } from 'vue'
+import { onBeforeRouteLeave,useRouter } from 'vue-router'
 import { useRoute } from 'vue-router'
-import { groupAccess, remu, request } from '../api'
+import { canResource,groupAccess, remu, request } from '../api'
 import ContainerEnvironment from '../components/ContainerEnvironment.vue'
 import AutostartFields from '../components/AutostartFields.vue'
 import QuotaSummary from '../components/QuotaSummary.vue'
 import PublicationPreview from '../components/PublicationPreview.vue'
 import GpuFields from '../components/GpuFields.vue'
+import ContainerVMCreate from '../components/ContainerVMCreate.vue'
+import { bytes } from '../vmMetrics'
 import { useSnapshotDemand } from '../snapshotDemand'
 import { environmentRows, environmentValues } from '../containerEnv'
 const router=useRouter(),route=useRoute(),nodes=ref([]),networks=ref([]),rbdImages=ref([]),shares=ref([]),isoImages=ref([]),error=ref(''),busy=ref(false),advanced=ref(false),raw=ref('')
+const step=ref(0),formRef=ref(null),dirty=ref(false),containerDialog=ref(null),choicesLoading=ref(false)
+const steps=['생성 방식','컴퓨팅','스토리지','네트워크','검토 및 생성']
+const modes=[['existing','기존 디스크'],['iso','ISO 설치'],['new','새 RAW 디스크'],['overlay','RAW 오버레이'],['snapshot','스냅샷 복제'],['custom','사용자 지정 구성']]
+const mode=ref(route.query.snapshot?'snapshot':route.query.isoPath?'iso':route.query.rawOverlay==='1'?'custom':'existing')
+const reuseVMs=ref([]),reuseChoice=ref(String(route.query.reuse||'')),reuseBusy=ref(false),reuseNotice=ref('')
+const rawChoices=ref([]),rawChoicesError=ref('')
+function markDirty(){dirty.value=true}
+function beforeUnload(event){if(dirty.value||busy.value){event.preventDefault();event.returnValue=''}}
+onBeforeRouteLeave(()=>!(dirty.value||busy.value)||(!busy.value&&confirm('입력한 VM 생성 설정을 취소하고 이동할까요?')))
+onMounted(()=>window.addEventListener('beforeunload',beforeUnload))
+onUnmounted(()=>window.removeEventListener('beforeunload',beforeUnload))
 let requestKey=crypto.randomUUID().replaceAll('-',''),submittedPayload=''
 const linkedSnapshot = route.query.snapshot
   ? { id: String(route.query.snapshot), node: String(route.query.node || '') }
@@ -69,6 +82,84 @@ const sshKeys = ref([]), loadingKeys = ref(false), sshKeysError = ref('')
 const dockerEnv = ref(null), dockerEnvRows = ref(null), dockerEnvError = ref('')
 const defaultStartup = () => ({ enabled: false, container: false, entrypoint: [], command: [] })
 const startup = ref(defaultStartup()), startupError = ref(''), startupLoading = ref(false)
+
+function chooseMode(value){
+  if(mode.value===value)return
+  mode.value=value;dirty.value=true;advanced.value=false
+  source.value=value==='snapshot'?'snapshot':'disk'
+  overlayEnabled.value=value==='overlay'
+  if(value==='iso'){order.value='cdrom';if(!createDisk.value)createDisk.value=20}
+  else if(value==='new'){order.value='disk';if(!createDisk.value)createDisk.value=20}
+  else if(value!=='custom'){createDisk.value=0;order.value='disk'}
+}
+function openJSON(){
+  advanced.value=true;dirty.value=true;step.value=4
+}
+async function loadReusable(){
+  try{reuseVMs.value=(await remu('vms',{headers:groupHeaders()})).filter(vm=>canResource(vm,'use_resource')&&vm.vm_type!=='container')}
+  catch{reuseVMs.value=[]}
+}
+async function reuseConfiguration(){
+  if(!reuseChoice.value||reuseBusy.value)return
+  reuseBusy.value=true;reuseNotice.value='';error.value=''
+  try{
+    const vm=await remu('vms/'+encodeURIComponent(reuseChoice.value),{headers:groupHeaders()})
+    if(!canResource(vm,'use_resource'))throw new Error('이 VM을 사용할 권한이 없습니다.')
+    let settings
+    try{settings=(await remu('vms/'+encodeURIComponent(vm.id)+'/settings',{headers:groupHeaders()})).settings}catch(e){reuseNotice.value='일부 설정 조회 실패 · 확인 가능한 자원 설정을 가져왔습니다.'}
+    const hardware=settings?.hardware||vm,boot=settings?.boot
+    for(const [field,value] of [[cpus,hardware.cpus],[memory,hardware.memory_mib],[graphics,hardware.graphics],[vram,hardware.vram_mib],[memoryStats,hardware.memory_stats??vm.memory_stats_enabled],[serialLog,hardware.serial_log],[nic,hardware.nic],[firmware,boot?.firmware],[diskController,boot?.disk_controller]])if(value!=null)field.value=value
+    const resolution=hardware.max_width+'x'+hardware.max_height
+    if(resolutionOptions.some(([size,min])=>size===resolution&&min<=vram.value))maxResolution.value=resolution
+    if(settings?.lan!==undefined&&networks.value.some(network=>network.name===settings.lan)){lan.value=settings.lan;noNetwork.value=false}
+    name.value=name.value||((vm.display_name||vm.name)+'-copy').slice(0,128)
+    dirty.value=true
+    reuseNotice.value=(reuseNotice.value?reuseNotice.value+' · ':'')+'CPU, 메모리, 그래픽, 부팅 및 NIC 설정을 가져왔습니다. 새 부팅 원본과 GPU 할당을 선택하세요.'
+  }catch(e){error.value=e.message}
+  finally{reuseBusy.value=false}
+}
+function invalidField(index){
+  const sections=[...formRef.value.querySelectorAll('[data-step]')].filter(section=>Number(section.dataset.step)===index)
+  return sections.flatMap(section=>[...section.querySelectorAll('input,select,textarea')]).find(field=>field.willValidate&&!field.validity.valid)
+}
+async function goStep(index){
+  if(busy.value||(index>step.value&&choicesLoading.value))return
+  if(advanced.value&&index<4){
+    if(!confirm('JSON 직접 편집을 종료하고 입력 폼으로 돌아갈까요?'))return
+    advanced.value=false
+  }
+  if(index>step.value&&!advanced.value){
+    for(let current=0;current<index;current++){
+      const bad=invalidField(current)
+      if(bad){step.value=current;await nextTick();bad.closest('details')?.setAttribute('open','');bad.reportValidity();return}
+      if(current===2){
+        const problem=storageProblem()
+        if(problem){error.value=problem;step.value=2;return}
+      }
+    }
+  }
+  step.value=index
+  error.value=''
+  await nextTick()
+  formRef.value?.scrollIntoView({block:'start'})
+}
+async function validateForm(){
+  const relevant=advanced.value?[0]:[0,1,2,3]
+  for(const index of relevant){
+    const bad=invalidField(index)
+    if(bad){step.value=index;await nextTick();bad.closest('details')?.setAttribute('open','');bad.reportValidity();return false}
+  }
+  const problem=storageProblem()
+  if(problem){error.value=problem;step.value=2;return false}
+  return true
+}
+function storageProblem(){
+  if(mode.value==='existing'&&!bootDisk.value)return '기존 부트 디스크를 선택하거나 경로를 입력하세요.'
+  if(mode.value==='iso'&&!cdrom.value)return '설치 ISO를 선택하거나 경로를 입력하세요.'
+  if(mode.value==='new'&&!creatingDisk.value)return '새 RAW 디스크 용량을 입력하세요.'
+  if(mode.value==='overlay'&&!selectedBase.value)return '원본 RAW 디스크를 선택하세요.'
+  return ''
+}
 
 let snapshotRequest=0
 async function loadSnapshots() {
@@ -190,6 +281,8 @@ let choiceRequest=0
 async function loadChoices(){
   const generation=++choiceRequest, headers=groupHeaders()
   groupQuota.value=null
+  choicesLoading.value=true
+  try{
   const [nodeList,lanList,storage,registered,quota]=await Promise.all([
     remu('nodes',{headers}),remu('networks',{headers}),Promise.allSettled(['storage/rbd','storage/cephfs','storage/iso'].map(path=>remu(path,{headers}))),
     groupAccess.enabled?request('/resources/artifacts',{headers}):[],ownerGroup.value?request(`/groups/${encodeURIComponent(ownerGroup.value)}/quota`):null
@@ -204,8 +297,20 @@ async function loadChoices(){
   rbdImages.value=rbdImages.value.filter(availableToGroup);shares.value=shares.value.filter(availableToGroup);isoImages.value=isoImages.value.filter(availableToGroup)
   artifacts.value=registered.filter(availableToGroup)
   if(groupAccess.enabled&&!shares.value.some(item=>item.export===shareExport.value))shareExport.value=shares.value[0]?.export||''
+  }finally{if(generation===choiceRequest)choicesLoading.value=false}
 }
-watch(ownerGroup,async()=>{snapshots.value=[];snapshotChoice.value='';try{await loadChoices();if(source.value==='snapshot')await loadSnapshots()}catch(e){error.value=e.message}})
+watch(ownerGroup,async()=>{try{await loadChoices();await loadReusable();if(source.value==='snapshot')await loadSnapshots()}catch(e){error.value=e.message}})
+watch([sourceNode,targetNode,ownerGroup],async([sourceNodeValue,targetNodeValue],_,onCleanup)=>{
+  rawChoices.value=[];rawChoicesError.value=''
+  const node=sourceNodeValue||targetNodeValue
+  if(!node)return
+  const controller=new AbortController()
+  onCleanup(()=>controller.abort())
+  try{
+    const images=await remu('storage/raw/'+encodeURIComponent(node),{headers:groupHeaders(),signal:controller.signal})
+    if(!controller.signal.aborted)rawChoices.value=images.filter(availableToGroup)
+  }catch(e){if(!controller.signal.aborted)rawChoicesError.value=e.message}
+})
 onMounted(async()=>{try{
   await loadChoices()
   if(route.query.rawPath){disk.value=String(route.query.rawPath);targetNode.value=String(route.query.rawNode||'')}
@@ -214,6 +319,8 @@ onMounted(async()=>{try{
   if(route.query.dataRbd)dataDisks.value=String(route.query.dataRbd)
   if(route.query.share){shared.value=true;shareExport.value=String(route.query.share)}
   else if(route.query.storage==='cephfs')shared.value=true
+  await loadReusable()
+  if(reuseChoice.value)await reuseConfiguration()
 }catch(e){error.value=e.message}})
 const copiedDiskSize = ref(null)
 watch([sourceNode, targetNode, disk, ownerGroup, usingOverlay], async ([source, target, path, group, overlay], _, onCleanup) => {
@@ -239,6 +346,15 @@ const requestedQuota=computed(()=>previewSnapshot.value||(!advanced.value&&sourc
     ? overlaySizeBytes.value??selectedBase.value?.size_bytes??copiedDiskSize.value
     : creatingDisk.value?Number(createDisk.value)*bytesPerGiB
     : sourceNode.value&&sourceNode.value!==targetNode.value&&!disk.value.startsWith('rbd:')?copiedDiskSize.value:0, vms:1 })
+const placementPreview=computed(()=>{
+  const candidates=targetNode.value?targetNodes.value.filter(node=>node.name===targetNode.value):targetNodes.value
+  return candidates.map(node=>{
+    const demand=requestedQuota.value,available=node.available||{}
+    const insufficient=['cpus','memory_mib','disk_bytes'].filter(key=>demand[key]!=null&&available[key]!=null&&demand[key]>available[key])
+    const unknown=['cpus','memory_mib','disk_bytes'].some(key=>demand[key]==null||available[key]==null)
+    return {node,insufficient,unknown}
+  })
+})
 const payload=computed(()=>{
   const request={name:name.value,network:noNetwork.value?'':'lan',lan:noNetwork.value?'':lan.value}
   if (source.value === 'snapshot') {
@@ -276,7 +392,11 @@ const payload=computed(()=>{
   return request
 })
 watch(advanced,on=>{if(on)raw.value=JSON.stringify(payload.value,null,2)})
-async function submit(){busy.value=true;error.value='';try{
+async function submit(){
+  if(busy.value||choicesLoading.value)return
+  if(step.value<4){await goStep(step.value+1);return}
+  if(!advanced.value&&!(await validateForm()))return
+  busy.value=true;error.value='';try{
   if(!advanced.value && startupLoading.value)throw new Error('디스크의 실행 설정을 불러오는 중입니다.')
   const body=advanced.value?JSON.parse(raw.value):{...payload.value}
   if(!body.name?.trim())throw new Error('VM 이름을 입력하세요.')
@@ -323,7 +443,7 @@ async function submit(){busy.value=true;error.value='';try{
   if(submittedPayload&&submittedPayload!==fingerprint)requestKey=crypto.randomUUID().replaceAll('-','')
   submittedPayload=fingerprint
   const headers={'Idempotency-Key':requestKey}
-  if(groupAccess.enabled){if(!ownerGroup.value)throw new Error('소유 그룹을 선택하세요.');headers['X-Remu-Group']=ownerGroup.value;headers['X-Remu-Visibility']=visibility.value}
+  if(groupAccess.enabled){if(!ownerGroup.value)throw new Error('소유 그룹을 선택하세요.');headers['X-Remu-Group']=ownerGroup.value;headers['X-Remu-View-Group']=ownerGroup.value;headers['X-Remu-Visibility']=visibility.value}
   if(targetNode.value)headers['X-Remu-Target-Node']=targetNode.value
   if (count > 1) {
     const results = await Promise.allSettled(names.map((vmName, index) => remu('vms', {
@@ -331,23 +451,42 @@ async function submit(){busy.value=true;error.value='';try{
     })))
     const failed = results.flatMap((result,index)=> result.status === 'rejected' ? [`${names[index]}: ${result.reason?.message || String(result.reason)}`] : [])
     if (failed.length) throw new Error(`${count-failed.length}/${count}대 생성 요청 접수. ${failed.join(' / ')}. 같은 설정으로 다시 시도하면 이미 접수된 VM은 중복 생성되지 않습니다.`)
+    dirty.value=false;busy.value=false
+    if(groupAccess.enabled)groupAccess.selected=ownerGroup.value
     router.push('/vms')
     return
   }
   const result=await remu('vms',{method:'POST',body,headers})
   cloudPassword.value=''
+  dirty.value=false;busy.value=false
+  if(groupAccess.enabled)groupAccess.selected=ownerGroup.value
   router.push('/vms/'+result.id)
-}catch(e){error.value=e.message}finally{busy.value=false}}
+}catch(e){error.value=e.message;await nextTick();document.querySelector('.creation-error')?.scrollIntoView({block:'nearest'})}finally{busy.value=false}}
 </script>
 <template>
   <div class="page-head"><div><div class="eyebrow">NEW WORKLOAD</div><h1>VM 생성</h1><p>부팅 원본과 자원을 정하고 클러스터에 배치합니다.</p></div><RouterLink class="button" to="/vms">← 목록</RouterLink></div>
-  <p v-if="error" class="error-banner">{{error}}</p>
-  <form class="form-layout" @submit.prevent="submit"><datalist id="boot-artifacts"><option v-for="item in artifacts" :key="item.id" :value="item.path">{{item.display_name}} ({{item.node}})</option></datalist>
+  <p v-if="error" class="error-banner creation-error" role="alert">{{error}}</p>
+  <div class="wizard-steps" aria-label="VM 생성 단계"><button v-for="(label,index) in steps" :key="label" class="wizard-step" :class="{active:step===index,complete:index<step}" :aria-current="step===index?'step':undefined" :disabled="busy" type="button" @click="goStep(index)"><span>{{index+1}}</span>{{label}}</button></div><form ref="formRef" class="form-layout" novalidate @input.capture="markDirty" @change.capture="markDirty" @submit.prevent="submit"><datalist id="boot-artifacts"><option v-for="item in artifacts" :key="item.id" :value="item.path">{{item.display_name}} ({{item.node}})</option></datalist>
     <div class="form-main">
-      <section v-if="groupAccess.enabled" class="panel padded"><h2>소유권 및 공개 범위</h2><div class="field-grid"><label>소유 그룹<select v-model="ownerGroup" required :disabled="!!groupAccess.selected"><option value="">그룹 선택</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label><label>공개 범위<select v-model="visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label></div><QuotaSummary :quota="groupQuota" :requested="requestedQuota"/><PublicationPreview :name="previewName" :visibility="visibility"/></section>
-      <section class="panel padded"><div class="eyebrow">01 / SOURCE</div><h2>부팅 원본</h2><div class="field-grid"><label>VM 이름<input v-model="name" required placeholder="web-01"></label><label>원본 종류<select v-model="source"><option value="disk">디스크 / 미디어</option><option value="snapshot">스냅샷 템플릿</option></select></label></div>
+      <section v-if="groupAccess.enabled" v-show="step===0" data-step="0" class="panel padded"><h2>소유권 및 공개 범위</h2><div class="field-grid"><label>소유 그룹<select v-model="ownerGroup" required :disabled="busy"><option value="">그룹 선택</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label><label>공개 범위<select v-model="visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label></div><QuotaSummary :quota="groupQuota" :requested="requestedQuota"/><PublicationPreview :name="previewName" :visibility="visibility"/></section>
+      <section v-show="step===0" data-step="0" class="panel padded">
+        <h2>생성 방식</h2>
+        <label>VM 이름<input v-model.trim="name" required maxlength="128" placeholder="web-01"></label>
+        <div class="creation-modes">
+          <button v-for="[key,label] in modes" :key="key" class="button mode-button" :aria-pressed="mode===key" type="button" @click="chooseMode(key)">{{label}}</button>
+          <button class="button mode-button" type="button" @click="containerDialog.open()">컨테이너 이미지</button>
+          <button class="button mode-button" type="button" @click="openJSON">API 요청 JSON</button>
+        </div>
+        <details class="reuse-panel" :open="!!route.query.reuse">
+          <summary>기존 VM 설정 재사용</summary>
+          <div class="actions"><select v-model="reuseChoice" aria-label="재사용할 VM"><option value="">VM 선택</option><option v-if="reuseChoice&&!reuseVMs.some(vm=>vm.id===reuseChoice)" :value="reuseChoice">{{reuseChoice}}</option><option v-for="vm in reuseVMs" :key="vm.id" :value="vm.id">{{vm.display_name||vm.name}} · {{vm.node}}</option></select><button class="button" type="button" :disabled="!reuseChoice||reuseBusy" @click="reuseConfiguration">설정 가져오기</button></div>
+          <p v-if="reuseNotice" class="muted" role="status">{{reuseNotice}}</p>
+        </details>
+      </section>
+      <section v-show="step===2" data-step="2" class="panel padded">
+        <h2>{{source==='snapshot'?'스냅샷 원본':'부팅 원본 및 디스크'}}</h2>
         <div v-if="source==='disk'" class="field-grid">
-          <label class="wide"><input v-model="overlayEnabled" type="checkbox"> 영구 RAW 오버레이 만들기</label>
+          <label v-if="mode==='custom'" class="wide"><input v-model="overlayEnabled" type="checkbox"> 영구 RAW 오버레이 만들기</label>
           <template v-if="overlayEnabled">
             <label>원본 노드<select v-model="targetNode" required>
               <option value="">노드 선택</option>
@@ -367,7 +506,12 @@ async function submit(){busy.value=true;error.value='';try{
             <p v-if="selectedBase?.overlay_base" class="muted wide">원본을 사용 중인 VM을 먼저 중지하세요. 자식 디스크가 있는 동안 원본 오버레이는 읽기 전용입니다.</p>
             <p v-else class="muted wide">VM이 변경한 블록만 별도 디스크에 저장하며 중지 후에도 보존됩니다.</p>
           </template>
-          <label v-if="!overlayEnabled&&!creatingDisk">부트 디스크 경로 또는 RBD URI<input v-model="disk" placeholder="/srv/remu/alpine.img 또는 rbd:pool/image"></label>
+          <template v-if="!overlayEnabled&&!creatingDisk">
+             <label>부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label>
+             <label v-if="rawChoices.length">관리형 RAW 부트 디스크<select v-model="disk"><option value="">직접 입력 / 선택 안 함</option><option v-if="disk&&!rawChoices.some(image=>image.path===disk)" :value="disk">{{disk}}</option><option v-for="image in rawChoices" :key="image.name" :value="image.path">{{image.name}} · {{bytes(image.size_bytes)}}</option></select></label>
+             <p v-if="rawChoicesError" class="muted wide">RAW 목록 조회 실패 · {{rawChoicesError}}</p>
+           </template>
+           <label v-if="!overlayEnabled&&!creatingDisk">부트 디스크 경로 또는 RBD URI<input v-model="disk" placeholder="/srv/remu/alpine.img 또는 rbd:pool/image"></label>
           <label v-if="!overlayEnabled&&!creatingDisk">관리형 RBD 부트 이미지<select v-model="disk"><option value="">직접 입력 / 선택 안 함</option><option v-for="image in rbdImages" :key="image.uri" :value="image.uri">{{image.name}} · {{(image.size_bytes/1073741824).toFixed(1)}} GiB</option></select></label>
           <label v-if="!usingOverlay">새 RAW 디스크 용량 (GiB)<input v-model.number="createDisk" type="number" min="0" max="128"></label>
           <label v-if="creatingDisk" class="wide">새 RAW 디스크 경로<input v-model.trim="newDiskPath" :placeholder="suggestedDiskPath"><small>비워두면 {{suggestedDiskPath}}에 생성합니다.</small></label>
@@ -401,7 +545,13 @@ async function submit(){busy.value=true;error.value='';try{
           <p v-else-if="linkedSnapshot && !selectedSnapshot" class="muted wide">링크의 스냅샷을 사용할 수 없습니다. 목록에서 다른 스냅샷을 선택하세요.</p>
         </div>
       </section>
-      <section v-if="dockerEnvRows || dockerEnvError" class="panel padded">
+      <section v-show="step===3" data-step="3" class="panel padded">
+        <h2>네트워크 및 접속</h2>
+        <div class="field-grid"><label>LAN<select v-model="lan" :disabled="noNetwork||usingMemoryClone"><option v-for="n in networks" :key="n.name" :value="n.name">{{n.name}} ({{n.cidr}})</option></select></label></div>
+        <label class="inline-check"><input v-model="noNetwork" type="checkbox" :disabled="usingMemoryClone"> 네트워크 없음</label>
+        <p class="muted">VM 생성 후 상세의 네트워크 탭에서 포트 포워딩과 인그레스를 연결할 수 있습니다.</p>
+      </section>
+      <section v-if="dockerEnvRows || dockerEnvError" v-show="step===3" data-step="3" class="panel padded">
         <h2>Docker 환경 변수</h2>
         <p v-if="dockerEnvError" class="error-banner" role="alert">{{ dockerEnvError }}</p>
         <template v-if="dockerEnvRows">
@@ -409,13 +559,13 @@ async function submit(){busy.value=true;error.value='';try{
           <ContainerEnvironment v-model="dockerEnvRows" />
         </template>
       </section>
-      <section v-if="source==='disk'" class="panel padded">
+      <section v-if="source==='disk'" v-show="step===3" data-step="3" class="panel padded">
         <h2>자동 실행</h2>
         <p v-if="startupError" class="error-banner" role="alert">{{ startupError }}</p>
         <p v-if="startupLoading" class="muted">디스크의 실행 설정을 불러오는 중…</p>
         <AutostartFields v-else v-model="startup" />
       </section>
-      <section v-if="source==='disk'" class="panel padded">
+      <section v-if="source==='disk'" v-show="step===3" data-step="3" class="panel padded">
         <h2>cloud-init</h2>
         <label><input v-model="cloudInitEnabled" type="checkbox" :disabled="Boolean(seed)"> 기본 계정 로그인 설정</label>
         <p v-if="seed" class="muted">직접 지정한 Seed 이미지가 연결되어 있습니다.</p>
@@ -440,18 +590,74 @@ async function submit(){busy.value=true;error.value='';try{
           </div>
         </template>
       </section>
-      <section v-if="source==='disk'" class="panel padded"><div class="eyebrow">02 / COMPUTE</div><h2>컴퓨팅과 부팅</h2><div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" max="16"></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536"></label><label v-if="graphics">VRAM (MiB)<select v-model.number="vram"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select></label><label v-if="graphics">최대 해상도<select v-model="maxResolution"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select></label><label>펌웨어<select v-model="firmware"><option value="uefi">UEFI</option><option value="bios">BIOS</option></select></label><label>디스크 컨트롤러<select v-model="diskController"><option value="virtio-blk">VirtIO 블록</option><option value="ide">IDE</option></select></label><label>부팅 순서<select v-model="order"><option value="disk">디스크</option><option value="cdrom">CD-ROM</option></select></label><label>NIC<select v-model="nic"><option value="virtio-net">VirtIO 네트워크</option><option value="rtl8139">RTL8139</option></select></label><label>직접 부팅 커널<input v-model="kernel" list="boot-artifacts" placeholder="선택 사항"></label><label>initrd<input v-model="initrd" list="boot-artifacts" placeholder="선택 사항"></label><label class="wide">커널 인수<input v-model="append" placeholder="직접 커널 부팅에서만 사용"></label></div><div class="checks"><label><input v-model="graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label><label><input v-model="serialLog" type="checkbox"> 추가 시리얼 로그 포트 (ttyS1)</label><label v-if="!usingOverlay"><input v-model="fastBoot" type="checkbox"> 빠른 부팅</label><label><input v-model="freePages" type="checkbox" :disabled="gpuDevices.length || dxgProxy"> 빈 페이지 회수</label><label><input v-model="memoryStats" type="checkbox"> 메모리 통계</label><label><input v-model="debugFirmware" type="checkbox"> 펌웨어 디버그</label><label><input v-model="shared" type="checkbox"> CephFS 공유 폴더</label><label><input v-model="fileTransfer" type="checkbox"> 로컬 파일 전송 장치 (스냅샷 제한)</label><label><input v-model="guestAgent" type="checkbox"> Guest Agent 및 디스크 핫플러그 (스냅샷 제한)</label></div><p v-if="graphics" class="muted">최대 해상도는 VM이 사용할 수 있는 상한입니다. 실제 화면 크기는 게스트 OS가 선택합니다.</p><label v-if="shared" class="storage-share-label">CephFS 공유 폴더<select v-model="shareExport"><option v-if="!groupAccess.enabled" value="remu-share">기존 공용 루트 (remu-share)</option><option v-for="item in shares" :key="item.export" :value="item.export">{{item.name}}</option></select></label>
-        <label v-if="shared" class="storage-share-label">게스트 마운트 경로
-          <input v-model.trim="shareMountPath" maxlength="1024" placeholder="/mnt/remu-share">
-          <small>부팅 시 자동으로 마운트합니다. 일반 Linux에서는 cloud-init이 필요합니다. 수동으로 마운트하려면 비워 두세요.</small>
-        </label>
-        <label v-if="shared && shareMountPath" class="storage-share-label">공유 그룹에 추가할 게스트 사용자
-          <textarea v-model="shareGroupUsers" rows="2" placeholder="nginx, deploy"></textarea>
-          <small>쉼표나 줄바꿈으로 구분하세요. 게스트에 없는 계정은 건너뜁니다.</small>
-        </label>
+      <section v-show="step===1" data-step="1" class="panel padded">
+        <h2>컴퓨팅 및 배치</h2>
+        <div class="field-grid">
+          <label v-if="usingMemoryClone">배치 노드<input :value="selectedSnapshot.node" readonly></label>
+          <label v-else>배치 노드<select v-model="targetNode" :required="overlayEnabled"><option value="">자동 배치</option><option v-for="n in targetNodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label>
+          <template v-if="source==='disk'">
+            <label>vCPU<input v-model.number="cpus" type="number" min="1" max="16" required></label>
+            <label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536" required></label>
+          </template>
+        </div>
+        <p v-if="source==='snapshot'" class="muted">스냅샷의 CPU 및 메모리 설정을 사용합니다.</p>
+        <template v-if="source==='disk'">
+          <label class="inline-check"><input v-model="graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label>
+          <GpuFields v-model="gpuDevices" v-model:dxg-proxy="dxgProxy" v-model:dxg-vram-max-mib="dxgVramMaxMib" v-model:dxg-vram-fixed-mib="dxgVramFixedMib" :dxg-available="nodeDxg" :devices="nodeGpus" :node="targetNode"/>
+          <details class="advanced-fields">
+            <summary>그래픽, 부팅 및 장치 고급 설정</summary>
+            <div class="field-grid">
+              <label v-if="graphics">VRAM (MiB)<select v-model.number="vram"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select></label>
+              <label v-if="graphics">최대 해상도<select v-model="maxResolution"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select></label>
+              <label>펌웨어<select v-model="firmware"><option value="uefi">UEFI</option><option value="bios">BIOS</option></select></label>
+              <label>디스크 컨트롤러<select v-model="diskController"><option value="virtio-blk">VirtIO 블록</option><option value="ide">IDE</option></select></label>
+              <label>부팅 순서<select v-model="order"><option value="disk">디스크</option><option value="cdrom">CD-ROM</option></select></label>
+              <label>NIC<select v-model="nic"><option value="virtio-net">VirtIO 네트워크</option><option value="rtl8139">RTL8139</option></select></label>
+              <label>직접 부팅 커널<input v-model="kernel" list="boot-artifacts" placeholder="선택 사항"></label><label>initrd<input v-model="initrd" list="boot-artifacts" placeholder="선택 사항"></label>
+              <label class="wide">커널 인수<input v-model="append" placeholder="직접 커널 부팅에서만 사용"></label>
+            </div>
+            <div class="checks"><label><input v-model="serialLog" type="checkbox"> 추가 시리얼 로그 (ttyS1)</label><label v-if="!usingOverlay"><input v-model="fastBoot" type="checkbox"> 빠른 부팅</label><label><input v-model="freePages" type="checkbox" :disabled="gpuDevices.length || dxgProxy"> 빈 페이지 회수</label><label><input v-model="memoryStats" type="checkbox"> 메모리 통계</label><label><input v-model="debugFirmware" type="checkbox"> 펌웨어 디버그</label><label><input v-model="fileTransfer" type="checkbox"> 로컬 파일 전송 장치 (스냅샷 제한)</label><label><input v-model="guestAgent" type="checkbox"> Guest Agent 및 디스크 핫플러그 (스냅샷 제한)</label></div>
+          </details>
+        </template>
       </section>
-      <section class="panel padded"><div class="eyebrow">03 / NETWORK & PLACEMENT</div><h2>네트워크와 배치</h2><div class="field-grid"><label>LAN<select v-model="lan" :disabled="noNetwork||usingMemoryClone"><option v-for="n in networks" :key="n.name" :value="n.name">{{n.name}} ({{n.cidr}})</option></select></label><label v-if="usingMemoryClone">배치 노드<input :value="selectedSnapshot.node" readonly></label><label v-else-if="!usingOverlay">배치 노드<select v-model="targetNode"><option value="">자동 배치</option><option v-for="n in targetNodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label v-if="source==='disk'&&!creatingDisk&&!usingOverlay">부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label></div><div class="checks"><label><input v-model="noNetwork" type="checkbox" :disabled="usingMemoryClone"> 네트워크 없음</label></div><GpuFields v-if="source==='disk'" v-model="gpuDevices" v-model:dxg-proxy="dxgProxy" v-model:dxg-vram-max-mib="dxgVramMaxMib" v-model:dxg-vram-fixed-mib="dxgVramFixedMib" :dxg-available="nodeDxg" :devices="nodeGpus" :node="targetNode" /><p class="muted">외부 포트는 VM 생성 후 포트 포워딩 메뉴에서 설정합니다.</p></section>
-      <section class="panel padded"><div class="panel-head"><div><div class="eyebrow">04 / REVIEW</div><h2>요청 확인</h2></div><label class="inline-check"><input v-model="advanced" type="checkbox"> JSON 직접 편집</label></div><p class="muted">생성 요청은 멱등 키와 함께 전송됩니다. 파일 복사가 오래 걸릴 수 있습니다.</p><textarea v-if="advanced" v-model="raw" class="code-input" rows="18" spellcheck="false"></textarea><pre v-else class="json-view">{{JSON.stringify(payload,null,2)}}</pre></section>
-    </div><aside class="form-side"><div class="panel padded sticky"><div class="eyebrow">READY TO CREATE</div><h2>{{name||'새 가상 머신'}}</h2><p class="muted">{{usingMemoryClone?selectedSnapshot.node:targetNode||'자동 배치'}} · {{usingMemoryClone?'CUDA 상태 복제':source==='snapshot'?'스냅샷 템플릿':bootDisk||'부트 원본 입력 필요'}}</p><button class="primary full" :disabled="busy">{{busy?'생성 중…':requestedInstances>1?`VM ${requestedInstances}대 생성`:'VM 생성'}}</button></div></aside>
+      <section v-if="source==='disk'" v-show="step===2" data-step="2" class="panel padded">
+        <h2>CephFS 공유 폴더</h2><label><input v-model="shared" type="checkbox"> 공유 폴더 연결</label>
+        <label v-if="shared" class="storage-share-label">CephFS 공유 폴더<select v-model="shareExport"><option v-if="!groupAccess.enabled" value="remu-share">기존 공용 루트 (remu-share)</option><option v-for="item in shares" :key="item.export" :value="item.export">{{item.name}}</option></select></label>
+        <label v-if="shared" class="storage-share-label">게스트 마운트 경로<input v-model.trim="shareMountPath" maxlength="1024" placeholder="/mnt/remu-share"><small>부팅 시 자동으로 마운트합니다. 일반 Linux에서는 cloud-init이 필요합니다.</small></label>
+        <label v-if="shared && shareMountPath" class="storage-share-label">공유 그룹에 추가할 게스트 사용자<textarea v-model="shareGroupUsers" rows="2" placeholder="nginx, deploy"></textarea><small>쉼표나 줄바꿈으로 구분하세요. 게스트에 없는 계정은 건너뜁니다.</small></label>
+      </section>
+      <section v-show="step===4" data-step="4" class="panel padded">
+        <h2>생성 설정 검토</h2>
+        <dl class="review-list">
+          <div><dt>이름</dt><dd>{{previewName||'입력 필요'}}</dd></div>
+          <div v-if="groupAccess.enabled"><dt>소유 그룹 · 공개 범위</dt><dd>{{groupAccess.groups.find(group=>group.id===ownerGroup)?.name||'선택 필요'}} · {{({private:'개인 전용',group:'그룹 공유',public:'공개'})[visibility]}}</dd></div>
+          <div><dt>컴퓨팅</dt><dd>{{requestedQuota.cpus??'미확정'}} vCPU · {{requestedQuota.memory_mib==null?'미확정':bytes(requestedQuota.memory_mib*1048576)}}</dd></div>
+          <div><dt>원본</dt><dd>{{source==='snapshot'?selectedSnapshot?.id||'선택 필요':bootDisk||cdrom||kernel||'선택 필요'}}</dd></div>
+          <div v-if="source==='disk'&&cdrom"><dt>설치 ISO</dt><dd>{{cdrom}}</dd></div>
+          <div v-if="source==='disk'&&creatingDisk"><dt>새 RAW 용량</dt><dd>{{createDisk}} GiB</dd></div>
+          <div v-if="source==='disk'&&shared"><dt>공유 폴더</dt><dd>{{shareExport}} · {{shareMountPath}}</dd></div>
+          <div v-if="source==='disk'&&cloudInitEnabled"><dt>로그인 초기 설정</dt><dd>cloud-init · {{[cloudPassword?'비밀번호':'',cloudKey?'SSH 키':''].filter(Boolean).join(' · ')||'선택 필요'}}</dd></div>
+          <div><dt>배치</dt><dd>{{targetNode||'자동 배치'}}</dd></div>
+          <div><dt>LAN</dt><dd>{{noNetwork?'네트워크 없음':lan}}</dd></div>
+          <div><dt>GPU</dt><dd>{{gpuDevices.join(', ')||(dxgProxy?'WSL GPU-P':'사용 안 함')}}</dd></div>
+        </dl>
+        <details class="advanced-fields" :open="advanced">
+          <summary>API 요청 JSON</summary>
+          <label class="inline-check"><input v-model="advanced" type="checkbox"> JSON 직접 편집</label>
+          <textarea v-if="advanced" v-model="raw" class="code-input" rows="18" spellcheck="false"></textarea><pre v-else class="json-view">{{JSON.stringify(payload,null,2)}}</pre>
+        </details>
+        <p class="muted">원본 복사 또는 복원은 시간이 걸릴 수 있습니다. 생성 요청의 진행 상태는 작업 센터에서 확인할 수 있습니다.</p>
+      </section>
+    </div>
+    <aside class="form-side"><div class="panel padded sticky">
+      <h2>{{name||'새 가상 머신'}}</h2><p class="muted">{{steps[step]}} · {{targetNode||'자동 배치'}}</p>
+      <QuotaSummary :quota="groupQuota" :requested="requestedQuota"/>
+      <details class="advanced-fields" :open="step===4"><summary>배치 후보 노드 {{placementPreview.length}}개</summary>
+        <div v-if="!placementPreview.length" class="muted">배치할 준비 노드가 없습니다.</div>
+        <div v-for="{node,insufficient,unknown} in placementPreview" :key="node.name" class="placement-node"><strong>{{node.name}}</strong><span :class="['badge',insufficient.length||unknown?'warn':'good']">{{insufficient.length?'가용량 부족':unknown?'일부 확인 필요':'가용량 충족'}}</span><small>{{node.available?.cpus??'—'}} vCPU · {{node.available?.memory_mib!=null?bytes(node.available.memory_mib*1048576):'—'}} · {{bytes(node.available?.disk_bytes)}}</small></div>
+      </details>
+      <div class="wizard-actions"><button v-if="step>0" class="button" :disabled="busy" type="button" @click="goStep(step-1)">이전</button><button class="primary" :disabled="busy||reuseBusy||choicesLoading" type="submit">{{busy?'생성 중…':choicesLoading?'목록 조회 중…':step<4?'다음':requestedInstances>1?'VM '+requestedInstances+'대 생성':'VM 생성'}}</button></div>
+    </div></aside>
   </form>
+  <ContainerVMCreate ref="containerDialog" @submitted="dirty=false;router.push('/operations')"/>
 </template>

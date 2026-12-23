@@ -19,6 +19,7 @@ const router = createRouter({
   routes: [
     { path: '/login', name: 'login', component: { template: '<div></div>' } },
     { path: '/', component: Dashboard },
+    { path: '/operations', component: () => import('./pages/Operations.vue') },
     { path: '/vms', component: VMs },
     { path: '/vms/new', component: VMCreate },
     { path: '/vms/:id', component: () => import('./pages/VMDetail.vue') },

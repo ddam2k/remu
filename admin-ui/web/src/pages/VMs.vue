@@ -1,26 +1,163 @@
 <script setup>
-import { computed,onMounted,onUnmounted,ref } from 'vue'
-import { auth,remu,cachedRemu,groupAccess,canCreate,canResource,matchesOwnership,resourceLabel } from '../api'
-import { bytes,percent,guestMemory,rawDisk } from '../vmMetrics'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { auth, remu, cachedRemu, groupAccess, canCreate, canResource, matchesOwnership, resourceLabel } from '../api'
+import { bytes, guestMemory, rawDisk } from '../vmMetrics'
+import { abnormalVM, canVMAction, vmActionLabels, vmStateLabel, vmStates } from '../vmOperations'
 import VMDeleteDialog from '../components/VMDeleteDialog.vue'
 import VMArchiveDialog from '../components/VMArchiveDialog.vue'
 import ContainerVMCreate from '../components/ContainerVMCreate.vue'
-const cached=cachedRemu('vms')
-const vms=ref(cached??[]),error=ref(''),loading=ref(cached===undefined),search=ref(''),state=ref(''),node=ref(''),deleteDialog=ref(null),archiveDialog=ref(null),containerDialog=ref(null)
+import UsageMeter from '../components/UsageMeter.vue'
+
+const route = useRoute(), router = useRouter()
+const cached = cachedRemu('vms')
+const vms = ref(cached ?? []), loadError = ref(''), actionError = ref(''), notice = ref('')
+const loading = ref(cached === undefined), refreshing = ref(false)
+const deleteDialog = ref(null), archiveDialog = ref(null), containerDialog = ref(null)
+const selected = ref([]), pending = ref(new Set()), submitted = ref(new Map())
+const defaults = ['cpu', 'memory']
+const extraColumns = [['type','타입'],['vcpu','vCPU'],['cpu','CPU 사용률'],['memory','게스트 메모리'],['host','호스트 상주 RAM'],['disk','RAW 디스크'],['network','RX / TX']]
+function queryField(key, fallback = '') {
+  return computed({
+    get: () => String(route.query[key] ?? fallback),
+    set: value => router.replace({ query: { ...route.query, [key]: value || undefined } }),
+  })
+}
+const search = queryField('q'), state = queryField('state'), node = queryField('node'), sort = queryField('sort','name'), direction = queryField('order','asc')
+const columns = computed({
+  get: () => route.query.columns === undefined ? defaults : String(route.query.columns).split(','),
+  set: value => router.replace({query:{...route.query,columns:value.join(',')}}),
+})
+const shown = key => columns.value.includes(key)
+const nodes = computed(() => [...new Set(vms.value.map(v=>v.node).filter(Boolean))].sort())
+const canOperate = computed(() => groupAccess.enabled || auth.user.role !== 'viewer')
+const filtered = computed(() => {
+  const items = vms.value.filter(v => matchesOwnership(v) &&
+    (!state.value || (state.value==='abnormal'?abnormalVM(v):state.value==='unreachable'?v.unreachable:v.state===state.value)) &&
+    (!node.value || v.node===node.value) &&
+    [v.display_name||v.name,v.id,v.node,...(v.lans||[]).map(l=>l.address),v.lan?.address].join(' ').toLowerCase().includes(search.value.toLowerCase()))
+  const sortValue = vm => ({
+    name:vm.display_name||vm.name, state:vm.unreachable?'unreachable':vm.state, node:vm.node,
+    vcpu:vm.cpus, cpu:vm.cpu_percent, memory:vm.memory_percent, disk:vm.disk_allocated_bytes, host:vm.host_memory_resident_bytes,
+  })[sort.value]
+  return items.sort((a,b) => {
+    const x=sortValue(a), y=sortValue(b)
+    if(x==null||y==null) return x==null ? (y==null?0:1) : -1
+    return (typeof x==='number'&&typeof y==='number'?x-y:String(x).localeCompare(String(y),'ko',{numeric:true}))*(direction.value==='desc'?-1:1)
+  })
+})
+const selectedVMs = computed(() => filtered.value.filter(vm => selected.value.includes(vm.id)))
+const eligible = action => selectedVMs.value.filter(vm => available(vm,action))
+const selectable = vm => ['start','stop','reboot','resume'].some(action=>available(vm,action))
+const selectableVMs = computed(()=>filtered.value.filter(selectable))
+const allSelected = computed(() => selectableVMs.value.length>0 && selectableVMs.value.every(vm=>selected.value.includes(vm.id)))
+function toggleAll(event) {
+  selected.value = event.target.checked ? selectableVMs.value.map(vm=>vm.id) : []
+}
+watch([search,state,node,()=>groupAccess.ownership],()=>{selected.value=[]})
+const available = (vm,action) => !pending.value.has(vm.id) && !submitted.value.has(vm.id) && canVMAction(vm,action)
+const detail = (vm, tab) => ({path:'/vms/'+encodeURIComponent(vm.id),query:{tab,back:route.fullPath}})
+const sortable = (key) => {
+  router.replace({query:{...route.query,sort:key,order:sort.value===key&&direction.value==='asc'?'desc':'asc'}})
+}
+const sortMark = key => sort.value===key?(direction.value==='asc'?' ↑':' ↓'):''
 let timer, loadRound=0
-async function load(){const round=++loadRound;try{const items=await remu('vms');if(round===loadRound){vms.value=items;error.value=''}}catch(e){if(round===loadRound){if([403,404].includes(e.status))vms.value=[];error.value=e.message}}finally{if(round===loadRound)loading.value=false}}
-onMounted(()=>{load();timer=setInterval(load,10000)})
+async function load() {
+  if(refreshing.value)return
+  refreshing.value=true
+  const round=++loadRound
+  try {
+    const items=await remu('vms')
+    if(round!==loadRound)return
+    vms.value=items;loadError.value=''
+    const now=Date.now()
+    for(const [id,operation] of submitted.value) {
+      const vm=items.find(item=>item.id===id)
+      if(!vm||vm.state!==operation.state||now-operation.at>30000)submitted.value.delete(id)
+    }
+  } catch(e) {
+    if(round===loadRound){if([403,404].includes(e.status))vms.value=[];loadError.value=e.message}
+  } finally {if(round===loadRound){loading.value=false;refreshing.value=false}}
+}
+async function runAction(action, targets) {
+  const items=targets.filter(vm=>available(vm,action))
+  if(!items.length)return
+  if(['stop','reboot'].includes(action)&&!confirm(items.map(vm=>vm.display_name||vm.name||vm.id).join(', ')+' · '+vmActionLabels[action]+' 요청을 보낼까요?'))return
+  items.forEach(vm=>pending.value.add(vm.id))
+  actionError.value='';notice.value=''
+  const results=[]
+  for(let offset=0;offset<items.length;offset+=8){
+    const batch=await Promise.allSettled(items.slice(offset,offset+8).map(async vm=>{
+      await remu('vms/'+encodeURIComponent(vm.id)+'/'+action,{method:'POST',body:{}})
+      submitted.value.set(vm.id,{state:vm.state,at:Date.now()})
+    }))
+    results.push(...batch)
+  }
+  items.forEach(vm=>pending.value.delete(vm.id))
+  const failures=results.flatMap((result,index)=>result.status==='rejected'?[items[index].display_name||items[index].name||items[index].id,
+    result.reason?.message||String(result.reason)].join(' · '):[])
+  if(failures.length)actionError.value=failures.join('\n')
+  if(items.length>failures.length)notice.value=`${items.length-failures.length}대 ${vmActionLabels[action]} 요청 접수. 실행 상태가 갱신될 때까지 기다려 주세요.`
+  const succeeded=items.filter((_,index)=>results[index].status==='fulfilled').map(vm=>vm.id)
+  selected.value=selected.value.filter(id=>!succeeded.includes(id))
+  await load()
+}
+onMounted(()=>{load();timer=setInterval(load,5000)})
 onUnmounted(()=>clearInterval(timer))
-const nodes=computed(()=>[...new Set(vms.value.map(v=>v.node).filter(Boolean))].sort())
-const filtered=computed(()=>vms.value.filter(v=>matchesOwnership(v)&&(!state.value||v.state===state.value)&&(!node.value||v.node===node.value)&&`${v.display_name||v.name} ${v.id} ${v.node}`.toLowerCase().includes(search.value.toLowerCase())))
 </script>
+
 <template>
-  <div class="page-head"><div><div class="eyebrow">WORKLOADS</div><h1>가상 머신</h1><p>실행 상태와 사용 자원을 확인하고 VM을 관리합니다.</p></div><div class="actions"><button class="button" @click="load">↻ 새로고침</button><button v-if="canCreate()" class="button" @click="containerDialog.open()">+ 컨테이너 이미지에서 생성</button><RouterLink v-if="canCreate()" class="primary" to="/vms/new">+ VM 생성</RouterLink></div></div>
-  <p v-if="error" class="error-banner">{{error}}</p>
-  <section class="panel"><div class="toolbar multi"><input v-model="search" placeholder="VM 이름 또는 ID 검색"><select v-model="state"><option value="">모든 상태</option><option v-for="x in ['starting','running','pausing','paused','resuming','stopping','stopped','failed']" :key="x">{{x}}</option></select><select v-model="node"><option value="">모든 노드</option><option v-for="x in nodes" :key="x">{{x}}</option></select><span class="muted">{{filtered.length}}개 VM</span></div>
+  <div class="page-head">
+    <div><h1>가상 머신</h1><p>상태, 사용 자원과 실행 작업을 확인합니다.</p></div>
+    <div class="actions"><button class="button" :disabled="refreshing" @click="load">↻ 새로고침</button><button v-if="canCreate()" class="button" @click="containerDialog.open()">컨테이너 VM 생성</button><RouterLink v-if="canCreate()" class="primary" to="/vms/new">+ VM 생성</RouterLink></div>
+  </div>
+  <p v-if="loadError" class="error-banner" role="alert">{{loadError}}</p>
+  <p v-if="actionError" class="error-banner preserve-lines" role="alert">{{actionError}}</p>
+  <p v-if="notice" class="success-banner" role="status">{{notice}}</p>
+  <section class="panel">
+    <div class="toolbar multi vm-filters">
+      <input v-model="search" aria-label="VM 검색" placeholder="VM 이름, ID, IP 검색">
+      <select v-model="state" aria-label="VM 상태"><option value="">모든 상태</option><option value="abnormal">장애 및 연결 끊김</option><option value="unreachable">연결 끊김</option><option v-for="(label,key) in vmStates" :key="key" :value="key">{{label}}</option></select>
+      <select v-model="node" aria-label="VM 노드"><option value="">모든 노드</option><option v-if="node&&!nodes.includes(node)" :value="node">{{node}}</option><option v-for="x in nodes" :key="x">{{x}}</option></select>
+      <details class="column-picker"><summary class="button">표시 열</summary><div class="column-options"><label v-for="[key,label] in extraColumns" :key="key" class="inline-check"><input v-model="columns" type="checkbox" :value="key">{{label}}</label></div></details>
+      <span class="muted">{{filtered.length}}개 VM</span>
+      <button v-if="search||state||node" class="button small" @click="router.replace({query:{}})">필터 초기화</button>
+    </div>
+    <div v-if="selectedVMs.length" class="toolbar bulk-toolbar"><strong>{{selectedVMs.length}}대 선택</strong><div class="actions"><button v-for="action in ['start','resume','stop','reboot']" :key="action" :class="action==='stop'?'danger':'button'" :disabled="!eligible(action).length" @click="runAction(action,eligible(action))">{{vmActionLabels[action]}} {{eligible(action).length}}대</button><button class="button" @click="selected=[]">선택 해제</button></div></div>
     <div v-if="loading" class="empty">불러오는 중…</div><div v-else-if="!filtered.length" class="empty">조건에 맞는 VM이 없습니다.</div>
-    <div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>타입</th><th>상태</th><th>노드</th><th>vCPU</th><th>CPU 사용률</th><th>게스트 메모리 사용 / 전체</th><th>호스트 상주 RAM</th><th>RAW 디스크 할당 / 용량</th><th>네트워크 RX / TX</th><th v-if="groupAccess.enabled||auth.user.role!=='viewer'">작업</th></tr></thead><tbody><tr v-for="v in filtered" :key="v.id" @click="$router.push('/vms/'+v.id)"><td><strong>{{v.display_name||v.name}}</strong><small v-if="groupAccess.enabled">{{resourceLabel(v)}}</small><small>{{v.id}}</small></td><td><span class="badge neutral">{{v.vm_type==='container'?'컨테이너':'VM'}}</span></td><td><span :class="['badge',v.state==='running'?'good':v.state==='failed'?'bad':'neutral']">{{v.state}}</span><span v-if="v.unreachable" class="badge bad">연결 끊김</span></td><td>{{v.node||'—'}}</td><td>{{v.cpus??'—'}}</td><td>{{v.state==='running'&&!v.unreachable?percent(v.cpu_percent):'—'}}</td><td>{{v.state==='running'&&!v.unreachable?guestMemory(v):'—'}}</td><td>{{v.state==='running'&&!v.unreachable?bytes(v.host_memory_resident_bytes):'—'}}</td><td>{{!v.unreachable?rawDisk(v):'—'}}</td><td>{{Math.round((v.network_stats?.rx_bytes||0)/1024)}} / {{Math.round((v.network_stats?.tx_bytes||0)/1024)}} KiB</td><td v-if="groupAccess.enabled||auth.user.role!=='viewer'"><button v-if="v.vm_type!=='container'&&canResource(v,'delete')" class="button small" :disabled="v.unreachable||v.state!=='stopped'" @click.stop="archiveDialog.open(v)">아카이브</button> <button v-if="canResource(v,'delete')" class="danger small" :disabled="v.unreachable||!['stopped','failed'].includes(v.state)" @click.stop="deleteDialog.open(v)">삭제</button></td></tr></tbody></table></div>
-    <p class="muted vm-metrics-note">CPU는 할당된 vCPU 전체 대비 사용률입니다. 게스트 메모리는 VirtIO 통계를 켠 VM에서만 표시됩니다. 호스트 상주 RAM에는 게스트의 파일 캐시도 포함됩니다. RAW 디스크 할당량은 호스트 파일의 실제 블록 사용량이며 게스트 파일시스템 사용량과 다릅니다. RBD는 할당량을 표시하지 않습니다.</p>
+    <div v-else class="table-scroll"><table class="vm-list-table"><thead><tr>
+      <th v-if="canOperate" class="select-cell"><input type="checkbox" aria-label="모든 제어 가능한 VM 선택" :checked="allSelected" :disabled="!selectableVMs.length" @change="toggleAll"></th>
+      <th><button class="sort-button" @click="sortable('name')">이름{{sortMark('name')}}</button></th><th v-if="shown('type')">타입</th>
+      <th><button class="sort-button" @click="sortable('state')">상태{{sortMark('state')}}</button></th><th><button class="sort-button" @click="sortable('node')">노드{{sortMark('node')}}</button></th>
+      <th v-for="[key,label] in extraColumns.filter(([key])=>key!=='type'&&shown(key))" :key="key"><button v-if="key!=='network'" class="sort-button" @click="sortable(key)">{{label}}{{sortMark(key)}}</button><template v-else>{{label}}</template></th>
+      <th>작업</th>
+    </tr></thead><tbody>
+      <tr v-for="vm in filtered" :key="vm.id">
+        <td v-if="canOperate" class="select-cell"><input v-model="selected" type="checkbox" :value="vm.id" :disabled="!selectable(vm)" :aria-label="(vm.display_name||vm.name)+' 선택'"></td>
+        <td class="vm-name-cell"><RouterLink class="resource-link" :to="detail(vm)"><strong>{{vm.display_name||vm.name}}</strong></RouterLink><small v-if="groupAccess.enabled">{{resourceLabel(vm)}}</small><small>{{vm.id}}</small></td>
+        <td v-if="shown('type')">{{vm.vm_type==='container'?'컨테이너':'VM'}}</td>
+        <td><span :class="['badge',abnormalVM(vm)?'bad':vm.state==='running'?'good':'neutral']">{{vmStateLabel(vm)}}</span><small v-if="vm.unreachable" class="error">연결 끊김</small><small v-if="pending.has(vm.id)||submitted.has(vm.id)">요청 처리 중</small></td>
+        <td><RouterLink v-if="vm.node" class="resource-link" :to="'/nodes/'+encodeURIComponent(vm.node)">{{vm.node}}</RouterLink><span v-else>—</span></td>
+        <td v-if="shown('vcpu')">{{vm.cpus??'—'}}</td>
+        <td v-if="shown('cpu')"><UsageMeter :value="vm.state==='running'&&!vm.unreachable?vm.cpu_percent:undefined"/></td>
+        <td v-if="shown('memory')"><UsageMeter :value="vm.state==='running'&&!vm.unreachable?vm.memory_percent:undefined" :label="vm.state==='running'&&!vm.unreachable?guestMemory(vm):'—'"/></td>
+        <td v-if="shown('host')">{{vm.state==='running'&&!vm.unreachable?bytes(vm.host_memory_resident_bytes):'—'}}</td>
+        <td v-if="shown('disk')">{{vm.unreachable?'—':rawDisk(vm)}}</td>
+        <td v-if="shown('network')">{{Math.round((vm.network_stats?.rx_bytes||0)/1024)}} / {{Math.round((vm.network_stats?.tx_bytes||0)/1024)}} KiB</td>
+        <td class="vm-row-actions"><div class="actions">
+          <RouterLink v-if="!groupAccess.enabled||canResource(vm,'use_resource')" class="button small" :to="detail(vm,vm.graphics?'screen':'console')">콘솔</RouterLink>
+          <button v-if="available(vm,'start')||available(vm,'resume')" class="primary small" @click="runAction(vm.state==='paused'?'resume':'start',[vm])">{{vm.state==='paused'?'재개':'시작'}}</button>
+          <button v-if="available(vm,'stop')" class="button small" @click="runAction('stop',[vm])">중지</button>
+          <details class="row-menu" v-if="canResource(vm,'control')||canResource(vm,'delete')||canCreate()"><summary class="button small" :aria-label="(vm.display_name||vm.name)+' 추가 작업'">⋯</summary><div class="row-menu-items">
+            <button v-if="available(vm,'pause')" class="button small" @click="runAction('pause',[vm])">일시 정지</button><button v-if="available(vm,'reboot')" class="button small" @click="runAction('reboot',[vm])">재부팅</button>
+            <RouterLink v-if="canCreate()&&canResource(vm,'use_resource')" class="button small" :to="{path:'/vms/new',query:{reuse:vm.id}}">설정 재사용</RouterLink>
+            <button v-if="vm.vm_type!=='container'&&canResource(vm,'delete')" class="button small" :disabled="vm.unreachable||vm.state!=='stopped'||pending.has(vm.id)||submitted.has(vm.id)" @click="archiveDialog.open(vm)">아카이브</button>
+            <button v-if="canResource(vm,'delete')" class="danger small" :disabled="vm.unreachable||!['stopped','failed'].includes(vm.state)||pending.has(vm.id)||submitted.has(vm.id)" @click="deleteDialog.open(vm)">삭제</button>
+          </div></details>
+        </div></td>
+      </tr>
+    </tbody></table></div>
+    <p class="muted vm-metrics-note">CPU는 할당된 vCPU 대비 사용률입니다. 게스트 메모리는 VirtIO 통계 사용 시 표시됩니다. RAW 할당량은 호스트 파일의 사용량이며 RBD 실제 할당량은 제공되지 않습니다.</p>
   </section>
   <ContainerVMCreate ref="containerDialog" @submitted="load" />
   <VMArchiveDialog ref="archiveDialog" />

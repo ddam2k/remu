@@ -3,7 +3,7 @@ import { computed, ref, watch, onMounted } from 'vue'
 import { auth, groupAccess, remu } from '../api'
 import GpuFields from './GpuFields.vue'
 
-const props = defineProps({ id: String, node: String, stopped: Boolean, unreachable: Boolean, busy: Boolean })
+const props = defineProps({ id: String, node: String, stopped: Boolean, unreachable: Boolean, busy: Boolean, section: String })
 const emit = defineEmits(['busy', 'saved'])
 const path = computed(() => `vms/${encodeURIComponent(props.id)}/settings`)
 const response = ref(null)
@@ -124,7 +124,7 @@ onMounted(async () => {
     <button v-if="error" class="button" @click="load">다시 불러오기</button>
   </section>
   <form v-else class="grid-two vm-settings-form" @submit.prevent="save">
-    <section class="panel padded">
+    <section v-show="section!=='network'" class="panel padded">
       <h2>일반 및 자원</h2>
       <fieldset :disabled="disabled">
         <div class="field-grid">
@@ -139,8 +139,8 @@ onMounted(async () => {
         </div>
       </fieldset>
     </section>
-    <section class="panel padded">
-      <h2>그래픽 및 네트워크</h2>
+    <section v-show="section!=='network'" class="panel padded">
+      <h2>그래픽 및 GPU</h2>
       <fieldset :disabled="disabled">
         <label class="inline-check"><input v-model="form.hardware.graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label>
         <GpuFields v-if="form.hardware.gpu_devices!==undefined" v-model="form.hardware.gpu_devices"
@@ -153,6 +153,13 @@ onMounted(async () => {
           <label v-if="form.hardware.graphics">최대 해상도
             <select v-model="resolution"><option v-for="[size] in availableResolutions" :key="size" :value="size">{{size.replace('x',' × ')}}</option></select>
           </label>
+        </div>
+      </fieldset>
+    </section>
+    <section v-show="section!=='hardware'" class="panel padded">
+      <h2>LAN 설정</h2>
+      <fieldset :disabled="disabled">
+        <div class="field-grid">
           <label v-if="response.lan_editable">LAN
             <select v-model="form.lan">
               <option value="">네트워크 없음</option>
@@ -164,7 +171,7 @@ onMounted(async () => {
         </div>
       </fieldset>
     </section>
-    <section class="panel padded">
+    <section v-show="section!=='network'" class="panel padded">
       <h2>부팅 옵션</h2>
       <fieldset :disabled="disabled">
         <div class="field-grid">
@@ -185,7 +192,7 @@ onMounted(async () => {
         </details>
       </fieldset>
     </section>
-    <section class="panel padded">
+    <section v-show="section!=='network'" class="panel padded">
       <h2>CephFS 공유</h2>
       <fieldset :disabled="disabled">
         <div class="field-grid">

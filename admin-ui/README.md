@@ -2,6 +2,8 @@
 
 Vue 3 웹 화면과 Go 서버로 remu의 클러스터 관리 API를 사용한다. 1노드 `combined`와 여러 노드 클러스터에 같은 화면을 제공한다. 설계와 현재 API의 범위는 [관리 UI 설계](../docs/admin-ui-design.md)에 있다.
 
+VM 목록의 일괄 제어, 5단계 VM 생성, VM 중심 네트워크·스토리지·백업 관리, 장애 중심 대시보드 및 작업 센터 이용 방법은 [관리자 UI 사용성 및 작업 동선](../docs/admin-ui-usability.md)을 참고한다.
+
 ## 빌드
 
 ```sh

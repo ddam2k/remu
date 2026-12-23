@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { remu,groupAccess,ownershipHeaders } from '../api'
 import CreationOwnership from './CreationOwnership.vue'
 
-const props = defineProps({ rule: { type: Object, default: null } })
+const props = defineProps({ rule: { type: Object, default: null }, initialVM: Object })
 const emit = defineEmits(['close', 'saved'])
 const dialog = ref(null)
 const name = ref(props.rule?.name ?? '')
@@ -20,7 +20,7 @@ const vmInputChoice = ref('')
 const networks = ref([]), vms = ref([]), groups = ref([])
 const loading = ref(true), saving = ref(false)
 const failed = ref([]), error = ref('')
-const ownerGroup = ref(props.rule?.group_id || groupAccess.selected), visibility = ref('private')
+const ownerGroup = ref(props.rule?.group_id || groupAccess.selected || props.initialVM?.group_id || ''), visibility = ref('private')
 const headers=()=>ownershipHeaders(ownerGroup.value,visibility.value)
 watch(ownerGroup,()=>{lan.value='';vmAddress.value='';vmInput.value='';groupName.value='';loadTargets()})
 
@@ -96,6 +96,12 @@ async function loadTargets() {
     }
   })
   if (!props.rule && !lan.value && lanOptions.value.length === 1) lan.value = lanOptions.value[0].name
+  if (!props.rule && props.initialVM && !vmAddress.value) {
+    const matches = vmOptions.value.filter(option=>option.id.startsWith(props.initialVM.id+'/'))
+    if(matches.length===1)vmAddress.value=matches[0].id
+    else if(matches.length>1)vmInput.value=props.initialVM.name||props.initialVM.id
+    if(matches.length>1)mode.value='vm_input'
+  }
   loading.value = false
 }
 

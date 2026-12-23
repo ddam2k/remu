@@ -8,6 +8,7 @@ const props = defineProps({
   item: { type: Object, default: null },
   certificates: { type: Array, required: true },
   protocols: { type: Object, required: true },
+  initialVM: Object,
 })
 const emit = defineEmits(['close', 'saved'])
 const isRule = props.kind === 'rules'
@@ -25,10 +26,10 @@ const protocol = ref(previous?.backend_protocol ?? 'http')
 const tlsName = ref(previous?.backend_tls_name ?? ''), ca = ref(previous?.backend_ca_pem ?? '')
 const backendTls = computed(() => ['https', 'websocket_tls', 'grpcs'].includes(protocol.value))
 const targetKind = ref(previous?.target.type ?? 'vm')
-const vm = ref(previous?.target.id ?? ''), guestPort = ref(previous?.target.port ?? '')
+const vm = ref(previous?.target.id ?? props.initialVM?.id ?? ''), guestPort = ref(previous?.target.port ?? '')
 const group = ref(previous?.target.type === 'service_group' ? previous.target.name : '')
 const vms = ref([]), groups = ref([]), allowedCertificates = ref(props.certificates)
-const ownerGroup = ref(previous?.group_id || groupAccess.selected), visibility = ref('private')
+const ownerGroup = ref(previous?.group_id || groupAccess.selected || props.initialVM?.group_id || ''), visibility = ref('private')
 const headers=()=>ownershipHeaders(ownerGroup.value,visibility.value)
 watch(ownerGroup,()=>{vm.value='';group.value='';certificate.value='';loadTargets()})
 const certPem = ref(''), keyPem = ref('')
@@ -43,7 +44,11 @@ async function loadTargets() {
   if(groupAccess.enabled&&!ownerGroup.value){vms.value=[];groups.value=[];allowedCertificates.value=[];loading.value=false;return}
   const [vmResult, groupResult, certResult] = await Promise.allSettled([remu('vms',{headers:headers()}), remu('service-groups',{headers:headers()}),remu('ingress-certificates',{headers:headers()})])
   const usable=item=>!groupAccess.enabled||previous||item.group_use===true
-  if (vmResult.status === 'fulfilled') vms.value = vmResult.value.filter(item => item.lan&&usable(item))
+  if (vmResult.status === 'fulfilled') {
+    vms.value = vmResult.value.filter(item => (item.lan||item.lans?.length)&&usable(item))
+    if(!previous&&props.initialVM&&vms.value.some(item=>item.id===props.initialVM.id))vm.value=props.initialVM.id
+    if(!previous&&!vms.value.some(item=>item.id===vm.value))vm.value=''
+  }
   if (groupResult.status === 'fulfilled') groups.value = groupResult.value.filter(item => !item.deleting&&usable(item))
   if (certResult.status === 'fulfilled') allowedCertificates.value = certResult.value.filter(usable)
   if (vmResult.status === 'rejected' || groupResult.status === 'rejected' || certResult.status === 'rejected') {

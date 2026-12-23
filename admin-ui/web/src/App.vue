@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { auth, request, groupAccess, loadGroups, finishGroupChoice } from './api'
 import AccountMenu from './components/AccountMenu.vue'
@@ -37,19 +37,39 @@ const qcow2Message = computed(() => ({
   complete: 'RAW 이미지 가져오기 완료',
   failed: 'QCOW2 가져오기 실패',
 })[qcow2Import.value?.phase])
-const nav = [
-  ['/', '대시보드', '◫'], ['/vms', '가상 머신', '▣'], ['/snapshots', '스냅샷', '◩'], ['/archives', '아카이브', '▤'], ['/storage', '스토리지', '▥'], ['/nodes', '노드', '◇'],
-  ['/networks', '네트워크', '◎'], ['/network-forwards', '포트 포워딩', '⇄'],
-  ['/ingresses', '인그레스', '⇥'],
-  ['/routers', '라우터', '⬡'], ['/service-groups', '서비스 그룹', '▤']
-]
+const navGroups = computed(() => [
+  ['모니터링', [['/', '대시보드', '◫'], ['/operations', '작업 센터', '◷']]],
+  ['컴퓨팅', [['/vms', '가상 머신', '▣'], ['/service-groups', '서비스 그룹', '▤']]],
+  ['스토리지', [['/storage', '디스크 · 공유 폴더 · ISO', '▥'], ['/snapshots', '스냅샷', '◩'],
+    ...(groupAccess.enabled || auth.user?.role !== 'viewer' ? [['/archives', '아카이브', '▤']] : [])]],
+  ['네트워크', [['/networks', 'LAN', '◎'], ['/network-forwards', '포트 포워딩', '⇄'], ['/ingresses', '인그레스', '⇥'], ['/routers', '라우터', '⬡']]],
+  ['인프라', [['/nodes', '노드', '◇'], ['/nodes?gpu=1', 'GPU 장치', '▧']]],
+  ['관리', [
+    ...(groupAccess.enabled || auth.user?.role === 'admin' ? [['/settings/groups','그룹 관리','▦']] : []),
+    ...(auth.user?.role === 'admin' ? [['/settings/users','사용자 관리','♙']] : []),
+    ...(groupAccess.enabled ? [['/catalog','공개 리소스','▧']] : []), ['/settings/audit','감사 기록','≡']]],
+  ['내 계정', [['/settings/ssh-keys','SSH 키','⌘'], ['/settings/tokens','API 토큰','◇']]],
+])
+const activeNav = computed(() => {
+  const items=navGroups.value.flatMap(group=>group[1])
+  if((route.path==='/nodes'||route.path.startsWith('/nodes/'))&&route.query.gpu==='1')return items.find(item=>item[0]==='/nodes?gpu=1')
+  return items.find(item=>route.path===item[0]||(item[0]!=='/'&&route.path.startsWith(item[0]+'/')))
+})
+const isNavActive = item => activeNav.value?.[0]===item[0]
+const breadcrumbDetail = computed(() => route.path==='/vms/new'?'VM 생성':route.params.id?'상세':null)
+const routeKey = computed(() => route.path+'|'+(route.path==='/vms/new'?'creation':groupAccess.selected))
+const scrollPositions = new Map()
 watch(() => route.fullPath, () => {
   error.value = ''
   accountNotice.value = ''
   closeMenu()
 })
-watch(() => route.path, () => contentScroll.value?.scrollTo(0, 0))
-watch(() => auth.user, () => { closeMenu(); resetContainerJobs(); refreshContainerJobs() })
+watch(routeKey, async (next, previous) => {
+  if(previous && contentScroll.value) scrollPositions.set(previous,contentScroll.value.scrollTop)
+  await nextTick()
+  contentScroll.value?.scrollTo(0,scrollPositions.get(next)||0)
+})
+watch(() => auth.user, () => { closeMenu(); scrollPositions.clear(); resetContainerJobs(); refreshContainerJobs() })
 
 function openMenu() {
   sidebar.value.showModal()
@@ -109,23 +129,12 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
         <RouterLink class="brand" to="/" @click="closeMenu"><span class="brand-mark">r</span><span>remu<small>ADMIN CONSOLE</small></span></RouterLink>
         <button v-if="compactLayout" type="button" class="drawer-close" aria-label="메뉴 닫기" autofocus @click="closeMenu">×</button>
       </div>
-      <div class="nav-label">WORKSPACE</div>
-      <nav>
-        <RouterLink v-for="item in nav.filter(item => item[0] !== '/archives' || groupAccess.enabled || auth.user.role !== 'viewer')" :key="item[0]" :to="item[0]" :class="{ active: route.path === item[0] || (item[0] !== '/' && route.path.startsWith(item[0] + '/')) }" @click="closeMenu"><span class="nav-icon">{{ item[2] }}</span>{{ item[1] }}</RouterLink>
-      </nav>
-      <div class="sidebar-bottom">
-        <div class="nav-label">SETTINGS</div>
-        <nav>
-          <RouterLink to="/settings/ssh-keys" @click="closeMenu">SSH 키</RouterLink>
-          <RouterLink to="/settings/tokens" @click="closeMenu">API 토큰</RouterLink>
-          <RouterLink v-if="groupAccess.enabled || auth.user.role === 'admin'" to="/settings/groups" @click="closeMenu">그룹 관리</RouterLink>
-          <RouterLink v-if="groupAccess.enabled" to="/catalog" @click="closeMenu">공개 리소스</RouterLink>
-          <template v-if="auth.user.role === 'admin'">
-            <RouterLink to="/settings/users" @click="closeMenu">사용자 관리</RouterLink>
-          </template>
-          <RouterLink to="/settings/audit" @click="closeMenu">감사 기록</RouterLink>
+      <template v-for="[label,items] in navGroups" :key="label">
+        <div class="nav-label">{{label}}</div>
+        <nav :aria-label="label">
+          <RouterLink v-for="item in items" :key="item[0]" :to="item[0]" :class="{active:isNavActive(item)}" @click="closeMenu"><span class="nav-icon" aria-hidden="true">{{item[2]}}</span>{{item[1]}}</RouterLink>
         </nav>
-      </div>
+      </template>
     </component>
     <main class="main">
       <div class="topbar">
@@ -133,11 +142,11 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
           aria-controls="workspace-menu" :aria-expanded="menuOpen" @click="openMenu">
           <span class="menu-icon" aria-hidden="true"></span>메뉴
         </button>
-        <div class="breadcrumb">REMU <span>/</span> {{ route.path === '/' ? '대시보드' : route.path.split('/').filter(Boolean).join(' / ') }}</div>
+        <div class="breadcrumb"><RouterLink to="/">REMu</RouterLink><span>/</span><RouterLink v-if="activeNav" :to="activeNav[0]">{{activeNav[1]}}</RouterLink><template v-if="breadcrumbDetail"><span>/</span>{{breadcrumbDetail}}</template></div>
         <div class="top-right">
-          <label v-if="groupAccess.enabled" class="group-selector" aria-label="그룹 선택"><select v-model="groupAccess.selected" aria-label="그룹 선택"><option value="">전체 그룹</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label>
+          <label v-if="groupAccess.enabled" class="group-selector" aria-label="그룹 선택"><select v-model="groupAccess.selected" aria-label="그룹 선택" :disabled="route.path==='/vms/new'" :title="route.path==='/vms/new'?'생성 화면에서 소유 그룹을 선택하세요.':undefined"><option value="">전체 그룹</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label>
           <label v-if="groupAccess.enabled && /^\/(vms|storage|snapshots|networks|routers|network-forwards|ingresses|service-groups)$/.test(route.path)" class="group-selector"><select v-model="groupAccess.ownership" aria-label="리소스 소유 범위"><option value="all">모든 리소스</option><option value="mine">내 리소스</option><option value="group">그룹 리소스</option></select></label>
-          <span class="cluster-indicator"><span class="live-dot"></span> 클러스터 관리 API</span>
+          <RouterLink class="cluster-indicator" to="/operations">작업 센터</RouterLink>
           <AccountMenu @logout="logout" @password-changed="accountNotice = '비밀번호를 변경했습니다.'" />
         </div>
       </div>
@@ -185,7 +194,7 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
               </div>
             </section>
           </div>
-          <RouterView :key="route.path + '|' + groupAccess.selected" />
+          <RouterView :key="routeKey" />
         </div>
       </div>
     </main>

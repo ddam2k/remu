@@ -1,5 +1,7 @@
 <script setup>
+import { useRoute } from 'vue-router'
 defineProps({ items: { type: Array, default: () => [] } })
+const route=useRoute()
 
 const devices = { root: '루트', data: '데이터', share: '공유 폴더', cdrom: 'CD-ROM' }
 const states = {
@@ -11,7 +13,7 @@ const states = {
 <template>
   <ul v-if="items.length" class="storage-vms">
     <li v-for="item in items" :key="`${item.vm_id}/${item.device}`">
-      <RouterLink :to="`/vms/${encodeURIComponent(item.vm_id)}`">{{ item.vm_name || item.vm_id }}</RouterLink>
+      <RouterLink :to="{path:'/vms/'+encodeURIComponent(item.vm_id),query:{tab:'hardware',back:route.fullPath}}">{{ item.vm_name || item.vm_id }}</RouterLink>
       <small>{{ devices[item.device] }} · {{ item.node }} · {{ item.unreachable ? '연결 끊김' : (states[item.state] || item.state) }}</small>
     </li>
   </ul>
