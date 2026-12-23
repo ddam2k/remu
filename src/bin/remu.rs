@@ -1034,14 +1034,18 @@ impl Client {
             NodeCommand::List => {
                 let nodes: Vec<cluster::NodeStatus> = self.get("/v1/nodes")?;
                 println!(
-                    "{:<18} {:<13} {:<4} {:>5} {:>10} {:>14} {:>5}",
-                    "NODE", "STATE", "NET", "VCPU", "MEM(MiB)", "DISK FREE", "VMS"
+                    "{:<18} {:<13} {:<9} {:<4} {:>5} {:>10} {:>14} {:>5}",
+                    "NODE", "STATE", "ARCH", "NET", "VCPU", "MEM(MiB)", "DISK FREE", "VMS"
                 );
                 for node in nodes {
                     println!(
-                        "{:<18} {:<13} {:<4} {:>5} {:>10} {:>14} {:>5}",
+                        "{:<18} {:<13} {:<9} {:<4} {:>5} {:>10} {:>14} {:>5}",
                         node.name,
                         node.state,
+                        match node.architecture {
+                            api::Architecture::X86_64 => "x86_64",
+                            api::Architecture::Aarch64 => "aarch64",
+                        },
                         if node.network_ready { "yes" } else { "no" },
                         node.available.cpus,
                         node.available.memory_mib,

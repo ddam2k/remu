@@ -1,4 +1,5 @@
 <script setup>
+import { architectureLabel, nodeArchitecture } from '../architecture'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { auth, groupAccess, remu, request, cachedRemu, cachedRequest } from '../api'
 import QuotaSummary from '../components/QuotaSummary.vue'
@@ -156,7 +157,7 @@ function gib(bytes){return bytes==null?'—':(bytes/1073741824).toFixed(1)+' GiB
     </div>
   </section>
   <div class="grid-two">
-    <section class="panel"><div class="panel-head"><div><div class="eyebrow">INFRASTRUCTURE</div><h2>노드</h2></div><RouterLink to="/nodes">전체 보기 →</RouterLink></div><div v-if="nodesLoading" class="empty">불러오는 중…</div><div v-else-if="!nodes.length" class="empty">등록된 노드가 없습니다.</div><RouterLink v-for="n in nodes" :key="n.name" class="list-row" :to="'/nodes/'+n.name"><span class="row-title">{{n.name}}<small>{{n.url}}</small></span><span :class="['badge',n.state==='ready'?'good':'warn']">{{n.state}}</span></RouterLink></section>
+    <section class="panel"><div class="panel-head"><div><div class="eyebrow">INFRASTRUCTURE</div><h2>노드</h2></div><RouterLink to="/nodes">전체 보기 →</RouterLink></div><div v-if="nodesLoading" class="empty">불러오는 중…</div><div v-else-if="!nodes.length" class="empty">등록된 노드가 없습니다.</div><RouterLink v-for="n in nodes" :key="n.name" class="list-row" :to="'/nodes/'+n.name"><span class="row-title">{{n.name}}<small>{{architectureLabel(nodeArchitecture(n))}} · {{n.url}}</small></span><span :class="['badge',n.state==='ready'?'good':'warn']">{{n.state}}</span></RouterLink></section>
     <section class="panel"><div class="panel-head"><div><div class="eyebrow">WORKLOADS</div><h2>가상 머신</h2></div><RouterLink to="/vms">전체 보기 →</RouterLink></div><div v-if="vmsLoading" class="empty">불러오는 중…</div><div v-else-if="!vms.length" class="empty">가상 머신이 없습니다.</div><RouterLink v-for="v in vms.slice(0,8)" :key="v.id" class="list-row" :to="'/vms/'+v.id"><span class="row-title">{{v.display_name||v.name}}<small>{{v.node || v.id}}</small></span><span :class="['badge',abnormalVM(v)?'bad':v.state==='running'?'good':'neutral']">{{v.unreachable?'연결 끊김':vmStateLabel(v)}}</span></RouterLink></section>
   </div>
   <section v-if="status" class="panel"><div class="panel-head"><div><div class="eyebrow">CAPACITY</div><h2>저장 공간</h2></div></div><div class="capacity"><div><span>배치 가능 디스크</span><strong>{{gib(status.available?.disk_bytes)}}</strong></div><div v-if="status.ceph"><span>Ceph 사용 가능</span><strong>{{gib(status.ceph.available_bytes)}}</strong></div></div></section>

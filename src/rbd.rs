@@ -569,6 +569,7 @@ pub fn clone_managed(source: &str, name: &str, size: u64) -> Result<ManagedImage
 pub struct ManagedImage {
     pub name: String,
     pub uri: String,
+    pub supported_architectures: [crate::api::Architecture; 1],
     pub size_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
@@ -583,6 +584,7 @@ pub fn list_managed() -> Result<Vec<ManagedImage>> {
             Ok(ManagedImage {
                 uri: format!("rbd:remu-vm/{name}"),
                 name,
+                supported_architectures: [crate::api::Architecture::X86_64],
                 size_bytes: image.size()?,
                 parent: image.parent()?,
             })
@@ -598,6 +600,7 @@ pub fn managed_image(name: &str) -> Result<ManagedImage> {
     Ok(ManagedImage {
         name: name.into(),
         uri: uri.clone(),
+        supported_architectures: [crate::api::Architecture::X86_64],
         size_bytes: image.size()?,
         parent: image.parent()?,
     })

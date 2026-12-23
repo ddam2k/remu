@@ -27,6 +27,7 @@ struct Iso {
     name: String,
     path: String,
     size_bytes: u64,
+    supported_architectures: [crate::api::Architecture; 1],
 }
 #[derive(Serialize)]
 struct Progress {
@@ -111,6 +112,7 @@ fn describe(path: &FsPath, name: String) -> Http<Iso> {
         name,
         path: path.to_string_lossy().into_owned(),
         size_bytes: meta.len(),
+        supported_architectures: [crate::api::Architecture::X86_64],
     })
 }
 fn lock(file: &File) -> Http<()> {

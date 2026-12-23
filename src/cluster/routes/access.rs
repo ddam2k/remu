@@ -4501,7 +4501,7 @@ async fn resize_volume(
 
 fn redact_unassigned_node(value: &mut Value) {
     if let Some(fields) = value.as_object_mut() {
-        fields.retain(|key, _| matches!(key.as_str(), "name" | "state"));
+        fields.retain(|key, _| matches!(key.as_str(), "name" | "state" | "architecture"));
     }
 }
 
@@ -4512,6 +4512,7 @@ fn redact_node(value: &mut Value) {
                 key.as_str(),
                 "name"
                     | "state"
+                    | "architecture"
                     | "total"
                     | "available"
                     | "status"
@@ -6455,6 +6456,23 @@ pub(in crate::cluster) async fn remove_snapshot_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_architecture_remains_visible_to_scoped_users() {
+        let mut node = json!({
+            "name": "node-c",
+            "state": "ready",
+            "architecture": "aarch64",
+            "url": "http://127.0.0.1:18082",
+            "available": {"cpus": 4},
+        });
+        redact_node(&mut node);
+        assert_eq!(node["architecture"], "aarch64");
+        assert!(node.get("url").is_none());
+        redact_unassigned_node(&mut node);
+        assert_eq!(node["architecture"], "aarch64");
+        assert!(node.get("available").is_none());
+    }
 
     #[test]
     fn independent_quota_limits() {

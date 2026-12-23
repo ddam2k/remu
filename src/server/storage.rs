@@ -27,6 +27,7 @@ pub(crate) mod archive;
 struct RawImage {
     name: String,
     path: String,
+    supported_architectures: Vec<crate::api::Architecture>,
     size_bytes: u64,
     allocated_bytes: u64,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -149,6 +150,7 @@ async fn docker_config(
 struct Share {
     name: String,
     export: String,
+    supported_architectures: [crate::api::Architecture; 1],
     #[serde(skip_serializing_if = "Option::is_none")]
     quota_bytes: Option<u64>,
 }
@@ -157,6 +159,7 @@ fn share(name: String) -> Share {
     Share {
         export: format!("remu-share/{name}"),
         name,
+        supported_architectures: [crate::api::Architecture::X86_64],
         quota_bytes: None,
     }
 }
@@ -291,6 +294,11 @@ fn describe(path: &FsPath, name: String) -> Http<RawImage> {
         return Ok(RawImage {
             name,
             path: path.to_string_lossy().into_owned(),
+            supported_architectures: if cfg!(target_arch = "x86_64") {
+                vec![crate::api::Architecture::X86_64]
+            } else {
+                Vec::new()
+            },
             size_bytes: overlay.size,
             allocated_bytes: overlay.allocated,
             overlay_base: overlay.base,
@@ -307,6 +315,7 @@ fn describe(path: &FsPath, name: String) -> Http<RawImage> {
     Ok(RawImage {
         name,
         path: path.to_string_lossy().into_owned(),
+        supported_architectures: vec![crate::api::Architecture::native()],
         size_bytes: meta.len(),
         allocated_bytes: meta.blocks().saturating_mul(512),
         overlay_base: String::new(),
@@ -601,6 +610,10 @@ mod tests {
         disk::create(&path, 1).unwrap();
         let image = describe(&path, "vm_01".into()).ok().unwrap();
         assert_eq!(image.size_bytes, 1 << 30);
+        assert_eq!(
+            image.supported_architectures,
+            vec![crate::api::Architecture::native()]
+        );
         assert!(image.allocated_bytes < image.size_bytes);
         let file = locked(&path).ok().unwrap();
         assert!(locked(&path).is_err());

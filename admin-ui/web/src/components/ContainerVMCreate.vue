@@ -1,4 +1,5 @@
 <script setup>
+import { architectureLabel, nodeArchitecture } from '../architecture'
 import { computed, ref, watch } from 'vue'
 import { groupAccess, ownershipHeaders, remu, request } from '../api'
 import { submitContainerJob } from '../containerJobs'
@@ -115,7 +116,7 @@ defineExpose({open})
         </div>
         <div class="field-grid">
           <label>VM 이름<input v-model.trim="name" required maxlength="100" placeholder="my-nginx"></label>
-          <label>배치 노드<select v-model="node" required><option value="">선택</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label>
+          <label>배치 노드<select v-model="node" required><option value="">선택</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}} · {{architectureLabel(nodeArchitecture(n))}}</option></select></label>
           <label>컨테이너 이미지<input v-model.trim="image" required maxlength="512" placeholder="nginx:alpine"></label>
           <label>RAW 디스크 (GiB)<input v-model.number="size" type="number" min="1" max="128" required></label>
         </div>
