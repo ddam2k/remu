@@ -241,7 +241,8 @@ func (a *App) health(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	req, _ := http.NewRequestWithContext(ctx, "GET", a.cfg.RemuURL+"/v1/cluster/status", nil)
+	// Node inventory verifies the controller without waiting on Ceph capacity probes.
+	req, _ := http.NewRequestWithContext(ctx, "GET", a.cfg.RemuURL+"/v1/nodes", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := a.client.Do(req)
 	if err != nil {
@@ -249,7 +250,7 @@ func (a *App) health(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("cluster status: HTTP %d", resp.StatusCode)
+		return fmt.Errorf("cluster node inventory: HTTP %d", resp.StatusCode)
 	}
 	return nil
 }

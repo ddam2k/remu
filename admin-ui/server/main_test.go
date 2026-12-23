@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"io"
@@ -852,5 +853,27 @@ func TestArchiveAllowlist(t *testing.T) {
 		if got := allowedRemu(tc.method, tc.parts); got != tc.want {
 			t.Fatalf("%s %v = %v, want %v", tc.method, tc.parts, got, tc.want)
 		}
+	}
+}
+
+func TestHealthUsesNodeInventory(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/nodes" || r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Errorf("unexpected health request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer up.Close()
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("test-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	app := &App{cfg: Config{RemuURL: up.URL, TokenFile: tokenFile}, client: up.Client()}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := app.health(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
