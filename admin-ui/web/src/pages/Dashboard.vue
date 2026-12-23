@@ -1,5 +1,6 @@
 <script setup>
 import { architectureLabel, nodeArchitecture } from '../architecture'
+import { cudaDevices, proxyLabel } from '../gpu'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { auth, groupAccess, remu, request, cachedRemu, cachedRequest } from '../api'
 import QuotaSummary from '../components/QuotaSummary.vue'
@@ -37,8 +38,9 @@ const attention = computed(()=>{
   if(status.value?.ceph?.total_bytes>0&&status.value.ceph.available_bytes/status.value.ceph.total_bytes<0.1)add('ceph','Ceph','저장 공간 10% 미만',{path:'/storage',query:{kind:'rbd'}})
   return list
 })
-const gpuNodes=computed(()=>nodes.value.filter(node=>node.gpu_devices?.length||node.dxg_proxy_available))
+const gpuNodes=computed(()=>nodes.value.filter(node=>node.gpu_devices?.length||proxyLabel(node)))
 const GPUCount=computed(()=>gpuNodes.value.reduce((counts,node)=>({total:counts.total+(node.gpu_devices?.length||0),available:counts.available+(node.gpu_devices?.filter(device=>device.available&&node.state==='ready').length||0)}),{total:0,available:0}))
+const cudaGPUCount=computed(()=>gpuNodes.value.reduce((counts,node)=>({total:counts.total+cudaDevices(node).length,available:counts.available+(node.dxg_proxy_available&&node.state==='ready'?cudaDevices(node).length:0)}),{total:0,available:0}))
 const activeJobs=computed(()=>containerJobs.value.filter(job=>!containerJobTerminal(job)).length+Number(isoUploadBusy.value)+Number(qcow2ImportBusy.value)+healthSources.snapshots.value.filter(item=>item.state==='saving').length+healthSources.archives.value.filter(item=>!item.error&&['backing_up','cleanup','restoring'].includes(item.state)).length+vms.value.filter(vm=>!vm.unreachable&&['starting','stopping','pausing','resuming'].includes(vm.state)).length+visibleSettlements.value.filter(item=>!item.last_error).length)
 const failedJobs=computed(()=>containerJobs.value.filter(job=>['failed','delete_failed'].includes(job.state)).length+healthSources.snapshots.value.filter(item=>item.state==='failed').length+healthSources.archives.value.filter(item=>item.state==='failed'||item.error).length+visibleSettlements.value.filter(item=>item.last_error).length+Number(Boolean(isoUpload.value?.error&&!isoUploadBusy.value))+Number(Boolean(qcow2Import.value?.error&&!qcow2ImportBusy.value)))
 const selectedGroups=()=>groupAccess.groups.filter(group=>!groupAccess.selected||group.id===groupAccess.selected)
@@ -119,7 +121,8 @@ function gib(bytes){return bytes==null?'—':(bytes/1073741824).toFixed(1)+' GiB
       <RouterLink class="list-row" :to="{path:'/operations',query:{status:'pending'}}"><span>진행 중인 작업</span><strong>{{activeJobs}}건</strong></RouterLink>
       <RouterLink class="list-row" :to="{path:'/operations',query:{status:'failed'}}"><span>실패한 작업</span><strong :class="{'error':failedJobs}">{{failedJobs}}건</strong></RouterLink>
       <RouterLink class="list-row" :to="{path:'/nodes',query:{gpu:'1'}}"><span class="row-title">PCI GPU<small>가용 / 전체</small></span><strong>{{GPUCount.available}} / {{GPUCount.total}}</strong></RouterLink>
-      <RouterLink v-for="node in gpuNodes" :key="node.name" class="list-row" :to="'/nodes/'+encodeURIComponent(node.name)"><span class="row-title">{{node.name}}<small>{{node.dxg_proxy_available?'WSL GPU-P · ':''}}PCI GPU {{node.gpu_devices?.filter(device=>device.available&&node.state==='ready').length||0}} / {{node.gpu_devices?.length||0}}</small></span><span class="badge" :class="node.state==='ready'?'good':'warn'">{{node.state}}</span></RouterLink>
+      <RouterLink v-if="cudaGPUCount.total" class="list-row" :to="{path:'/nodes',query:{gpu:'1'}}"><span class="row-title">CUDA GPU<small>가용 / 전체</small></span><strong>{{cudaGPUCount.available}} / {{cudaGPUCount.total}}</strong></RouterLink>
+      <RouterLink v-for="node in gpuNodes" :key="node.name" class="list-row" :to="'/nodes/'+encodeURIComponent(node.name)"><span class="row-title">{{node.name}}<small v-if="cudaDevices(node).length">{{cudaDevices(node).map(gpu=>gpu.name).join(', ')}}</small><small v-if="proxyLabel(node)">{{proxyLabel(node)}} · {{node.dxg_proxy_available?'사용 가능':'사용 불가'}}</small><small v-if="node.gpu_devices?.length">PCI GPU {{node.gpu_devices?.filter(device=>device.available&&node.state==='ready').length||0}} / {{node.gpu_devices?.length||0}}</small></span><span class="badge" :class="node.state==='ready'?'good':'warn'">{{node.state}}</span></RouterLink>
     </section>
   </div>
   <section v-if="groupAccess.enabled && quotas.length" class="panel" aria-labelledby="group-quota-heading">

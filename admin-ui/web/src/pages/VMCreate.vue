@@ -13,6 +13,7 @@ import { bytes } from '../vmMetrics'
 import { useSnapshotDemand } from '../snapshotDemand'
 import { environmentRows, environmentValues } from '../containerEnv'
 import { architectures, architectureLabel, nodeArchitecture, supportsArchitecture, volumeArchitectureLabel } from '../architecture'
+import { cudaDevices, proxyLabel } from '../gpu'
 const router=useRouter(),route=useRoute(),nodes=ref([]),networks=ref([]),rbdImages=ref([]),shares=ref([]),isoImages=ref([]),error=ref(''),busy=ref(false),advanced=ref(false),raw=ref('')
 const step=ref(0),formRef=ref(null),dirty=ref(false),containerDialog=ref(null),choicesLoading=ref(false)
 const steps=['생성 방식','컴퓨팅','스토리지','네트워크','검토 및 생성']
@@ -50,8 +51,9 @@ const compatibleModes=computed(()=>modes.filter(([value])=>!arm64.value||!['iso'
 const gpuDevices = ref([])
 const dxgProxy = ref(false)
 const dxgVramMaxMib = ref(0), dxgVramFixedMib = ref(0)
-const nodeGpus = computed(() => targetNodes.value.find(node => node.name === targetNode.value)?.gpu_devices ?? [])
-const nodeDxg = computed(() => targetNodes.value.find(node => node.name === targetNode.value)?.dxg_proxy_available === true)
+const selectedTargetNode = computed(() => targetNodes.value.find(node => node.name === targetNode.value))
+const nodeGpus = computed(() => selectedTargetNode.value?.gpu_devices ?? [])
+const nodeDxg = computed(() => selectedTargetNode.value?.dxg_proxy_available === true)
 watch([targetNode, source], () => { gpuDevices.value = []; dxgProxy.value = false })
 watch(gpuDevices, devices => { if (devices.length) freePages.value = false })
 watch(dxgProxy, enabled => { if (enabled) freePages.value = false; else { dxgVramMaxMib.value=0; dxgVramFixedMib.value=0 } })
@@ -690,8 +692,8 @@ async function submit(){
         <template v-if="source==='disk'">
           <p v-if="arm64" class="muted">ARM64 VM은 UEFI RAW 디스크 또는 직접 커널 부팅과 시리얼 콘솔을 사용합니다.</p>
           <label v-else class="inline-check"><input v-model="graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label>
-          <GpuFields v-if="!arm64" v-model="gpuDevices" v-model:dxg-proxy="dxgProxy" v-model:dxg-vram-max-mib="dxgVramMaxMib" v-model:dxg-vram-fixed-mib="dxgVramFixedMib" :dxg-available="nodeDxg" :devices="nodeGpus" :node="targetNode"/>
-          <label v-else-if="nodeDxg" class="inline-check"><input v-model="dxgProxy" type="checkbox"> CUDA GPU 프록시</label>
+          <GpuFields v-if="!arm64" v-model="gpuDevices" v-model:dxg-proxy="dxgProxy" v-model:dxg-vram-max-mib="dxgVramMaxMib" v-model:dxg-vram-fixed-mib="dxgVramFixedMib" :dxg-available="nodeDxg" :cuda-proxy="selectedTargetNode?.gpu_proxy?.backend==='cuda'" :devices="nodeGpus" :node="targetNode"/>
+          <label v-else-if="nodeDxg" class="inline-check"><input v-model="dxgProxy" type="checkbox"> CUDA GPU 프록시{{cudaDevices(selectedTargetNode).length?' · '+cudaDevices(selectedTargetNode).map(gpu=>gpu.name).join(', '): ''}}</label>
           <details class="advanced-fields">
             <summary>그래픽, 부팅 및 장치 고급 설정</summary>
             <div class="field-grid">
@@ -728,7 +730,7 @@ async function submit(){
           <div v-if="source==='disk'&&cloudInitEnabled"><dt>로그인 초기 설정</dt><dd>cloud-init · {{[cloudPassword?'비밀번호':'',cloudKey?'SSH 키':''].filter(Boolean).join(' · ')||'선택 필요'}}</dd></div>
           <div><dt>배치</dt><dd>{{targetNode||'자동 배치'}} · {{architectureLabel(architecture)}}</dd></div>
           <div><dt>LAN</dt><dd>{{noNetwork?'네트워크 없음':lan}}</dd></div>
-          <div><dt>GPU</dt><dd>{{gpuDevices.join(', ')||(dxgProxy?'WSL GPU-P':'사용 안 함')}}</dd></div>
+          <div><dt>GPU</dt><dd>{{gpuDevices.join(', ')||(dxgProxy?proxyLabel(selectedTargetNode)||'GPU 프록시':'사용 안 함')}}</dd></div>
         </dl>
         <details class="advanced-fields" :open="advanced">
           <summary>API 요청 JSON</summary>

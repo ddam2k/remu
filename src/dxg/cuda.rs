@@ -16,9 +16,9 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const CUDA_VERSION: u32 = 4;
@@ -45,7 +45,73 @@ pub(super) fn available(path: &Path) -> Result<()> {
         meta.is_file() && meta.permissions().mode() & 0o111 != 0,
         "CUDA worker must be an executable file"
     );
-    Ok(())
+    match probe(path) {
+        Probe::Failed(reason) => anyhow::bail!("CUDA device discovery: {reason}"),
+        _ => Ok(()),
+    }
+}
+
+#[derive(Clone)]
+enum Probe {
+    Legacy,
+    Available(crate::gpu::CudaInventory),
+    Failed(String),
+}
+
+static PROBE: Mutex<Option<(PathBuf, Instant, Probe)>> = Mutex::new(None);
+
+fn probe(path: &Path) -> Probe {
+    let mut cached = PROBE.lock().unwrap();
+    if let Some((cached_path, observed, result)) = cached.as_ref()
+        && cached_path == path
+        && (!matches!(result, Probe::Failed(_)) || observed.elapsed() < Duration::from_secs(30))
+    {
+        return result.clone();
+    }
+    let result = probe_worker(path).unwrap_or_else(|error| Probe::Failed(format!("{error:#}")));
+    *cached = Some((path.to_owned(), Instant::now(), result.clone()));
+    result
+}
+
+fn probe_worker(path: &Path) -> Result<Probe> {
+    let output = tempfile::tempfile()?;
+    let mut child = Command::new(path)
+        .arg("--probe")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(output.try_clone()?))
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start CUDA worker probe")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("worker probe timed out");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    // Existing worker releases only accept --worker and exit with code 2.
+    if status.code() == Some(2) {
+        return Ok(Probe::Legacy);
+    }
+    ensure!(status.success(), "worker probe failed: {status}");
+    use std::io::{Seek, SeekFrom};
+    let mut output = output;
+    output.seek(SeekFrom::Start(0))?;
+    let inventory: crate::gpu::CudaInventory = serde_json::from_reader(output.take(64 << 10))?;
+    ensure!(!inventory.devices.is_empty(), "no CUDA devices");
+    Ok(Probe::Available(inventory))
+}
+
+pub(super) fn inventory(path: &Path) -> Option<crate::gpu::CudaInventory> {
+    match probe(path) {
+        Probe::Available(inventory) => Some(inventory),
+        _ => None,
+    }
 }
 
 /// Translate guest page addresses into offsets of the RAM memfd. Only ordinary
@@ -314,6 +380,30 @@ impl Proxy {
 mod tests {
     use super::*;
     use crate::boot::p64;
+
+    #[test]
+    fn worker_probe_supports_inventory_and_legacy_workers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let worker = dir.path().join("worker");
+        let script = r#"#!/bin/sh
+printf '%s\n' '{"driver_version":10020,"devices":[{"name":"NVIDIA Tegra X1","total_memory_bytes":4154986496,"compute_capability":"5.3","integrated":true}]}'
+"#;
+        std::fs::write(&worker, script)?;
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700))?;
+        match probe_worker(&worker)? {
+            Probe::Available(inventory) => {
+                assert_eq!(inventory.driver_version, 10020);
+                assert_eq!(inventory.devices[0].name, "NVIDIA Tegra X1");
+                assert!(inventory.devices[0].integrated);
+            }
+            _ => panic!("expected CUDA inventory"),
+        }
+        std::fs::write(&worker, "#!/bin/sh\nexit 2\n")?;
+        assert!(matches!(probe_worker(&worker)?, Probe::Legacy));
+        std::fs::write(&worker, "#!/bin/sh\nexit 1\n")?;
+        assert!(probe_worker(&worker).is_err());
+        Ok(())
+    }
 
     #[test]
     fn staging_requires_distinct_valid_ram_pages() -> Result<()> {

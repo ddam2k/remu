@@ -160,6 +160,7 @@ pub(super) async fn resources(
             disk_free_bytes: 0,
             guests: Vec::new(),
             dxg_proxy_available: false,
+            gpu_proxy: None,
             gpu_devices: crate::gpu::inventory()
                 .into_iter()
                 .map(|mut device| {
@@ -215,7 +216,11 @@ pub(super) async fn resources(
             device.reason = "IOMMU group is assigned to an active VM".into();
         }
     }
-    let dxg_proxy_available = crate::dxg::available().is_ok();
+    let (dxg_proxy_available, gpu_proxy) = tokio::task::spawn_blocking(|| {
+        (crate::dxg::available().is_ok(), crate::dxg::proxy_info())
+    })
+    .await
+    .map_err(internal)?;
     Ok(Json(NodeSample {
         instance: app.0.instance.clone(),
         architecture: crate::api::Architecture::native(),
@@ -227,6 +232,7 @@ pub(super) async fn resources(
         guests,
         gpu_devices,
         dxg_proxy_available,
+        gpu_proxy,
         forwards: app.0.lans.forward_loads(),
     }))
 }

@@ -53,6 +53,34 @@ pub struct Device {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyBackend {
+    Cuda,
+    Dxg,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ProxyInfo {
+    pub backend: ProxyBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda: Option<CudaInventory>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CudaInventory {
+    pub driver_version: u32,
+    pub devices: Vec<CudaDevice>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CudaDevice {
+    pub name: String,
+    pub total_memory_bytes: u64,
+    pub compute_capability: String,
+    pub integrated: bool,
+}
+
 pub fn valid_address(address: &str) -> bool {
     let b = address.as_bytes();
     b.len() == 12

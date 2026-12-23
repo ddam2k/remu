@@ -14,6 +14,7 @@ const shares = ref([])
 const networks = ref([])
 const nodeGpus = ref([])
 const nodeDxg = ref(false)
+const nodeCuda = ref(false)
 const diskUris = ref('')
 const shareGroupUsers = ref('')
 const resolution = ref('')
@@ -85,6 +86,7 @@ watch(() => [props.id, props.stopped], load, { immediate: true })
 watch(() => [props.node, props.stopped], async ([node], _, onCleanup) => {
   nodeGpus.value = []
   nodeDxg.value = false
+  nodeCuda.value = false
   if (!node) return
   const controller = new AbortController()
   onCleanup(() => controller.abort())
@@ -93,6 +95,7 @@ watch(() => [props.node, props.stopped], async ([node], _, onCleanup) => {
     if (!controller.signal.aborted) {
       nodeGpus.value = result.gpu_devices ?? []
       nodeDxg.value = result.dxg_proxy_available === true
+      nodeCuda.value = result.gpu_proxy?.backend === 'cuda' || result.architecture === 'aarch64'
     }
   } catch { /* Node inventory may be unavailable. Existing assignments remain editable. */ }
 }, {immediate: true})
@@ -145,7 +148,7 @@ onMounted(async () => {
         <label class="inline-check"><input v-model="form.hardware.graphics" type="checkbox"> 그래픽 화면·키보드·마우스</label>
         <GpuFields v-if="form.hardware.gpu_devices!==undefined" v-model="form.hardware.gpu_devices"
           v-model:dxg-proxy="form.hardware.dxg_proxy" v-model:dxg-vram-max-mib="form.hardware.dxg_vram_max_mib"
-          v-model:dxg-vram-fixed-mib="form.hardware.dxg_vram_fixed_mib" :dxg-available="nodeDxg" :devices="nodeGpus" :node="node" />
+          v-model:dxg-vram-fixed-mib="form.hardware.dxg_vram_fixed_mib" :dxg-available="nodeDxg" :cuda-proxy="nodeCuda" :devices="nodeGpus" :node="node" />
         <div class="field-grid">
           <label v-if="form.hardware.graphics">VRAM (MiB)
             <select v-model.number="form.hardware.vram_mib"><option :value="16">16</option><option :value="32">32</option><option :value="64">64</option></select>

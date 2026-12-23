@@ -740,9 +740,59 @@ static int serve(int socket_fd)
     return 0;
 }
 
+static void json_string(const char *text)
+{
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        if (*p == '"' || *p == '\\') putchar('\\');
+        if (*p < 32) printf("\\u%04x", *p);
+        else putchar(*p);
+    }
+    putchar('"');
+}
+
+static int probe(void)
+{
+    struct session session = {0}, *s = &session;
+    const char *driver = getenv("REMU_CUDA_DRIVER");
+    s->driver = dlopen(driver ? driver : "libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!s->driver) { fprintf(stderr, "%s\n", dlerror()); return 1; }
+    int version, count;
+    CUresult rc = CALL(cuInit, (unsigned), 0);
+    if (!rc) rc = CALL(cuDriverGetVersion, (int *), &version);
+    if (!rc) rc = CALL(cuDeviceGetCount, (int *), &count);
+    if (rc || count < 1) {
+        fprintf(stderr, "CUDA device discovery failed (%d)\n", rc);
+        return 1;
+    }
+    printf("{\"driver_version\":%d,\"devices\":[", version);
+    for (int ordinal = 0; ordinal < count; ++ordinal) {
+        CUdevice device;
+        char name[256] = {0};
+        size_t memory;
+        int major, minor, integrated;
+        rc = CALL(cuDeviceGet, (CUdevice *, int), &device, ordinal);
+        if (!rc) rc = CALL(cuDeviceGetName, (char *, int, CUdevice), name, sizeof(name), device);
+        if (!rc) rc = CALL(cuDeviceTotalMem_v2, (size_t *, CUdevice), &memory, device);
+        if (!rc) rc = CALL(cuDeviceGetAttribute, (int *, int, CUdevice), &major, 75, device);
+        if (!rc) rc = CALL(cuDeviceGetAttribute, (int *, int, CUdevice), &minor, 76, device);
+        if (!rc) rc = CALL(cuDeviceGetAttribute, (int *, int, CUdevice), &integrated, 18, device);
+        if (rc) { fprintf(stderr, "CUDA device %d discovery failed (%d)\n", ordinal, rc); return 1; }
+        name[sizeof(name) - 1] = 0;
+        if (ordinal) putchar(',');
+        printf("{\"name\":");
+        json_string(name);
+        printf(",\"total_memory_bytes\":%zu,\"compute_capability\":\"%d.%d\",\"integrated\":%s}",
+                memory, major, minor, integrated ? "true" : "false");
+    }
+    puts("]}");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
+    if (argc == 2 && !strcmp(argv[1], "--probe")) return probe();
     if (argc != 2 || strcmp(argv[1], "--worker")) {
         fputs("CUDA worker is launched by remud\n", stderr);
         return 2;

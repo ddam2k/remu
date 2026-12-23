@@ -79,6 +79,8 @@ pub(crate) struct NodeSample {
     #[serde(default)]
     pub dxg_proxy_available: bool,
     #[serde(default)]
+    pub gpu_proxy: Option<crate::gpu::ProxyInfo>,
+    #[serde(default)]
     pub forwards: Vec<crate::net::ForwardLoad>,
 }
 
@@ -269,6 +271,8 @@ pub struct NodeStatus {
     pub gpu_devices: Vec<crate::gpu::Device>,
     #[serde(default)]
     pub dxg_proxy_available: bool,
+    #[serde(default)]
+    pub gpu_proxy: Option<crate::gpu::ProxyInfo>,
     #[serde(default)]
     pub container_vms: bool,
     pub url: String,

@@ -4521,6 +4521,7 @@ fn redact_node(value: &mut Value) {
                     | "container_vms"
                     | "gpu_devices"
                     | "dxg_proxy_available"
+                    | "gpu_proxy"
             )
         });
     }
@@ -6463,11 +6464,13 @@ mod tests {
             "name": "node-c",
             "state": "ready",
             "architecture": "aarch64",
+            "gpu_proxy": {"backend": "cuda"},
             "url": "http://127.0.0.1:18082",
             "available": {"cpus": 4},
         });
         redact_node(&mut node);
         assert_eq!(node["architecture"], "aarch64");
+        assert_eq!(node["gpu_proxy"]["backend"], "cuda");
         assert!(node.get("url").is_none());
         redact_unassigned_node(&mut node);
         assert_eq!(node["architecture"], "aarch64");

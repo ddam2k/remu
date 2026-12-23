@@ -7,6 +7,7 @@ const props = defineProps({
   node: String,
   dxgAvailable: Boolean,
   dxgProxy: Boolean,
+  cudaProxy: Boolean,
   dxgVramMaxMib: { type: Number, default: 0 },
   dxgVramFixedMib: { type: Number, default: 0 },
 })
@@ -46,10 +47,11 @@ function toggle(device, checked) {
       <label>
         <input type="checkbox" :checked="dxgProxy" :disabled="!dxgProxy && (!dxgAvailable || modelValue.length > 0)"
           @change="emit('update:dxgProxy', $event.target.checked)">
-        WSL GPU-P (실험적 DXG 프록시)
+        {{cudaProxy?'CUDA GPU 프록시':'WSL GPU-P (실험적 DXG 프록시)'}}
       </label>
     </div>
-    <template v-if="dxgProxy">
+    <p v-if="dxgProxy&&cudaProxy" class="muted">CUDA GPU 프록시를 사용하려면 게스트에 REMu GPU 드라이버와 CUDA 호환 라이브러리가 필요합니다.</p>
+    <template v-if="dxgProxy&&!cudaProxy">
       <div class="field-grid">
         <label>최대 GPU VRAM (MiB)<input type="number" min="0" max="4294967295" step="1" :value="dxgVramMaxMib" @input="emit('update:dxgVramMaxMib', Number($event.target.value))"><small>0이면 고정 예약량 또는 제한 없음을 적용합니다.</small></label>
         <label>고정 GPU VRAM (MiB)<input type="number" min="0" max="4294967295" step="1" :value="dxgVramFixedMib" @input="emit('update:dxgVramFixedMib', Number($event.target.value))"><small>게스트의 GPU 장치 생성 시 Windows에 요청할 전용 메모리 예약량입니다. 0이면 예약 없음.</small></label>

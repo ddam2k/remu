@@ -55,6 +55,22 @@ pub(crate) fn available() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn proxy_info() -> Option<crate::gpu::ProxyInfo> {
+    if let Some(path) = cuda::worker_path() {
+        Some(crate::gpu::ProxyInfo {
+            backend: crate::gpu::ProxyBackend::Cuda,
+            cuda: cuda::inventory(&path),
+        })
+    } else if std::path::Path::new("/dev/dxg").exists() {
+        Some(crate::gpu::ProxyInfo {
+            backend: crate::gpu::ProxyBackend::Dxg,
+            cuda: None,
+        })
+    } else {
+        None
+    }
+}
+
 pub(crate) struct Device {
     pci: [u8; 256],
     queue: Virtio,

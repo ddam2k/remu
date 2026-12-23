@@ -17,6 +17,7 @@ pub(super) struct GpuObservation {
     observed_at: Instant,
     devices: Vec<crate::gpu::Device>,
     dxg_proxy_available: bool,
+    gpu_proxy: Option<crate::gpu::ProxyInfo>,
 }
 
 impl GpuObservation {
@@ -27,6 +28,7 @@ impl GpuObservation {
             observed_at: Instant::now(),
             devices: sample.gpu_devices.clone(),
             dxg_proxy_available: sample.dxg_proxy_available,
+            gpu_proxy: sample.gpu_proxy.clone(),
         }
     }
 
@@ -43,6 +45,9 @@ impl GpuObservation {
         }
         if sample.get("dxg_proxy_available").is_none() {
             sample["dxg_proxy_available"] = Value::Bool(self.dxg_proxy_available);
+        }
+        if sample.get("gpu_proxy").is_none() {
+            sample["gpu_proxy"] = serde_json::to_value(&self.gpu_proxy)?;
         }
         Ok(())
     }
@@ -192,6 +197,7 @@ impl StoredNode {
             name: self.endpoint.name.clone(),
             dxg_proxy_available: self.ready_for_vms()
                 && self.sample.as_ref().is_some_and(|sample| sample.dxg_proxy_available),
+            gpu_proxy: self.sample.as_ref().and_then(|sample| sample.gpu_proxy.clone()),
             gpu_devices: self.sample.as_ref().map_or_else(Vec::new, |sample| {
                 let mut devices = sample.gpu_devices.clone();
                 let assigned: std::collections::BTreeSet<_> = devices.iter().filter(|device| {
@@ -1567,15 +1573,21 @@ mod tests {
             observed_at: Instant::now(),
             devices: Vec::new(),
             dxg_proxy_available: true,
+            gpu_proxy: Some(crate::gpu::ProxyInfo {
+                backend: crate::gpu::ProxyBackend::Cuda,
+                cuda: None,
+            }),
         };
         let mut legacy = serde_json::json!({"instance": "instance"});
         observation.apply(&endpoint, &mut legacy)?;
         assert_eq!(legacy["dxg_proxy_available"], true);
         assert_eq!(legacy["gpu_devices"], serde_json::json!([]));
+        assert_eq!(legacy["gpu_proxy"]["backend"], "cuda");
 
-        let mut updated = serde_json::json!({"instance": "instance", "dxg_proxy_available": false});
+        let mut updated = serde_json::json!({"instance": "instance", "dxg_proxy_available": false, "gpu_proxy": null});
         observation.apply(&endpoint, &mut updated)?;
         assert_eq!(updated["dxg_proxy_available"], false);
+        assert!(updated["gpu_proxy"].is_null());
 
         let mut restarted = serde_json::json!({"instance": "new-instance"});
         observation.apply(&endpoint, &mut restarted)?;
@@ -1631,6 +1643,7 @@ mod tests {
                 guests: vec![guest],
                 gpu_devices: Vec::new(),
                 dxg_proxy_available: true,
+                gpu_proxy: None,
                 forwards: Vec::new(),
             }),
             fresh: true,
@@ -1686,6 +1699,7 @@ mod tests {
                 architecture: crate::api::Architecture::X86_64,
                 gpu_devices: Vec::new(),
                 dxg_proxy_available: false,
+                gpu_proxy: None,
                 instance: "instance".into(),
                 container_vms: true,
                 network_only: false,
