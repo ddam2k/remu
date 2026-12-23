@@ -1313,7 +1313,7 @@ async fn mount_iso(
     Json(body): Json<MountIso>,
 ) -> Http<Json<Guest>> {
     let entry = app.guest(&headers, &vm)?;
-    let path = iso::managed_path(&app, &body.name)?;
+    let path = iso::managed_path(&app, &body.name).await?;
     change_media(entry, path.to_string_lossy().into_owned()).await
 }
 

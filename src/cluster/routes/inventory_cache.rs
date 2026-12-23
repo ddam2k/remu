@@ -30,16 +30,23 @@ pub(super) async fn read(
 }
 
 pub(super) async fn ceph_space() -> Http<Option<CephSpace>> {
-    tokio::task::spawn_blocking(|| {
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(permit) = SLOT.try_acquire() else {
+        return Ok(None);
+    };
+    let probe = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let pool = crate::rbd::Pool::open("remu-vm").ok()?;
         let (total_bytes, available_bytes) = pool.space().ok()?;
         Some(CephSpace {
             total_bytes,
             available_bytes,
         })
-    })
-    .await
-    .map_err(internal)
+    });
+    match tokio::time::timeout(Duration::from_secs(2), probe).await {
+        Ok(result) => result.map_err(internal),
+        Err(_) => Ok(None),
+    }
 }
 
 pub(super) async fn store(

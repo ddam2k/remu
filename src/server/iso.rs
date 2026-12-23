@@ -119,27 +119,58 @@ fn lock(file: &File) -> Http<()> {
     }
     Ok(())
 }
-pub(super) fn managed_path(app: &App, name: &str) -> Http<PathBuf> {
-    let (path, _) = paths(&root(app)?, name)?;
-    describe(&path, name.into())?;
-    Ok(path)
+// A disconnected kernel CephFS mount may block indefinitely. Keep storage
+// inventory off the async runtime and allow only one outstanding read probe.
+async fn read_operation<T: Send + 'static>(
+    operation: impl FnOnce() -> Http<T> + Send + 'static,
+) -> Http<T> {
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let unavailable = || {
+        super::ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ISO storage is unavailable or busy".into(),
+        )
+    };
+    let permit = SLOT.try_acquire().map_err(|_| unavailable())?;
+    let read = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), read)
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(internal)?
+}
+
+pub(super) async fn managed_path(app: &App, name: &str) -> Http<PathBuf> {
+    let app = app.clone();
+    let name = name.to_owned();
+    read_operation(move || {
+        let (path, _) = paths(&root(&app)?, &name)?;
+        describe(&path, name)?;
+        Ok(path)
+    })
+    .await
 }
 async fn list(State(app): State<App>, headers: HeaderMap) -> Http<Json<Vec<Iso>>> {
     app.auth(&headers)?;
-    let mut out = Vec::new();
-    for entry in fs::read_dir(root(&app)?).map_err(internal)? {
-        let entry = entry.map_err(internal)?;
-        let filename = entry.file_name().to_string_lossy().into_owned();
-        if let Some(name) = filename
-            .strip_suffix(".iso")
-            .filter(|name| valid_name(name))
-            && let Ok(image) = describe(&entry.path(), name.into())
-        {
-            out.push(image);
+    read_operation(move || {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(root(&app)?).map_err(internal)? {
+            let entry = entry.map_err(internal)?;
+            let filename = entry.file_name().to_string_lossy().into_owned();
+            if let Some(name) = filename
+                .strip_suffix(".iso")
+                .filter(|name| valid_name(name))
+                && let Ok(image) = describe(&entry.path(), name.into())
+            {
+                out.push(image);
+            }
         }
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(Json(out))
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Json(out))
+    })
+    .await
 }
 async fn show(
     State(app): State<App>,
@@ -147,8 +178,11 @@ async fn show(
     Path(name): Path<String>,
 ) -> Http<Json<Iso>> {
     app.auth(&headers)?;
-    let (path, _) = paths(&root(&app)?, &name)?;
-    Ok(Json(describe(&path, name)?))
+    read_operation(move || {
+        let (path, _) = paths(&root(&app)?, &name)?;
+        Ok(Json(describe(&path, name)?))
+    })
+    .await
 }
 async fn upload(
     State(app): State<App>,
@@ -160,12 +194,12 @@ async fn upload(
     if body.is_empty() || body.len() > MAX_CHUNK || offset % CHUNK_ALIGNMENT != 0 {
         return Err(bad("invalid ISO chunk"));
     }
-    let (target, stage) = paths(&root(&app)?, &name)?;
     let next = offset
         .checked_add(body.len() as u64)
         .filter(|n| *n <= MAX_ISO)
         .ok_or_else(|| bad("ISO exceeds 16 GiB"))?;
     tokio::task::spawn_blocking(move || -> Http<()> {
+        let (target, stage) = paths(&root(&app)?, &name)?;
         if target.exists() {
             return Err(conflict("ISO name already exists"));
         }
@@ -224,10 +258,9 @@ async fn complete(
     if !(34816..=MAX_ISO).contains(&body.size_bytes) || body.size_bytes % 2048 != 0 {
         return Err(bad("invalid ISO size"));
     }
-    let root = root(&app)?;
-    let (target, stage) = paths(&root, &name)?;
-    let directory = root.clone();
-    tokio::task::spawn_blocking(move || -> Http<()> {
+    tokio::task::spawn_blocking(move || -> Http<(StatusCode, Json<Iso>)> {
+        let directory = root(&app)?;
+        let (target, stage) = paths(&directory, &name)?;
         if target.exists() {
             return Err(conflict("ISO name already exists"));
         }
@@ -254,16 +287,14 @@ async fn complete(
         file.set_permissions(fs::Permissions::from_mode(0o400))
             .map_err(internal)?;
         file.sync_all().map_err(internal)?;
-        fs::rename(stage, target).map_err(internal)?;
+        fs::rename(stage, &target).map_err(internal)?;
         File::open(directory)
             .and_then(|dir| dir.sync_all())
             .map_err(internal)?;
-        Ok(())
+        Ok((StatusCode::CREATED, Json(describe(&target, name)?)))
     })
     .await
-    .map_err(internal)??;
-    let (path, _) = paths(&root, &name)?;
-    Ok((StatusCode::CREATED, Json(describe(&path, name)?)))
+    .map_err(internal)?
 }
 async fn cancel_upload(
     State(app): State<App>,
@@ -271,10 +302,12 @@ async fn cancel_upload(
     Path(name): Path<String>,
 ) -> Http<StatusCode> {
     app.auth(&headers)?;
-    let (_, stage) = paths(&root(&app)?, &name)?;
-    tokio::task::spawn_blocking(move || cancel_stage(&stage))
-        .await
-        .map_err(internal)??;
+    tokio::task::spawn_blocking(move || {
+        let (_, stage) = paths(&root(&app)?, &name)?;
+        cancel_stage(&stage)
+    })
+    .await
+    .map_err(internal)??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -309,8 +342,8 @@ async fn remove(
     Path(name): Path<String>,
 ) -> Http<StatusCode> {
     app.auth(&headers)?;
-    let (target, stage) = paths(&root(&app)?, &name)?;
     tokio::task::spawn_blocking(move || -> Http<()> {
+        let (target, stage) = paths(&root(&app)?, &name)?;
         let path = if target.exists() { target } else { stage };
         let file = OpenOptions::new()
             .read(true)
@@ -329,6 +362,24 @@ async fn remove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stalled_iso_read_does_not_block_runtime_or_start_duplicate_probe() {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, wait) = std::sync::mpsc::channel();
+        let first = tokio::spawn(read_operation(move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            Ok(())
+        }));
+        ready.await.unwrap();
+        assert_eq!(
+            read_operation(|| Ok(())).await.err().unwrap().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        finish.send(()).unwrap();
+        assert!(first.await.unwrap().is_ok());
+    }
 
     #[test]
     fn cancel_removes_only_the_staged_image_and_rejects_stale_writes() {
