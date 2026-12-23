@@ -12,7 +12,9 @@ VM의 `boot.shared_folder: "remu-share"`를 선택하면 `remud`가 `libcephfs`�
 
 CephFS `remu-share`와 `/vm-shared` 디렉터리가 이미 있어야 한다. `/vm-shared`는 UID/GID 1000, 모드 `0700`으로 설정되어 있다. `remud`는 모든 게스트 파일 요청을 CephFS에서 UID/GID 1000으로 실행한다. 게스트 UID를 호스트 UID로 변환하지 않는다. 그룹 모드에서는 VM별로 승인된 관리 폴더를 선택하고 폴더별 CephX 자격 증명으로 접속한다.
 
-node-a에서 전용 CephX 클라이언트 두 개를 만든다. MDS 권한은 `/vm-shared` 경로로 제한한다. 현재 운영 서버는 Ceph 19.2.7이고 Ubuntu 24.04의 기본 `ceph-common`·`libcephfs2` 19.2.3은 서버가 발급하는 `aes256k` 키를 읽지 못한다. 두 노드에는 Ubuntu 24.04용 공식 Ceph 20.2.5 클라이언트 패키지를 설치해 서버 접속과 폴더 마운트를 검증했다. Ceph 19.2.7 저장소에는 Ubuntu 24.04용 패키지가 없다. 새 키는 `aes256k`를 사용하고 `mon auth allow insecure key`는 `false`로 유지한다. 키 내용은 출력하거나 저장소에 커밋하지 않는다.
+운영 서버 `oracle-sumin-arm`(`10.1.0.1`)은 Ceph 19.2.3을 사용하며 MDS 권한을 `/vm-shared` 경로로 제한한 전용 CephX 클라이언트가 구성되어 있다. `node-b`의 Ceph 클라이언트는 20.2.5다. [운영 Ceph 설정](ceph-rbd-remu.md#노드-준비)에서 MON과 FSID를 확인한다. 키 내용은 출력하거나 저장소에 커밋하지 않는다.
+
+아래 패키지 및 키 발급 절차는 이전 Ceph 19.2.7 서버에서 `aes256k` 키 호환성을 검증할 때 사용한 설치 기록이다. Ubuntu 24.04의 기본 Ceph 19.2.3 클라이언트는 해당 키 형식을 읽지 못해 공식 Ceph 20.2.5 클라이언트 패키지를 설치했다.
 
 두 노드의 클라이언트 설치 절차는 다음과 같다. Ceph 19.2.7 데몬은 그대로 두고 클라이언트 패키지만 교체한다. node-a의 `cephadm`은 기존 버전으로 고정해 패키지 갱신 시 데몬 관리 도구가 함께 바뀌지 않게 한다.
 
@@ -80,9 +82,9 @@ umount /var/lib/remu/cephfs/remu-share
 
 ## 공유 ISO 저장소
 
-CephFS `remu-share`에 게스트 공유 폴더 `/vm-shared`와 분리된 `remu-iso` 하위 볼륨을 둔다. node-a와 node-b가 이 볼륨을 각자의 `/var/lib/remu/iso`에 마운트한다. 각 remud 서비스는 `--iso-root /var/lib/remu/iso`로 실행한다. ISO API는 이 경로가 CephFS가 아니면 `503`을 반환해 로컬 디렉터리에 잘못 저장하지 않는다. 마운트는 `/etc/fstab`의 `_netdev,nofail` 항목과 `remud.service`의 `Wants`·`After` 설정으로 시작한다.
+운영 CephFS `remu-share`는 `oracle-sumin-arm`(`10.1.0.1`)에서 제공한다. 게스트 공유 폴더 `/vm-shared`와 분리된 `remu-iso` 하위 볼륨을 사용하며, `node-b`는 이를 `/var/lib/remu/iso`에 마운트한다. `remud` 서비스는 `--iso-root /var/lib/remu/iso`로 실행한다. ISO API는 이 경로가 CephFS가 아니면 `503`을 반환해 로컬 디렉터리에 잘못 저장하지 않는다. 마운트는 `/etc/fstab`의 `_netdev,nofail` 항목과 `remud.service`의 `Wants`·`After` 설정으로 시작한다.
 
-운영 볼륨 경로는 `ceph fs subvolume getpath remu-share remu-iso`로 확인한다. 두 노드의 마운트 경로는 반드시 같아야 한다. 현재는 기존 호스트 마운트용 `client.remu_share_a/b` 키를 ISO 마운트에 사용한다. 새 노드에는 CephFS 볼륨 접근 권한을 가진 별도 키와 루트 전용 secret 파일을 설정한다. 게스트 공유 폴더용 `client.remu_virtiofs_a/b` 키와 ISO 볼륨은 분리되어 있다.
+운영 볼륨 경로는 `ceph fs subvolume getpath remu-share remu-iso`로 확인한다. 노드에서 동일한 공유 볼륨을 마운트한다. `node-b`는 `client.remu_iso` 전용 키와 `/etc/ceph/ceph.client.remu_iso.secret`을 사용하며 `/etc/fstab`에 `mon_addr=10.1.0.1:3300,ms_mode=secure`를 설정한다. 게스트 공유 폴더용 `client.remu_virtiofs_a/b` 키와 ISO 볼륨은 분리되어 있다. 클라이언트 FSID와 MON 주소는 [운영 Ceph 설정](ceph-rbd-remu.md#노드-준비)을 참고한다.
 
 ## VM 연결과 게스트 마운트
 

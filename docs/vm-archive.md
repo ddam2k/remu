@@ -10,6 +10,21 @@
 - remud를 재시작하고 `findmnt -T /var/lib/remu/archive`로 마운트의 파일시스템 유형이 `ceph`인지 확인합니다. 마운트가 해제되어 일반 로컬 디렉터리가 되었을 때 백업은 실패합니다.
 - CephFS에 충분한 여유 공간을 확보합니다. RBD 및 RAW 오버레이 변환과 복원 과정에서는 노드 상태 저장소에도 임시 RAW 이미지 공간이 필요합니다.
 
+### 운영 설정 (node-b)
+
+2026-12-24 기준 운영 아카이브는 `oracle-sumin-arm`(`10.1.0.1`)의 `remu-share` 파일시스템에 있는 `remu-archive` 전용 하위 볼륨을 사용합니다.
+
+| 항목 | 운영 설정 |
+| --- | --- |
+| Ceph FSID | `6c58201f-447d-4fc8-8591-4d9999aa4d44` |
+| MON | `10.1.0.1:3300` (msgr2), `10.1.0.1:6789` (msgr1) |
+| 아카이브 클라이언트 | `client.remu_archive` |
+| 마운트 경로 | `/var/lib/remu/archive` |
+| 자격 증명 파일 | `/etc/ceph/ceph.client.remu_archive.secret` (root, `0600`) |
+| 마운트 옵션 | `mon_addr=10.1.0.1:6789,_netdev,nofail,mount_timeout=15` |
+
+서버에서 `ceph fs subvolume getpath remu-share remu-archive`로 원격 경로를 확인합니다. `node-b`에는 `/etc/fstab`에 전용 클라이언트와 해당 하위 볼륨 경로를 지정하고 부팅 시 자동 마운트하도록 설정했습니다. `remud.service` 드롭인은 `REMU_CEPH_CONF=/etc/ceph/ceph.conf`, `REMU_ARCHIVE_ROOT=/var/lib/remu/archive`를 지정하고 `var-lib-remu-archive.mount`를 서비스의 `Wants`·`After`에 포함합니다.
+
 ## 백업 및 복원
 
 1. VM을 중지한 후 목록 또는 상세 화면에서 **아카이브**를 선택합니다. 백업 사유나 복원 참고 사항을 메모로 입력할 수 있습니다.
