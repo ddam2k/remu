@@ -248,7 +248,7 @@ async function save() {
               <select v-model="vm" required>
                 <option value="" disabled>VM 선택</option>
                 <option v-if="previous?.target.id && !vms.some(item => item.id === previous.target.id)" :value="previous.target.id">{{ previous.target.id }}</option>
-                <option v-for="item in vms" :key="item.id" :value="item.id">{{ item.name || item.id }} · {{ item.lan.address }}</option>
+                <option v-for="item in vms" :key="item.id" :value="item.id">{{ item.display_name || item.name || item.id }} · {{ item.lan.address }}</option>
               </select>
             </label>
             <label>VM 포트 <input v-model.number="guestPort" type="number" min="1" max="65535" required></label>

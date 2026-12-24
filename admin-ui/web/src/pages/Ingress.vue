@@ -7,6 +7,10 @@ import { useRoute } from 'vue-router'
 
 const cachedRules=cachedRemu('ingresses'),cachedCertificates=cachedRemu('ingress-certificates')
 const rules = ref(cachedRules??[]), certificates = ref(cachedCertificates??[])
+const vms = ref(cachedRemu('vms') ?? [])
+const groups = ref(cachedRemu('service-groups') ?? [])
+const vmNames = computed(() => new Map(vms.value.map(vm => [vm.id, vm.display_name || vm.name])))
+const groupNames = computed(() => new Map(groups.value.map(group => [group.name, group.display_name || group.name])))
 const domains = ref({ routes: {}, ports: {}, ingress_port: 0, automation: false })
 const route = useRoute()
 const tab = ref(route.query.kind==='certificate'?'certificates':'rules'), editor = ref(null)
@@ -46,13 +50,34 @@ function state(rule) {
   return ['good', '수신 중']
 }
 
-async function load() {
+async function loadBackendNames(fresh) {
+  const types = new Set(rules.value.map(rule => rule.target?.type))
+  const targets = [
+    { type: 'vm', path: 'vms', items: vms },
+    { type: 'service_group', path: 'service-groups', items: groups },
+  ]
+  const requests = targets.filter(({ type }) => types.has(type))
+  await Promise.all(requests.map(async ({ path, items }) => {
+    const cached = fresh ? undefined : cachedRemu(path)
+    if (cached) {
+      items.value = cached
+      return
+    }
+    // Keep the rule visible even if the account cannot read a target.
+    items.value = await remu(path).catch(() => [])
+  }))
+}
+
+async function load(fresh = true) {
   if (refreshing.value) return
   refreshing.value = true
   try {
     const results = await Promise.allSettled([
       auth.user?.role === 'admin' && request('/domain-routes').then(value => { domains.value = value }),
-      remu(resources.rules).then(value=>{rules.value=value}).finally(()=>{ready.value.rules=true}),
+      remu(resources.rules).then(value => {
+        rules.value = value
+        return loadBackendNames(fresh)
+      }).finally(() => { ready.value.rules = true }),
       remu(resources.certificates).then(value=>{certificates.value=value}).finally(()=>{ready.value.certificates=true}),
     ])
     loadError.value = results.find(result=>result.status==='rejected')?.reason.message||''
@@ -98,7 +123,7 @@ async function remove(kind, name) {
 
 onMounted(() => {
   load()
-  timer = setInterval(() => { if (!editor.value && !removing.value) load() }, 5000)
+  timer = setInterval(() => { if (!editor.value && !removing.value) load(false) }, 5000)
 })
 onUnmounted(() => clearInterval(timer))
 </script>
@@ -111,7 +136,7 @@ onUnmounted(() => clearInterval(timer))
       <p>도메인과 경로를 VM 또는 서비스 그룹에 연결합니다.</p>
     </div>
     <div class="actions">
-      <button class="button" :disabled="refreshing" @click="load">새로고침</button>
+      <button class="button" :disabled="refreshing" @click="load()">새로고침</button>
       <button v-if="canEdit" class="primary" :disabled="loading" @click="edit(tab)">
         {{ tab === 'rules' ? '규칙 추가' : '인증서 등록' }}
       </button>
@@ -136,11 +161,11 @@ onUnmounted(() => clearInterval(timer))
           <tr v-for="rule in visibleRules" :key="rule.name">
             <td><strong>{{ rule.display_name||rule.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(rule)}}</small><small class="mono">{{ endpoint(rule) }}</small></td>
             <td>
-              <RouterLink v-if="rule.target?.type === 'vm'" class="resource-link" :to="'/vms/' + rule.target.id">
-                VM {{ rule.target.id }}<span class="mono">:{{ rule.target.port }}</span>
+              <RouterLink v-if="rule.target?.type === 'vm'" class="resource-link" :to="'/vms/' + rule.target.id" :title="rule.target.id">
+                VM {{ vmNames.get(rule.target.id) || '이름 확인 불가' }}<span class="mono">:{{ rule.target.port }}</span>
               </RouterLink>
-              <RouterLink v-else-if="rule.target" class="resource-link" :to="'/service-groups/' + encodeURIComponent(rule.target.name)">
-                서비스 그룹 {{ rule.target.name }}
+              <RouterLink v-else-if="rule.target" class="resource-link" :to="'/service-groups/' + encodeURIComponent(rule.target.name)" :title="rule.target.name">
+                서비스 그룹 {{ groupNames.get(rule.target.name) || '이름 확인 불가' }}
               </RouterLink>
               <small>{{ protocols[rule.backend_protocol] }}</small>
             </td>
