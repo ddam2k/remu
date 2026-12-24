@@ -257,7 +257,7 @@ async function save() {
             <select v-model="group" required>
               <option value="" disabled>서비스 그룹 선택</option>
               <option v-if="previous?.target.type === 'service_group' && !groups.some(item => item.name === previous.target.name)" :value="previous.target.name">{{ previous.target.name }}</option>
-              <option v-for="item in groups" :key="item.name" :value="item.name">{{ item.name }} · 포트 {{ item.guest_port }}</option>
+              <option v-for="item in groups" :key="item.name" :value="item.name">{{ item.display_name || item.name }} · 포트 {{ item.guest_port }}</option>
             </select>
           </label>
           <template v-if="backendTls">
