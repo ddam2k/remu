@@ -7,15 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"net"
 	"net/http"
-	"net/netip"
 	"regexp"
 	"strings"
 	"time"
-
-	"golang.org/x/crypto/acme/autocert"
 )
 
 type serverSettings struct {
@@ -41,10 +37,7 @@ func normalizeDomain(domain string) (string, bool) {
 
 func (a *App) settings(ctx context.Context) (serverSettings, error) {
 	value := serverSettings{Mode: "off"}
-	switch {
-	case a.cfg.DomainProxy != "":
-		value.Mode = "proxy"
-	case a.cfg.DomainBind != "":
+	if a.cfg.DomainBind != "" {
 		value.Mode = "direct"
 	}
 	err := a.db.QueryRowContext(ctx, "SELECT domain,revision FROM server_settings WHERE id=1").Scan(&value.Domain, &value.Revision)
@@ -131,6 +124,10 @@ func (a *App) serverSettings(w http.ResponseWriter, r *http.Request, s *Session)
 		return
 	}
 	if domain != "" {
+		if _, reserved := a.cfg.DomainRoutes[domain]; reserved {
+			fail(w, 409, "인그레스에 연결된 도메인입니다.")
+			return
+		}
 		if a.cfg.DomainBind != "" && a.cfg.TLSCert != "" {
 			cert, err := tls.LoadX509KeyPair(a.cfg.TLSCert, a.cfg.TLSKey)
 			if err != nil || cert.Leaf.VerifyHostname(domain) != nil {
@@ -161,125 +158,4 @@ func (a *App) serverSettings(w http.ResponseWriter, r *http.Request, s *Session)
 	settings.Domain = domain
 	a.audit(&s.User, "update_server_domain", domain, "ok")
 	writeJSON(w, 200, settings)
-}
-
-type domainHTTPS struct{}
-
-func (a *App) checkDomain(ctx context.Context, host string) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	settings, err := a.settings(ctx)
-	if err != nil {
-		return err
-	}
-	if settings.Domain == "" || !strings.EqualFold(settings.Domain, strings.TrimSuffix(host, ".")) {
-		return errors.New("unconfigured admin domain")
-	}
-	return nil
-}
-
-func (a *App) domainHandler(next http.Handler, proxy bool) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		if proxy && r.URL.Path == "/_remu/domain-check" {
-			if r.Method != http.MethodGet || a.checkDomain(r.Context(), r.URL.Query().Get("domain")) != nil {
-				http.NotFound(w, r)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		host := r.Host
-		if name, _, err := net.SplitHostPort(host); err == nil {
-			host = name
-		}
-		if a.checkDomain(r.Context(), host) != nil {
-			http.NotFound(w, r)
-			return
-		}
-		secure := r.TLS != nil
-		if proxy {
-			secure = r.Header.Get("X-Forwarded-Proto") == "https"
-		} else if secure && !strings.EqualFold(r.TLS.ServerName, host) {
-			http.Error(w, "Host does not match TLS server name", http.StatusMisdirectedRequest)
-			return
-		}
-		if !secure {
-			http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusPermanentRedirect)
-			return
-		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), domainHTTPS{}, true)))
-	})
-}
-
-func (a *App) serveDomain(mux http.Handler) error {
-	cfg := a.cfg
-	if cfg.DomainBind == "" && cfg.DomainProxy == "" {
-		if cfg.ACMECache != "" {
-			return errors.New("--domain-acme-dir requires --domain-bind")
-		}
-		return nil
-	}
-	if !cfg.SecureCookie {
-		return errors.New("admin domains require --secure-cookie=true")
-	}
-	if cfg.DomainProxy != "" {
-		addr, err := netip.ParseAddrPort(cfg.DomainProxy)
-		if err != nil || !addr.Addr().IsLoopback() || addr.Port() == 0 || cfg.DomainBind != "" || cfg.ACMECache != "" {
-			return errors.New("--domain-proxy requires a loopback address and cannot be used with --domain-bind or --domain-acme-dir")
-		}
-		listener, err := net.Listen("tcp", cfg.DomainProxy)
-		if err != nil {
-			return err
-		}
-		server := webServer(cfg.DomainProxy, a.domainHandler(securityHeaders(mux), true))
-		go func() { log.Fatal(server.Serve(listener)) }()
-		return nil
-	}
-	if net.ParseIP(cfg.DomainBind) == nil || (cfg.TLSCert == "") == (cfg.ACMECache == "") {
-		return errors.New("--domain-bind requires an IP and exactly one of --domain-acme-dir or --tls-cert/--tls-key")
-	}
-	handler := a.domainHandler(securityHeaders(mux), false)
-	plain := handler
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
-	var getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
-	if cfg.ACMECache != "" {
-		manager := &autocert.Manager{Cache: autocert.DirCache(cfg.ACMECache), Prompt: autocert.AcceptTOS, HostPolicy: a.checkDomain}
-		plain = manager.HTTPHandler(handler)
-		getCertificate = manager.GetCertificate
-	} else {
-		cert, err := tls.LoadX509KeyPair(cfg.TLSCert, cfg.TLSKey)
-		if err != nil {
-			return err
-		}
-		getCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			if err := cert.Leaf.VerifyHostname(hello.ServerName); err != nil {
-				return nil, err
-			}
-			return &cert, nil
-		}
-	}
-	tlsConfig.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		// Check even for cached certificates after a domain change.
-		if err := a.checkDomain(hello.Context(), hello.ServerName); err != nil {
-			return nil, err
-		}
-		return getCertificate(hello)
-	}
-	httpAddr, httpsAddr := net.JoinHostPort(cfg.DomainBind, "80"), net.JoinHostPort(cfg.DomainBind, "443")
-	httpListener, err := net.Listen("tcp", httpAddr)
-	if err != nil {
-		return err
-	}
-	httpsListener, err := net.Listen("tcp", httpsAddr)
-	if err != nil {
-		httpListener.Close()
-		return err
-	}
-	httpServer := webServer(httpAddr, plain)
-	httpsServer := webServer(httpsAddr, handler)
-	httpsServer.TLSConfig = tlsConfig
-	go func() { log.Fatal(httpServer.Serve(httpListener)) }()
-	go func() { log.Fatal(httpsServer.ServeTLS(httpsListener, "", "")) }()
-	return nil
 }

@@ -17,6 +17,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -41,7 +42,9 @@ type Config struct {
 	Listen, RemuURL, TokenFile, DBPath, WebDir string
 	DatabaseURL                                string
 	TLSCert, TLSKey                            string
-	DomainBind, DomainProxy, ACMECache         string
+	DomainBind, ACMECache                      string
+	DomainRoutes                               map[string]string
+	AdminIPs                                   []netip.Addr
 	SecureCookie                               bool
 }
 
@@ -85,8 +88,9 @@ func main() {
 	flag.StringVar(&cfg.TLSCert, "tls-cert", "", "HTTPS certificate PEM")
 	flag.StringVar(&cfg.TLSKey, "tls-key", "", "HTTPS private key PEM")
 	flag.StringVar(&cfg.DomainBind, "domain-bind", "", "IP for the configured admin domain on ports 80 and 443")
-	flag.StringVar(&cfg.DomainProxy, "domain-proxy", "", "loopback address for the admin domain behind a trusted HTTPS proxy")
-	flag.StringVar(&cfg.ACMECache, "domain-acme-dir", "", "ACME certificate cache for --domain-bind instead of a static certificate")
+	flag.StringVar(&cfg.ACMECache, "domain-acme-dir", "", "private directory for Let's Encrypt account and certificates")
+	flag.Func("domain-route", "Additional hostname and remu HTTP ingress address (NAME=IP:PORT, repeatable)", cfg.addDomainRoute)
+	flag.Func("domain-admin-ip", "Allowed client IP for the admin domain (repeatable, default: all)", cfg.addAdminIP)
 	flag.BoolVar(&cfg.SecureCookie, "secure-cookie", true, "send session cookie over HTTPS only")
 	flag.StringVar(&username, "username", "", "initial admin username for create-admin")
 	flag.Parse()
@@ -274,7 +278,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
 		wsScheme := "ws://"
-		if r.TLS != nil || r.Context().Value(domainHTTPS{}) == true {
+		if r.TLS != nil {
 			wsScheme = "wss://"
 		}
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' "+wsScheme+r.Host+"; frame-ancestors 'none'")

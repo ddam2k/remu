@@ -11,7 +11,10 @@ import (
 
 func TestServerSettings(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.DomainProxy = "127.0.0.1:3401"
+	a.cfg.DomainBind = "127.0.0.1"
+	if err := a.cfg.addDomainRoute("plus.example.com=127.0.0.1:18084"); err != nil {
+		t.Fatal(err)
+	}
 	cluster := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/ingresses" || r.Header.Get("Authorization") != "Bearer test-token" {
 			t.Error("incorrect ingress lookup")
@@ -42,13 +45,14 @@ func TestServerSettings(t *testing.T) {
 		call("PUT", `{"domain":"`+input+`","revision":0}`, admin, csrf, 400)
 	}
 	call("PUT", `{"domain":"app.example.com","revision":0}`, admin, csrf, 409)
+	call("PUT", `{"domain":"plus.example.com","revision":0}`, admin, csrf, 409)
 	call("PUT", `{"domain":" ADMIN.example.com. ","revision":0}`, admin, csrf, 200)
 	call("PUT", `{"domain":"other.example.com","revision":0}`, admin, csrf, 409)
 	var saved serverSettings
 	if err := json.Unmarshal(call("GET", "", admin, "", 200).Body.Bytes(), &saved); err != nil {
 		t.Fatal(err)
 	}
-	if saved.Domain != "admin.example.com" || saved.Revision != 1 || saved.Mode != "proxy" {
+	if saved.Domain != "admin.example.com" || saved.Revision != 1 || saved.Mode != "direct" {
 		t.Fatalf("incorrect settings: %+v", saved)
 	}
 	call("PUT", `{"domain":"","revision":1}`, admin, csrf, 200)
@@ -63,30 +67,30 @@ func TestDomainRouting(t *testing.T) {
 	next := securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 	}))
+	if err := a.cfg.addAdminIP("10.1.0.5"); err != nil {
+		t.Fatal(err)
+	}
+	edge := &domainServer{app: a, admin: next}
 	for _, tc := range []struct {
-		host, path, scheme, sni string
-		proxy                   bool
+		host, path, sni, remote string
 		want                    int
 	}{
-		{domain + ":80", "/login?x=1", "", "", false, 308},
-		{domain, "/", "https", "", false, 308},
-		{domain, "/api/auth/me", "", domain, false, 204},
-		{domain, "/", "", "wrong.example.com", false, 421},
-		{"unknown.example.com", "/", "", "", false, 404},
-		{domain, "/login?x=1", "http", "", true, 308},
-		{domain, "/", "https", "", true, 204},
-		{"other.example.com", "/", "https", "", true, 404},
-		{"localhost", "/_remu/domain-check?domain=" + domain, "", "", true, 200},
-		{"localhost", "/_remu/domain-check?domain=other.example.com", "", "", true, 404},
+		{domain + ":80", "/login?x=1", "", "10.1.0.5:42000", 308},
+		{domain, "/api/auth/me", domain, "10.1.0.5:42000", 204},
+		{domain, "/", domain, "192.0.2.1:42000", 403},
+		{domain, "/", "wrong.example.com", "10.1.0.5:42000", 421},
+		{"unknown.example.com", "/", "", "10.1.0.5:42000", 404},
 	} {
 		r := httptest.NewRequest("GET", tc.path, nil)
 		r.Host = tc.host
-		r.Header.Set("X-Forwarded-Proto", tc.scheme)
+		r.RemoteAddr = tc.remote
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("X-Forwarded-For", "10.1.0.5")
 		if tc.sni != "" {
 			r.TLS = &tls.ConnectionState{ServerName: tc.sni}
 		}
 		w := httptest.NewRecorder()
-		a.domainHandler(next, tc.proxy).ServeHTTP(w, r)
+		edge.ServeHTTP(w, r)
 		if w.Code != tc.want {
 			t.Fatalf("%+v: got %d", tc, w.Code)
 		}
@@ -102,7 +106,7 @@ func TestDomainRouting(t *testing.T) {
 	}
 	r := httptest.NewRequest("GET", "https://"+domain+"/", nil)
 	w := httptest.NewRecorder()
-	a.domainHandler(next, false).ServeHTTP(w, r)
+	edge.ServeHTTP(w, r)
 	if w.Code != 404 {
 		t.Fatal("removed domain still serves the UI")
 	}
