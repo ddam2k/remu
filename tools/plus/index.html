@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>숫자 세기</title>
+  <script src="/htmx.min.js" defer></script>
+  <style>
+    body { margin: 0; min-height: 100dvh; display: grid; place-items: center; color: #142e38; background: #f4f6ef; font-family: system-ui, sans-serif; }
+    form { text-align: center; }
+    h1 { font-size: 1rem; font-weight: 600; }
+    output { display: block; margin: 1.5rem 0 2.5rem; font-size: clamp(2rem, 13vw, 6rem); font-weight: 650; font-variant-numeric: tabular-nums; }
+    button { width: 4.5rem; height: 4.5rem; margin: 0 .5rem; font-size: 2rem; border: 0; border-radius: 50%; cursor: pointer; color: inherit; background: #dfe7e2; }
+    button[value="plus"] { background: #006458; color: white; }
+    button:active { transform: scale(.94); }
+  </style>
+</head>
+<body>
+  <form method="post" action="/change" hx-post="/change" hx-target="#counter" hx-swap="outerHTML" hx-sync="this:queue all">
+    <h1>숫자 세기</h1>
+    {{template "counter" .}}
+    <button name="action" value="minus" aria-label="1 빼기">−</button>
+    <button name="action" value="plus" aria-label="1 더하기">+</button>
+  </form>
+</body>
+</html>
+{{define "counter"}}<div id="counter">
+  <output aria-live="polite">{{.}}</output>
+  <input type="hidden" name="value" value="{{.}}">
+</div>{{end}}
