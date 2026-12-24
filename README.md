@@ -94,6 +94,16 @@ target/release/remu vm list --node lab-a
 
 `remud --role networkonly` 또는 `remud --networkonly`로 실행한 노드는 KVM 없이 VXLAN에 참여합니다. 위의 `remu node add` 명령으로 등록할 때 VXLAN에 사용할 사설 IPv4 주소를 지정합니다. `remu node show NAME`에는 `network_only: true`와 VM 배치 가능량 0이 표시됩니다. 클러스터 TCP·UDP 포트포워딩을 설정하면 이 노드도 외부 포트를 열고 다른 노드의 VM까지 트래픽을 중계합니다. ARM64 설치 및 클러스터 등록 절차는 [설치 가이드](release/arm64/INSTALL.ko.md)를 참고하세요.
 
+`remud --role combined-networkonly`는 컨트롤러와 네트워크 전용 노드를 한 프로세스에서 실행합니다. 다른 노드의 VM을 관리할 수 있으며 로컬 VM 배치 용량은 0입니다. 기존 컨트롤러와 같은 `REMU_DATABASE_URL` 및 `--cluster`를 사용하고, 각 컨트롤러에서 등록된 모든 노드 API에 접근할 수 있게 구성합니다.
+
+```sh
+remud --role combined-networkonly --cluster lab --node-name relay \
+  --underlay-ip 192.168.10.22 --listen 127.0.0.1:8080 \
+  --node-listen 127.0.0.1:8081 --snapshots /var/lib/remu
+```
+
+기존 `networkonly` 노드를 전환할 때는 노드 이름, 등록 URL, underlay IP와 토큰을 유지합니다. 기존 노드 토큰을 `--snapshots` 아래의 `node-api.token`에 권한 0600으로 복사하고, 별도의 컨트롤러 토큰을 `--token-file`로 지정합니다. 컨트롤러마다 루프백 프록시를 쓰는 경우 각 호스트에서 같은 URL이 같은 노드로 연결되어야 합니다.
+
 노드 등록 시 사설 `--underlay-ip`를 지정하면 기본망의 Linux 브리지와 VXLAN 장치, 피어별 전달 항목을 자동으로 설정합니다. 노드에는 `CAP_NET_ADMIN`, `ip`, `bridge`가 필요하며, 물리망에서는 피어 사이 UDP 4789가 통과해야 합니다. `remu network show default`에서 적용 세대와 오류를 확인할 수 있습니다. 적용에 실패하면 컨트롤러가 다시 시도합니다. underlay IP를 생략한 노드는 네트워크 없는 VM만 배치할 수 있습니다.
 
 새 클러스터의 기본 LAN MTU는 `--default-network-mtu`로 지정할 수 있습니다. 기본값은 1450이며 VXLAN MTU는 두 노드 underlay 인터페이스의 MTU에서 각각 50바이트를 뺀 값 이하여야 합니다. 클러스터 DHCP는 이 MTU를 옵션 26으로 전달합니다. 일부 게스트의 DHCP 스크립트는 옵션을 무시하므로 게스트에서 MTU가 실제 적용됐는지도 확인해야 합니다. `br_netfilter`와 호스트의 `FORWARD DROP` 정책을 함께 쓰면 브리지의 IPv4 패킷이 차단될 수 있습니다. 이 경우 [remu 인터페이스 전용 방화벽 규칙](docs/two-node-deployment.md)을 적용합니다.

@@ -11,6 +11,8 @@ use std::{
 #[derive(Clone, Copy, ValueEnum)]
 enum Role {
     Combined,
+    /// Run a controller and a network-only node without local VM hosting.
+    CombinedNetworkonly,
     Controller,
     Node,
     Networkonly,
@@ -48,7 +50,7 @@ struct Options {
     #[arg(
         long,
         default_value = "0.0.0.0:8081",
-        help = "Node API listener in combined mode"
+        help = "Node API listener in combined and combined-networkonly modes"
     )]
     node_listen: SocketAddr,
     #[arg(long)]
@@ -97,7 +99,12 @@ async fn main() -> Result<()> {
     }
     let database = options
         .database_url
-        .context("REMU_DATABASE_URL is required for combined and controller roles")?;
+        .context("REMU_DATABASE_URL is required for roles that run a controller")?;
+    let network_only = matches!(role, Role::CombinedNetworkonly);
+    ensure!(
+        !network_only || options.iso_root.is_none(),
+        "combined-networkonly does not provide local ISO storage"
+    );
     fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
@@ -122,7 +129,7 @@ async fn main() -> Result<()> {
         && (node_listen.ip() == listen.ip() || node_listen.ip().is_unspecified());
     ensure!(
         node_listen.port() != 0 && !overlapping_listeners,
-        "combined mode requires a separate, fixed node listener"
+        "combined roles require a separate, fixed node listener"
     );
     let node_name = match options.node_name {
         Some(name) => name,
@@ -152,13 +159,21 @@ async fn main() -> Result<()> {
         listen: node_listen,
         shared_iso: options.iso_root.is_some(),
     };
+    let node = async {
+        if network_only {
+            server::serve_network_only(node_listen, options.snapshots, Some(node_token)).await
+        } else {
+            server::serve(
+                node_listen,
+                options.snapshots,
+                Some(node_token),
+                options.iso_root,
+            )
+            .await
+        }
+    };
     tokio::try_join!(
-        server::serve(
-            node_listen,
-            options.snapshots,
-            Some(node_token),
-            options.iso_root
-        ),
+        node,
         cluster::serve(
             listen,
             token,
