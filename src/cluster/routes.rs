@@ -146,7 +146,7 @@ pub(super) fn router(controller: Controller) -> Router {
         )
         .route(
             "/v1/service-groups/{group}",
-            get(service_group_show).delete(service_group_delete),
+            get(service_group_show).put(service_group_update).delete(service_group_delete),
         )
         .route("/v1/service-groups/{group}/scale", axum::routing::put(service_group_scale))
         .route(
@@ -1248,7 +1248,7 @@ async fn proxy_cdrom(
         }
         if tx
             .query_opt(
-                "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 LIMIT 1",
+                "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 AND managed LIMIT 1",
                 &[&controller.0.name, &guest.id],
             )
             .await
@@ -1285,7 +1285,7 @@ async fn proxy_cdrom(
         controller.lock(&tx).await.map_err(internal)?;
         if tx
             .query_opt(
-                "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2",
+                "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 AND managed",
                 &[&controller.0.name, &guest.id],
             )
             .await
@@ -2073,15 +2073,57 @@ async fn service_group_show(
         .ok_or_else(|| missing("service group not found"))
 }
 
-async fn service_group_create(
+pub(super) async fn service_group_create(
     State(controller): State<Controller>,
     headers: HeaderMap,
-    Json(mut config): Json<ServiceGroupConfig>,
+    Json(config): Json<ServiceGroupConfig>,
 ) -> Http<(StatusCode, Json<ServiceGroupStatus>)> {
     auth(&controller, &headers)?;
+    let name = config.name.clone();
+    save_service_group(&controller, config, false).await?;
+    let Json(status) = service_group_show(State(controller), headers, Path(name)).await?;
+    Ok((StatusCode::CREATED, Json(status)))
+}
+
+pub(super) async fn service_group_update(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(config): Json<ServiceGroupConfig>,
+) -> Http<Json<ServiceGroupStatus>> {
+    auth(&controller, &headers)?;
+    if config.name != name || config.vm_ids.is_none() {
+        return Err(bad("only existing VM groups can be edited"));
+    }
+    save_service_group(&controller, config, true).await?;
+    service_group_show(State(controller), headers, Path(name)).await
+}
+
+async fn save_service_group(
+    controller: &Controller,
+    mut config: ServiceGroupConfig,
+    update: bool,
+) -> Http<()> {
+    if let Some(ids) = &config.vm_ids {
+        if ids.is_empty() || ids.len() > 128
+            || ids.iter().any(|id| !valid_vm_id(id))
+            || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+        {
+            return Err(bad("select 1 to 128 distinct VMs"));
+        }
+        if !config.source_node.is_empty() || config.boot.is_some()
+            || !config.snapshot_id.is_empty() || config.live_snapshot
+            || config.autoscale.connections_per_second != 0
+            || config.autoscale.cpu_target_percent != 0 || config.autoscale.memory_target_percent != 0
+        {
+            return Err(bad("existing VM groups cannot use templates or autoscaling"));
+        }
+        config.autoscale.min = ids.len() as u16;
+        config.autoscale.max = config.autoscale.min;
+    }
     if !valid_name(&config.name)
         || !valid_name(&config.lan)
-        || !valid_name(&config.source_node)
+        || (config.vm_ids.is_none() && !valid_name(&config.source_node))
         || config.protocol != "tcp"
         || config.guest_port == 0
         || config.autoscale.max == 0
@@ -2094,13 +2136,15 @@ async fn service_group_create(
     {
         return Err(bad("invalid service group configuration"));
     }
-    if config.snapshot_id.is_empty() == config.boot.is_none() {
+    if config.vm_ids.is_none() && config.snapshot_id.is_empty() == config.boot.is_none() {
         return Err(bad("provide exactly one snapshot_id or boot template"));
     }
     if !config.snapshot_id.is_empty() && !api::valid_snapshot_id(&config.snapshot_id) {
         return Err(bad("invalid snapshot ID"));
     }
-    reject_automatic_snapshot(&controller, &config.snapshot_id).await?;
+    if !config.snapshot_id.is_empty() {
+        reject_automatic_snapshot(controller, &config.snapshot_id).await?;
+    }
     if config.live_snapshot && config.autoscale.min == 0 {
         return Err(bad("live snapshot groups require at least one replica"));
     }
@@ -2140,16 +2184,19 @@ async fn service_group_create(
         .await
         .map_err(internal)?;
     controller.lock(&tx).await.map_err(internal)?;
-    if tx
+    let previous = tx
         .query_opt(
-            "SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2",
+            "SELECT config, deleting FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2 FOR UPDATE",
             &[&controller.0.name, &config.name],
         )
         .await
-        .map_err(internal)?
-        .is_some()
-    {
-        return Err(conflict("service group name already exists"));
+        .map_err(internal)?;
+    match previous {
+        Some(_) if !update => return Err(conflict("service group name already exists")),
+        None if update => return Err(missing("service group not found")),
+        Some(row) if row.get::<_, bool>(1) || !row.get::<_, serde_json::Value>(0)["vm_ids"].is_array() =>
+            return Err(conflict("only existing VM groups can be edited")),
+        _ => {}
     }
     if tx
         .query_opt(
@@ -2162,7 +2209,22 @@ async fn service_group_create(
     {
         return Err(bad("service group LAN does not exist"));
     }
-    if tx
+    if let Some(ids) = &config.vm_ids {
+        let rows = tx.query(
+            "SELECT v.id FROM remu_cluster_vm v
+             WHERE v.cluster=$1 AND v.id=ANY($2) AND v.guest#>>'{lan,name}'=$3
+               AND v.guest#>>'{lan,address}' IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM remu_cluster_service_member m
+                 WHERE m.cluster=v.cluster AND m.vm_id=v.id AND m.managed)
+               AND NOT EXISTS (SELECT 1 FROM remu_access_resource r
+                 WHERE r.cluster=v.cluster AND r.kind='vm' AND r.resource_key=v.id AND r.deleting)
+             FOR UPDATE OF v",
+            &[&controller.0.name, ids, &config.lan],
+        ).await.map_err(internal)?;
+        if rows.len() != ids.len() {
+            return Err(conflict("select independent VMs on the service LAN"));
+        }
+    } else if tx
         .query_opt(
             "SELECT 1 FROM remu_cluster_node WHERE cluster=$1 AND name=$2",
             &[&controller.0.name, &config.source_node],
@@ -2180,32 +2242,31 @@ async fn service_group_create(
     {
         return Err(conflict("live snapshot source node is outside the group's allowed placement"));
     }
+    let source = config.vm_ids.is_none().then_some(&config.source_node);
     tx.execute(
         "INSERT INTO remu_cluster_service_group(cluster,name,config,source_node,snapshot_phase)
-        VALUES($1,$2,$3,$4,CASE WHEN $5 THEN 'warming' ELSE NULL END)",
+        VALUES($1,$2,$3,$4,CASE WHEN $5 THEN 'warming' ELSE NULL END)
+        ON CONFLICT(cluster,name) DO UPDATE SET config=EXCLUDED.config,
+          next_attempt=clock_timestamp(),updated_at=clock_timestamp(),error=NULL",
         &[
             &controller.0.name,
             &config.name,
             &serde_json::to_value(&config).map_err(internal)?,
-            &config.source_node,
+            &source,
             &config.live_snapshot,
         ],
     )
     .await
     .map_err(internal)?;
+    if let Some(ids) = &config.vm_ids {
+        tx.execute("DELETE FROM remu_cluster_service_member WHERE cluster=$1 AND group_name=$2 AND NOT managed",
+            &[&controller.0.name, &config.name]).await.map_err(internal)?;
+        tx.execute("INSERT INTO remu_cluster_service_member(cluster,group_name,vm_id,member_index,managed)
+            SELECT $1,$2,id,position,false FROM unnest($3::text[]) WITH ORDINALITY AS selected(id,position)",
+            &[&controller.0.name, &config.name, ids]).await.map_err(internal)?;
+    }
     tx.commit().await.map_err(internal)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(ServiceGroupStatus {
-            snapshot_phase: config.live_snapshot.then(|| "warming".into()),
-            config,
-            members: Vec::new(),
-            error: None,
-            deleting: false,
-            automatic_snapshot_id: None,
-            original_vm_id: None,
-        }),
-    ))
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -2228,14 +2289,20 @@ async fn service_group_scale(
     let slot = controller.db().await.map_err(internal)?;
     let client = slot.as_ref().unwrap();
     let updated = client.execute(
-        "UPDATE remu_cluster_service_group SET config=jsonb_set(jsonb_set(config,'{autoscale,min}',to_jsonb($3::integer)),'{autoscale,max}',to_jsonb($3::integer)),next_attempt=clock_timestamp() WHERE cluster=$1 AND name=$2 AND NOT deleting",
+        "UPDATE remu_cluster_service_group SET config=jsonb_set(jsonb_set(config,'{autoscale,min}',to_jsonb($3::integer)),'{autoscale,max}',to_jsonb($3::integer)),next_attempt=clock_timestamp() WHERE cluster=$1 AND name=$2 AND NOT deleting AND NOT (config ? 'vm_ids')",
         &[&controller.0.name, &group, &i32::from(scale.replicas)],
     ).await.map_err(internal)?;
-    if updated == 0 { return Err(missing("service group not found")); }
+    if updated == 0 {
+        if client.query_opt("SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2 AND config ? 'vm_ids'",
+            &[&controller.0.name, &group]).await.map_err(internal)?.is_some() {
+            return Err(conflict("edit the selected VMs instead of scaling this group"));
+        }
+        return Err(missing("service group not found"));
+    }
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn service_group_delete(
+pub(super) async fn service_group_delete(
     State(controller): State<Controller>,
     headers: HeaderMap,
     Path(name): Path<String>,
@@ -2287,6 +2354,8 @@ async fn service_group_delete(
             "remove service group ingress rules before deleting the group",
         ));
     }
+    tx.execute("DELETE FROM remu_cluster_service_member WHERE cluster=$1 AND group_name=$2 AND NOT managed",
+        &[&controller.0.name, &name]).await.map_err(internal)?;
     let count: i64 = tx
         .query_one(
             "SELECT count(*) FROM remu_cluster_service_member
@@ -3174,7 +3243,7 @@ async fn vm_display_update(
     }
     if tx
         .query_opt(
-            "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 LIMIT 1",
+            "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 AND managed LIMIT 1",
             &[&controller.0.name, &vm],
         )
         .await
@@ -3247,7 +3316,7 @@ async fn vm_compute_update(
     }
     if tx
         .query_opt(
-            "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 LIMIT 1",
+            "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 AND managed LIMIT 1",
             &[&controller.0.name, &vm],
         )
         .await
@@ -3349,7 +3418,7 @@ async fn restart_vm(
         .as_ref()
         .unwrap()
         .query_opt(
-            "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 LIMIT 1",
+            "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 AND managed LIMIT 1",
             &[&controller.0.name, &guest.id],
         )
         .await

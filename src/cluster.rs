@@ -316,12 +316,29 @@ fn default_group_timeout() -> u32 {
     120
 }
 
+impl Default for GroupAutoscale {
+    fn default() -> Self {
+        Self {
+            min: 0,
+            max: 0,
+            connections_per_second: 0,
+            cpu_target_percent: 0,
+            memory_target_percent: 0,
+            request_timeout_secs: default_group_timeout(),
+            scale_in_delay_secs: default_group_timeout(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceGroupConfig {
     pub name: String,
     pub lan: String,
+    #[serde(default)]
     pub source_node: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_ids: Option<Vec<String>>,
     #[serde(default = "tcp_protocol")]
     pub protocol: String,
     pub guest_port: u16,
@@ -333,6 +350,7 @@ pub struct ServiceGroupConfig {
     pub readiness: Option<GroupReadiness>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub live_snapshot: bool,
+    #[serde(default)]
     pub autoscale: GroupAutoscale,
 }
 

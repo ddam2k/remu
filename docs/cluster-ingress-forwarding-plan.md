@@ -70,7 +70,7 @@ remu network forward delete fixed-web
 
 서비스 그룹은 하나의 LAN과 서비스 포트를 지정하고, VM 템플릿 또는 스냅샷, 준비 확인 방법, `min`·`max`, 연결 수·CPU·메모리 기준을 가진다. 첫 그룹 구현은 TCP 서비스 포트 하나를 사용한다. `min=max`로 고정 대수를 표현할 수 있다. 외부 포워딩은 그룹 이름을 참조하며, 그룹 멤버 각각은 전역 IPAM에서 고유한 LAN IP를 받는다. 외부 포워딩에는 서비스 VIP가 필요하지 않다. 내부 LAN VM도 그룹에 고정 IP로 접속해야 한다면 별도의 서비스 IP 자원을 추가한다.
 
-구현 API는 `POST/GET /v1/service-groups`, `GET/DELETE /v1/service-groups/{name}`이며, CLI는 `remu service-group create/list/show/delete`다. `PUT` 갱신은 아직 구현하지 않았다.
+구현 API는 `POST/GET /v1/service-groups`, `GET/DELETE /v1/service-groups/{name}`이며, CLI는 `remu service-group create/list/show/delete`다. 기존 VM을 연결한 그룹은 `PUT /v1/service-groups/{name}`으로 멤버와 헬스체크를 갱신한다.
 
 ```sh
 remu service-group create web --lan app --guest-port 443 \

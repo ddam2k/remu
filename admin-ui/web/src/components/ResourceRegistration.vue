@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { remu,groupAccess,ownershipHeaders } from '../api'
+import { auth, request, remu, groupAccess, ownershipHeaders } from '../api'
 import CreationOwnership from './CreationOwnership.vue'
 import NetworkFields from './NetworkFields.vue'
 import RouterFields from './RouterFields.vue'
@@ -41,20 +41,41 @@ const errorMessages = {
   'router owner node is not registered with an underlay IP': '라우터를 실행할 노드를 다시 선택하세요.',
   'router LAN does not exist': '연결한 LAN을 찾을 수 없습니다. 목록을 다시 불러오세요.',
   'service group LAN does not exist': '선택한 서비스 LAN을 찾을 수 없습니다. 목록을 다시 불러오세요.',
+  'select independent VMs on the service LAN': '서비스 LAN에 연결된 독립 VM을 선택하세요.',
+  'select 1 to 128 distinct VMs': '서비스에 연결할 VM을 1~128대 선택하세요.',
   'source node is not registered': '선택한 원본 노드가 등록되어 있지 않습니다.',
 }
 
+let catalogRequest = 0
 async function loadCatalogs() {
+  const current = ++catalogRequest
   loading.value = true
   failed.value = []
   catalogs.value = {}
   if(groupAccess.enabled&&!ownerGroup.value){loading.value=false;return}
   const sources = [['nodes', '노드'], ['networks', 'LAN']]
-  if (props.resource === 'service-groups') sources.push(['snapshots', '스냅샷'])
-  const results = await Promise.allSettled(sources.map(([path]) => remu(path,{headers:headers()})))
+  if (props.resource === 'service-groups') {
+    sources.push(['vms', 'VM'], ['service-groups', '서비스 그룹'])
+    if (editing.value) sources.splice(0, 1)
+  }
+  const requests = sources.map(([path]) => remu(path, { headers: headers() }))
+  if (props.resource === 'service-groups' && groupAccess.enabled && auth.user?.role === 'admin') {
+    // Unregistered VMs only appear in the administrator's unscoped inventory.
+    sources.push(['unregistered', '미등록 VM'])
+    requests.push(request('/remu/vms'))
+  }
+  const results = await Promise.allSettled(requests)
+  if (current !== catalogRequest) return
   for (const [index, result] of results.entries()) {
     const [path, label] = sources[index]
-    if (result.status === 'fulfilled') catalogs.value[path] = groupAccess.enabled && !editing.value ? result.value.filter(item=>path==='nodes'?item.placement_allowed!==false:item.group_use===true) : result.value
+    if (result.status === 'fulfilled') {
+      if (path === 'unregistered') {
+        catalogs.value.vms = [...(catalogs.value.vms ?? []), ...result.value.filter(vm => !vm.group_id)]
+        continue
+      }
+      const scoped = groupAccess.enabled && path !== 'service-groups' && (!editing.value || props.resource === 'service-groups')
+      catalogs.value[path] = scoped ? result.value.filter(item => path === 'nodes' ? item.placement_allowed !== false : item.group_use === true) : result.value
+    }
     else failed.value.push(label)
   }
   loading.value = false

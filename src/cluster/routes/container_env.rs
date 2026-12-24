@@ -141,7 +141,7 @@ pub(super) async fn update(
         "UPDATE remu_cluster_vm v SET request=$3, desired='stopped', request_key=NULL
          WHERE cluster=$1 AND id=$2 AND request=$4 AND node=$5 AND observed
            AND guest->>'state' IN ('stopped','failed') AND NOT EXISTS
-           (SELECT 1 FROM remu_cluster_service_member m WHERE m.cluster=v.cluster AND m.vm_id=v.id)",
+           (SELECT 1 FROM remu_cluster_service_member m WHERE m.cluster=v.cluster AND m.vm_id=v.id AND m.managed)",
         &[cluster, &vm, &serde_json::to_value(&request).map_err(internal)?, &original, &node.name],
     ).await.map_err(internal)?;
     if updated != 1 {

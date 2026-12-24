@@ -146,7 +146,7 @@ fn lan_settings(request: &Request) -> (Option<String>, bool) {
 }
 
 pub(super) const SELECT: &str = "SELECT v.request, v.guest, v.observed,
-    EXISTS (SELECT 1 FROM remu_cluster_service_member m WHERE m.cluster=v.cluster AND m.vm_id=v.id), v.node
+    EXISTS (SELECT 1 FROM remu_cluster_service_member m WHERE m.cluster=v.cluster AND m.vm_id=v.id AND m.managed), v.node
     FROM remu_cluster_vm v WHERE v.cluster=$1 AND v.id=$2";
 
 pub(super) fn read_row(row: tokio_postgres::Row) -> Http<(Request, Guest, bool)> {

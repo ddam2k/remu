@@ -1114,7 +1114,7 @@ async fn group_resources(
             None
         };
         let service_group = if item.kind == "vm" && context.actor.admin {
-            client.query_opt("SELECT group_name FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2", &[&controller.0.name,&item.key]).await.map_err(internal)?.map(|row|row.get::<_,String>(0))
+            client.query_opt("SELECT group_name FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 AND managed", &[&controller.0.name,&item.key]).await.map_err(internal)?.map(|row|row.get::<_,String>(0))
         } else {
             None
         };
@@ -2505,7 +2505,7 @@ async fn adopt_resource(
         let mut config: Value = row.get(0);
         let mut demand = None;
         if kind == "service_group" {
-            if tx.query_opt("SELECT 1 FROM remu_cluster_service_member m LEFT JOIN remu_access_resource r ON r.cluster=m.cluster AND r.kind='vm' AND r.resource_key=m.vm_id WHERE m.cluster=$1 AND m.group_name=$2 AND (r.group_id IS DISTINCT FROM $3 OR r.owner_id IS DISTINCT FROM $4) LIMIT 1",&[&controller.0.name,&id,&item.group,&item.owner]).await.map_err(internal)?.is_some() {
+            if tx.query_opt("SELECT 1 FROM remu_cluster_service_member m LEFT JOIN remu_access_resource r ON r.cluster=m.cluster AND r.kind='vm' AND r.resource_key=m.vm_id WHERE m.cluster=$1 AND m.group_name=$2 AND m.managed AND (r.group_id IS DISTINCT FROM $3 OR r.owner_id IS DISTINCT FROM $4) LIMIT 1",&[&controller.0.name,&id,&item.group,&item.owner]).await.map_err(internal)?.is_some() {
                 return Err(conflict("adopt service members into the same group and owner first"));
             }
             // Existing members already carry compute and disk allocations.
@@ -2566,10 +2566,16 @@ async fn adopt_resource(
     }
     reserve_resource(&tx, &controller.0.name, &item).await?;
     set_dependencies(&tx, &controller.0.name, &item.kind, &item.key, &references).await?;
+    if kind == "vm" && tx.query_opt(
+        "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 AND NOT managed LIMIT 1",
+        &[&controller.0.name, &item.key],
+    ).await.map_err(internal)?.is_some() {
+        return Err(conflict("detach this VM from service groups before assigning ownership"));
+    }
     if kind == "vm"
         && let Some(row) = tx.query_opt("SELECT m.group_name FROM remu_cluster_service_member m
             JOIN remu_access_resource s ON s.cluster=m.cluster AND s.kind='service_group' AND s.resource_key=m.group_name
-            WHERE m.cluster=$1 AND m.vm_id=$2", &[&controller.0.name, &item.key]).await.map_err(internal)?
+            WHERE m.cluster=$1 AND m.vm_id=$2 AND m.managed", &[&controller.0.name, &item.key]).await.map_err(internal)?
         && !service_members_match(&tx, &controller.0.name, &row.get::<_, String>(0)).await.map_err(internal)? {
         return Err(conflict("service member ownership must match the service group"));
     }
@@ -2798,7 +2804,7 @@ async fn transfer_resources(
                 .query_opt(
                     "SELECT 1 FROM remu_cluster_service_member m LEFT JOIN remu_access_resource r
                 ON r.cluster=m.cluster AND r.kind='vm' AND r.resource_key=m.vm_id
-                WHERE m.cluster=$1 AND m.group_name=$2 AND r.resource_key IS NULL LIMIT 1",
+                WHERE m.cluster=$1 AND m.group_name=$2 AND m.managed AND r.resource_key IS NULL LIMIT 1",
                     &[cluster, &key],
                 )
                 .await
@@ -2807,7 +2813,7 @@ async fn transfer_resources(
             {
                 return Err(conflict("register all service members before transfer"));
             }
-            let members = tx.query(&format!("{RECORD} WHERE cluster=$1 AND kind='vm' AND resource_key IN (SELECT vm_id FROM remu_cluster_service_member WHERE cluster=$1 AND group_name=$2)"),&[cluster,&key]).await.map_err(internal)?;
+            let members = tx.query(&format!("{RECORD} WHERE cluster=$1 AND kind='vm' AND resource_key IN (SELECT vm_id FROM remu_cluster_service_member WHERE cluster=$1 AND group_name=$2 AND managed)"),&[cluster,&key]).await.map_err(internal)?;
             for row in members {
                 let member = Resource::from_row(row);
                 for row in tx
@@ -2862,7 +2868,7 @@ async fn transfer_resources(
         }
         if item.kind == "vm" {
             if let Some(row) = tx.query_opt(
-                "SELECT group_name FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2",
+                "SELECT group_name FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 AND managed",
                 &[cluster, &item.key],
             ).await.map_err(internal)? {
                 let service: String = row.get(0);
@@ -2955,7 +2961,7 @@ pub(in crate::cluster) async fn service_members_match(
     Ok(client.query_opt("SELECT 1 FROM remu_cluster_service_member m
         LEFT JOIN remu_access_resource v ON v.cluster=m.cluster AND v.kind='vm' AND v.resource_key=m.vm_id
         LEFT JOIN remu_access_resource s ON s.cluster=m.cluster AND s.kind='service_group' AND s.resource_key=m.group_name
-        WHERE m.cluster=$1 AND m.group_name=$2
+        WHERE m.cluster=$1 AND m.group_name=$2 AND m.managed
           AND (v.group_id IS DISTINCT FROM s.group_id OR v.owner_id IS DISTINCT FROM s.owner_id) LIMIT 1",
         &[&cluster, &service]).await?.is_none())
 }
@@ -3911,7 +3917,7 @@ async fn guard(
     if method == Method::PUT && !nested && matches!(kind, "raw" | "rbd") {
         return resize_volume(controller, &item, request, next).await;
     }
-    if method == Method::PUT && !nested && matches!(kind, "router" | "forward" | "ingress") {
+    if method == Method::PUT && !nested && matches!(kind, "router" | "forward" | "ingress" | "service_group") {
         return update_named(controller, context, &item, request, next).await;
     }
     let response = next.run(request).await;
@@ -5009,6 +5015,21 @@ async fn validate_named_references(
         "service_group" => {
             let config: ServiceGroupConfig =
                 serde_json::from_value(payload.clone()).map_err(|error| bad(error.to_string()))?;
+            if let Some(ids) = &config.vm_ids {
+                if ids.is_empty() || ids.len() > 128 {
+                    return Err(bad("select 1 to 128 distinct VMs"));
+                }
+                refs.push(use_dependency(client, cluster, context, group, "network", &config.lan).await?);
+                for id in ids {
+                    // Legacy VMs have no access record. Only a cluster admin can attach one.
+                    // The service member FK protects it from deletion without assigning ownership.
+                    if context.actor.admin && resource(client, cluster, "vm", id).await.map_err(internal)?.is_none() {
+                        continue;
+                    }
+                    refs.push(use_dependency(client, cluster, context, group, "vm", id).await?);
+                }
+                return Ok(refs);
+            }
             let mut amount = Amount::default();
             if let Some(boot) = config.boot {
                 let request = crate::api::Request {

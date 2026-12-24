@@ -51,7 +51,7 @@ async fn target(controller: &Controller, vm: &str) -> Http<Target> {
     let slot = controller.db().await.map_err(internal)?;
     let row = slot.as_ref().unwrap().query_opt(
         "SELECT v.request,v.node,v.observed,v.guest->>'state',
-                EXISTS (SELECT 1 FROM remu_cluster_service_member m WHERE m.cluster=v.cluster AND m.vm_id=v.id)
+                EXISTS (SELECT 1 FROM remu_cluster_service_member m WHERE m.cluster=v.cluster AND m.vm_id=v.id AND m.managed)
          FROM remu_cluster_vm v WHERE v.cluster=$1 AND v.id=$2",
         &[&controller.0.name, &vm],
     ).await.map_err(internal)?.ok_or_else(|| missing("VM not found"))?;
@@ -188,7 +188,7 @@ pub(super) async fn update(
                desired='stopped',request_key=NULL
          WHERE v.cluster=$1 AND v.id=$2 AND v.request=$4 AND v.node=$5
            AND v.observed AND v.guest->>'state' IN ('stopped','failed')
-           AND NOT EXISTS (SELECT 1 FROM remu_cluster_service_member m WHERE m.cluster=v.cluster AND m.vm_id=v.id)",
+           AND NOT EXISTS (SELECT 1 FROM remu_cluster_service_member m WHERE m.cluster=v.cluster AND m.vm_id=v.id AND m.managed)",
         &[&controller.0.name, &vm, &settings.direct, &target.request, &target.node],
     ).await.map_err(internal)?;
     if rows != 1 {

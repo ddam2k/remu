@@ -78,7 +78,7 @@ impl Controller {
         Ok(())
     }
 
-    async fn reconcile_group_once(&self) -> Result<()> {
+    pub(super) async fn reconcile_group_once(&self) -> Result<()> {
         let Some((config, index, deleting, _guard)) = self.claim_group().await? else {
             return Ok(());
         };
@@ -97,7 +97,9 @@ impl Controller {
             .await?;
             return Ok(());
         }
-        let work = if deleting {
+        let work = if config.vm_ids.is_some() {
+            self.refresh_group_readiness(&config).await.map(|()| false)
+        } else if deleting {
             self.reconcile_deleting_group(&name).await.map(|()| false)
         } else {
             self.reconcile_claimed_group(&config, index).await
@@ -230,7 +232,7 @@ impl Controller {
         );
         tx.query_one("SELECT set_config('remu.service_id',$1,true)", &[&name])
             .await?;
-        let Some(row) = tx.query_opt("SELECT v.node,v.observed,v.guest->>'state' FROM remu_cluster_vm v JOIN remu_cluster_service_member m ON m.cluster=v.cluster AND m.vm_id=v.id WHERE v.cluster=$1 AND v.id=$2 AND m.group_name=$3 FOR UPDATE OF v", &[&self.0.name,&id,&name]).await? else {
+        let Some(row) = tx.query_opt("SELECT v.node,v.observed,v.guest->>'state' FROM remu_cluster_vm v JOIN remu_cluster_service_member m ON m.cluster=v.cluster AND m.vm_id=v.id WHERE v.cluster=$1 AND v.id=$2 AND m.group_name=$3 AND m.managed FOR UPDATE OF v", &[&self.0.name,&id,&name]).await? else {
             return Ok(());
         };
         let node: String = row.get(0);
@@ -668,11 +670,12 @@ impl Controller {
             slot.as_ref()
                 .unwrap()
                 .query(
-                    "SELECT m.vm_id,vm.node,vm.guest->>'state',m.ready,m.draining
+                    "SELECT m.vm_id,vm.node,vm.guest->>'state',m.ready,m.draining,
+                            vm.observed AND vm.desired='running' AND vm.guest#>>'{lan,name}'=$3
                 FROM remu_cluster_service_member m
                 JOIN remu_cluster_vm vm ON vm.cluster=m.cluster AND vm.id=m.vm_id
                 WHERE m.cluster=$1 AND m.group_name=$2",
-                    &[&self.0.name, &config.name],
+                    &[&self.0.name, &config.name, &config.lan],
                 )
                 .await?
         };
@@ -682,7 +685,7 @@ impl Controller {
             let node: String = row.get(1);
             let state: String = row.get(2);
             let previous: bool = row.get(3);
-            if state == "stopped" || state == "failed" {
+            if config.vm_ids.is_none() && matches!(state.as_str(), "stopped" | "failed") {
                 self.cleanup_group_member(&config.name, &id).await?;
                 let slot = self.db().await?;
                 slot.as_ref()
@@ -695,7 +698,8 @@ impl Controller {
                     .await?;
                 continue;
             }
-            let ready = if state == "running" && !row.get::<_, bool>(4) {
+            let eligible = config.vm_ids.is_none() || row.get::<_, Option<bool>>(5) == Some(true);
+            let ready = if eligible && state == "running" && !row.get::<_, bool>(4) {
                 if let Some(endpoint) = nodes
                     .iter()
                     .find(|entry| entry.fresh && entry.endpoint.name == node)
@@ -714,8 +718,10 @@ impl Controller {
                     .unwrap()
                     .execute(
                         "UPDATE remu_cluster_service_member
-                    SET ready=$4 WHERE cluster=$1 AND group_name=$2 AND vm_id=$3",
-                        &[&self.0.name, &config.name, &id, &ready],
+                    SET ready=$4 WHERE cluster=$1 AND group_name=$2 AND vm_id=$3
+                      AND (managed OR EXISTS (SELECT 1 FROM remu_cluster_service_group g
+                          WHERE g.cluster=$1 AND g.name=$2 AND g.config=$5))",
+                        &[&self.0.name, &config.name, &id, &ready, &serde_json::to_value(config)?],
                     )
                     .await?;
             }

@@ -253,7 +253,7 @@ pub(super) async fn attach(
         }
         if tx
             .query_opt(
-                "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2",
+                "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 AND managed",
                 &[cluster, &guest.id],
             )
             .await

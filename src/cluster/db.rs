@@ -442,6 +442,11 @@ impl Controller {
             tx.batch_execute(include_str!("archive.sql")).await?;
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(30)", &[]).await?;
         }
+        if version < 31 {
+            tx.batch_execute("ALTER TABLE remu_cluster_service_group ALTER COLUMN source_node DROP NOT NULL;
+                ALTER TABLE remu_cluster_service_member ADD COLUMN IF NOT EXISTS managed boolean NOT NULL DEFAULT true;").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(31)", &[]).await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],
@@ -1791,9 +1796,42 @@ mod tests {
             second.lan.as_ref().unwrap().address,
             "10.77.0.3".parse::<Ipv4Addr>()?
         );
+        // Existing members use the reserved LAN addresses without taking ownership of the VMs.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("authorization", "Bearer test".parse()?);
+        let mut config: ServiceGroupConfig = serde_json::from_value(serde_json::json!({
+            "name":"selected", "lan":"app", "guest_port":8080, "vm_ids":[first.id,second.id]
+        }))?;
+        let state = axum::extract::State(controller.clone());
+        let (_, axum::Json(created)) = routes::service_group_create(
+            state.clone(), headers.clone(), axum::Json(config.clone())
+        ).await.map_err(|e| anyhow::anyhow!(e.1))?;
+        assert_eq!(created.members.len(), 2);
+        let path = || axum::extract::Path(config.name.clone());
+        let mut invalid = config.clone();
+        invalid.lan = "default".into();
+        assert!(routes::service_group_update(state.clone(), headers.clone(), path(), axum::Json(invalid)).await.is_err());
+        config.vm_ids = Some(vec![second.id.clone()]);
+        let axum::Json(updated) = routes::service_group_update(
+            state.clone(), headers.clone(), path(), axum::Json(config)
+        ).await.map_err(|e| anyhow::anyhow!(e.1))?;
+        assert_eq!(updated.members.len(), 1);
+        assert_eq!(updated.members[0].vm_id, second.id);
+        {
+            let slot = controller.db().await?;
+            slot.as_ref().unwrap().execute("UPDATE remu_cluster_vm SET desired='stopped',
+                guest=jsonb_set(guest,'{state}','\"stopped\"'),observed=true WHERE cluster=$1 AND id=$2",
+                &[&name,&second.id]).await?;
+        }
+        controller.reconcile_group_once().await?;
+        let status = routes::service_group_delete(state, headers, axum::extract::Path("selected".into()))
+            .await.map_err(|e| anyhow::anyhow!(e.1))?;
+        assert_eq!(status, StatusCode::NO_CONTENT);
         {
             let slot = controller.db().await?;
             let client = slot.as_ref().unwrap();
+            assert_eq!(client.query_one("SELECT count(*) FROM remu_cluster_vm WHERE cluster=$1",
+                &[&name]).await?.get::<_, i64>(0), 2);
             client
                 .execute(
                     "DELETE FROM remu_cluster_network_lease WHERE cluster=$1",
