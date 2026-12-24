@@ -1,16 +1,43 @@
 import { computed, ref } from 'vue'
-import { auth, remu } from './api'
+import { auth, remu } from './api.js'
 
 export const containerJobs = ref([])
-const dismissed = ref(new Set())
 let pending
 const terminal = job => ['complete', 'failed', 'deleted', 'delete_failed'].includes(job.state)
+const jobKey = job => `${job.id}:${job.state}`
+const storageKey = () => `remu:container-jobs:dismissed:${auth.user.principal}`
+
+function loadDismissed() {
+  if (!auth.user?.principal) return new Set()
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey()))
+    if (Array.isArray(saved)) return new Set(saved.slice(-100))
+  } catch {
+    // Storage can be unavailable in private browsing.
+  }
+  return new Set()
+}
+
+const dismissed = ref(loadDismissed())
 export const displayedContainerJobs = computed(() => [
   ...containerJobs.value.filter(job => !terminal(job)),
-  ...containerJobs.value.filter(terminal).slice(0, 5).filter(job => !dismissed.value.has(job.id + job.state))
+  ...containerJobs.value.filter(terminal).slice(0, 5).filter(job => !dismissed.value.has(jobKey(job)))
 ])
-export function dismissContainerJob(job) { dismissed.value.add(job.id + job.state) }
-export function resetContainerJobs() { containerJobs.value = []; dismissed.value.clear() }
+export function dismissContainerJob(job) {
+  dismissed.value.add(jobKey(job))
+  if (!auth.user?.principal) return
+  try {
+    // The server returns at most 100 jobs per account.
+    localStorage.setItem(storageKey(), JSON.stringify([...dismissed.value].slice(-100)))
+  } catch {
+    // Keep the dismissal in memory if the browser blocks writes.
+  }
+}
+
+export function resetContainerJobs() {
+  containerJobs.value = []
+  dismissed.value = loadDismissed()
+}
 export async function refreshContainerJobs() {
   if (!auth.user) return
   if (pending) return pending
