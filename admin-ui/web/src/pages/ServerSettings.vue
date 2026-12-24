@@ -1,9 +1,12 @@
 <script setup>
 import { onMounted, ref } from 'vue'
+import DomainHTTPS from '../components/DomainHTTPS.vue'
 import { request } from '../api'
 
 const settings = ref(null)
 const domain = ref('')
+const policy = ref({})
+const formVersion = ref(0)
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -14,6 +17,9 @@ async function load() {
   try {
     settings.value = await request('/server-settings')
     domain.value = settings.value.domain
+    const { http_mode, certificate_mode } = settings.value.policy
+    policy.value = { http_mode, certificate_mode }
+    formVersion.value++
   } catch (e) {
     error.value = e.message
   } finally {
@@ -28,9 +34,12 @@ async function save(name) {
   error.value = ''
   try {
     settings.value = await request('/server-settings', {
-      method: 'PUT', body: { domain: name, revision: settings.value.revision },
+      method: 'PUT', body: { domain: name, revision: settings.value.revision, ...(name ? policy.value : {}) },
     })
     domain.value = settings.value.domain
+    const { http_mode, certificate_mode } = settings.value.policy
+    policy.value = { http_mode, certificate_mode }
+    formVersion.value++
     notice.value = domain.value ? '도메인을 저장했습니다.' : '도메인 연결을 해제했습니다.'
   } catch (e) {
     error.value = e.message
@@ -59,7 +68,12 @@ onMounted(load)
         placeholder="admin.example.com" autocapitalize="off" autocomplete="off" spellcheck="false"
         aria-describedby="domain-help" @input="notice = ''">
     </label>
-    <p id="domain-help" class="muted">DNS가 이 서버를 가리켜야 합니다. HTTP 80 요청은 HTTPS 443으로 이동합니다.</p>
+    <p id="domain-help" class="muted">DNS가 이 서버를 가리켜야 합니다.</p>
+    <fieldset v-if="settings.mode === 'direct'" :disabled="busy">
+      <legend>HTTPS (443)</legend>
+      <DomainHTTPS :key="formVersion" v-model="policy" admin :domain="domain" :saved-domain="settings.domain"
+        :saved-mode="settings.policy.certificate_mode" :automatic="settings.automation" />
+    </fieldset>
     <p v-if="settings.mode === 'off'" class="muted">
       이 서버에서는 도메인 수신이 꺼져 있습니다. 저장한 도메인은 수신을 활성화한 서버에 적용됩니다.
     </p>
@@ -68,7 +82,7 @@ onMounted(load)
     </p>
     <div class="actions end">
       <button v-if="settings.domain" type="button" class="button" :disabled="busy" @click="save('')">연결 해제</button>
-      <button class="primary" :disabled="busy || !domain.trim() || domain.trim() === settings.domain">
+      <button class="primary" :disabled="busy || !domain.trim()">
         {{ busy ? '저장 중…' : '저장' }}
       </button>
     </div>
@@ -78,7 +92,9 @@ onMounted(load)
 <style scoped>
 .domain-form { max-width: 640px; }
 .domain-form label { font-size: 14px; }
-.domain-form input { display: block; width: 100%; }
+.domain-form > label input { display: block; width: 100%; }
+.domain-form fieldset { border: 1px solid #e5eaf0; border-radius: 8px; padding: 0 16px 16px; min-width: 0; }
+.domain-form legend { font-size: 14px; font-weight: 700; padding: 0 6px; }
 .domain-form p { line-height: 1.6; }
 .domain-link { font-size: 14px; color: #295ac3; overflow-wrap: anywhere; }
 .domain-link a:hover { text-decoration: underline; }

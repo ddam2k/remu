@@ -44,6 +44,7 @@ type Config struct {
 	TLSCert, TLSKey                            string
 	DomainBind, ACMECache                      string
 	DomainRoutes                               map[string]string
+	DomainIngress                              string
 	AdminIPs                                   []netip.Addr
 	SecureCookie                               bool
 }
@@ -55,6 +56,7 @@ type App struct {
 	client     *http.Client
 	loginMu    sync.Mutex
 	loginFails map[string][]time.Time
+	issuer     *certificateManager
 }
 
 type User struct {
@@ -90,6 +92,7 @@ func main() {
 	flag.StringVar(&cfg.DomainBind, "domain-bind", "", "IP for the configured admin domain on ports 80 and 443")
 	flag.StringVar(&cfg.ACMECache, "domain-acme-dir", "", "private directory for Let's Encrypt account and certificates")
 	flag.Func("domain-route", "Additional hostname and remu HTTP ingress address (NAME=IP:PORT, repeatable)", cfg.addDomainRoute)
+	flag.StringVar(&cfg.DomainIngress, "domain-ingress", "", "Private remu HTTP ingress IP:PORT for domains published from the UI")
 	flag.Func("domain-admin-ip", "Allowed client IP for the admin domain (repeatable, default: all)", cfg.addAdminIP)
 	flag.BoolVar(&cfg.SecureCookie, "secure-cookie", true, "send session cookie over HTTPS only")
 	flag.StringVar(&username, "username", "", "initial admin username for create-admin")
@@ -294,16 +297,21 @@ func fail(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 func readJSON(r *http.Request, v any) error {
+	return readLimitedJSON(r, v, 64<<10)
+}
+
+func readLimitedJSON(r *http.Request, v any, limit int64) error {
 	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 		return errors.New("Content-Type must be application/json")
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
+	body := &io.LimitedReader{R: r.Body, N: limit + 1}
+	dec := json.NewDecoder(body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return err
 	}
 	var extra any
-	if dec.Decode(&extra) != io.EOF {
+	if dec.Decode(&extra) != io.EOF || body.N == 0 {
 		return errors.New("one JSON object required")
 	}
 	return nil
@@ -370,6 +378,8 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/api/server-settings":
 		a.serverSettings(w, r, s)
+	case r.URL.Path == "/api/domain-routes":
+		a.domainRoutes(w, r, s)
 	case r.URL.Path == "/api/auth/me" && r.Method == "GET":
 		result := map[string]any{"user": s.User, "csrf": s.CSRF, "global_admin": s.User.Role == "admin"}
 		// Session verification remains available while the cluster controller

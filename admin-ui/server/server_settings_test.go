@@ -12,6 +12,7 @@ import (
 func TestServerSettings(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.DomainBind = "127.0.0.1"
+	a.cfg.ACMECache = t.TempDir()
 	if err := a.cfg.addDomainRoute("plus.example.com=127.0.0.1:18084"); err != nil {
 		t.Fatal(err)
 	}

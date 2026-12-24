@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,9 +13,11 @@ import (
 )
 
 type serverSettings struct {
-	Domain   string `json:"domain"`
-	Revision int64  `json:"revision"`
-	Mode     string `json:"mode"`
+	Domain     string       `json:"domain"`
+	Revision   int64        `json:"revision"`
+	Mode       string       `json:"mode"`
+	Policy     domainPolicy `json:"policy"`
+	Automation bool         `json:"automation"`
 }
 
 var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -36,45 +36,47 @@ func normalizeDomain(domain string) (string, bool) {
 }
 
 func (a *App) settings(ctx context.Context) (serverSettings, error) {
-	value := serverSettings{Mode: "off"}
+	value := serverSettings{Mode: "off", Policy: a.defaultPolicy(), Automation: a.cfg.ACMECache != ""}
 	if a.cfg.DomainBind != "" {
 		value.Mode = "direct"
 	}
-	err := a.db.QueryRowContext(ctx, "SELECT domain,revision FROM server_settings WHERE id=1").Scan(&value.Domain, &value.Revision)
+	p := &value.Policy
+	err := a.db.QueryRowContext(ctx, `SELECT s.domain,s.revision,COALESCE(p.http_mode,$1),COALESCE(p.certificate_mode,$2),
+        COALESCE(p.key_file,''),COALESCE(p.revision,0) FROM server_settings s
+        LEFT JOIN domain_policies p ON p.domain='' WHERE s.id=1`, p.HTTPMode, p.CertificateMode).
+		Scan(&value.Domain, &value.Revision, &p.HTTPMode, &p.CertificateMode, &p.keyFile, &p.Revision)
 	return value, err
 }
 
-func (a *App) domainConflict(ctx context.Context, domain string) (bool, error) {
+type ingressRule struct {
+	Domain      string `json:"domain"`
+	Port        int    `json:"external_port"`
+	Certificate string `json:"certificate"`
+}
+
+func (a *App) ingressRules(ctx context.Context) ([]ingressRule, error) {
 	token, err := a.token()
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.cfg.RemuURL+"/v1/ingresses", nil)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return false, errors.New("ingress lookup failed")
+		return nil, errors.New("ingress lookup failed")
 	}
-	var rules []struct {
-		Domain string `json:"domain"`
-		Port   int    `json:"external_port"`
-	}
+	var rules []ingressRule
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&rules); err != nil {
-		return false, err
+		return nil, err
 	}
-	for _, rule := range rules {
-		if rule.Domain == domain && (rule.Port == 80 || rule.Port == 443) {
-			return true, nil
-		}
-	}
-	return false, nil
+	return rules, nil
 }
 
 func (a *App) serverSettings(w http.ResponseWriter, r *http.Request, s *Session) {
@@ -99,10 +101,11 @@ func (a *App) serverSettings(w http.ResponseWriter, r *http.Request, s *Session)
 		return
 	}
 	var body struct {
+		policyInput
 		Domain   *string `json:"domain"`
 		Revision *int64  `json:"revision"`
 	}
-	if readJSON(r, &body) != nil || body.Domain == nil || body.Revision == nil {
+	if readLimitedJSON(r, &body, 256<<10) != nil || body.Domain == nil || body.Revision == nil {
 		fail(w, 400, "도메인과 설정 버전을 입력하세요.")
 		return
 	}
@@ -119,43 +122,53 @@ func (a *App) serverSettings(w http.ResponseWriter, r *http.Request, s *Session)
 			return
 		}
 	}
-	if domain == settings.Domain {
-		writeJSON(w, 200, settings)
-		return
-	}
-	if domain != "" {
+	if domain != "" && domain != settings.Domain {
 		if _, reserved := a.cfg.DomainRoutes[domain]; reserved {
 			fail(w, 409, "인그레스에 연결된 도메인입니다.")
 			return
 		}
-		if a.cfg.DomainBind != "" && a.cfg.TLSCert != "" {
-			cert, err := tls.LoadX509KeyPair(a.cfg.TLSCert, a.cfg.TLSKey)
-			if err != nil || cert.Leaf.VerifyHostname(domain) != nil {
-				fail(w, 400, "이 도메인에 맞는 TLS 인증서가 필요합니다.")
-				return
-			}
+		p, err := a.policy(ctx, domain)
+		if err != nil {
+			fail(w, 503, "도메인 설정을 읽을 수 없습니다.")
+			return
 		}
-		used, err := a.domainConflict(ctx, domain)
+		if p.Revision != 0 && p.CertificateMode != "off" {
+			fail(w, 409, "인그레스에 연결된 도메인입니다.")
+			return
+		}
+		rules, err := a.ingressRules(ctx)
 		if err != nil {
 			fail(w, 503, "인그레스 도메인을 확인할 수 없습니다.")
 			return
 		}
-		if used {
-			fail(w, 409, "80 또는 443 포트의 인그레스에서 사용 중인 도메인입니다.")
+		for _, rule := range rules {
+			if rule.Domain == domain && (rule.Port == 80 || rule.Port == 443) {
+				fail(w, 409, "80 또는 443 포트의 인그레스에서 사용 중인 도메인입니다.")
+				return
+			}
+		}
+	}
+	old := settings.Policy
+	next := a.defaultPolicy()
+	next.Revision = old.Revision
+	if domain != "" {
+		next, err = a.preparePolicy(domain, body.policyInput, old, domain == settings.Domain, true, false)
+		if err != nil {
+			fail(w, 400, err.Error())
 			return
 		}
 	}
-	err = a.db.QueryRowContext(ctx, `UPDATE server_settings SET domain=$1,revision=revision+1
-		WHERE id=1 AND revision=$2 RETURNING revision`, domain, settings.Revision).Scan(&settings.Revision)
-	if errors.Is(err, sql.ErrNoRows) {
-		fail(w, 409, "설정이 변경되었습니다. 새로고침 후 다시 시도하세요.")
-		return
-	}
-	if err != nil {
-		fail(w, 503, "서버 설정을 저장할 수 없습니다.")
+	if domain == settings.Domain && next == old {
+		writeJSON(w, 200, settings)
 		return
 	}
 	settings.Domain = domain
+	if err := a.commitPolicy(ctx, "", old, next, &settings); err != nil {
+		policyError(w, err)
+		return
+	}
+	next.Revision++
+	settings.Policy = next
 	a.audit(&s.User, "update_server_domain", domain, "ok")
 	writeJSON(w, 200, settings)
 }

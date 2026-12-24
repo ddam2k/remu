@@ -18,6 +18,10 @@ CREATE TABLE IF NOT EXISTS server_settings (
  id INTEGER PRIMARY KEY CHECK(id=1), domain TEXT NOT NULL, revision BIGINT NOT NULL
 );
 INSERT INTO server_settings(id,domain,revision) VALUES(1,'',0) ON CONFLICT(id) DO NOTHING;
+CREATE TABLE IF NOT EXISTS domain_policies (
+ domain TEXT PRIMARY KEY, http_mode TEXT NOT NULL, certificate_mode TEXT NOT NULL,
+ key_file TEXT NOT NULL, revision BIGINT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS users (
  id %[1]s PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
  password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','operator','viewer')),

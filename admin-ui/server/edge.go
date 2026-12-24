@@ -76,19 +76,36 @@ type domainServer struct {
 	admin  http.Handler
 	routes map[string]http.Handler
 	issuer *certificateManager
+	static *tls.Certificate
 }
 
-func (s *domainServer) lookup(ctx context.Context, host string) (http.Handler, bool) {
-	if handler := s.routes[host]; handler != nil {
-		return handler, false
-	}
+func (s *domainServer) lookup(ctx context.Context, host string) (http.Handler, bool, domainPolicy) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	settings, err := s.app.settings(ctx)
-	if err == nil && settings.Domain != "" && host == settings.Domain {
-		return s.admin, true
+	handler := s.routes[host]
+	if handler == nil {
+		settings, err := s.app.settings(ctx)
+		if err != nil {
+			return nil, false, domainPolicy{}
+		}
+		if host == settings.Domain {
+			return s.admin, true, settings.Policy
+		}
+		if s.app.cfg.DomainIngress == "" {
+			return nil, false, domainPolicy{}
+		}
 	}
-	return nil, false
+	p, err := s.app.policy(ctx, host)
+	if err != nil || p.CertificateMode == "off" {
+		return nil, false, domainPolicy{}
+	}
+	if handler == nil {
+		if p.Revision == 0 {
+			return nil, false, domainPolicy{}
+		}
+		handler = ingressProxy(host, s.app.cfg.DomainIngress)
+	}
+	return handler, false, p
 }
 
 func (s *domainServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -101,27 +118,45 @@ func (s *domainServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	handler, admin := s.lookup(r.Context(), host)
+	handler, admin, policy := s.lookup(r.Context(), host)
 	if handler == nil {
 		http.NotFound(w, r)
 		return
 	}
+	if admin {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if r.TLS == nil {
-		if s.issuer != nil && s.issuer.serveChallenge(w, r, host) {
+		if policy.CertificateMode == "auto" && s.issuer != nil && s.issuer.serveChallenge(w, r, host) {
 			return
 		}
-		w.Header().Set("Cache-Control", "no-store")
-		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusPermanentRedirect)
-		return
-	}
-	if !strings.EqualFold(r.TLS.ServerName, host) {
+		switch policy.HTTPMode {
+		case "disabled":
+			http.NotFound(w, r)
+			return
+		case "redirect":
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusPermanentRedirect)
+			return
+		}
+	} else if policy.CertificateMode == "none" || !strings.EqualFold(r.TLS.ServerName, host) {
 		http.Error(w, "Host does not match TLS server name", http.StatusMisdirectedRequest)
 		return
 	}
 	if admin {
-		w.Header().Set("Cache-Control", "no-store")
 		if !s.app.adminAllowed(r.RemoteAddr) {
 			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		if r.TLS == nil {
+			// Never serve a sign-in form, session or management API over plaintext.
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+			if r.Method != http.MethodGet && r.Method != http.MethodHead || strings.HasPrefix(r.URL.Path, "/api/") {
+				http.Error(w, "HTTPS required", http.StatusForbidden)
+				return
+			}
+			w.Write([]byte(`<!doctype html><html lang="ko"><meta charset="utf-8"><title>Remu</title><a href="https://` + host + `/">HTTPS로 관리자 화면 열기</a></html>`))
 			return
 		}
 	}
@@ -133,25 +168,61 @@ func (s *domainServer) certificate(hello *tls.ClientHelloInfo) (*tls.Certificate
 	if !ok {
 		return nil, errors.New("invalid server name")
 	}
-	if handler, _ := s.lookup(hello.Context(), host); handler == nil {
+	handler, _, policy := s.lookup(hello.Context(), host)
+	if handler == nil {
 		return nil, errors.New("unknown domain")
 	}
-	return s.issuer.get(hello.Context(), host)
+	switch policy.CertificateMode {
+	case "auto":
+		if s.issuer != nil {
+			return s.issuer.get(hello.Context(), host)
+		}
+	case "manual":
+		path := s.app.manualPath(policy.keyFile)
+		cert, err := tls.LoadX509KeyPair(path, path)
+		if err == nil && validCertificate(&cert, host, time.Now()) {
+			return &cert, nil
+		}
+	case "static":
+		if validCertificate(s.static, host, time.Now()) {
+			return s.static, nil
+		}
+	}
+	return nil, errors.New("certificate unavailable")
 }
 
 func (s *domainServer) renew() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
-		for host := range s.routes {
-			s.issuer.refresh(host)
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		settings, err := s.app.settings(ctx)
-		cancel()
-		if err == nil && settings.Domain != "" {
+		if err == nil && settings.Domain != "" && settings.Policy.CertificateMode == "auto" {
 			s.issuer.refresh(settings.Domain)
 		}
+		hosts := make(map[string]bool)
+		for host := range s.routes {
+			hosts[host] = true
+		}
+		rows, err := s.app.db.QueryContext(ctx, "SELECT domain,certificate_mode FROM domain_policies WHERE domain<>''")
+		if err == nil {
+			for rows.Next() {
+				var host, mode string
+				if err := rows.Scan(&host, &mode); err != nil {
+					break
+				}
+				if hosts[host] || s.app.cfg.DomainIngress != "" {
+					hosts[host] = mode == "auto"
+				}
+			}
+			rows.Close()
+			for host, auto := range hosts {
+				if auto {
+					s.issuer.refresh(host)
+				}
+			}
+		}
+		cancel()
 		<-ticker.C
 	}
 }
@@ -159,10 +230,16 @@ func (s *domainServer) renew() {
 func (a *App) serveDomain(mux http.Handler) error {
 	cfg := a.cfg
 	if cfg.DomainBind == "" {
-		if cfg.ACMECache != "" || len(cfg.DomainRoutes) > 0 || len(cfg.AdminIPs) > 0 {
+		if cfg.ACMECache != "" || len(cfg.DomainRoutes) > 0 || cfg.DomainIngress != "" || len(cfg.AdminIPs) > 0 {
 			return errors.New("domain options require --domain-bind")
 		}
 		return nil
+	}
+	if cfg.DomainIngress != "" {
+		addr, err := netip.ParseAddrPort(cfg.DomainIngress)
+		if err != nil || addr.Port() == 0 || addr.Addr().IsUnspecified() || addr.Port() == 80 || addr.Port() == 443 {
+			return errors.New("--domain-ingress requires an internal HTTP ingress IP:PORT")
+		}
 	}
 	if !cfg.SecureCookie {
 		return errors.New("admin domains require --secure-cookie=true")
@@ -187,7 +264,7 @@ func (a *App) serveDomain(mux http.Handler) error {
 		if err != nil {
 			return err
 		}
-		tlsConfig.GetCertificate = edge.certificate
+		a.issuer = edge.issuer
 	} else {
 		cert, err := tls.LoadX509KeyPair(cfg.TLSCert, cfg.TLSKey)
 		if err != nil {
@@ -203,13 +280,9 @@ func (a *App) serveDomain(mux http.Handler) error {
 				return err
 			}
 		}
-		tlsConfig.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			if handler, _ := edge.lookup(hello.Context(), strings.ToLower(hello.ServerName)); handler == nil {
-				return nil, errors.New("unknown domain")
-			}
-			return &cert, nil
-		}
+		edge.static = &cert
 	}
+	tlsConfig.GetCertificate = edge.certificate
 	httpAddr, httpsAddr := net.JoinHostPort(cfg.DomainBind, "80"), net.JoinHostPort(cfg.DomainBind, "443")
 	httpListener, err := net.Listen("tcp", httpAddr)
 	if err != nil {

@@ -1,12 +1,13 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { canCreate, canResource, remu } from '../api'
+import { auth, canCreate, canResource, remu, request } from '../api'
 import { targetsVM, vmLeases } from '../vmOperations'
 import PortForwardForm from './PortForwardForm.vue'
 import IngressForm from './IngressForm.vue'
 const props = defineProps({vm:{type:Object,required:true}})
 const forwards=ref([]), ingresses=ref([]), certificates=ref([]), errors=ref([]), loading=ref(false)
 const editor=ref(null)
+const domains = ref(undefined)
 const protocols={http:'HTTP',https:'HTTPS',websocket:'WebSocket',websocket_tls:'WebSocket (TLS)',grpc:'gRPC (h2c)',grpcs:'gRPC (TLS)'}
 const relatedForwards=computed(()=>forwards.value.filter(rule=>targetsVM(rule,props.vm)))
 const relatedIngress=computed(()=>ingresses.value.filter(rule=>targetsVM(rule,props.vm)))
@@ -17,7 +18,12 @@ async function load(){
   if(loading.value)return
   loading.value=true
   const sources=[['network-forwards',forwards,'포트 포워딩'],['ingresses',ingresses,'인그레스'],['ingress-certificates',certificates,'인증서']]
-  const results=await Promise.allSettled(sources.map(([path])=>remu(path)))
+  const requests = sources.map(([path])=>remu(path))
+  if (auth.user?.role === 'admin') {
+    sources.push(['domain-routes', domains, '도메인 설정'])
+    requests.push(request('/domain-routes'))
+  }
+  const results=await Promise.allSettled(requests)
   errors.value=[]
   results.forEach((result,index)=>{
     if(result.status==='fulfilled')sources[index][1].value=result.value
@@ -55,5 +61,5 @@ onUnmounted(()=>clearInterval(timer))
     </div>
   </section>
   <PortForwardForm v-if="editor?.kind==='forward'" :rule="editor.item" :initialVM="vm" @close="editor=null" @saved="saved"/>
-  <IngressForm v-if="editor?.kind==='ingress'" kind="rules" :item="editor.item" :certificates="certificates" :protocols="protocols" :initialVM="vm" @close="editor=null" @saved="saved"/>
+  <IngressForm v-if="editor?.kind==='ingress'" kind="rules" :item="editor.item" :certificates="certificates" :domains="domains" :protocols="protocols" :initialVM="vm" @close="editor=null" @saved="saved"/>
 </template>

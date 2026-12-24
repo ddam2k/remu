@@ -1,12 +1,13 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { remu, cachedRemu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
+import { auth, request, remu, cachedRemu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
 import ResourceShare from '../components/ResourceShare.vue'
 import IngressForm from '../components/IngressForm.vue'
 import { useRoute } from 'vue-router'
 
 const cachedRules=cachedRemu('ingresses'),cachedCertificates=cachedRemu('ingress-certificates')
 const rules = ref(cachedRules??[]), certificates = ref(cachedCertificates??[])
+const domains = ref({ routes: {}, ports: {}, ingress_port: 0, automation: false })
 const route = useRoute()
 const tab = ref(route.query.kind==='certificate'?'certificates':'rules'), editor = ref(null)
 const visibleRules=computed(()=>rules.value.filter(item=>matchesOwnership(item)&&(!route.query.resource||item.name===route.query.resource)))
@@ -27,6 +28,12 @@ const used = name => rules.value.filter(rule => rule.certificate === name)
 
 function endpoint(rule) {
   if (!rule.domain) return '—'
+  const policy = domains.value.routes[rule.domain]
+  const portNumber = domains.value.ports[rule.domain] || domains.value.ingress_port
+  if (policy && policy.certificate_mode !== 'off' && !rule.certificate && rule.external_port === portNumber) {
+    const scheme = policy.certificate_mode === 'none' ? 'http' : 'https'
+    return `${scheme}://${rule.domain}${rule.path}`
+  }
   const protocol = rule.certificate ? 'https' : 'http'
   const port = rule.external_port === (rule.certificate ? 443 : 80) ? '' : `:${rule.external_port}`
   return `${protocol}://${rule.domain}${port}${rule.path}`
@@ -44,6 +51,7 @@ async function load() {
   refreshing.value = true
   try {
     const results = await Promise.allSettled([
+      auth.user?.role === 'admin' && request('/domain-routes').then(value => { domains.value = value }),
       remu(resources.rules).then(value=>{rules.value=value}).finally(()=>{ready.value.rules=true}),
       remu(resources.certificates).then(value=>{certificates.value=value}).finally(()=>{ready.value.certificates=true}),
     ])
@@ -71,6 +79,15 @@ async function remove(kind, name) {
   actionError.value = ''
   try {
     await remu(resource(kind, name), { method: 'DELETE' })
+    const rule = rules.value.find(item => item.name === name)
+    const policy = domains.value.routes[rule?.domain]
+    if (kind === 'rules' && policy && policy.certificate_mode !== 'off' &&
+        rule.external_port === (domains.value.ports[rule.domain] || domains.value.ingress_port) &&
+        !rules.value.some(item => item.name !== name && item.domain === rule.domain && item.external_port === rule.external_port)) {
+      await request('/domain-routes', { method: 'PUT', body: {
+        domain: rule.domain, revision: policy.revision, http_mode: 'serve', certificate_mode: 'off',
+      } })
+    }
     await load()
   } catch (error) {
     actionError.value = error.message
@@ -167,7 +184,7 @@ onUnmounted(() => clearInterval(timer))
   </section>
 
   <IngressForm
-    v-if="editor" :kind="editor.kind" :item="editor.item" :certificates="certificates" :protocols="protocols"
+    v-if="editor" :kind="editor.kind" :item="editor.item" :domains="domains" :certificates="certificates" :protocols="protocols"
     @close="editor = null" @saved="saved"
   />
 </template>
