@@ -2,6 +2,8 @@
 
 CUDA Driver API의 일부를 REMu VM에서 실행할 수 있다. 기존 DXG VirtIO 장치와 게스트 커널 모듈을 사용하며, VM을 실행하는 Linux 호스트의 네이티브 CUDA 드라이버가 GPU 작업을 수행한다.
 
+신규 API, 모델 호환성, 성능 및 GPU 스냅샷 관련 개선 과제는 [CUDA 개발 TODO](cuda-todo.md)를 참고한다.
+
 ```mermaid
 flowchart LR
     A[Linux VM CUDA 애플리케이션] --> B[게스트 libcuda.so.1]
