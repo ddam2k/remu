@@ -12,4 +12,3 @@ export function proxyLabel(node) {
 export function cudaVersion(version) {
   return version ? `${Math.floor(version / 1000)}.${Math.floor(version % 1000 / 10)}` : '—'
 }
-
