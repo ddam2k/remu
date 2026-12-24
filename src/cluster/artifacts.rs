@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     api::Boot,
-    server::artifacts::{Artifact, CHUNK, Size, Skip, SnapshotTemplate},
+    server::artifacts::{Artifact, CHUNK, Size, Skip, SnapshotTemplate, disk_artifact},
 };
 
 fn accepted(reply: &NodeReply, operation: &str) -> Result<()> {
@@ -47,6 +47,11 @@ impl Controller {
             &mut boot.seed,
             &mut boot.bios,
         ] {
+            // Only reuse immutable artifacts. Mutable paths still need to be
+            // imported, even on the same node, to freeze the template.
+            if source.name == target.name && disk_artifact(path).is_some() {
+                continue;
+            }
             if !path.is_empty() && !crate::rbd::is_uri(path) {
                 *path = self.copy_artifact(source, target, path).await?.path;
             }
