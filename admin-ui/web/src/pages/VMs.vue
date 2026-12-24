@@ -1,6 +1,6 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { inject, computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { routerViewLocationKey, useRouter } from 'vue-router'
 import { auth, remu, cachedRemu, groupAccess, canCreate, canResource, matchesOwnership, resourceLabel } from '../api'
 import { bytes, guestMemory, rawDisk } from '../vmMetrics'
 import { abnormalVM, canVMAction, vmActionLabels, vmStateLabel, vmStates } from '../vmOperations'
@@ -9,7 +9,7 @@ import VMArchiveDialog from '../components/VMArchiveDialog.vue'
 import ContainerVMCreate from '../components/ContainerVMCreate.vue'
 import UsageMeter from '../components/UsageMeter.vue'
 
-const route = useRoute(), router = useRouter()
+const route = inject(routerViewLocationKey), router = useRouter()
 const cached = cachedRemu('vms')
 const vms = ref(cached ?? []), loadError = ref(''), actionError = ref(''), notice = ref('')
 const loading = ref(cached === undefined), refreshing = ref(false)
@@ -19,14 +19,14 @@ const defaults = ['cpu', 'memory']
 const extraColumns = [['type','타입'],['vcpu','vCPU'],['cpu','CPU 사용률'],['memory','게스트 메모리'],['host','호스트 상주 RAM'],['disk','RAW 디스크'],['network','RX / TX']]
 function queryField(key, fallback = '') {
   return computed({
-    get: () => String(route.query[key] ?? fallback),
-    set: value => router.replace({ query: { ...route.query, [key]: value || undefined } }),
+    get: () => String(route.value.query[key] ?? fallback),
+    set: value => router.replace({ query: { ...route.value.query, [key]: value || undefined } }),
   })
 }
 const search = queryField('q'), state = queryField('state'), node = queryField('node'), sort = queryField('sort','name'), direction = queryField('order','asc')
 const columns = computed({
-  get: () => route.query.columns === undefined ? defaults : String(route.query.columns).split(','),
-  set: value => router.replace({query:{...route.query,columns:value.join(',')}}),
+  get: () => route.value.query.columns === undefined ? defaults : String(route.value.query.columns).split(','),
+  set: value => router.replace({query:{...route.value.query,columns:value.join(',')}}),
 })
 const shown = key => columns.value.includes(key)
 const nodes = computed(() => [...new Set(vms.value.map(v=>v.node).filter(Boolean))].sort())
@@ -56,9 +56,9 @@ function toggleAll(event) {
 }
 watch([search,state,node,()=>groupAccess.ownership],()=>{selected.value=[]})
 const available = (vm,action) => !pending.value.has(vm.id) && !submitted.value.has(vm.id) && canVMAction(vm,action)
-const detail = (vm, tab) => ({path:'/vms/'+encodeURIComponent(vm.id),query:{tab,back:route.fullPath}})
+const detail = (vm, tab) => ({path:'/vms/'+encodeURIComponent(vm.id),query:{tab,back:route.value.fullPath}})
 const sortable = (key) => {
-  router.replace({query:{...route.query,sort:key,order:sort.value===key&&direction.value==='asc'?'desc':'asc'}})
+  router.replace({query:{...route.value.query,sort:key,order:sort.value===key&&direction.value==='asc'?'desc':'asc'}})
 }
 const sortMark = key => sort.value===key?(direction.value==='asc'?' ↑':' ↓'):''
 let timer, loadRound=0

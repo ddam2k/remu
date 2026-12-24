@@ -1,4 +1,5 @@
 <script setup>
+import EditorDialog from '../components/EditorDialog.vue'
 import { computed, onMounted, ref } from 'vue'
 import { auth, request, cachedRequest } from '../api'
 
@@ -146,25 +147,15 @@ async function copyKey() {
     </div>
   </section>
 
-  <div v-if="editor" class="modal-backdrop" @click.self="closeEditor" @keydown.esc="closeEditor">
-    <form class="modal" role="dialog" aria-modal="true" aria-labelledby="ssh-key-editor-title" @submit.prevent="save">
-      <div class="panel-head">
-        <h2 id="ssh-key-editor-title">{{ editorLabels[editor.mode].title }}</h2>
-        <button type="button" class="icon-button" aria-label="닫기" :disabled="busy" @click="closeEditor">×</button>
-      </div>
+  <EditorDialog v-if="editor" :title="editorLabels[editor.mode].title" :submit-label="editorLabels[editor.mode].submit"
+    :busy="busy" :error="formError" @close="closeEditor" @submit="save">
       <label>이름<input v-model.trim="editor.name" required maxlength="80" :disabled="busy"></label>
       <label v-if="editor.mode === 'register'">공개키 (.pub)
         <textarea v-model.trim="editor.publicKey" class="mono" rows="4" required maxlength="16384" spellcheck="false"
           placeholder="ssh-ed25519 AAAA…" :disabled="busy"></textarea>
       </label>
       <p v-if="editor.mode === 'generate'" class="muted">Ed25519 공개키를 등록하고 개인키를 OpenSSH 파일로 다운로드합니다. 개인키는 생성할 때 한 번 받을 수 있습니다.</p>
-      <p v-if="formError" class="error-banner" role="alert">{{ formError }}</p>
-      <div class="actions end">
-        <button type="button" class="button" :disabled="busy" @click="closeEditor">취소</button>
-        <button class="primary" :disabled="busy">{{ editorLabels[editor.mode].submit }}</button>
-      </div>
-    </form>
-  </div>
+  </EditorDialog>
   <div v-if="viewing" class="modal-backdrop" @click.self="viewing = null" @keydown.esc="viewing = null">
     <section class="modal" role="dialog" aria-modal="true" aria-labelledby="ssh-key-view-title">
       <div class="panel-head">

@@ -1,4 +1,5 @@
 <script setup>
+import EditorDialog from '../components/EditorDialog.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { auth, remu, cachedRemu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
@@ -56,7 +57,7 @@ async function scaleGroup(){
   busy.value=true;error.value='';notice.value=''
   try{
     await remu(`service-groups/${encodeURIComponent(id.value)}/scale`,{method:'PUT',body:{replicas:Number(replicaTarget.value)}})
-    replicaDraft.value=null;notice.value='목표 리플리카 수를 변경했습니다.';await load()
+    dialog.value='';replicaDraft.value=null;notice.value='목표 리플리카 수를 변경했습니다.';await load()
   }catch(e){error.value=e.message}finally{busy.value=false}
 }
 const resourceValue=(value,key)=>{
@@ -81,6 +82,8 @@ async function load(){
   error.value=results.find(result=>result.status==='rejected')?.reason.message||''
 }
 function open(mode) {
+  error.value = ''
+  if (mode === 'scale') replicaDraft.value = null
   dialog.value = mode
   notice.value = ''
   if (resource.value === 'nodes') {
@@ -132,7 +135,8 @@ onUnmounted(()=>clearInterval(timer))
       <section class="panel padded">
         <div class="panel-head"><div><h2>{{detail.vm_ids ? '준비된 VM' : '리플리카'}} {{readyMembers(detail)}} / {{detail.members?.length??0}}</h2>
           <p class="muted">{{detail.vm_ids ? detail.lan + ' · TCP ' + detail.guest_port : '목표 ' + replicaRange(detail) + '대 · ' + phaseLabel(detail)}}</p></div><span :class="['badge',detail.error?'bad':detail.snapshot_phase==='ready'?'good':'neutral']">{{detail.deleting?'삭제 중':detail.error?'오류':detail.vm_ids?'기존 VM':detail.live_snapshot?'실행 상태 CoW':'콜드 부팅'}}</span></div>
-        <form v-if="!detail.vm_ids && canResource(detail,'manage')&&!detail.deleting" class="field-grid" @submit.prevent="scaleGroup"><label>목표 리플리카 수<input v-model.number="replicaTarget" type="number" :min="detail.source_vm_id ? 0 : 1" max="128" required></label><div class="actions"><button class="primary" :disabled="busy">적용</button></div><p class="muted">목표 대수를 적용하면 고정 대수로 조정합니다.</p></form>
+        <button v-if="!detail.vm_ids && canResource(detail,'manage') && !detail.deleting" class="button"
+          :disabled="busy" @click="open('scale')">목표 리플리카 수 변경</button>
         <p v-if="detail.error" class="error-banner">{{detail.error}}</p>
         <div class="kv"><div v-if="detail.source_vm_id" class="kv-row"><span>복제 원본 VM</span><RouterLink class="resource-link" :to="'/vms/'+detail.source_vm_id">{{ detail.source_vm_id }}</RouterLink></div>
         <div v-if="!detail.vm_ids" class="kv-row"><span>노드</span><strong>{{detail.source_node}}</strong></div><div class="kv-row"><span>헬스체크</span><strong>{{detail.readiness?.type==='http_get'?'HTTP GET '+detail.readiness.path:'TCP 연결'}} · {{detail.readiness?.port||detail.guest_port}}</strong></div><div v-if="detail.live_snapshot || detail.automatic_snapshot_id" class="kv-row"><span>자동 스냅샷</span><strong>{{detail.automatic_snapshot_id||'생성 대기'}}</strong></div><div v-if="detail.live_snapshot" class="kv-row"><span>RAM / Disk CoW</span><strong>{{detail.snapshot_phase==='ready'?'활성':'준비 중'}}</strong></div></div>
@@ -158,7 +162,16 @@ onUnmounted(()=>clearInterval(timer))
     <div v-else-if="resource==='nodes'" class="table-scroll"><table class="node-list-table"><thead><tr><th>노드</th><th>아키텍처</th><th>상태</th><th>CPU</th><th>메모리</th><th>호스트 디스크</th><th>GPU</th><th>VM</th><th>비정상 VM</th></tr></thead><tbody><tr v-for="item in filtered" :key="item.name" ><td><RouterLink class="resource-link" :to="detailPath(item.name)"><strong>{{item.name}}</strong></RouterLink><small>{{item.url}}</small></td><td>{{architectureLabel(nodeArchitecture(item))}}</td><td><span :class="['badge',item.state==='ready'?'good':item.state==='unreachable'?'bad':'warn']">{{item.state}}</span></td><td v-for="key in ['cpus','memory_mib','disk_bytes']" :key="key"><div v-if="item.state==='ready'" class="node-resource"><span>사용·예약 {{resourceValue(used(item,key),key)}}</span><strong>가용 {{resourceValue(item.available?.[key],key)}}</strong><small>전체 {{resourceValue(item.total?.[key],key)}}</small></div><span v-else class="muted">상태 확인 불가</span></td><td><template v-if="cudaDevices(item).length"><strong v-for="(gpu,index) in cudaDevices(item)" :key="index">{{gpu.name}}<small>{{bytes(gpu.total_memory_bytes)}}{{gpu.integrated?' · 공유 메모리':''}}</small></strong></template><template v-if="item.gpu_devices?.length||!proxyLabel(item)"><strong>{{item.gpu_devices?.filter(gpu=>gpu.available).length||0}} / {{item.gpu_devices?.length||0}}</strong><small>PCI GPU 가용 / 전체</small></template><small v-if="proxyLabel(item)">{{proxyLabel(item)}} · {{item.dxg_proxy_available?'사용 가능':'사용 불가'}}</small></td><td><RouterLink class="resource-link" :to="{path:'/vms',query:{node:item.name}}"><strong>{{vmsKnown?(vmCounts.get(item.name)?.total||0):'—'}}</strong><small>실행 중 {{item.active_vms}}</small></RouterLink></td><td><RouterLink :to="{path:'/vms',query:{node:item.name,state:'abnormal'}}"><span :class="['badge',(vmCounts.get(item.name)?.abnormal||0)>0?'bad':'good']">{{vmsKnown?(vmCounts.get(item.name)?.abnormal||0):'—'}}</span></RouterLink></td></tr></tbody></table><p class="node-list-note">사용·예약 = 전체 − VM 배치 가능량입니다. VM 수에는 중지된 VM 기록도 포함합니다. 비정상 VM은 실패 상태 또는 실행 중 노드 연결이 끊긴 VM입니다.</p></div>
     <div v-else-if="resource==='service-groups'" class="table-scroll"><table><thead><tr><th>이름</th><th>노드</th><th>VM (준비 / 목표)</th><th>구성</th><th>상태</th></tr></thead><tbody><tr v-for="item in filtered" :key="item.name" ><td><RouterLink class="resource-link" :to="detailPath(item.name)"><strong>{{item.display_name||item.name}}</strong></RouterLink><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td>{{item.vm_ids ? [...new Set(item.members.map(m=>m.node))].join(', ') : item.source_node}}</td><td>{{readyMembers(item)}} / {{replicaRange(item)}}</td><td>{{item.vm_ids?'기존 VM':item.live_snapshot?'실행 상태 CoW':item.source_vm_id?'VM 복제':'콜드 부팅'}}</td><td><span :class="['badge',item.error?'bad':readyMembers(item)>0?'good':'neutral']">{{item.deleting?'삭제 중':item.error?'오류':phaseLabel(item)}}</span></td></tr></tbody></table></div>
     <RouterLink v-else v-for="item in filtered" :key="item[c.id]" class="list-row" :to="detailPath(item[c.id])"><span class="row-title">{{item.display_name||item[c.id]}}<small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small><small>{{item.url||item.cidr||item.protocol||item.lan||item.owner_node||''}}</small></span><span :class="['badge',item.state==='ready'||item.gateway_ready?'good':item.error?'bad':'neutral']">{{item.state|| (item.deleting?'deleting':item.error?'error':'상세 보기')}}</span></RouterLink></section>
-  <ResourceRegistration v-if="dialog && resource !== 'nodes'" :resource="resource" :title="c.title"
+  <EditorDialog v-if="dialog === 'scale'" title="목표 리플리카 수 변경" :error="error" :busy="busy"
+    submit-label="적용" @close="dialog = ''; error = ''" @submit="scaleGroup">
+    <label>목표 리플리카 수<input v-model.number="replicaTarget" type="number" :min="detail.source_vm_id ? 0 : 1" max="128" required></label>
+    <p class="muted">목표 대수를 적용하면 고정 대수로 조정합니다.</p>
+  </EditorDialog>
+  <ResourceRegistration v-else-if="dialog && resource !== 'nodes'" :resource="resource" :title="c.title"
     :initial="dialog === 'edit' ? detail : null" @close="dialog = ''" @saved="saved" />
-  <div v-else-if="dialog" class="modal-backdrop" @click.self="dialog=''" @keydown.esc="dialog=''" tabindex="-1"><section class="modal"><div class="panel-head"><div><div class="eyebrow">{{dialog==='create'?'CREATE':'UPDATE'}}</div><h2>{{c.title}} {{dialog==='create'?'생성':'수정'}}</h2></div><button class="icon-button" @click="dialog=''">×</button></div><p class="muted">{{c.hint}}</p><p v-if="error" class="error-banner">{{error}}</p><label>설정 JSON<textarea v-model="draft" class="code-input" spellcheck="false" rows="16"></textarea></label><div class="actions end"><button class="button" @click="dialog=''">취소</button><button class="primary" :disabled="busy" @click="saveNode">{{busy?'처리 중…':'요청 보내기'}}</button></div></section></div>
+  <EditorDialog v-else-if="dialog" class="wide-editor" :title="c.title + (dialog === 'create' ? ' 생성' : ' 수정')"
+    :busy="busy" :error="error" submit-label="요청 보내기" @close="dialog = ''; error = ''" @submit="saveNode">
+    <p class="muted">{{ c.hint }}</p>
+    <label>설정 JSON<textarea v-model="draft" class="code-input" spellcheck="false" rows="16"></textarea></label>
+  </EditorDialog>
 </template>

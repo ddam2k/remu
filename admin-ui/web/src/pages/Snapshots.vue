@@ -1,15 +1,15 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { inject, computed, onMounted, onUnmounted, ref } from 'vue'
+import { routerViewLocationKey } from 'vue-router'
 import { remu, cachedRemu, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
 import ResourceShare from '../components/ResourceShare.vue'
 
-const route = useRoute()
+const route = inject(routerViewLocationKey)
 const cached = cachedRemu('snapshots')
 const snapshots = ref(cached ?? []), search = ref(''), selected = ref(null)
 const error = ref(''), notice = ref(''), loading = ref(cached === undefined), busy = ref(false)
 let timer, loadRound=0
-const vmFilter = computed(() => String(route.query.vm || ''))
+const vmFilter = computed(() => String(route.value.query.vm || ''))
 const filtered = computed(() => snapshots.value.filter(item => {
   if (!matchesOwnership(item)) return false
   if (vmFilter.value && item.vm_id !== vmFilter.value) return false

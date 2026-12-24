@@ -1,5 +1,6 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import EditorDialog from './EditorDialog.vue'
+import { computed, ref, watch, toRaw } from 'vue'
 import { remu } from '../api'
 import AutostartFields from './AutostartFields.vue'
 
@@ -8,7 +9,15 @@ const emit = defineEmits(['busy'])
 const path = computed(() => `vms/${encodeURIComponent(props.id)}/autostart`)
 const startup = ref(null), error = ref(''), saved = ref(false), loading = ref(false)
 
+const draft = ref(null)
+function open() {
+  error.value = ''
+  saved.value = false
+  draft.value = structuredClone(toRaw(startup.value))
+}
+
 watch(() => [props.id, props.stopped, props.unreachable], async ([, , unreachable], _, onCleanup) => {
+  draft.value = null
   startup.value = null
   error.value = ''
   saved.value = false
@@ -31,7 +40,8 @@ async function save() {
   saved.value = false
   emit('busy', true)
   try {
-    startup.value = await remu(path.value, { method: 'PUT', body: startup.value })
+    startup.value = await remu(path.value, { method: 'PUT', body: draft.value })
+    draft.value = null
     saved.value = true
   } catch (e) {
     error.value = e.message
@@ -43,22 +53,21 @@ async function save() {
 
 <template>
   <section class="panel padded">
-    <h2>자동 실행</h2>
-    <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
+    <div class="panel-head">
+      <h2>자동 실행</h2>
+      <button v-if="startup" class="button" :disabled="busy" @click="open">{{ stopped && !unreachable ? '수정' : '보기' }}</button>
+    </div>
+    <p v-if="error && !draft" class="error-banner" role="alert">{{ error }}</p>
     <p v-if="saved" class="success-banner" role="status">설정을 저장했습니다. 다음 부팅에 적용됩니다.</p>
     <p v-if="loading" class="muted">자동 실행 설정을 불러오는 중…</p>
     <p v-else-if="!startup && !error" class="muted">{{ unreachable ? 'VM 노드에 연결할 수 없습니다.' : 'VM을 중지하면 디스크의 기본 실행 설정을 확인하고 변경할 수 있습니다.' }}</p>
-    <form v-if="startup" @submit.prevent="save">
-      <fieldset :disabled="!stopped || unreachable || busy">
-        <AutostartFields v-model="startup" />
-        <div class="actions"><button class="primary" type="submit">자동 실행 저장</button></div>
-      </fieldset>
+    <template v-if="startup">
+      <p>{{ startup.enabled ? '사용' : '사용 안 함' }}</p>
       <p v-if="!stopped" class="muted">VM을 중지한 후 설정을 변경하세요.</p>
-    </form>
+    </template>
   </section>
+  <EditorDialog v-if="draft" title="자동 실행 설정" :busy="busy" :error="error"
+    :read-only="!stopped || unreachable" @close="draft = null; error = ''" @submit="save">
+    <AutostartFields v-model="draft" />
+  </EditorDialog>
 </template>
-
-<style scoped>
-fieldset { border: 0; min-width: 0; padding: 0; margin: 14px 0 0; }
-.actions { margin-top: 16px; }
-</style>

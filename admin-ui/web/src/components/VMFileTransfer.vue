@@ -1,4 +1,5 @@
 <script setup>
+import EditorDialog from './EditorDialog.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { auth, groupAccess, remu } from '../api'
 import { bytes } from '../vmMetrics'
@@ -6,6 +7,7 @@ import { bytes } from '../vmMetrics'
 const props = defineProps({ vm: { type: Object, required: true } })
 const status = ref(null), error = ref(''), loading = ref(false), changing = ref(false)
 const path = ref(''), children = ref({}), expanded = ref(new Set([''])), folderName = ref('')
+const creatingFolder = ref(false), folderBusy = ref(false)
 const input = ref(null), upload = ref(null), drag = ref(false)
 const endpoint = computed(() => 'vms/' + encodeURIComponent(props.vm.id) + '/transfer')
 const items = computed(() => children.value[path.value] || [])
@@ -73,15 +75,22 @@ async function attach(attached) {
   catch (e) { error.value = e.message }
   finally { changing.value = false }
 }
+function openFolder() {
+  folderName.value = ''
+  error.value = ''
+  creatingFolder.value = true
+}
 async function mkdir() {
   const name = folderName.value.trim()
   if (!name || name.includes('/')) return
+  folderBusy.value = true
   error.value = ''
   try {
     await remu(endpoint.value + '/files', { method: 'POST', body: { path: join(path.value, name) } })
-    folderName.value = ''
+    creatingFolder.value = false
     await list(path.value)
   } catch (e) { error.value = e.message }
+  finally { folderBusy.value = false }
 }
 function sendFile(file, folder) {
   return new Promise((resolve, reject) => {
@@ -172,7 +181,7 @@ mount -t virtiofs remu-transfer /mnt/remu-transfer</pre>
             <div class="actions">
               <input ref="input" type="file" multiple hidden @change="uploadFiles(Array.from($event.target.files));$event.target.value=''">
               <button class="primary small" :disabled="!!upload" @click="input.click()">파일 업로드</button>
-              <form class="folder-create" @submit.prevent="mkdir"><input v-model="folderName" placeholder="새 폴더 이름" aria-label="새 폴더 이름" :disabled="!!upload"><button class="button small" :disabled="!folderName.trim()||!!upload">폴더 생성</button></form>
+              <button class="button small" :disabled="!!upload" @click="openFolder">폴더 생성</button>
             </div>
           </div>
           <div v-if="upload" class="upload-progress"><span>{{upload.name}} · {{bytes(upload.loaded)}} / {{bytes(upload.size)}}</span><progress :value="upload.loaded" :max="upload.size||1"></progress></div>
@@ -195,6 +204,11 @@ mount -t virtiofs remu-transfer /mnt/remu-transfer</pre>
       </div>
     </template>
   </section>
+  <EditorDialog v-if="creatingFolder" title="폴더 생성" submit-label="생성" :busy="folderBusy" :error="error"
+    :submit-disabled="!folderName.trim()" @close="creatingFolder = false; error = ''" @submit="mkdir">
+    <p class="muted">/{{ path }}</p>
+    <label>새 폴더 이름<input v-model="folderName" required pattern="[^\/]+" title="폴더 이름에는 /를 사용할 수 없습니다."></label>
+  </EditorDialog>
 </template>
 
 <style scoped>
@@ -211,8 +225,6 @@ mount -t virtiofs remu-transfer /mnt/remu-transfer</pre>
 .file-pane.dragging { outline: 2px dashed #3872db; outline-offset: -3px; }
 .toolbar { gap: 10px; padding: 10px; flex-wrap: wrap; }
 .path { overflow-wrap: anywhere; }
-.folder-create { display: flex; gap: 6px; align-items: center; }
-.folder-create input { max-width: 140px; }
 .upload-progress { display: grid; gap: 6px; padding: 10px; }
 .upload-progress progress { width: 100%; }
 td { white-space: nowrap; }

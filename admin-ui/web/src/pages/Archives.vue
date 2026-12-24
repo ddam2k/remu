@@ -1,4 +1,5 @@
 <script setup>
+import EditorDialog from '../components/EditorDialog.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { remu } from '../api'
@@ -21,14 +22,15 @@ async function action(item, type) {
   catch (e) { error.value = e.message }
   finally { busy.value = '' }
 }
-function editMemo(item) { edit.value = item.id; memo.value = item.memo || '' }
-async function saveMemo(item) {
+function editMemo(item) { error.value = ''; edit.value = item; memo.value = item.memo || '' }
+async function saveMemo() {
+  const item = edit.value
   busy.value = item.id
   try { await remu(`archives/${item.id}`, { method:'PUT', body:{memo:memo.value} }); edit.value = null; await load() }
   catch (e) { error.value = e.message }
   finally { busy.value = '' }
 }
-onMounted(() => { load(); timer = setInterval(load, 5000) })
+onMounted(() => { load(); timer = setInterval(() => { if (!edit.value) load() }, 5000) })
 onUnmounted(() => clearInterval(timer))
 </script>
 
@@ -44,13 +46,16 @@ onUnmounted(() => clearInterval(timer))
         <td><strong>{{ item.name }}</strong><small class="mono">{{ item.vm_id }}</small></td>
         <td><span :class="['badge', item.error?'bad':['complete','restored'].includes(item.state)?'good':'warn']">{{ item.error ? '오류' : labels[item.state] || item.state }}</span><small v-if="item.error" class="error-banner">{{ item.error }}</small></td>
         <td>{{ item.node }}</td><td>{{ new Date(item.created_at).toLocaleString('ko-KR') }}</td><td>{{ bytes(item.size_bytes) }}</td><td>{{ item.snapshot_count }}</td>
-        <td><template v-if="edit === item.id"><textarea v-model="memo" rows="3" maxlength="4096"></textarea><div class="actions"><button class="button small" @click="edit=null">취소</button><button class="primary small" :disabled="busy===item.id" @click="saveMemo(item)">저장</button></div></template><template v-else><div class="archive-memo">{{ item.memo || '—' }}</div><button class="button small" @click="editMemo(item)">메모 수정</button></template></td>
+        <td><div class="archive-memo">{{ item.memo || '—' }}</div><button class="button small" @click="editMemo(item)">메모 수정</button></td>
         <td><div class="actions"><button v-if="item.state==='complete'" class="primary small" :disabled="busy===item.id" @click="action(item,'restore')">복원</button><button v-if="['backing_up','cleanup','restoring'].includes(item.state)" class="button small" :disabled="busy===item.id" @click="action(item,'retry')">작업 재개</button><RouterLink v-if="item.state==='restored' || item.state==='failed'" :to="`/vms/${item.vm_id}`" class="button small">VM 보기</RouterLink></div></td>
       </tr>
     </tbody></table></div>
   </section>
+  <EditorDialog v-if="edit" :title="edit.name + ' 메모 수정'" :busy="!!busy" :error="error"
+    @close="edit = null" @submit="saveMemo">
+    <label>메모<textarea v-model="memo" rows="4" maxlength="4096"></textarea></label>
+  </EditorDialog>
 </template>
 <style scoped>
 .archive-memo { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 24rem; margin-bottom: 6px; }
-textarea { min-width: 12rem; }
 </style>

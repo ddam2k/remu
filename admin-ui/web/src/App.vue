@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { auth, request, groupAccess, loadGroups, finishGroupChoice } from './api'
 import AccountMenu from './components/AccountMenu.vue'
@@ -57,7 +57,13 @@ const activeNav = computed(() => {
 })
 const isNavActive = item => activeNav.value?.[0]===item[0]
 const breadcrumbDetail = computed(() => route.path==='/vms/new'?'VM 생성':route.params.id?'상세':null)
-const routeKey = computed(() => route.path+'|'+(route.path==='/vms/new'?'creation':groupAccess.selected))
+const creatingVM = computed(() => route.path === '/vms/new')
+// Keep the originating page mounted while the creation wizard is open.
+const pageRoute = shallowRef(router.resolve('/vms'))
+watch(router.currentRoute, current => {
+  if (current.path !== '/vms/new') pageRoute.value = current
+}, { immediate: true })
+const routeKey = computed(() => pageRoute.value.path + '|' + groupAccess.selected)
 const scrollPositions = new Map()
 watch(() => route.fullPath, () => {
   error.value = ''
@@ -194,7 +200,8 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
               </div>
             </section>
           </div>
-          <RouterView :key="routeKey" />
+          <RouterView :route="pageRoute" :key="routeKey" />
+          <RouterView v-if="creatingVM" key="vm-create" />
         </div>
       </div>
     </main>

@@ -1,4 +1,5 @@
 <script setup>
+import EditorDialog from './EditorDialog.vue'
 import { computed, onMounted, ref } from 'vue'
 import { groupAccess, remu, canResource } from '../api'
 import { bytes } from '../vmMetrics'
@@ -7,6 +8,16 @@ const props = defineProps({ vm: {type:Object, required:true} })
 const vmPath = computed(() => `vms/${encodeURIComponent(props.vm.id)}`)
 const disks = ref([]), raw = ref([]), rbd = ref([]), agent = ref(null), session = ref(null), ingresses = ref([])
 const kind = ref('raw'), name = ref(''), selected = ref(''), user = ref('developer'), port = ref(8080)
+const editor = ref('')
+function open(mode) {
+  error.value = ''
+  editor.value = mode
+  kind.value = 'raw'
+  name.value = ''
+  selected.value = readyDisks.value[0]?.id || ''
+  user.value = 'developer'
+  port.value = 8080
+}
 const password = ref(''), error = ref(''), busy = ref(false), loading = ref(false)
 const allowed = computed(() => props.vm.state === 'running' && !props.vm.unreachable && canResource(props.vm,'manage'))
 const volumeOptions = computed(() => groupAccess.enabled && groupAccess.groups.some(group => group.id===props.vm.group_id)
@@ -37,7 +48,7 @@ async function load() {
 
 async function action(fn) {
   busy.value=true;error.value=''
-  try { await fn(); await load() } catch(e){error.value=e.message} finally{busy.value=false}
+  try { await fn(); editor.value=''; await load() } catch(e){error.value=e.message} finally{busy.value=false}
 }
 function attach(volume={kind:kind.value,name:name.value}) {
   return action(async()=>{const result=await remu(vmPath.value+'/hotplug',{method:'POST',body:volume});name.value='';if(!result.guest_ready)error.value=result.error||'게스트 장치 인식 대기'})
@@ -65,13 +76,9 @@ onMounted(load)
   <div class="grid-two">
     <section class="panel padded">
       <div class="panel-head"><div><h2>연결 디스크</h2><p class="muted">실행 중 연결한 관리형 데이터 디스크입니다.</p></div><button class="button small" :disabled="busy||loading" @click="load">새로고침</button></div>
-      <p v-if="error" class="error-banner" role="alert">{{error}}</p>
+      <p v-if="error && !editor" class="error-banner" role="alert">{{error}}</p>
       <p><span :class="['badge',agent?'good':'warn']">{{agent?'Guest Agent 연결됨':'Guest Agent 연결 대기'}}</span></p>
-      <form class="field-grid" @submit.prevent="attach()">
-        <label>종류<select v-model="kind" @change="name=''"><option value="raw">RAW (현재 노드)</option><option value="rbd">RBD</option></select></label>
-        <label>볼륨<select v-model="name" required><option value="">디스크 선택</option><option v-for="v in volumes" :key="v.name" :value="v.name">{{v.display_name||v.name}} · {{bytes(v.size_bytes)}}</option></select></label>
-        <div class="actions"><button class="primary" :disabled="busy||!allowed||!agent||!name">연결</button></div>
-      </form>
+      <button class="button" :disabled="busy || !allowed || !agent" @click="open('attach')">디스크 연결</button>
       <p v-if="!disks.length" class="muted">동적으로 연결된 디스크가 없습니다.</p>
       <div v-for="d in disks" :key="d.id" class="list-row">
         <div class="row-title">{{d.volume.name}} <small>{{d.volume.kind.toUpperCase()}} · 슬롯 {{d.slot??'대기'}} · {{d.guest_ready?'게스트 준비됨':'예약 유지'}}</small><small v-if="d.error" class="error">{{d.error}}</small></div>
@@ -85,12 +92,8 @@ onMounted(load)
       <h2>code-server 개발 환경</h2>
       <p class="muted">code-server와 workspace가 준비된 ext4 개발 디스크를 연결하세요. 게스트의 비특권 계정으로 실행됩니다.</p>
       <p><span :class="['badge',session?.ready?'good':'neutral']">{{session?.ready?'접속 준비됨':session?.running?'시작 중':'중지됨'}}</span></p>
-      <form v-if="!session?.running && session?.slot==null" class="field-grid" @submit.prevent="start">
-        <label class="wide">개발 디스크<select v-model="selected" required><option value="">디스크 선택</option><option v-for="disk in readyDisks" :key="disk.id" :value="disk.id">{{disk.volume.name}}</option></select></label>
-        <label>게스트 사용자<input v-model.trim="user" required autocomplete="off"></label>
-        <label>게스트 포트<input v-model.number="port" required type="number" min="1024" max="65535"></label>
-        <button class="primary" :disabled="busy||!allowed||!agent||!selected">개발 서버 시작</button>
-      </form>
+      <button v-if="!session?.running && session?.slot==null" class="button"
+        :disabled="busy || !allowed || !agent" @click="open('start')">개발 서버 시작</button>
       <template v-else>
         <p>게스트 포트 {{session?.port??port}}. 인그레스의 HTTPS 규칙을 이 VM 및 포트에 연결해 접속합니다.</p>
         <label v-if="password">접속 암호<input :value="password" readonly type="text" autocomplete="off"></label>
@@ -98,4 +101,17 @@ onMounted(load)
       </template>
     </section>
   </div>
+  <EditorDialog v-if="editor === 'attach'" title="디스크 연결" submit-label="연결" :error="error" :busy="busy"
+    :submit-disabled="!allowed || !agent || !name" @close="editor = ''; error = ''" @submit="attach()">
+        <label>종류<select v-model="kind" @change="name=''"><option value="raw">RAW (현재 노드)</option><option value="rbd">RBD</option></select></label>
+        <label>볼륨<select v-model="name" required><option value="">디스크 선택</option><option v-for="v in volumes" :key="v.name" :value="v.name">{{v.display_name||v.name}} · {{bytes(v.size_bytes)}}</option></select></label>
+  </EditorDialog>
+  <EditorDialog v-if="editor === 'start'" title="개발 서버 시작" submit-label="시작" :error="error" :busy="busy"
+    :submit-disabled="!allowed || !agent || !selected" @close="editor = ''; error = ''" @submit="start">
+    <div class="field-grid">
+        <label class="wide">개발 디스크<select v-model="selected" required><option value="">디스크 선택</option><option v-for="disk in readyDisks" :key="disk.id" :value="disk.id">{{disk.volume.name}}</option></select></label>
+        <label>게스트 사용자<input v-model.trim="user" required autocomplete="off"></label>
+        <label>게스트 포트<input v-model.number="port" required type="number" min="1024" max="65535"></label>
+    </div>
+  </EditorDialog>
 </template>

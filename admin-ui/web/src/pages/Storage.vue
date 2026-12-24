@@ -1,5 +1,6 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import EditorDialog from '../components/EditorDialog.vue'
+import { inject, computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { auth, remu, request, cachedRemu, cachedRequest, groupAccess, canCreate, canResource, resourceLabel, matchesOwnership } from '../api'
 import { isoUpload, isoUploadBusy, uploadIso } from '../isoUpload'
 import { qcow2Import, qcow2ImportBusy, startQCOW2Import, qcow2ImportBytes } from '../qcow2Import'
@@ -11,11 +12,11 @@ import ResourceShare from '../components/ResourceShare.vue'
 import QuotaSummary from '../components/QuotaSummary.vue'
 import PublicationPreview from '../components/PublicationPreview.vue'
 import { useSnapshotDemand } from '../snapshotDemand'
-import { useRoute, useRouter } from 'vue-router'
+import { routerViewLocationKey, useRouter } from 'vue-router'
 
-const route = useRoute(), router=useRouter()
+const route = inject(routerViewLocationKey), router=useRouter()
 const cachedNodes=cachedRemu('nodes'), nodesReady=ref(cachedNodes!==undefined)
-const nodes = ref(cachedNodes??[]), status = ref(cachedRemu('cluster/status')??null), node = ref(String(route.query.node||qcow2Import.value?.node||nodes.value[0]?.name||''))
+const nodes = ref(cachedNodes??[]), status = ref(cachedRemu('cluster/status')??null), node = ref(String(route.value.query.node||qcow2Import.value?.node||nodes.value[0]?.name||''))
 const selectedStorageNode=computed(()=>nodes.value.find(item=>item.name===node.value))
 const cachedRaw = node.value ? cachedRemu(`storage/raw/${encodeURIComponent(node.value)}`) : undefined
 const cachedRbd = cachedRemu('storage/rbd'), cachedShares = cachedRemu('storage/cephfs'), cachedIso = cachedRemu('storage/iso')
@@ -27,18 +28,21 @@ const attachments = ref(cachedRemu('storage/attachments')??[]), attachmentError 
 let attachmentTimer, attachmentRequest
 let inventoryRound=0,rawRound=0
 const listRounds={}
-const tab = ref(['raw','rbd','cephfs','iso','artifact'].includes(route.query.kind)?route.query.kind:'raw')
-watch(()=>route.query.kind,kind=>{if(['raw','rbd','cephfs','iso','artifact'].includes(kind))tab.value=kind;else if(!kind)tab.value='raw'})
-watch(()=>route.query.node,value=>{if(value)node.value=String(value)})
-const search=computed({get:()=>String(route.query.q||''),set:value=>router.replace({query:{...route.query,q:value||undefined}})})
-const visibleItems=(items,kind)=>items.filter(item=>(route.query.vm||matchesOwnership(item))&&
-  (!route.query.resource||item.id===route.query.resource||item.name===route.query.resource||`${node.value}/${item.name}`===route.query.resource)&&
-  (!route.query.vm||attachedVMs(kind,kind==='rbd'?item.uri:kind==='cephfs'?item.export:item.path)?.some(attachment=>attachment.vm_id===route.query.vm))&&
+const tab = ref(['raw','rbd','cephfs','iso','artifact'].includes(route.value.query.kind)?route.value.query.kind:'raw')
+watch(()=>route.value.query.kind,kind=>{if(['raw','rbd','cephfs','iso','artifact'].includes(kind))tab.value=kind;else if(!kind)tab.value='raw'})
+watch(()=>route.value.query.node,value=>{if(value)node.value=String(value)})
+const search=computed({get:()=>String(route.value.query.q||''),set:value=>router.replace({query:{...route.value.query,q:value||undefined}})})
+const visibleItems=(items,kind)=>items.filter(item=>(route.value.query.vm||matchesOwnership(item))&&
+  (!route.value.query.resource||item.id===route.value.query.resource||item.name===route.value.query.resource||`${node.value}/${item.name}`===route.value.query.resource)&&
+  (!route.value.query.vm||attachedVMs(kind,kind==='rbd'?item.uri:kind==='cephfs'?item.export:item.path)?.some(attachment=>attachment.vm_id===route.value.query.vm))&&
   [item.display_name,item.name,item.path,item.uri,item.export].some(value=>String(value||'').toLowerCase().includes(search.value.toLowerCase())))
 const storageTabs = computed(()=>[['raw', 'RAW'], ['rbd', 'RBD'], ['cephfs', 'CephFS'], ['iso', 'ISO'], ...(groupAccess.enabled?[['artifact','부팅 아티팩트']]:[])])
-const artifacts=ref(cachedRequest('/resources/artifacts',{headers:groupAccess.selected?{'X-Remu-View-Group':groupAccess.selected}:{}})??[]), artifactMembers=ref([]), artifactQuota=ref(null), artifactDraft=ref({name:'',node:'',path:'',size_bytes:0,group_id:groupAccess.selected,owner_id:'',visibility:'private'})
+const registeringArtifact = ref(false)
+const artifacts=ref(cachedRequest('/resources/artifacts',{headers:groupAccess.selected?{'X-Remu-View-Group':groupAccess.selected}:{}})??[])
+const artifactMembers=ref([]), artifactQuota=ref(null), artifactDraft=ref(null)
 async function loadArtifacts(){if(!groupAccess.enabled)return;try{artifacts.value=await request('/resources/artifacts',{headers:groupAccess.selected?{'X-Remu-View-Group':groupAccess.selected}:{}});listErrors.value.artifact=''}catch(e){listErrors.value.artifact=e.message}}
 async function loadArtifactMembers(){
+  createError.value = ''
   artifactDraft.value.owner_id='';artifactMembers.value=[];artifactQuota.value=null
   const group=artifactDraft.value.group_id
   if(!group)return
@@ -46,9 +50,24 @@ async function loadArtifactMembers(){
     const path=`/groups/${encodeURIComponent(group)}`
     const [members,quota]=await Promise.all([request(path+'/members'),request(path+'/quota')])
     if(artifactDraft.value.group_id===group){artifactMembers.value=members;artifactQuota.value=quota}
-  }catch(e){if(artifactDraft.value.group_id===group)error.value=e.message}
+  }catch(e){if(artifactDraft.value.group_id===group)createError.value=e.message}
 }
-async function registerArtifact(){busy.value=true;error.value='';try{await request('/resources/artifacts',{method:'POST',body:artifactDraft.value});await loadArtifacts();artifactDraft.value.name='';artifactDraft.value.path='';notice.value='부팅 아티팩트를 등록했습니다.'}catch(e){error.value=e.message}finally{busy.value=false}}
+function openArtifact() {
+  artifactDraft.value = { name:'', node:'', path:'', size_bytes:0, group_id:groupAccess.selected, owner_id:'', visibility:'private' }
+  registeringArtifact.value = true
+  loadArtifactMembers()
+}
+async function registerArtifact() {
+  busy.value = true
+  createError.value = ''
+  try {
+    await request('/resources/artifacts', { method:'POST', body:artifactDraft.value })
+    registeringArtifact.value = false
+    notice.value = '부팅 아티팩트를 등록했습니다.'
+    await loadArtifacts()
+  } catch (e) { createError.value = e.message }
+  finally { busy.value = false }
+}
 async function deleteArtifact(item){if(!confirm(`${item.display_name} 부팅 아티팩트를 삭제할까요?`))return;busy.value=true;try{await request(`/resources/artifacts/${item.id}`,{method:'DELETE'});await loadArtifacts()}catch(e){error.value=e.message}finally{busy.value=false}}
 const resizing = ref(null), newSize = ref(8)
 const createDialog = ref(null), creation = ref(''), createError = ref('')
@@ -219,7 +238,6 @@ watch([creation, overlayType], ([kind, type]) => {
 })
 onMounted(() => {
   loadArtifacts()
-  if(auth.user?.role==='admin'&&artifactDraft.value.group_id)loadArtifactMembers().catch(e=>{error.value=e.message})
   load()
   loadIso()
   loadAttachments()
@@ -323,13 +341,21 @@ function minimumResizeSize(item) {
   return item.overlay_base ? Math.floor(current) + 1 : Math.ceil(current)
 }
 function beginResize(kind, item) {
+  createError.value = ''
   resizing.value = { kind, item }
   newSize.value = minimumResizeSize(item)
 }
-function resize() {
+async function resize() {
   const { kind, item } = resizing.value
-  change(() => remu(path(kind, item.name), { method: 'PUT', body: { size_gib: Number(newSize.value) } }), `${item.name} 확장 완료`)
-  resizing.value = null
+  busy.value = true
+  createError.value = ''
+  try {
+    await remu(path(kind, item.name), { method: 'PUT', body: { size_gib: Number(newSize.value) } })
+    resizing.value = null
+    notice.value = `${item.name} 확장 완료`
+    await Promise.all([load(true), loadRaw(true), loadAttachments()])
+  } catch (e) { createError.value = e.message }
+  finally { busy.value = false }
 }
 function remove(kind, item) {
   if (!window.confirm(`${item.name}을(를) 삭제할까요? 저장된 데이터는 복구할 수 없습니다.`)) return
@@ -415,7 +441,11 @@ function removeIso(item) {
     <p class="storage-description"><code>remu-share</code> 파일시스템에 VM용 하위 폴더를 만듭니다. VM 내부의 VirtIO-fs 태그는 <code>remu-share</code>입니다.</p>
     <div v-if="!visibleItems(shares,'cephfs').length" class="empty">관리형 공유 폴더가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>지원 아키텍처</th><th>VM 할당 값</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(shares,'cephfs')" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td>{{volumeArchitectureLabel(item,'cephfs')}}</td><td class="mono">{{ item.export }}</td><td><StorageVMs :items="attachedVMs('cephfs', item.export)" /></td><td><div class="actions"><ResourceShare kind="cephfs" :item="item" @changed="load" /><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'cephfs',share:item.export})">새 VM에 연결</RouterLink><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('cephfs',item)">삭제</button></div></td></tr></tbody></table></div>
   </section>
-  <section v-if="groupAccess.enabled" v-show="tab==='artifact'" class="panel padded"><h2>부팅 아티팩트</h2><form v-if="auth.user?.role==='admin'" class="field-grid" @submit.prevent="registerArtifact"><label>이름<input v-model="artifactDraft.name" required></label><label>노드<select v-model="artifactDraft.node" required><option value="">노드 선택</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label><label>원본 파일 경로<input v-model="artifactDraft.path" required placeholder="/srv/remu/vmlinuz"></label><label>용량 (바이트)<input v-model.number="artifactDraft.size_bytes" type="number" min="1" required></label><label>소유 그룹<select v-model="artifactDraft.group_id" :disabled="!!groupAccess.selected" required @change="loadArtifactMembers"><option value="">그룹 선택</option><option v-for="g in groupAccess.groups" :key="g.id" :value="g.id">{{g.name}}</option></select></label><label>공개 범위<select v-model="artifactDraft.visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label><label>소유자<select v-model="artifactDraft.owner_id" required><option value="">멤버 선택</option><option v-for="m in artifactMembers" :key="m.user_id" :value="m.user_id">{{m.user_id}}</option></select></label><QuotaSummary class="wide" :quota="artifactQuota" :requested="{cpus:0,memory_mib:0,disk_bytes:artifactDraft.size_bytes,vms:0}"/><PublicationPreview :name="artifactDraft.name" :visibility="artifactDraft.visibility"/><button class="primary" :disabled="busy">등록</button></form><div class="table-scroll"><table><thead><tr><th>이름</th><th>경로</th><th>노드</th><th>용량</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(artifacts,'artifact')" :key="item.id"><td>{{item.display_name}}<small>{{resourceLabel(item)}}</small></td><td class="mono">{{item.path||'—'}}</td><td>{{item.node||'—'}}</td><td>{{item.size_bytes}}</td><td><div class="actions"><ResourceShare kind="artifact" :item="item" @changed="loadArtifacts"/><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="deleteArtifact(item)">삭제</button></div></td></tr></tbody></table></div></section>
+  <section v-if="groupAccess.enabled" v-show="tab==='artifact'" class="panel padded"><div class="panel-head">
+    <h2>부팅 아티팩트</h2>
+    <button v-if="auth.user?.role==='admin'" class="primary" :disabled="busy" @click="openArtifact">+ 부팅 아티팩트 등록</button>
+  </div>
+  <div class="table-scroll"><table><thead><tr><th>이름</th><th>경로</th><th>노드</th><th>용량</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(artifacts,'artifact')" :key="item.id"><td>{{item.display_name}}<small>{{resourceLabel(item)}}</small></td><td class="mono">{{item.path||'—'}}</td><td>{{item.node||'—'}}</td><td>{{item.size_bytes}}</td><td><div class="actions"><ResourceShare kind="artifact" :item="item" @changed="loadArtifacts"/><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="deleteArtifact(item)">삭제</button></div></td></tr></tbody></table></div></section>
   <dialog ref="createDialog" class="modal storage-create-dialog" aria-labelledby="storage-create-title" @cancel.prevent="closeCreate" @click.self="closeCreate" @close="creation = '';nodeOptionsVersion++;rawOptionsVersion++;snapshotOptionsVersion++">
     <form v-if="creation" @submit.prevent="submitCreate">
       <div v-if="groupAccess.enabled" class="field-grid">
@@ -495,15 +525,26 @@ function removeIso(item) {
       </div>
     </form>
   </dialog>
-  <div v-if="resizing" class="modal-backdrop" @click.self="resizing=null">
-    <form class="modal storage-resize-modal" @submit.prevent="resize">
-      <div class="panel-head"><h2>{{ resizing.item.name }} 확장</h2><button type="button" class="icon-button" @click="resizing=null">×</button></div>
+  <EditorDialog v-if="registeringArtifact" title="부팅 아티팩트 등록" submit-label="등록" :busy="busy"
+    :error="createError" @close="registeringArtifact = false" @submit="registerArtifact">
+    <div class="field-grid">
+      <label>이름<input v-model="artifactDraft.name" required></label>
+      <label>노드<select v-model="artifactDraft.node" required><option value="">노드 선택</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label>
+      <label>원본 파일 경로<input v-model="artifactDraft.path" required placeholder="/srv/remu/vmlinuz"></label>
+      <label>용량 (바이트)<input v-model.number="artifactDraft.size_bytes" type="number" min="1" required></label>
+      <label>소유 그룹<select v-model="artifactDraft.group_id" :disabled="!!groupAccess.selected" required @change="loadArtifactMembers"><option value="">그룹 선택</option><option v-for="g in groupAccess.groups" :key="g.id" :value="g.id">{{g.name}}</option></select></label>
+      <label>공개 범위<select v-model="artifactDraft.visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label>
+      <label>소유자<select v-model="artifactDraft.owner_id" required><option value="">멤버 선택</option><option v-for="m in artifactMembers" :key="m.user_id" :value="m.user_id">{{m.user_id}}</option></select></label>
+      <QuotaSummary class="wide" :quota="artifactQuota" :requested="{cpus:0,memory_mib:0,disk_bytes:artifactDraft.size_bytes,vms:0}"/>
+      <PublicationPreview class="wide" :name="artifactDraft.name" :visibility="artifactDraft.visibility"/>
+    </div>
+  </EditorDialog>
+  <EditorDialog v-if="resizing" :title="resizing.item.name + ' 확장'" submit-label="확장" :busy="busy"
+    :error="createError" @close="resizing = null" @submit="resize">
       <p v-if="resizing.item.overlay_base" class="muted">이 오버레이를 연결한 VM을 중지한 뒤 확장하세요. 기존 데이터와 {{ resizing.item.snapshot_base ? '원본 스냅샷' : '원본 RAW' }}는 유지됩니다.</p>
       <p v-else class="muted">디스크 크기는 늘릴 수만 있으며 사용 중에는 변경할 수 없습니다.</p>
       <label>새 크기 (GiB)<input v-model.number="newSize" type="number" :min="minimumResizeSize(resizing.item)" :max="maxSizeGiB" required></label>
-      <div class="actions end"><button type="button" class="button" @click="resizing=null">취소</button><button class="primary" :disabled="busy">확장</button></div>
-    </form>
-  </div>
+  </EditorDialog>
 </template>
 
 <style scoped>
