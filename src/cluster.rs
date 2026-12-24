@@ -449,6 +449,7 @@ struct Inner {
     hotplug_agent: ureq::Agent,
     artifact_agent: ureq::Agent,
     ingress: ingress::Ingress,
+    dispatch_wake: tokio::sync::Notify,
 }
 
 struct NodeReply {
@@ -598,6 +599,7 @@ pub async fn serve(
         gpu_observations: Default::default(),
         local_iso_node,
         ingress: ingress::Ingress::new(ingress_bind)?,
+        dispatch_wake: Default::default(),
         agent: ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(3)))
@@ -634,6 +636,8 @@ pub async fn serve(
     let groups = tokio::spawn(controller.clone().reconcile_groups_loop());
     let forwards = tokio::spawn(controller.clone().reconcile_forwards_loop());
     let ingress = tokio::spawn(controller.clone().reconcile_ingress_loop());
+    let traffic = tokio::spawn(controller.clone().publish_ingress_load());
+    let notifications = tokio::spawn(controller.clone().listen_for_ingress_changes());
     let access_controller = controller.clone();
     let access_operations = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -666,6 +670,8 @@ pub async fn serve(
     groups.abort();
     forwards.abort();
     ingress.abort();
+    traffic.abort();
+    notifications.abort();
     access_operations.abort();
     result?;
     Ok(())

@@ -1223,6 +1223,8 @@ Content-Type: application/json
 
 대상을 서비스 그룹으로 지정하려면 `"target": {"type": "service_group", "name": "orders"}`를 사용한다. VM 대상은 기본 LAN 인터페이스를 사용한다. 서비스 그룹은 `guest_port`를 사용하고, 요청을 준비된 멤버에 분산한다. 준비된 멤버가 없으면 그룹의 `request_timeout_secs`까지 기다린다. 인그레스 요청과 활성 연결은 서비스 그룹 자동 확장에 반영된다.
 
+자동 확장 그룹에 준비된 멤버가 없으면 첫 대기 요청이 즉시 기동을 요청한다. 같은 노드에 저장된 해시 기반 부팅 파일은 재사용한다. 새 리플리카가 헬스체크를 통과하면 PostgreSQL 알림으로 각 컨트롤러가 인그레스 경로를 갱신한다. 주기적인 조정은 늦게 부팅하는 VM과 알림 누락을 처리한다.
+
 응답은 설정에 `listen`, `bound`, `ready_backends`, `error`를 추가한다. `bound`는 현재 응답한 컨트롤러의 수신 상태다. DNS나 로드 밸런서는 트래픽을 받을 컨트롤러로 향해야 한다. 노드 API 앞에 프록시를 두었다면 HTTP/1.1의 `Upgrade: remu-tcp` 연결을 전달하도록 구성한다.
 
 | `backend_protocol` | 연결 |

@@ -279,7 +279,10 @@ async fn handle(
     {
         return status(StatusCode::BAD_REQUEST, "gRPC requires HTTP/2");
     }
-    let mut traffic = route.traffic.as_ref().map(GroupTraffic::request);
+    let mut traffic = route
+        .traffic
+        .as_ref()
+        .map(|group| group.request(route.targets.is_empty()));
     if route.targets.is_empty() && traffic.is_some() {
         let wait = route.wait;
         let found = tokio::time::timeout(wait, async {

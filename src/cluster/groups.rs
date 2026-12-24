@@ -40,6 +40,7 @@ impl Controller {
 
     async fn claim_group(
         &self,
+        cold: Option<&str>,
     ) -> Result<
         Option<(
             ServiceGroupConfig,
@@ -53,9 +54,14 @@ impl Controller {
         let row = tx
             .query_opt(
                 "SELECT name,config,GREATEST(next_index,COALESCE((SELECT max(member_index) FROM remu_cluster_service_member m WHERE m.cluster=remu_cluster_service_group.cluster AND m.group_name=remu_cluster_service_group.name),0)),deleting FROM remu_cluster_service_group
-            WHERE cluster=$1 AND (next_attempt<=clock_timestamp() OR next_attempt>clock_timestamp()+interval '1 minute')
+            WHERE cluster=$1 AND (
+                ($2::text IS NULL AND (next_attempt<=clock_timestamp() OR next_attempt>clock_timestamp()+interval '1 minute'))
+                OR (name=$2 AND NOT deleting AND config->>'vm_ids' IS NULL
+                    AND (config#>>'{autoscale,max}')::integer > 0
+                    AND NOT EXISTS (SELECT 1 FROM remu_cluster_service_member m
+                        WHERE m.cluster=$1 AND m.group_name=$2 AND NOT m.draining)))
             ORDER BY next_attempt,name LIMIT 1 FOR UPDATE SKIP LOCKED",
-                &[&self.0.name],
+                &[&self.0.name, &cold],
             )
             .await?;
         let Some(row) = row else {
@@ -65,7 +71,9 @@ impl Controller {
         let Some(guard) =
             routes::access::operations::try_lock(self, "service_reconcile", &name).await?
         else {
-            tx.execute("UPDATE remu_cluster_service_group SET next_attempt=clock_timestamp()+interval '5 seconds' WHERE cluster=$1 AND name=$2", &[&self.0.name,&name]).await?;
+            if cold.is_none() {
+                tx.execute("UPDATE remu_cluster_service_group SET next_attempt=clock_timestamp()+interval '5 seconds' WHERE cluster=$1 AND name=$2", &[&self.0.name,&name]).await?;
+            }
             tx.commit().await?;
             return Ok(None);
         };
@@ -101,7 +109,15 @@ impl Controller {
     }
 
     pub(super) async fn reconcile_group_once(&self) -> Result<()> {
-        let Some((config, index, deleting, _guard)) = self.claim_group().await? else {
+        self.reconcile_group(None).await
+    }
+
+    pub(super) async fn activate_group(&self, name: &str) -> Result<()> {
+        self.reconcile_group(Some(name)).await
+    }
+
+    async fn reconcile_group(&self, cold: Option<&str>) -> Result<()> {
+        let Some((config, index, deleting, _guard)) = self.claim_group(cold).await? else {
             return Ok(());
         };
         let name = config.name.clone();
@@ -710,20 +726,84 @@ impl Controller {
                 false
             };
             if ready != previous {
-                let slot = self.db().await?;
-                slot.as_ref()
-                    .unwrap()
-                    .execute(
-                        "UPDATE remu_cluster_service_member
-                    SET ready=$4 WHERE cluster=$1 AND group_name=$2 AND vm_id=$3
-                      AND (managed OR EXISTS (SELECT 1 FROM remu_cluster_service_group g
-                          WHERE g.cluster=$1 AND g.name=$2 AND g.config=$5))",
-                        &[&self.0.name, &config.name, &id, &ready, &serde_json::to_value(config)?],
-                    )
-                    .await?;
+                self.set_member_ready(config, &id, ready).await?;
             }
         }
         Ok(())
+    }
+
+    pub(super) async fn set_member_ready(
+        &self,
+        config: &ServiceGroupConfig,
+        id: &str,
+        ready: bool,
+    ) -> Result<()> {
+        let slot = self.db().await?;
+        slot.as_ref().unwrap().query(
+            "WITH changed AS (
+                UPDATE remu_cluster_service_member m SET ready=$4
+                FROM remu_cluster_service_group g, remu_cluster_vm v
+                WHERE m.cluster=$1 AND m.group_name=$2 AND m.vm_id=$3 AND m.ready<>$4
+                  AND g.cluster=m.cluster AND g.name=m.group_name AND g.config=$5
+                  AND v.cluster=m.cluster AND v.id=m.vm_id
+                  AND (NOT $4 OR (NOT m.draining AND NOT g.deleting AND v.observed
+                    AND v.desired='running' AND v.guest->>'state'='running'
+                    AND v.guest#>>'{lan,name}'=$6))
+                RETURNING m.cluster
+             ) SELECT pg_notify('remu_ingress',cluster) FROM changed",
+            &[&self.0.name, &config.name, &id, &ready, &serde_json::to_value(config)?, &config.lan],
+        ).await?;
+        Ok(())
+    }
+
+    pub(super) async fn watch_service_start(&self, endpoint: Endpoint, id: String) -> Result<()> {
+        let row = {
+            let slot = self.db().await?;
+            slot.as_ref().unwrap().query_opt(
+                "SELECT g.config FROM remu_cluster_service_member m
+                 JOIN remu_cluster_service_group g ON g.cluster=m.cluster AND g.name=m.group_name
+                 WHERE m.cluster=$1 AND m.vm_id=$2 AND m.managed AND NOT m.ready AND NOT m.draining
+                   AND NOT g.deleting AND (g.snapshot_phase IS NULL OR g.snapshot_phase='ready')
+                   AND NOT COALESCE((g.config->>'live_snapshot')::boolean,false)",
+                &[&self.0.name, &id],
+            ).await?
+        };
+        let Some(row) = row else { return Ok(()) };
+        let config: ServiceGroupConfig = serde_json::from_value(row.get(0))?;
+        let controller = self.clone();
+        tokio::spawn(async move {
+            let start = controller.probe_service_start(&config, &endpoint, &id);
+            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(4), start).await {
+                eprintln!("cluster service startup {id}: {error:#}");
+            }
+        });
+        Ok(())
+    }
+
+    async fn probe_service_start(
+        &self,
+        config: &ServiceGroupConfig,
+        endpoint: &Endpoint,
+        id: &str,
+    ) -> Result<()> {
+        // A node may accept the start before its guest opens the port.
+        // Retry only during startup. Slow boots use regular reconciliation.
+        let mut delay = Duration::from_millis(50);
+        while !self.group_probe(config, endpoint, id).await? {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(250));
+        }
+        // Use the normal sample ordering and instance checks before publishing
+        // the new backend. A probe alone cannot establish VM ownership.
+        let started = {
+            let slot = self.db().await?;
+            slot.as_ref().unwrap().query_one(
+                "SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint", &[],
+            ).await?.get(0)
+        };
+        let sample = self.sample(endpoint.clone()).await?;
+        self.record_sample(endpoint, &sample, started).await?;
+        self.set_member_ready(config, id, true).await
     }
 
     async fn launch_group_member(

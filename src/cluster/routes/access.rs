@@ -6571,6 +6571,7 @@ mod tests {
             gpu_observations: Default::default(),
             local_iso_node: None,
             ingress: crate::cluster::ingress::Ingress::new(Ipv4Addr::LOCALHOST.into())?,
+            dispatch_wake: Default::default(),
             agent: ureq::Agent::config_builder()
                 .proxy(None)
                 .build()

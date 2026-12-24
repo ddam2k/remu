@@ -8,7 +8,11 @@ use std::{
     sync::{Mutex as StdMutex, atomic::AtomicUsize},
     time::Instant,
 };
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, watch},
+    task::{JoinHandle, JoinSet},
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -177,6 +181,8 @@ pub(super) struct Ingress {
     listeners: Mutex<Listeners>,
     groups: StdMutex<HashMap<String, Arc<GroupTraffic>>>,
     instance: String,
+    demand: Arc<Notify>,
+    routes_changed: Notify,
 }
 
 impl Ingress {
@@ -186,6 +192,8 @@ impl Ingress {
             listeners: Mutex::default(),
             groups: StdMutex::default(),
             instance: crate::api::random_id()?,
+            demand: Arc::new(Notify::new()),
+            routes_changed: Notify::new(),
         })
     }
 
@@ -224,7 +232,12 @@ impl Ingress {
             groups
                 .retain(|name, traffic| group_names.contains(name.as_str()) || traffic.in_flight());
             for name in group_names {
-                groups.entry(name.to_owned()).or_default();
+                groups.entry(name.to_owned()).or_insert_with(|| {
+                    Arc::new(GroupTraffic {
+                        traffic: StdMutex::default(),
+                        demand: self.demand.clone(),
+                    })
+                });
             }
             groups.clone()
         };
@@ -278,13 +291,17 @@ impl Ingress {
         }))
     }
 
-    fn load(&self) -> HashMap<String, GroupLoad> {
+    fn load(&self, wake: &mut Vec<String>) -> HashMap<String, GroupLoad> {
         self.groups
             .lock()
             .unwrap()
             .iter()
             .filter_map(|(name, group)| {
-                let load = group.load();
+                let mut traffic = group.traffic.lock().unwrap();
+                if std::mem::take(&mut traffic.wake) && traffic.pending != 0 {
+                    wake.push(name.clone());
+                }
+                let load = traffic.load();
                 (load.recent != 0 || load.pending != 0 || !load.active.is_empty())
                     .then(|| (name.clone(), load))
             })
@@ -299,11 +316,14 @@ pub(super) struct GroupLoad {
     pub active: HashMap<String, u64>,
 }
 
-#[derive(Default)]
-struct GroupTraffic(StdMutex<Traffic>);
+struct GroupTraffic {
+    traffic: StdMutex<Traffic>,
+    demand: Arc<Notify>,
+}
 
 #[derive(Default)]
 struct Traffic {
+    wake: bool,
     recent: VecDeque<(Instant, u64)>,
     pending: u64,
     active: HashMap<String, u64>,
@@ -311,26 +331,20 @@ struct Traffic {
 
 impl GroupTraffic {
     fn in_flight(&self) -> bool {
-        let traffic = self.0.lock().unwrap();
+        let traffic = self.traffic.lock().unwrap();
         traffic.pending != 0 || !traffic.active.is_empty()
     }
 
-    fn load(&self) -> GroupLoad {
-        let mut traffic = self.0.lock().unwrap();
-        traffic.expire();
-        GroupLoad {
-            recent: traffic.recent.iter().map(|(_, count)| count).sum(),
-            pending: traffic.pending,
-            active: traffic.active.clone(),
-        }
-    }
-
-    fn request(self: &Arc<Self>) -> TrafficGuard {
-        let mut traffic = self.0.lock().unwrap();
+    fn request(self: &Arc<Self>, cold: bool) -> TrafficGuard {
+        let mut traffic = self.traffic.lock().unwrap();
         traffic.expire();
         match traffic.recent.back_mut() {
             Some((when, count)) if when.elapsed() < Duration::from_secs(1) => *count += 1,
             _ => traffic.recent.push_back((Instant::now(), 1)),
+        }
+        if cold && traffic.pending == 0 {
+            traffic.wake = true;
+            self.demand.notify_one();
         }
         traffic.pending += 1;
         TrafficGuard {
@@ -340,7 +354,7 @@ impl GroupTraffic {
     }
 
     fn pending(self: &Arc<Self>) -> TrafficGuard {
-        self.0.lock().unwrap().pending += 1;
+        self.traffic.lock().unwrap().pending += 1;
         TrafficGuard {
             group: self.clone(),
             vm: None,
@@ -349,6 +363,15 @@ impl GroupTraffic {
 }
 
 impl Traffic {
+    fn load(&mut self) -> GroupLoad {
+        self.expire();
+        GroupLoad {
+            recent: self.recent.iter().map(|(_, count)| count).sum(),
+            pending: self.pending,
+            active: self.active.clone(),
+        }
+    }
+
     fn expire(&mut self) {
         while self
             .recent
@@ -367,7 +390,7 @@ struct TrafficGuard {
 
 impl TrafficGuard {
     fn connect(&mut self, vm: &str) {
-        let mut traffic = self.group.0.lock().unwrap();
+        let mut traffic = self.group.traffic.lock().unwrap();
         traffic.pending -= 1;
         *traffic.active.entry(vm.to_owned()).or_default() += 1;
         self.vm = Some(vm.to_owned());
@@ -376,7 +399,7 @@ impl TrafficGuard {
 
 impl Drop for TrafficGuard {
     fn drop(&mut self) {
-        let mut traffic = self.group.0.lock().unwrap();
+        let mut traffic = self.group.traffic.lock().unwrap();
         if let Some(vm) = &self.vm {
             let active = traffic.active.get_mut(vm).unwrap();
             *active -= 1;
@@ -393,21 +416,94 @@ impl Controller {
     pub(super) async fn reconcile_ingress_loop(self) {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut reporting = false;
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = self.0.ingress.routes_changed.notified() => {}
+            }
             match self.resolve_ingress().await {
                 Ok(desired) => self.0.ingress.reconcile(desired).await,
                 Err(error) => eprintln!("cluster ingress reconciliation: {error:#}"),
             }
-            let load = self.0.ingress.load();
-            if reporting || !load.is_empty() {
-                match self.record_ingress_load(&load).await {
-                    Ok(()) => reporting = !load.is_empty(),
-                    Err(error) => eprintln!("cluster ingress load: {error:#}"),
+        }
+    }
+
+    pub(super) async fn publish_ingress_load(self) {
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut reporting = false;
+        let mut starts = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = self.0.ingress.demand.notified() => {}
+                Some(result) = starts.join_next() => {
+                    if let Err(error) = result {
+                        eprintln!("cluster ingress activation: {error}");
+                    }
+                    continue;
+                }
+            }
+            let mut wake = Vec::new();
+            let load = self.0.ingress.load(&mut wake);
+            if !reporting && load.is_empty() {
+                continue;
+            }
+            if let Err(error) = self.record_ingress_load(&load).await {
+                eprintln!("cluster ingress load: {error:#}");
+                continue;
+            }
+            reporting = !load.is_empty();
+            // Publish demand before claiming the group so that every controller
+            // sees the pending requests in the usual autoscaling calculation.
+            for name in wake {
+                let controller = self.clone();
+                starts.spawn(async move {
+                    if let Err(error) = controller.activate_group(&name).await {
+                        eprintln!("cluster ingress activation {name}: {error:#}");
+                    }
+                });
+            }
+        }
+    }
+
+    pub(super) async fn listen_for_ingress_changes(self) {
+        loop {
+            if let Err(error) = self.listen_for_routes().await {
+                eprintln!("cluster ingress notifications: {error:#}");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    // LISTEN needs its own connection. Reconcile once after subscribing
+    // to cover changes during startup or a database reconnect.
+    async fn listen_for_routes(&self) -> Result<()> {
+        let (client, mut connection) = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.0.database.connect(tokio_postgres::NoTls),
+        ).await??;
+        let mut listen = std::pin::pin!(client.batch_execute("LISTEN remu_ingress"));
+        loop {
+            tokio::select! {
+                result = &mut listen => {
+                    result?;
+                    break;
+                }
+                message = futures_util::future::poll_fn(|cx| connection.poll_message(cx)) => {
+                    message.context("ingress notification connection closed")??;
                 }
             }
         }
+        self.0.ingress.routes_changed.notify_one();
+        while let Some(message) = futures_util::future::poll_fn(|cx| connection.poll_message(cx)).await {
+            if let tokio_postgres::AsyncMessage::Notification(event) = message?
+                && event.payload() == self.0.name
+            {
+                self.0.ingress.routes_changed.notify_one();
+            }
+        }
+        Ok(())
     }
 
     async fn record_ingress_load(&self, load: &HashMap<String, GroupLoad>) -> Result<()> {
@@ -512,5 +608,38 @@ impl Controller {
                 });
         }
         Ok(desired)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cold_requests_wake_once_and_preserve_pending_count() -> Result<()> {
+        let ingress = Ingress::new(Ipv4Addr::LOCALHOST.into())?;
+        let group = Arc::new(GroupTraffic {
+            traffic: StdMutex::default(),
+            demand: ingress.demand.clone(),
+        });
+        ingress.groups.lock().unwrap().insert("app".into(), group.clone());
+        let warm = group.request(false);
+        drop(warm);
+        let first = group.request(true);
+        let second = group.request(true);
+        tokio::time::timeout(Duration::from_millis(100), ingress.demand.notified()).await?;
+        let mut wake = Vec::new();
+        let load = ingress.load(&mut wake);
+        assert_eq!(wake, ["app"]);
+        assert_eq!(load["app"].pending, 2);
+        wake.clear();
+        ingress.load(&mut wake);
+        assert!(wake.is_empty());
+        drop((first, second));
+        let cancelled = group.request(true);
+        drop(cancelled);
+        assert_eq!(ingress.load(&mut wake)["app"].pending, 0);
+        assert!(wake.is_empty());
+        Ok(())
     }
 }

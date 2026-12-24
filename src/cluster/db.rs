@@ -588,7 +588,7 @@ impl Controller {
         }))
     }
 
-    async fn sample(&self, endpoint: Endpoint) -> Result<NodeSample> {
+    pub(super) async fn sample(&self, endpoint: Endpoint) -> Result<NodeSample> {
         let reply = self
             .node_request(
                 endpoint,
@@ -784,7 +784,7 @@ impl Controller {
         Ok(())
     }
 
-    async fn record_sample(
+    pub(super) async fn record_sample(
         &self,
         endpoint: &Endpoint,
         sample: &NodeSample,
@@ -1346,6 +1346,7 @@ impl Controller {
             .await?;
         }
         tx.commit().await?;
+        self.0.dispatch_wake.notify_one();
         Ok(Reservation::Guest(guest))
     }
 
@@ -1353,7 +1354,10 @@ impl Controller {
         let mut interval = tokio::time::interval(Duration::from_millis(150));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = self.0.dispatch_wake.notified() => {}
+            }
             if let Err(error) = self.dispatch_one().await {
                 eprintln!("cluster VM dispatch: {error:#}");
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1506,7 +1510,7 @@ impl Controller {
             Ok(error)
         } else {
             self.node_request(
-                endpoint,
+                endpoint.clone(),
                 Method::POST,
                 "/v1/vms".into(),
                 Bytes::from(serde_json::to_vec(&request)?),
@@ -1556,6 +1560,10 @@ impl Controller {
             self.release_leases(&tx, &id).await?;
         }
         tx.commit().await?;
+        drop(slot);
+        if updated != 0 && !guest.state.finished() {
+            self.watch_service_start(endpoint, id).await?;
+        }
         Ok(())
     }
 }
@@ -1683,6 +1691,7 @@ mod tests {
             gpu_observations: Default::default(),
             local_iso_node: None,
             ingress: crate::cluster::ingress::Ingress::new(Ipv4Addr::LOCALHOST.into())?,
+            dispatch_wake: Default::default(),
             agent: ureq::Agent::config_builder()
                 .proxy(None)
                 .build()
@@ -1807,6 +1816,25 @@ mod tests {
             state.clone(), headers.clone(), axum::Json(config.clone())
         ).await.map_err(|e| anyhow::anyhow!(e.1))?;
         assert_eq!(created.members.len(), 2);
+        // A successful probe cannot publish a starting or draining VM.
+        controller.set_member_ready(&created.config, &first.id, true).await?;
+        {
+            let slot = controller.db().await?;
+            let client = slot.as_ref().unwrap();
+            let ready = client.query_one("SELECT ready FROM remu_cluster_service_member
+                WHERE cluster=$1 AND group_name='selected' AND vm_id=$2", &[&name, &first.id]).await?;
+            assert!(!ready.get::<_, bool>(0));
+            client.execute("UPDATE remu_cluster_vm SET observed=true,
+                guest=jsonb_set(guest,'{state}','\"running\"') WHERE cluster=$1 AND id=$2",
+                &[&name, &first.id]).await?;
+        }
+        controller.set_member_ready(&created.config, &first.id, true).await?;
+        {
+            let slot = controller.db().await?;
+            let ready = slot.as_ref().unwrap().query_one("SELECT ready FROM remu_cluster_service_member
+                WHERE cluster=$1 AND group_name='selected' AND vm_id=$2", &[&name, &first.id]).await?;
+            assert!(ready.get::<_, bool>(0));
+        }
         let path = || axum::extract::Path("selected".to_owned());
         let mut invalid = config.clone();
         invalid.lan = "default".into();
