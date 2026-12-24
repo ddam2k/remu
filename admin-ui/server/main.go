@@ -41,6 +41,7 @@ type Config struct {
 	Listen, RemuURL, TokenFile, DBPath, WebDir string
 	DatabaseURL                                string
 	TLSCert, TLSKey                            string
+	DomainBind, DomainProxy, ACMECache         string
 	SecureCookie                               bool
 }
 
@@ -83,6 +84,9 @@ func main() {
 	flag.StringVar(&cfg.WebDir, "web-dir", "../web/dist", "built Vue files")
 	flag.StringVar(&cfg.TLSCert, "tls-cert", "", "HTTPS certificate PEM")
 	flag.StringVar(&cfg.TLSKey, "tls-key", "", "HTTPS private key PEM")
+	flag.StringVar(&cfg.DomainBind, "domain-bind", "", "IP for the configured admin domain on ports 80 and 443")
+	flag.StringVar(&cfg.DomainProxy, "domain-proxy", "", "loopback address for the admin domain behind a trusted HTTPS proxy")
+	flag.StringVar(&cfg.ACMECache, "domain-acme-dir", "", "ACME certificate cache for --domain-bind instead of a static certificate")
 	flag.BoolVar(&cfg.SecureCookie, "secure-cookie", true, "send session cookie over HTTPS only")
 	flag.StringVar(&username, "username", "", "initial admin username for create-admin")
 	flag.Parse()
@@ -146,12 +150,19 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/", a.api)
 	mux.HandleFunc("/", a.web)
-	server := &http.Server{Addr: cfg.Listen, Handler: securityHeaders(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 11 * time.Minute, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
+	if err := a.serveDomain(mux); err != nil {
+		log.Fatal(err)
+	}
+	server := webServer(cfg.Listen, securityHeaders(mux))
 	log.Printf("remu-admin listening on %s", cfg.Listen)
 	if cfg.TLSCert != "" {
 		log.Fatal(server.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey))
 	}
 	log.Fatal(server.ListenAndServe())
+}
+
+func webServer(address string, handler http.Handler) *http.Server {
+	return &http.Server{Addr: address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 11 * time.Minute, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
 }
 
 func randomToken() (string, error) {
@@ -263,7 +274,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
 		wsScheme := "ws://"
-		if r.TLS != nil {
+		if r.TLS != nil || r.Context().Value(domainHTTPS{}) == true {
 			wsScheme = "wss://"
 		}
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' "+wsScheme+r.Host+"; frame-ancestors 'none'")
@@ -353,6 +364,8 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch {
+	case r.URL.Path == "/api/server-settings":
+		a.serverSettings(w, r, s)
 	case r.URL.Path == "/api/auth/me" && r.Method == "GET":
 		result := map[string]any{"user": s.User, "csrf": s.CSRF, "global_admin": s.User.Role == "admin"}
 		// Session verification remains available while the cluster controller

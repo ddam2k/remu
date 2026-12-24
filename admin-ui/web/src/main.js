@@ -32,6 +32,7 @@ const router = createRouter({
     { path: '/:resource(nodes|networks|routers|service-groups)/:id', component: Resources },
     { path: '/settings/ssh-keys', component: SSHKeys },
     { path: '/settings/users', component: Users, meta: { adminOnly: true } },
+    { path: '/settings/server', component: () => import('./pages/ServerSettings.vue'), meta: { adminOnly: true } },
     { path: '/settings/groups', component: () => import('./pages/Groups.vue') },
     { path: '/settings/tokens', component: () => import('./pages/Tokens.vue') },
     { path: '/catalog', component: () => import('./pages/Catalog.vue') },

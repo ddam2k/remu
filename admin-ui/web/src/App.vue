@@ -46,7 +46,7 @@ const navGroups = computed(() => [
   ['인프라', [['/nodes', '노드', '◇'], ['/nodes?gpu=1', 'GPU 장치', '▧']]],
   ['관리', [
     ...(groupAccess.enabled || auth.user?.role === 'admin' ? [['/settings/groups','그룹 관리','▦']] : []),
-    ...(auth.user?.role === 'admin' ? [['/settings/users','사용자 관리','♙']] : []),
+    ...(auth.user?.role === 'admin' ? [['/settings/server','서버 설정','⚙'], ['/settings/users','사용자 관리','♙']] : []),
     ...(groupAccess.enabled ? [['/catalog','공개 리소스','▧']] : []), ['/settings/audit','감사 기록','≡']]],
   ['내 계정', [['/settings/ssh-keys','SSH 키','⌘'], ['/settings/tokens','API 토큰','◇']]],
 ])

@@ -1,0 +1,85 @@
+<script setup>
+import { onMounted, ref } from 'vue'
+import { request } from '../api'
+
+const settings = ref(null)
+const domain = ref('')
+const busy = ref(false)
+const error = ref('')
+const notice = ref('')
+
+async function load() {
+  busy.value = true
+  error.value = ''
+  try {
+    settings.value = await request('/server-settings')
+    domain.value = settings.value.domain
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    busy.value = false
+  }
+}
+
+async function save(name) {
+  if (!name && !confirm('관리자 도메인 연결을 해제할까요?')) return
+  busy.value = true
+  notice.value = ''
+  error.value = ''
+  try {
+    settings.value = await request('/server-settings', {
+      method: 'PUT', body: { domain: name, revision: settings.value.revision },
+    })
+    domain.value = settings.value.domain
+    notice.value = domain.value ? '도메인을 저장했습니다.' : '도메인 연결을 해제했습니다.'
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    busy.value = false
+  }
+}
+
+onMounted(load)
+</script>
+
+<template>
+  <div class="page-head">
+    <div>
+      <h1>서버 설정</h1>
+      <p>관리자 화면의 접속 주소를 지정합니다.</p>
+    </div>
+  </div>
+  <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
+  <p v-if="notice" class="success-banner" role="status">{{ notice }}</p>
+  <div v-if="!settings && busy" class="empty" role="status">서버 설정을 불러오는 중…</div>
+  <button v-else-if="!settings" class="button" @click="load">다시 시도</button>
+  <form v-else class="panel padded domain-form" @submit.prevent="save(domain.trim())">
+    <label for="admin-domain">관리자 도메인
+      <input id="admin-domain" v-model="domain" :disabled="busy" maxlength="253"
+        placeholder="admin.example.com" autocapitalize="off" autocomplete="off" spellcheck="false"
+        aria-describedby="domain-help" @input="notice = ''">
+    </label>
+    <p id="domain-help" class="muted">DNS가 이 서버를 가리켜야 합니다. HTTP 80 요청은 HTTPS 443으로 이동합니다.</p>
+    <p v-if="settings.mode === 'off'" class="muted">
+      이 서버에서는 도메인 수신이 꺼져 있습니다. 저장한 도메인은 수신을 활성화한 서버에 적용됩니다.
+    </p>
+    <p v-else-if="settings.domain" class="domain-link">
+      <a :href="'https://' + settings.domain + '/'" target="_blank" rel="noopener noreferrer">https://{{ settings.domain }}/</a>
+    </p>
+    <div class="actions end">
+      <button v-if="settings.domain" type="button" class="button" :disabled="busy" @click="save('')">연결 해제</button>
+      <button class="primary" :disabled="busy || !domain.trim() || domain.trim() === settings.domain">
+        {{ busy ? '저장 중…' : '저장' }}
+      </button>
+    </div>
+  </form>
+</template>
+
+<style scoped>
+.domain-form { max-width: 640px; }
+.domain-form label { font-size: 14px; }
+.domain-form input { display: block; width: 100%; }
+.domain-form p { line-height: 1.6; }
+.domain-link { font-size: 14px; color: #295ac3; overflow-wrap: anywhere; }
+.domain-link a:hover { text-decoration: underline; }
+</style>

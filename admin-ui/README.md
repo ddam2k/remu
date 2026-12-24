@@ -40,6 +40,47 @@ cd admin-ui/server
 
 외부 접속에는 HTTPS를 사용한다. Go 서버에 `--tls-cert`와 `--tls-key`를 함께 지정하면 직접 HTTPS를 제공한다. HTTPS 프록시 뒤에서 실행할 때는 `--secure-cookie=true`를 유지하고 브라우저가 HTTPS로 접속하도록 한다. 로컬 HTTP 개발에서만 `--secure-cookie=false`를 사용한다. 관리자 계정은 UI의 사용자 관리에서 추가할 수 있다.
 
+## 관리자 도메인
+
+관리자로 로그인해 **관리 → 서버 설정**에서 `admin.example.com`처럼 도메인 이름을 저장한다. DNS는 관리자 요청을 받는 서버를 가리켜야 한다. 도메인을 변경하거나 연결을 해제하면 이전 주소로 들어오는 새 요청은 관리자 UI에 연결되지 않는다. PostgreSQL을 공유하는 UI 서버는 같은 도메인 설정을 읽는다. 기존 `--listen` 주소에서 계속 설정을 관리할 수 있다.
+
+도메인 수신을 담당하는 서버에서는 아래 방식 중 하나를 선택한다. 두 방식 모두 `--secure-cookie=true`를 사용하며 80번 포트의 HTTP 요청은 443번 포트의 HTTPS로 이동한다. `--domain-bind`와 `--domain-proxy`를 모두 생략하면 기존 관리 주소에서만 수신한다.
+
+### 관리자 서버에서 직접 수신
+
+기존 실행 옵션에 다음 옵션을 추가한다. 지정한 IP의 80·443 포트는 비어 있어야 하며 서비스에 해당 포트를 열 권한이 필요하다. 최초 HTTPS 연결 시 ACME로 인증서를 발급하고 지정한 디렉터리에 보관한다. 발급 시 외부에서 80번 포트로 접속할 수 있어야 한다.
+
+```sh
+--domain-bind 0.0.0.0 --domain-acme-dir /var/lib/remu-admin/acme
+```
+
+기존 인증서를 사용하려면 `--domain-acme-dir` 대신 도메인에 맞는 `--tls-cert`와 `--tls-key`를 지정한다. 이 경우 기존 `--listen` 주소도 같은 인증서로 HTTPS를 제공한다.
+
+### Caddy에서 수신
+
+Caddy가 80·443을 사용하는 호스트에서는 `remu-admin` 실행 옵션에 `--domain-proxy 127.0.0.1:3401`을 추가한다. 아래 예시는 Caddy가 설정된 도메인에만 인증서를 발급하도록 확인하고 원래 Host와 프로토콜을 전달한다. 기존 사이트 블록은 유지하고, 기존 관리자 도메인의 고정 프록시 블록은 제거한다. 다른 서비스가 이미 사용 중인 공통 포트 블록이 있다면 해당 블록의 마지막 경로에 관리자 프록시를 연결한다.
+
+```caddyfile
+{
+    on_demand_tls {
+        ask http://127.0.0.1:3401/_remu/domain-check
+    }
+}
+
+:80 {
+    reverse_proxy 127.0.0.1:3401
+}
+
+:443 {
+    tls {
+        on_demand
+    }
+    reverse_proxy 127.0.0.1:3401
+}
+```
+
+WireGuard 등 특정 네트워크로 접근을 제한하는 배포에서는 `:443` 블록의 `reverse_proxy`에 기존 허용 규칙을 적용한다. 예를 들어 `@allowed remote_ip 10.1.0.5 127.0.0.1 ::1`을 정의하고 `reverse_proxy @allowed 127.0.0.1:3401` 뒤에 `respond 403`을 둔다. 도메인 설정을 바꿀 때마다 Caddy를 재시작할 필요는 없다.
+
 ## 화면
 
 노드 GPU 상세는 PCI 장치와 GPU 프록시 정보를 표시한다. CUDA 프록시의 경우 CUDA 장치 이름, 드라이버 버전, Compute Capability, GPU 메모리 및 통합 GPU 여부를 확인할 수 있다.
