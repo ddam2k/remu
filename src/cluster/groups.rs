@@ -540,32 +540,8 @@ impl Controller {
             }
         }
         let policy = &config.autoscale;
-        let mut desired = usize::from(policy.min);
-        if pending != 0 {
-            desired = desired.max(1);
-        }
-        if policy.connections_per_second != 0 {
-            let sessions: u64 = candidates.iter().map(|(_, count)| u64::from(*count)).sum();
-            let units = recent.div_ceil(10) + sessions;
-            desired =
-                desired.max(units.div_ceil(u64::from(policy.connections_per_second)) as usize);
-        }
-        for (samples, threshold) in [
-            (&cpu, policy.cpu_target_percent),
-            (&memory, policy.memory_target_percent),
-        ] {
-            if threshold != 0 && !samples.is_empty() {
-                let average = samples.iter().sum::<f64>() / samples.len() as f64;
-                if average >= f64::from(threshold) {
-                    desired = desired.max(active + 1);
-                } else if average >= f64::from(threshold) * 0.6 {
-                    desired = desired.max(active);
-                }
-            } else if threshold != 0 && active != 0 {
-                desired = desired.max(active);
-            }
-        }
-        desired = desired.min(usize::from(policy.max));
+        let sessions = candidates.iter().map(|(_, count)| count).sum();
+        let desired = target_replicas(policy, active, pending, recent, sessions, &cpu, &memory);
         if active > desired {
             if candidates.len() < active {
                 let slot = self.db().await?;
@@ -1200,5 +1176,74 @@ impl Controller {
         let slot = self.db().await?;
         slot.as_ref().unwrap().execute("UPDATE remu_cluster_service_group SET automatic_snapshot_id=NULL,automatic_snapshot_vm=NULL,automatic_snapshot_boot=NULL,snapshot_phase=NULL WHERE cluster=$1 AND name=$2 AND automatic_snapshot_id=$3", &[&self.0.name,&config.name,&id]).await?;
         Ok(())
+    }
+}
+
+fn target_replicas(
+    policy: &GroupAutoscale,
+    active: usize,
+    pending: u64,
+    recent: u64,
+    sessions: u64,
+    cpu: &[f64],
+    memory: &[f64],
+) -> usize {
+    let mut desired = usize::from(policy.min).max(usize::from(pending != 0));
+    if policy.connections_per_second != 0 {
+        let units = recent.div_ceil(10) + sessions;
+        desired = desired.max(units.div_ceil(u64::from(policy.connections_per_second)) as usize);
+    }
+    // Some nodes do not report CPU samples. A zero-minimum group with an
+    // enabled connection policy can still establish idleness from traffic.
+    let idle = policy.connections_per_second != 0 && desired == 0;
+    for (samples, threshold) in [
+        (cpu, policy.cpu_target_percent),
+        (memory, policy.memory_target_percent),
+    ] {
+        if threshold == 0 {
+            continue;
+        }
+        if samples.is_empty() {
+            if !idle {
+                desired = desired.max(active);
+            }
+            continue;
+        }
+        let average = samples.iter().sum::<f64>() / samples.len() as f64;
+        if average >= f64::from(threshold) {
+            desired = desired.max(active + 1);
+        } else if average >= f64::from(threshold) * 0.6 {
+            desired = desired.max(active);
+        }
+    }
+    desired.min(usize::from(policy.max))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_connections_allow_zero_without_cpu_samples() {
+        let mut policy = GroupAutoscale {
+            min: 0,
+            max: 4,
+            connections_per_second: 20,
+            cpu_target_percent: 65,
+            ..GroupAutoscale::default()
+        };
+        assert_eq!(target_replicas(&policy, 1, 0, 0, 0, &[], &[]), 0);
+        assert_eq!(target_replicas(&policy, 0, 1, 0, 0, &[], &[]), 1);
+        assert_eq!(target_replicas(&policy, 1, 0, 1, 0, &[], &[]), 1);
+        assert_eq!(target_replicas(&policy, 1, 0, 0, 1, &[], &[]), 1);
+        assert_eq!(target_replicas(&policy, 1, 0, 0, 0, &[39.0], &[]), 1);
+        assert_eq!(target_replicas(&policy, 1, 0, 0, 0, &[65.0], &[]), 2);
+        policy.memory_target_percent = 70;
+        assert_eq!(target_replicas(&policy, 1, 0, 0, 0, &[], &[75.0]), 2);
+        policy.connections_per_second = 0;
+        assert_eq!(target_replicas(&policy, 1, 0, 0, 0, &[], &[]), 1);
+        policy.connections_per_second = 20;
+        policy.min = 1;
+        assert_eq!(target_replicas(&policy, 2, 0, 0, 0, &[], &[]), 2);
     }
 }
