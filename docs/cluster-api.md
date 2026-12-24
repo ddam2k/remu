@@ -837,6 +837,21 @@ HTTP/1.1 202 Accepted
 
 기존 VM 그룹은 부팅 원본이나 자동 확장 정책 없이 구성한다. `PUT /v1/service-groups/{name}`에 같은 형식으로 전체 목록을 보내 멤버와 헬스체크를 수정한다. 그룹에서 VM을 제외하거나 그룹을 삭제해도 VM의 상태와 소유권은 유지된다. VM을 삭제하려면 먼저 그룹에서 제외해야 한다. 그룹 권한이 활성화된 경우 해당 그룹에 LAN과 VM 사용 권한이 필요하다. 클러스터 관리자는 소유 그룹에 등록되지 않은 VM도 연결할 수 있다.
 
+### 기존 VM 복제 및 0대까지 자동 축소
+
+`source_vm_id`는 기존 VM 한 대를 복제 원본으로 지정한다. 원본은 리플리카 수에 포함되지 않으며 그룹이 원본을 정지하거나 삭제하지 않는다. 원본 VM의 기본 LAN과 서비스 LAN이 같아야 한다. 그룹 권한이 활성화되어 있으면 원본 VM의 관리 권한과 서비스 LAN의 사용 권한이 필요하다.
+
+```json
+{"name":"web-clones","lan":"app","guest_port":8080,
+ "source_vm_id":"vm-0123456789abcdef0123456789abcdef",
+ "live_snapshot":true,"readiness":{"type":"http_get","port":8080,"path":"/health"},
+ "autoscale":{"min":0,"max":4,"connections_per_second":20,"scale_in_delay_secs":60,"request_timeout_secs":120}}
+```
+
+실행 상태 복제는 스냅샷을 지원하는 실행 중인 VM의 전체 스냅샷을 만들고 같은 노드에서 RAM·디스크 CoW 복제본을 시작한다. `live_snapshot:false`는 콜드 부팅을 사용한다. 정지된 VM의 부팅 파일은 아티팩트로 복사하며 실행 중인 VM의 쓰기 가능한 디스크는 전체 스냅샷에서 준비한다. 그룹이 삭제될 때 원본 VM이 아직 사용하는 스냅샷은 일반 VM 스냅샷으로 남는다.
+
+최소 대수가 0이고 최대 대수가 양수이면 요청이 없는 동안 리플리카를 0대까지 줄이고 대기 요청이 들어오면 다시 확장한다. `PUT /v1/service-groups/{name}`으로 같은 원본과 복제 방식의 헬스체크와 확장 정책을 변경할 수 있다. `/scale`에 `{"replicas":0}`을 보내면 고정 0대로 전환하며, 다시 늘리거나 자동 확장을 설정할 때까지 새 요청으로 확장하지 않는다.
+
 ### 템플릿 기반 그룹
 
 그룹 조정기는 TCP 연결 또는 HTTP GET 준비 확인 후 노드별 최근 연결·대기 연결·세션 수와 VM의 CPU·메모리 표본으로 목표 대수를 조정한다. 축소 후보는 `draining=true`로 표시해 새 연결을 막고 기존 연결이 끝나면 정지한다. `scale_in_delay_secs` 기본값은 120초다. 기본 스냅샷 원본은 RAM 상태를 복원하지 않고 디스크 템플릿으로 펼친 뒤 새 IP를 가진 VM으로 부팅한다. 소스 노드와 실행 노드가 다르면 필요한 부팅 파일을 SHA-256으로 확인한 뒤 전송하며, 실행 중인 쓰기 가능 RAW 디스크는 `409`로 거절한다.
@@ -887,7 +902,7 @@ CLI에서는 `remu service-group create inference --lan app --source-node node-a
 
 ### PUT /v1/service-groups/{name}/scale
 
-`{"replicas":3}`을 보내면 목표 대수를 고정하고 `202 Accepted`를 반환한다. 기존 조정기가 리플리카를 생성하거나 연결을 배수한 뒤 축소한다. 실행 상태 CoW 그룹의 목표 대수는 1~128이다. CLI는 `remu service-group scale inference 3`을 사용한다.
+`{"replicas":3}`을 보내면 목표 대수를 고정하고 `202 Accepted`를 반환한다. 기존 조정기가 리플리카를 생성하거나 연결을 배수한 뒤 축소한다. 기존 VM 복제 그룹의 목표 대수는 0~128이고 스냅샷 및 부팅 템플릿 그룹의 목표 대수는 1~128이다. CLI는 `remu service-group scale inference 3`을 사용한다.
 
 ### GET /v1/service-groups 및 GET /v1/service-groups/{name}
 

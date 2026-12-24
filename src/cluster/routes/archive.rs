@@ -149,7 +149,10 @@ pub(super) async fn create(
                 .ok_or_else(|| conflict("volume operation in progress"))?,
         );
     }
-    if tx.query_opt("SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 UNION ALL SELECT 1 FROM remu_cluster_network_lease WHERE cluster=$1 AND vm_id=$2 AND state='held' UNION ALL SELECT 1 FROM remu_cluster_hot_disk WHERE cluster=$1 AND vm_id=$2 LIMIT 1", &[&c.0.name,&vm]).await.map_err(internal)?.is_some() { return Err(conflict("remove service group membership, fixed-IP forwards and hotplug attachments before archiving")); }
+    if tx.query_opt("SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2
+        UNION ALL SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND config->>'source_vm_id'=$2
+        UNION ALL SELECT 1 FROM remu_cluster_network_lease WHERE cluster=$1 AND vm_id=$2 AND state='held'
+        UNION ALL SELECT 1 FROM remu_cluster_hot_disk WHERE cluster=$1 AND vm_id=$2 LIMIT 1", &[&c.0.name,&vm]).await.map_err(internal)?.is_some() { return Err(conflict("remove service group membership, fixed-IP forwards and hotplug attachments before archiving")); }
     for disk in &disks {
         access::check_root_delete(&tx, &c.0.name, &node, disk, &vm).await?;
         if tx.query_opt("SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND id<>$2 AND ($3 OR node=$4) AND (request->'boot'->>'disk'=$5 OR (request->'boot'->'data_disks') ? $5) UNION ALL SELECT 1 FROM remu_cluster_hot_disk WHERE cluster=$1 AND path=$5 AND ($3 OR node=$4) LIMIT 1", &[&c.0.name,&vm,&crate::rbd::is_uri(disk),&node,disk]).await.map_err(internal)?.is_some() { return Err(conflict("a VM disk is in use by another VM")); }

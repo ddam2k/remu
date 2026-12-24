@@ -836,6 +836,7 @@ impl Client {
                     lan,
                     source_node,
                     vm_ids: None,
+                    source_vm_id: None,
                     protocol: "tcp".into(),
                     guest_port,
                     snapshot_id: snapshot.unwrap_or_default(),

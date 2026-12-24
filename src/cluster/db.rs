@@ -1807,7 +1807,7 @@ mod tests {
             state.clone(), headers.clone(), axum::Json(config.clone())
         ).await.map_err(|e| anyhow::anyhow!(e.1))?;
         assert_eq!(created.members.len(), 2);
-        let path = || axum::extract::Path(config.name.clone());
+        let path = || axum::extract::Path("selected".to_owned());
         let mut invalid = config.clone();
         invalid.lan = "default".into();
         assert!(routes::service_group_update(state.clone(), headers.clone(), path(), axum::Json(invalid)).await.is_err());
@@ -1824,6 +1824,19 @@ mod tests {
                 &[&name,&second.id]).await?;
         }
         controller.reconcile_group_once().await?;
+        let clone: ServiceGroupConfig = serde_json::from_value(serde_json::json!({
+            "name":"selected", "lan":"app", "guest_port":8080, "source_vm_id":second.id,
+            "autoscale":{"min":0,"max":2,"connections_per_second":1}
+        }))?;
+        let axum::Json(converted) = routes::service_group_update(
+            state.clone(), headers.clone(), path(), axum::Json(clone.clone())
+        ).await.map_err(|e| anyhow::anyhow!(e.1))?;
+        assert!(converted.members.is_empty());
+        assert_eq!(converted.config.source_node, "node");
+        assert_eq!(converted.snapshot_phase.as_deref(), Some("warming"));
+        let mut changed = clone;
+        changed.source_vm_id = Some(first.id.clone());
+        assert!(routes::service_group_update(state.clone(), headers.clone(), path(), axum::Json(changed)).await.is_err());
         let status = routes::service_group_delete(state, headers, axum::extract::Path("selected".into()))
             .await.map_err(|e| anyhow::anyhow!(e.1))?;
         assert_eq!(status, StatusCode::NO_CONTENT);

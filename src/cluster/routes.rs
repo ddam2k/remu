@@ -2092,8 +2092,8 @@ pub(super) async fn service_group_update(
     Json(config): Json<ServiceGroupConfig>,
 ) -> Http<Json<ServiceGroupStatus>> {
     auth(&controller, &headers)?;
-    if config.name != name || config.vm_ids.is_none() {
-        return Err(bad("only existing VM groups can be edited"));
+    if config.name != name || (config.vm_ids.is_none() && config.source_vm_id.is_none()) {
+        return Err(bad("only VM-based groups can be edited"));
     }
     save_service_group(&controller, config, true).await?;
     service_group_show(State(controller), headers, Path(name)).await
@@ -2104,6 +2104,13 @@ async fn save_service_group(
     mut config: ServiceGroupConfig,
     update: bool,
 ) -> Http<()> {
+    if let Some(id) = &config.source_vm_id {
+        if !valid_vm_id(id) || config.vm_ids.is_some() || config.boot.is_some()
+            || !config.snapshot_id.is_empty() || !config.source_node.is_empty()
+        {
+            return Err(bad("select one source VM without a separate template"));
+        }
+    }
     if let Some(ids) = &config.vm_ids {
         if ids.is_empty() || ids.len() > 128
             || ids.iter().any(|id| !valid_vm_id(id))
@@ -2123,10 +2130,10 @@ async fn save_service_group(
     }
     if !valid_name(&config.name)
         || !valid_name(&config.lan)
-        || (config.vm_ids.is_none() && !valid_name(&config.source_node))
+        || (config.vm_ids.is_none() && config.source_vm_id.is_none() && !valid_name(&config.source_node))
         || config.protocol != "tcp"
         || config.guest_port == 0
-        || config.autoscale.max == 0
+        || (config.autoscale.max == 0 && config.source_vm_id.is_none())
         || config.autoscale.max > 128
         || config.autoscale.min > config.autoscale.max
         || config.autoscale.request_timeout_secs == 0
@@ -2136,7 +2143,7 @@ async fn save_service_group(
     {
         return Err(bad("invalid service group configuration"));
     }
-    if config.vm_ids.is_none() && config.snapshot_id.is_empty() == config.boot.is_none() {
+    if config.vm_ids.is_none() && config.source_vm_id.is_none() && config.snapshot_id.is_empty() == config.boot.is_none() {
         return Err(bad("provide exactly one snapshot_id or boot template"));
     }
     if !config.snapshot_id.is_empty() && !api::valid_snapshot_id(&config.snapshot_id) {
@@ -2145,7 +2152,7 @@ async fn save_service_group(
     if !config.snapshot_id.is_empty() {
         reject_automatic_snapshot(controller, &config.snapshot_id).await?;
     }
-    if config.live_snapshot && config.autoscale.min == 0 {
+    if config.live_snapshot && config.source_vm_id.is_none() && config.autoscale.min == 0 {
         return Err(bad("live snapshot groups require at least one replica"));
     }
     if let Some(boot) = &mut config.boot {
@@ -2191,11 +2198,22 @@ async fn save_service_group(
         )
         .await
         .map_err(internal)?;
+    let mut prepare_source = !update;
     match previous {
         Some(_) if !update => return Err(conflict("service group name already exists")),
         None if update => return Err(missing("service group not found")),
-        Some(row) if row.get::<_, bool>(1) || !row.get::<_, serde_json::Value>(0)["vm_ids"].is_array() =>
-            return Err(conflict("only existing VM groups can be edited")),
+        Some(row) => {
+            let saved: ServiceGroupConfig = serde_json::from_value(row.get(0)).map_err(internal)?;
+            let converting = saved.vm_ids.is_some() && config.source_vm_id.is_some();
+            let template_changed = saved.source_vm_id != config.source_vm_id
+                || saved.vm_ids.is_some() != config.vm_ids.is_some()
+                || (config.source_vm_id.is_some() && (saved.lan != config.lan || saved.live_snapshot != config.live_snapshot));
+            if row.get::<_, bool>(1) || (!converting && template_changed) {
+                return Err(conflict("cannot change the service group template"));
+            }
+            config.source_node = saved.source_node;
+            prepare_source = converting;
+        }
         _ => {}
     }
     if tx
@@ -2224,6 +2242,24 @@ async fn save_service_group(
         if rows.len() != ids.len() {
             return Err(conflict("select independent VMs on the service LAN"));
         }
+    } else if let Some(id) = &config.source_vm_id && prepare_source {
+        let row = tx.query_opt(
+            "SELECT v.node,v.guest,v.request,v.observed FROM remu_cluster_vm v
+             WHERE v.cluster=$1 AND v.id=$2 AND v.guest#>>'{lan,name}'=$3
+               AND NOT EXISTS (SELECT 1 FROM remu_cluster_service_member m
+                 WHERE m.cluster=v.cluster AND m.vm_id=v.id AND m.managed)
+               AND NOT EXISTS (SELECT 1 FROM remu_access_resource r
+                 WHERE r.cluster=v.cluster AND r.kind='vm' AND r.resource_key=v.id AND r.pending)
+             FOR UPDATE OF v",
+            &[&controller.0.name, id, &config.lan],
+        ).await.map_err(internal)?.ok_or_else(|| conflict("select an independent source VM on the service LAN"))?;
+        let guest: Guest = serde_json::from_value(row.get(1)).map_err(internal)?;
+        let request: Request = serde_json::from_value(row.get(2)).map_err(internal)?;
+        if !row.get::<_, bool>(3) || !matches!(guest.state, api::State::Running | api::State::Stopped) {
+            return Err(conflict("source VM must be running or stopped"));
+        }
+        super::groups::validate_source_vm(&config, &guest, &request).map_err(|e| conflict(e.to_string()))?;
+        config.source_node = row.get(0);
     } else if tx
         .query_opt(
             "SELECT 1 FROM remu_cluster_node WHERE cluster=$1 AND name=$2",
@@ -2247,20 +2283,24 @@ async fn save_service_group(
         "INSERT INTO remu_cluster_service_group(cluster,name,config,source_node,snapshot_phase)
         VALUES($1,$2,$3,$4,CASE WHEN $5 THEN 'warming' ELSE NULL END)
         ON CONFLICT(cluster,name) DO UPDATE SET config=EXCLUDED.config,
-          next_attempt=clock_timestamp(),updated_at=clock_timestamp(),error=NULL",
+          source_node=EXCLUDED.source_node,
+          snapshot_phase=COALESCE(remu_cluster_service_group.snapshot_phase,EXCLUDED.snapshot_phase),
+          next_attempt=clock_timestamp(),updated_at=clock_timestamp(),error=NULL,low_since=NULL",
         &[
             &controller.0.name,
             &config.name,
             &serde_json::to_value(&config).map_err(internal)?,
             &source,
-            &config.live_snapshot,
+            &(config.live_snapshot || config.source_vm_id.is_some()),
         ],
     )
     .await
     .map_err(internal)?;
-    if let Some(ids) = &config.vm_ids {
+    if update {
         tx.execute("DELETE FROM remu_cluster_service_member WHERE cluster=$1 AND group_name=$2 AND NOT managed",
             &[&controller.0.name, &config.name]).await.map_err(internal)?;
+    }
+    if let Some(ids) = &config.vm_ids {
         tx.execute("INSERT INTO remu_cluster_service_member(cluster,group_name,vm_id,member_index,managed)
             SELECT $1,$2,id,position,false FROM unnest($3::text[]) WITH ORDINALITY AS selected(id,position)",
             &[&controller.0.name, &config.name, ids]).await.map_err(internal)?;
@@ -2283,16 +2323,19 @@ async fn service_group_scale(
 ) -> Http<StatusCode> {
     auth(&controller, &headers)?;
     access::check_resource(&controller, "service_group", &group, "manage").await?;
-    if !(1..=128).contains(&scale.replicas) {
-        return Err(bad("replicas must be between 1 and 128"));
+    if scale.replicas > 128 {
+        return Err(bad("replicas must be between 0 and 128"));
     }
     let slot = controller.db().await.map_err(internal)?;
     let client = slot.as_ref().unwrap();
     let updated = client.execute(
-        "UPDATE remu_cluster_service_group SET config=jsonb_set(jsonb_set(config,'{autoscale,min}',to_jsonb($3::integer)),'{autoscale,max}',to_jsonb($3::integer)),next_attempt=clock_timestamp() WHERE cluster=$1 AND name=$2 AND NOT deleting AND NOT (config ? 'vm_ids')",
+        "UPDATE remu_cluster_service_group SET config=jsonb_set(jsonb_set(config,'{autoscale,min}',to_jsonb($3::integer)),'{autoscale,max}',to_jsonb($3::integer)),next_attempt=clock_timestamp() WHERE cluster=$1 AND name=$2 AND NOT deleting AND NOT (config ? 'vm_ids') AND ($3>0 OR config ? 'source_vm_id')",
         &[&controller.0.name, &group, &i32::from(scale.replicas)],
     ).await.map_err(internal)?;
     if updated == 0 {
+        if scale.replicas == 0 {
+            return Err(conflict("zero replicas require a VM clone group"));
+        }
         if client.query_opt("SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2 AND config ? 'vm_ids'",
             &[&controller.0.name, &group]).await.map_err(internal)?.is_some() {
             return Err(conflict("edit the selected VMs instead of scaling this group"));
@@ -3675,7 +3718,8 @@ async fn vm_delete(
     }
     if tx
         .query_opt(
-            "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 LIMIT 1",
+            "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2
+             UNION ALL SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND config->>'source_vm_id'=$2 LIMIT 1",
             &[&controller.0.name, &guest.id],
         )
         .await

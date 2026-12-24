@@ -339,6 +339,8 @@ pub struct ServiceGroupConfig {
     pub source_node: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_vm_id: Option<String>,
     #[serde(default = "tcp_protocol")]
     pub protocol: String,
     pub guest_port: u16,

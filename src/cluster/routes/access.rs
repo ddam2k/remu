@@ -2567,7 +2567,8 @@ async fn adopt_resource(
     reserve_resource(&tx, &controller.0.name, &item).await?;
     set_dependencies(&tx, &controller.0.name, &item.kind, &item.key, &references).await?;
     if kind == "vm" && tx.query_opt(
-        "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 AND NOT managed LIMIT 1",
+        "SELECT 1 FROM remu_cluster_service_member WHERE cluster=$1 AND vm_id=$2 AND NOT managed
+         UNION ALL SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND config->>'source_vm_id'=$2 LIMIT 1",
         &[&controller.0.name, &item.key],
     ).await.map_err(internal)?.is_some() {
         return Err(conflict("detach this VM from service groups before assigning ownership"));
@@ -5015,7 +5016,7 @@ async fn validate_named_references(
         "service_group" => {
             let config: ServiceGroupConfig =
                 serde_json::from_value(payload.clone()).map_err(|error| bad(error.to_string()))?;
-            if let Some(ids) = &config.vm_ids {
+            if let Some(ids) = config.vm_ids.as_deref().or_else(|| config.source_vm_id.as_ref().map(std::slice::from_ref)) {
                 if ids.is_empty() || ids.len() > 128 {
                     return Err(bad("select 1 to 128 distinct VMs"));
                 }
@@ -5023,8 +5024,16 @@ async fn validate_named_references(
                 for id in ids {
                     // Legacy VMs have no access record. Only a cluster admin can attach one.
                     // The service member FK protects it from deletion without assigning ownership.
-                    if context.actor.admin && resource(client, cluster, "vm", id).await.map_err(internal)?.is_none() {
+                    let source = resource(client, cluster, "vm", id).await.map_err(internal)?;
+                    if context.actor.admin && source.is_none() {
                         continue;
+                    }
+                    if config.source_vm_id.is_some() {
+                        let vm = source.as_ref().ok_or_else(|| forbidden("registered source VM required"))?;
+                        require(rights(client, cluster, context, vm).await.map_err(internal)?, Action::Manage)?;
+                        if vm.group != group {
+                            return Err(forbidden("the source VM must belong to the selected group"));
+                        }
                     }
                     refs.push(use_dependency(client, cluster, context, group, "vm", id).await?);
                 }

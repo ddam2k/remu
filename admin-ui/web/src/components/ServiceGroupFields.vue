@@ -7,11 +7,17 @@ import { useSnapshotDemand } from '../snapshotDemand'
 const props = defineProps({ catalogs: { type: Object, required: true }, ownerGroup: String, initial: Object })
 const lan = ref(props.initial?.lan ?? ''), guestPort = ref(props.initial?.guest_port ?? '')
 const vmIds = ref([...(props.initial?.vm_ids ?? [])])
+const vmMode = ref(props.initial?.source_vm_id ? 'clone' : 'direct')
+const sourceVM = ref(props.initial?.source_vm_id ?? '')
 const source = ref('vm'), snapshotId = ref(''), sourceNode = ref('')
-const liveSnapshot = ref(true), customBoot = ref('')
-const min = ref(1), max = ref(4), connections = ref(20), cpuPercent = ref(65), memoryPercent = ref(0)
-const scaleMode=ref('manual'), replicas=ref(1)
-const readinessPort = ref(props.initial?.readiness?.port ?? ''), requestTimeout = ref(120), scaleInDelay = ref(120)
+const liveSnapshot = ref(props.initial?.live_snapshot ?? false), customBoot = ref('')
+const policy = props.initial?.source_vm_id ? props.initial.autoscale : null
+const min = ref(policy?.min ?? 1), max = ref(policy?.max || 4)
+const connections = ref(policy?.connections_per_second ?? 20)
+const cpuPercent = ref(policy?.cpu_target_percent ?? 65), memoryPercent = ref(policy?.memory_target_percent ?? 0)
+const scaleMode = ref(policy && policy.min !== policy.max ? 'auto' : 'manual'), replicas = ref(policy?.min ?? 1)
+const readinessPort = ref(props.initial?.readiness?.port ?? '')
+const requestTimeout = ref(policy?.request_timeout_secs ?? 120), scaleInDelay = ref(policy?.scale_in_delay_secs ?? 120)
 const readinessType = ref(props.initial?.readiness?.type ?? 'tcp_connect')
 const readinessPath = ref(props.initial?.readiness?.path || '/health')
 
@@ -38,14 +44,25 @@ const managedIds = computed(() => new Set((props.catalogs['service-groups'] ?? [
   .filter(group => !group.vm_ids).flatMap(group => (group.members ?? []).map(member => member.vm_id))))
 const choices = computed(() => (props.catalogs.vms ?? []).filter(vm => vm.lan?.address &&
   vm.lan.name === lan.value && !managedIds.value.has(vm.id)))
+const cloning = computed(() => source.value === 'vm' && vmMode.value === 'clone')
+const direct = computed(() => source.value === 'vm' && !cloning.value)
+const selectedVM = computed(() => choices.value.find(vm => vm.id === sourceVM.value))
+const canCapture = computed(() => selectedVM.value?.state === 'running' && selectedVM.value.can_snapshot)
+watch(sourceVM, () => { liveSnapshot.value = Boolean(canCapture.value) })
+watch(vmMode, mode => {
+  if (mode === 'clone' && vmIds.value.length === 1) sourceVM.value = vmIds.value[0]
+})
+watch(source, value => { liveSnapshot.value = value !== 'vm' || Boolean(canCapture.value) })
 const selectedSnapshot = computed(() => snapshots.value.find(snapshot => snapshot.id === snapshotId.value))
 const snapshotDemand = useSnapshotDemand(selectedSnapshot, computed(() => props.ownerGroup))
 const requested = computed(() => {
-  if (source.value === 'vm') return { cpus: 0, memory_mib: 0, disk_bytes: 0, vms: 0 }
+  if (direct.value) return { cpus: 0, memory_mib: 0, disk_bytes: 0, vms: 0 }
   const count = Number(scaleMode.value==='manual'?replicas.value:min.value)
   if (count === 0) return { cpus:0, memory_mib:0, disk_bytes:0, vms:0 }
   let demand = snapshotDemand.value
-  if (source.value !== 'snapshot') {
+  if (cloning.value) {
+    demand = selectedVM.value
+  } else if (source.value !== 'snapshot') {
     try {
       const boot = bootSettings()
       demand = { cpus:boot.cpus??1, memory_mib:boot.memory_mib??2048,
@@ -82,7 +99,7 @@ function payload() {
     readiness: { type: readinessType.value, port: readinessPort.value || guestPort.value,
       ...(readinessType.value === 'http_get' && { path: readinessPath.value }) },
   }
-  if (source.value === 'vm') {
+  if (direct.value) {
     if (!vmIds.value.length || vmIds.value.length > 128) throw new Error('서비스에 연결할 VM을 1~128대 선택하세요.')
     if (vmIds.value.some(id => !choices.value.some(vm => vm.id === id))) {
       throw new Error('선택한 VM의 서비스 LAN과 사용 권한을 확인하세요.')
@@ -92,9 +109,12 @@ function payload() {
   const minimum=scaleMode.value==='manual'?replicas.value:min.value
   const maximum=scaleMode.value==='manual'?replicas.value:max.value
   if (minimum > maximum) throw new Error('최소 VM 수는 최대 VM 수보다 클 수 없습니다.')
-  if (liveSnapshot.value && minimum < 1) throw new Error('실행 상태 복제는 최소 VM 수가 1대 이상이어야 합니다.')
+  if (!cloning.value && liveSnapshot.value && minimum < 1) throw new Error('실행 상태 복제는 최소 VM 수가 1대 이상이어야 합니다.')
   let template
-  if (source.value === 'snapshot') {
+  if (cloning.value) {
+    if (!sourceVM.value || (!selectedVM.value && !props.initial)) throw new Error('복제할 원본 VM을 선택하세요.')
+    template = { source_vm_id: sourceVM.value }
+  } else if (source.value === 'snapshot') {
     if (!selectedSnapshot.value) throw new Error('완료된 스냅샷을 선택하세요.')
     template = { source_node: selectedSnapshot.value.node, snapshot_id: selectedSnapshot.value.id }
   } else {
@@ -118,7 +138,7 @@ defineExpose({ payload, requested })
 <template>
   <div class="field-grid">
     <label>서비스 LAN
-      <select v-model="lan" aria-label="서비스 LAN" required @change="vmIds = []">
+      <select v-model="lan" aria-label="서비스 LAN" required :disabled="!!initial?.source_vm_id" @change="vmIds = []; sourceVM = ''">
         <option value="" disabled>LAN 선택</option>
         <option v-for="network in overlayLans" :key="network.name" :value="network.name">{{ network.name }} · {{ network.cidr }}</option>
       </select>
@@ -137,7 +157,13 @@ defineExpose({ payload, requested })
         <option value="custom">직접 구성한 부팅 설정 (고급)</option>
       </select>
     </label>
-    <template v-if="source === 'vm'">
+    <label v-if="source === 'vm' && !initial?.source_vm_id">VM 사용 방식
+      <select v-model="vmMode">
+        <option value="direct">기존 VM 직접 연결</option>
+        <option value="clone">VM 복제 및 리플리카 확장</option>
+      </select>
+    </label>
+    <template v-if="direct">
       <div class="member-head"><strong>멤버 VM</strong><span>{{ vmIds.length }}대 선택</span></div>
       <p v-if="!lan" class="muted">서비스 LAN을 선택하세요.</p>
       <p v-else-if="!choices.length" class="muted">이 LAN에서 선택할 수 있는 VM이 없습니다.</p>
@@ -151,6 +177,24 @@ defineExpose({ payload, requested })
         </label>
       </div>
       <p class="muted form-note">실행 중이고 헬스체크를 통과한 VM에만 요청을 전달합니다. 그룹 삭제 시 VM은 유지됩니다.</p>
+    </template>
+    <template v-else-if="cloning">
+      <label>복제 원본 VM
+        <select v-model="sourceVM" required :disabled="!!initial?.source_vm_id">
+          <option value="" disabled>원본 VM 선택</option>
+          <option v-if="initial?.source_vm_id && !selectedVM" :value="sourceVM">{{ sourceVM }}</option>
+          <option v-for="vm in choices" :key="vm.id" :value="vm.id"
+            :disabled="!initial?.source_vm_id && (vm.unreachable || !['running','stopped'].includes(vm.state))">
+            {{ vm.name || vm.id }} · {{ vm.node }} · {{ vmStateLabel(vm) }}
+          </option>
+        </select>
+      </label>
+      <label class="inline-check">
+        <input v-model="liveSnapshot" type="checkbox" :disabled="!!initial?.source_vm_id || !canCapture">
+        실행 상태 복제 (RAM · 디스크 CoW)
+      </label>
+      <p class="muted form-note">원본 VM은 유지됩니다. 실행 상태 복제에는 스냅샷을 지원하는 실행 중인 VM이 필요합니다. 정지된 VM은 저장된 부팅 설정으로 복제합니다.</p>
+      <p v-if="initial?.vm_ids" class="muted form-note">저장하면 기존 멤버의 직접 연결을 해제하고 복제본으로 요청을 전달합니다. 원본과 기존 멤버 VM은 유지됩니다.</p>
     </template>
     <template v-else>
       <label class="inline-check"><input v-model="liveSnapshot" type="checkbox"> 실행 상태 복제 (RAM · 디스크 CoW)</label>
@@ -185,21 +229,23 @@ defineExpose({ payload, requested })
   </fieldset>
 
   <fieldset class="service-section">
-    <legend>{{ source === 'vm' ? '헬스체크' : 'VM 대수' }}</legend>
-    <template v-if="source !== 'vm'">
+    <legend>{{ direct ? '헬스체크' : 'VM 대수' }}</legend>
+    <template v-if="!direct">
     <label>확장 방식<select v-model="scaleMode"><option value="manual">고정 리플리카</option><option value="auto">자동 확장</option></select></label>
-    <label v-if="scaleMode==='manual'">리플리카 수<input v-model.number="replicas" required type="number" min="1" max="128" step="1"></label>
+    <label v-if="scaleMode==='manual'">리플리카 수<input v-model.number="replicas" required type="number" :min="cloning ? 0 : 1" max="128" step="1"></label>
     <div v-else class="field-grid">
-      <label>최소 VM 수<input v-model.number="min" required type="number" :min="liveSnapshot ? 1 : 0" :max="max || 128" step="1"></label>
+      <label>최소 VM 수<input v-model.number="min" required type="number" :min="liveSnapshot && !cloning ? 1 : 0" :max="max || 128" step="1"></label>
       <label>최대 VM 수<input v-model.number="max" required type="number" min="1" max="128" step="1"></label>
     </div>
+    <p v-if="scaleMode === 'auto' && min === 0" class="muted form-note">유휴 상태가 이어지면 0대까지 줄이고, 새 요청이 오면 다시 확장합니다.</p>
+    <p v-if="scaleMode === 'manual' && replicas === 0" class="muted form-note">리플리카 수를 다시 늘릴 때까지 복제본을 실행하지 않습니다.</p>
     </template>
     <div class="field-grid">
       <label>헬스체크 방식<select v-model="readinessType"><option value="tcp_connect">TCP 연결</option><option value="http_get">HTTP GET (2xx)</option></select></label>
       <label>헬스체크 포트<input v-model.number="readinessPort" type="number" min="1" max="65535" step="1" placeholder="게스트 TCP 포트 사용"></label>
       <label v-if="readinessType === 'http_get'">헬스체크 경로<input v-model.trim="readinessPath" required placeholder="/health"></label>
     </div>
-    <details v-if="source !== 'vm' && scaleMode==='auto'">
+    <details v-if="!direct && scaleMode==='auto'">
       <summary>자동 확장과 상태 확인 설정</summary>
       <p class="muted form-note">연결·CPU·메모리 기준에 0을 입력하면 해당 기준을 사용하지 않습니다.</p>
       <div class="field-grid">
