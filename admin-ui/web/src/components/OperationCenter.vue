@@ -7,10 +7,10 @@ import { isoUpload, isoUploadBusy } from '../isoUpload'
 import { qcow2Import, qcow2ImportBusy } from '../qcow2Import'
 import { vmStateLabel } from '../vmOperations'
 
-const props=defineProps({vmId:String,compact:Boolean})
+const props=defineProps({vmId:String,compact:Boolean,status:String})
 const route=useRoute()
 const vms=ref([]),snapshots=ref([]),archives=ref([]),operations=ref([]),audit=ref([])
-const errors=ref([]),loading=ref(false),actionError=ref(''),retrying=ref(''),filter=ref(['pending','failed','complete'].includes(route.query.status)?route.query.status:'all'),search=ref('')
+const errors=ref([]),loading=ref(false),actionError=ref(''),retrying=ref(''),filter=ref(props.status || (['pending','failed','complete'].includes(route.query.status)?route.query.status:'all')),search=ref('')
 let timer
 const sameGroup=item=>!groupAccess.selected||!item.group_id||item.group_id===groupAccess.selected
 const matchVM=item=>!props.vmId||item.vmId===props.vmId

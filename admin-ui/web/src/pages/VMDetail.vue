@@ -18,9 +18,11 @@ import VMDeleteDialog from '../components/VMDeleteDialog.vue'
 import VMArchiveDialog from '../components/VMArchiveDialog.vue'
 import VMUsage from '../components/VMUsage.vue'
 import ResourceShare from '../components/ResourceShare.vue'
+import { useAssistantEditor } from '../assistantEditor'
 import { bytes,percent,guestMemory,rawDisk } from '../vmMetrics'
 const route=inject(routerViewLocationKey),id=route.value.params.id
 const router=useRouter()
+const assistantEditor = useAssistantEditor()
 const back=computed(()=>typeof route.value.query.back==='string'&&/^\/(?:vms|storage|snapshots|archives|operations|nodes|service-groups)(?:\?|$)/.test(route.value.query.back)?route.value.query.back:'/vms')
 const cachedVM=cachedRemu('vms/'+encodeURIComponent(id))
 const defaultTab=typeof route.value.query.tab==='string'?route.value.query.tab:'overview'
@@ -47,6 +49,9 @@ function validateTab(){
 watch(()=>route.value.query.tab,value=>{if(value&&value!==tab.value){tab.value=String(value);validateTab()}})
 watch(tab,value=>{if(router.currentRoute.value.path === route.value.path && route.value.query.tab!==value)router.replace({query:{...route.value.query,tab:value}});if(value==='snapshots')loadSnapshots()})
 const deleteDialog=ref(null),archiveDialog=ref(null)
+function openAssistantArchive(mode) {
+  if (mode==='archive' && vm.value && !vm.value.unreachable && vm.value.vm_type!=='container' && vm.value.state==='stopped' && canResource(vm.value,'delete')) archiveDialog.value?.open(vm.value)
+}
 const serialLogOpen=computed(()=>tab.value==='serialLog')
 const consoleOpen=computed(()=>tab.value==='console'||serialLogOpen.value)
 const consoleWritable=computed(()=>tab.value==='console'&&consoleStatus.value==='connected'&&vm.value?.state==='running'&&Boolean(auth.user)&&canResource(vm.value,'use_resource'))
@@ -500,7 +505,21 @@ async function changeIso(mount){busy.value=true;actionError.value='';notice.valu
   await load()
 }catch(e){actionError.value=e.message}finally{busy.value=false}}
 function snapshotDate(value){return value?new Date(value).toLocaleString('ko-KR'):'기록 없음'}
-onMounted(()=>{document.addEventListener('pointerlockchange',graphicLockChanged);document.addEventListener('fullscreenchange',fullscreenChanged);document.addEventListener('visibilitychange',screenVisibility);load().then(async()=>{await nextTick();connectScreen();if(consoleOpen.value&&!terminal){mountConsole();reloadConsole()}if(tab.value==="snapshots")loadSnapshots();loadBootSettings()});loadIso();timer=setInterval(()=>{load();if(snapshotId.value&&snapshot.value?.state==='saving')checkSnapshot();if(tab.value==='snapshots'&&++snapshotTicks%5===0)loadSnapshots()},2000)})
+onMounted(()=>{
+  document.addEventListener('pointerlockchange',graphicLockChanged)
+  document.addEventListener('fullscreenchange',fullscreenChanged)
+  document.addEventListener('visibilitychange',screenVisibility)
+  load().then(async()=>{
+    await nextTick()
+    connectScreen()
+    if(consoleOpen.value&&!terminal){mountConsole();reloadConsole()}
+    if(tab.value==="snapshots")loadSnapshots()
+    loadBootSettings()
+    if (!error.value) await assistantEditor(openAssistantArchive)
+  })
+  loadIso()
+  timer=setInterval(()=>{load();if(snapshotId.value&&snapshot.value?.state==='saving')checkSnapshot();if(tab.value==='snapshots'&&++snapshotTicks%5===0)loadSnapshots()},2000)
+})
 onBeforeUnmount(()=>{exitScreenFullscreen()})
 onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(document.pointerLockElement===screenHost.value)document.exitPointerLock();document.removeEventListener('pointerlockchange',graphicLockChanged);document.removeEventListener('fullscreenchange',fullscreenChanged);document.removeEventListener('visibilitychange',screenVisibility);unmountConsole()})
 </script>

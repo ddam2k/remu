@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { auth, request, groupAccess, loadGroups, finishGroupChoice } from './api'
+import { adminMenus } from './adminMenus.js'
 import AccountMenu from './components/AccountMenu.vue'
 import PublicationPreview from './components/PublicationPreview.vue'
 import { cancelIsoUpload, dismissIsoUpload, isoUpload, isoUploadBusy } from './isoUpload'
@@ -37,19 +38,7 @@ const qcow2Message = computed(() => ({
   complete: 'RAW 이미지 가져오기 완료',
   failed: 'QCOW2 가져오기 실패',
 })[qcow2Import.value?.phase])
-const navGroups = computed(() => [
-  ['모니터링', [['/', '대시보드', '◫'], ['/assistant', '자연어 관리', '⌨'], ['/operations', '작업 센터', '◷']]],
-  ['컴퓨팅', [['/vms', '가상 머신', '▣'], ['/service-groups', '서비스 그룹', '▤']]],
-  ['스토리지', [['/storage', '디스크 · 공유 폴더 · ISO', '▥'], ['/snapshots', '스냅샷', '◩'],
-    ...(groupAccess.enabled || auth.user?.role !== 'viewer' ? [['/archives', '아카이브', '▤']] : [])]],
-  ['네트워크', [['/networks', 'LAN', '◎'], ['/network-forwards', '포트 포워딩', '⇄'], ['/ingresses', '인그레스', '⇥'], ['/routers', '라우터', '⬡']]],
-  ['인프라', [['/nodes', '노드', '◇'], ['/nodes?gpu=1', 'GPU 장치', '▧']]],
-  ['관리', [
-    ...(groupAccess.enabled || auth.user?.role === 'admin' ? [['/settings/groups','그룹 관리','▦']] : []),
-    ...(auth.user?.role === 'admin' ? [['/settings/server','서버 설정','⚙'], ['/settings/users','사용자 관리','♙']] : []),
-    ...(groupAccess.enabled ? [['/catalog','공개 리소스','▧']] : []), ['/settings/audit','감사 기록','≡']]],
-  ['내 계정', [['/settings/ssh-keys','SSH 키','⌘'], ['/settings/tokens','API 토큰','◇']]],
-])
+const navGroups = adminMenus
 const activeNav = computed(() => {
   const items=navGroups.value.flatMap(group=>group[1])
   if((route.path==='/nodes'||route.path.startsWith('/nodes/'))&&route.query.gpu==='1')return items.find(item=>item[0]==='/nodes?gpu=1')

@@ -1,5 +1,6 @@
 <script setup>
 import EditorDialog from '../components/EditorDialog.vue'
+import { useAssistantEditor } from '../assistantEditor'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { auth, remu, cachedRemu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
@@ -11,6 +12,8 @@ import { architectureLabel, nodeArchitecture } from '../architecture'
 import { cudaDevices, proxyLabel, cudaVersion } from '../gpu'
 
 const route=useRoute(),router=useRouter()
+const assistantEditor = useAssistantEditor()
+const initialName = ref('')
 const config={
   nodes:{title:'노드',subtitle:'클러스터 호스트의 연결과 자원을 관리합니다.',id:'name',create:true,edit:true,remove:true,template:{name:'node-c',url:'https://node-c.example:8081',token:'',underlay_ip:'10.1.0.11'},hint:'등록 시 노드 API 토큰을 입력하세요. 저장 후 토큰은 다시 표시되지 않습니다.'},
   networks:{title:'네트워크',subtitle:'클러스터 LAN과 NAT 게이트웨이를 관리합니다.',id:'name',create:true,edit:false,remove:true},
@@ -81,13 +84,14 @@ async function load(){
   const results=await Promise.allSettled(tasks)
   error.value=results.find(result=>result.status==='rejected')?.reason.message||''
 }
-function open(mode) {
+function open(mode, name = '') {
+  initialName.value = name
   error.value = ''
   if (mode === 'scale') replicaDraft.value = null
   dialog.value = mode
   notice.value = ''
   if (resource.value === 'nodes') {
-    draft.value = JSON.stringify(mode === 'create' ? c.value.template : detail.value, null, 2)
+    draft.value = JSON.stringify(mode === 'create' ? {...c.value.template, name: name || c.value.template.name} : detail.value, null, 2)
   }
 }
 async function saved(name) {
@@ -122,7 +126,16 @@ async function remove(){
     detail.value?.vm_ids ? '서비스 그룹을 삭제할까요? 연결된 VM은 유지됩니다.' : `${id.value} 항목을 삭제하시겠습니까?`
   if(!confirm(message))return
   busy.value=true;try{await remu(resource.value+'/'+encodeURIComponent(id.value),{method:'DELETE'});router.push(listPath.value)}catch(e){error.value=e.message}finally{busy.value=false}}
-onMounted(()=>{load();timer=setInterval(()=>{if(!dialog.value)load()},10000)})
+onMounted(async()=>{
+  timer=setInterval(()=>{if(!dialog.value)load()},10000)
+  await load()
+  await assistantEditor((mode, target)=>{
+    const allowed = resource.value==='nodes' ? auth.user.role==='admin' : canCreate()
+    if (mode==='create' && !id.value && c.value.create && allowed) open(mode,target)
+    if (mode==='edit' && detail.value && (c.value.edit || (resource.value==='service-groups' && (detail.value.vm_ids || detail.value.source_vm_id) && !detail.value.deleting))
+        && (resource.value==='nodes' ? allowed : canResource(detail.value,'manage'))) open(mode)
+  })
+})
 onUnmounted(()=>clearInterval(timer))
 </script>
 <template>
@@ -168,7 +181,7 @@ onUnmounted(()=>clearInterval(timer))
     <p class="muted">목표 대수를 적용하면 고정 대수로 조정합니다.</p>
   </EditorDialog>
   <ResourceRegistration v-else-if="dialog && resource !== 'nodes'" :resource="resource" :title="c.title"
-    :initial="dialog === 'edit' ? detail : null" @close="dialog = ''" @saved="saved" />
+    :initial="dialog === 'edit' ? detail : null" :initial-name="initialName" @close="dialog = ''" @saved="saved" />
   <EditorDialog v-else-if="dialog" class="wide-editor" :title="c.title + (dialog === 'create' ? ' 생성' : ' 수정')"
     :busy="busy" :error="error" submit-label="요청 보내기" @close="dialog = ''; error = ''" @submit="saveNode">
     <p class="muted">{{ c.hint }}</p>

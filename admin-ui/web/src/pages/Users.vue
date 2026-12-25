@@ -2,6 +2,8 @@
 import { onMounted, ref } from 'vue'
 import { groupAccess, request, cachedRequest } from '../api'
 import EditorDialog from '../components/EditorDialog.vue'
+import { useAssistantEditor } from '../assistantEditor'
+const assistantEditor = useAssistantEditor()
 
 const users = ref(cachedRequest('/users') ?? [])
 const error = ref(''), notice = ref(''), busy = ref(false)
@@ -15,7 +17,17 @@ async function load() {
     error.value = ''
   } catch (e) { error.value = e.message }
 }
-onMounted(load)
+onMounted(async () => {
+  await load()
+  await assistantEditor((mode, target) => {
+    if (mode === 'create') {
+      open(mode)
+      editor.value.username = target || ''
+    }
+    const user = users.value.find(item => String(item.id) === target)
+    if (mode === 'edit' && user) open(mode,user)
+  })
+})
 
 function open(mode, user) {
   formError.value = ''

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { auth, groupAccess } from '../src/api.js'
 import { planRequest } from '../src/assistant.js'
+import { adminMenus } from '../src/adminMenus.js'
+import { menuPlan } from '../src/assistantMenus.js'
 
 function mockAPI(t, command, resources) {
   const calls = []
@@ -101,4 +103,76 @@ test('existing RAW boot disks must be compatible and accessible', async t => {
   const boot = JSON.parse(calls.at(-1).body).boot
   assert.equal(boot.disk, disk.path)
   assert.equal(boot.create_disk_gib, 0)
+})
+
+test('every visible admin menu has a natural-language route and hidden menus stay unavailable', async t => {
+  const calls = mockAPI(t, {}, {})
+  auth.user.role = 'admin'
+  groupAccess.enabled = true
+  const menus = adminMenus.value.flatMap(([, items]) => items)
+  assert.equal(menus.length, 21)
+  for (const [path,,,menu] of menus) {
+    const plan = await menuPlan({action:'menu.open', menu})
+    assert.equal(plan.link.path, path.split('?')[0])
+    assert.equal(plan.navigate, true)
+  }
+  auth.user.role = 'viewer'
+  groupAccess.enabled = false
+  for (const menu of ['server','user','group','catalog','archive','artifact']) {
+    await assert.rejects(menuPlan({action:'menu.read',menu}), /사용할 수 없는/)
+  }
+  assert.equal(calls.length,0)
+})
+
+test('account listings expose metadata only and editors never submit automatically', async t => {
+  const calls = mockAPI(t, {}, {
+    '/api/auth/tokens': [{name:'cli',expires_at:1234567890,token:'hidden'}],
+    '/api/ssh-keys': [{name:'dev',key_type:'ed25519',fingerprint:'fp',public_key:'hidden'}],
+    '/api/users': [{id:12,username:'alex',role:'viewer',active:true}],
+  })
+  auth.user.role = 'admin'
+  for (const menu of ['ssh','token']) {
+    const plan = await menuPlan({action:'menu.read',menu})
+    assert.doesNotMatch(JSON.stringify(plan),/hidden/)
+  }
+  const edit = await menuPlan({action:'menu.editor',menu:'user',editor:'edit',name:'alex'})
+  assert.equal(edit.link.query.target,'12')
+  const create = await menuPlan({action:'menu.editor',menu:'router',editor:'create',name:'gw1'})
+  assert.deepEqual(create.link,{path:'/routers',query:{editor:'create',target:'gw1'}})
+  assert.ok(calls.every(call => !call.method))
+})
+
+test('group-scoped audit and user-facing quotas use the selected group', async t => {
+  const quota = {limit:4,allocated:2,available:2}
+  mockAPI(t, {}, {
+    '/api/audit': [{at:'1',action:'create',group_id:'a'},{at:'2',action:'update',group_id:'b'}],
+    '/api/groups': {groups:[{id:'a',name:'dev'}]},
+    '/api/groups/a/quota': {cpus:quota,memory_mib:quota,disk_bytes:quota,vms:quota},
+  })
+  groupAccess.enabled = true
+  groupAccess.selected = 'a'
+  const audit = await menuPlan({action:'menu.read',menu:'audit'})
+  assert.equal(audit.rows.length,1)
+  const group = await menuPlan({action:'menu.read',menu:'group',state:'quota'})
+  assert.deepEqual(group.rows[0],['그룹','dev'])
+})
+
+test('snapshot, LAN and scale requests require explicit execution', async t => {
+  const group = {name:'api1',autoscale:{min:2,max:2}}
+  const calls = mockAPI(t, {}, {
+    '/api/remu/vms': [{name:'web1',id:'vm1',can_snapshot:true}],
+    '/api/remu/networks': [{name:'default',mtu:1450}],
+    '/api/remu/service-groups': [group],
+    '/api/remu/service-groups/api1': group,
+  })
+  const plans = await Promise.all([
+    menuPlan({action:'snapshot.create',menu:'snapshot',name:'web1',kind:'full'}),
+    menuPlan({action:'network.create',menu:'network',name:'dev',cidr:'10.42.20.0/24'}),
+    menuPlan({action:'service.scale',menu:'service',name:'api1',replicas:3}),
+  ])
+  assert.ok(calls.every(call => !call.method))
+  for (const plan of plans) await plan.execute()
+  const writes = calls.filter(call => call.method)
+  assert.deepEqual(writes.map(call => call.path),['/api/remu/vms/vm1/snapshots','/api/remu/networks','/api/remu/service-groups/api1/scale'])
+  assert.deepEqual(JSON.parse(writes[2].body),{replicas:3})
 })

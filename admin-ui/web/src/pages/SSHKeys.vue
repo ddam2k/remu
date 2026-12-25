@@ -2,6 +2,8 @@
 import EditorDialog from '../components/EditorDialog.vue'
 import { computed, onMounted, ref } from 'vue'
 import { auth, request, cachedRequest } from '../api'
+import { useAssistantEditor } from '../assistantEditor'
+const assistantEditor = useAssistantEditor()
 
 const endpoint = '/ssh-keys'
 const cached = cachedRequest(endpoint)
@@ -31,7 +33,18 @@ async function load() {
     loading.value = false
   }
 }
-onMounted(load)
+onMounted(async () => {
+  await load()
+  await assistantEditor((mode, target) => {
+    if (!canEdit.value || loadFailed.value) return
+    if (mode === 'create' || mode === 'generate') {
+      openEditor(mode === 'create' ? 'register' : mode)
+      editor.value.name = target || ''
+    }
+    const key = keys.value.find(item => String(item.id) === target)
+    if (mode === 'rename' && key) openEditor(mode,key)
+  })
+})
 
 function openEditor(mode, key = null) {
   formError.value = ''

@@ -1,5 +1,9 @@
 <script setup>
 import EditorDialog from '../components/EditorDialog.vue'
+import { useAssistantEditor } from '../assistantEditor'
+import { useRoute } from 'vue-router'
+const assistantEditor = useAssistantEditor()
+const route = useRoute()
 import { computed, onMounted, ref } from 'vue'
 import { auth, groupAccess, loadGroups, remu, request, cachedRequest } from '../api'
 import VMDeleteDialog from '../components/VMDeleteDialog.vue'
@@ -48,13 +52,27 @@ async function select(id) {
   })
 }
 async function refresh(){
-  const initial=selected.value||groupAccess.selected||groupAccess.groups[0]?.id||''
+  const linked = groupAccess.groups.find(group=>group.id===route.query.group)
+  const initial=selected.value||linked?.id||groupAccess.selected||groupAccess.groups[0]?.id||''
   const tasks=[select(initial),loadGroups().then(()=>{if(!groupAccess.groups.some(group=>group.id===selected.value))return select(groupAccess.selected||groupAccess.groups[0]?.id||'')})]
   if(admin.value)tasks.push(request('/users').then(value=>{users.value=value}),request('/remu/nodes').then(value=>{nodes.value=value}),request('/operations').then(value=>{operations.value=value}))
   const results=await Promise.allSettled(tasks),failed=results.find(result=>result.status==='rejected')
   if(failed)throw failed.reason
 }
-onMounted(()=>run(refresh))
+onMounted(async()=>{
+  await run(refresh)
+  await assistantEditor(async (mode, target)=>{
+    if (!admin.value) return
+    if (mode === 'create') {
+      open(mode)
+      draft.value.name = target || ''
+    }
+    if (mode === 'edit' && groupAccess.groups.some(group=>group.id===target)) {
+      await select(target)
+      if (quota.value && !error.value) open(mode)
+    }
+  })
+})
 function open(mode) {
   error.value = ''
   notice.value = ''

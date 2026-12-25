@@ -3,10 +3,10 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { remu,groupAccess,ownershipHeaders } from '../api'
 import CreationOwnership from './CreationOwnership.vue'
 
-const props = defineProps({ rule: { type: Object, default: null }, initialVM: Object })
+const props = defineProps({ rule: { type: Object, default: null }, initialVM: Object, initialName: String })
 const emit = defineEmits(['close', 'saved'])
 const dialog = ref(null)
-const name = ref(props.rule?.name ?? '')
+const name = ref(props.rule?.name ?? props.initialName ?? '')
 const protocol = ref(props.rule?.protocol ?? 'tcp')
 const externalPort = ref(props.rule?.external_port ?? '')
 const mode = ref(props.rule?.target.type ?? 'vm')

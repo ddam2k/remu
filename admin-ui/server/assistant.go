@@ -45,7 +45,8 @@ var (
 func intentFeatures(text string) string {
 	text = word.ReplaceAllStringFunc(text, func(s string) string {
 		switch strings.ToLower(s) {
-		case "vm", "cpu", "vcpu", "ram", "raw", "rbd", "lan", "remu", "gb", "gib", "mb", "mib":
+		case "vm", "cpu", "vcpu", "ram", "raw", "rbd", "lan", "remu", "gb", "gib", "mb", "mib",
+			"iso", "gpu", "ssh", "api", "tls", "cephfs", "ingress", "cuda":
 			return strings.ToLower(s)
 		}
 		return "대상"
@@ -104,13 +105,18 @@ type assistantCommand struct {
 	CPUs     int    `json:"cpus,omitempty"`
 	Memory   int    `json:"memory_mib,omitempty"`
 	Size     int    `json:"size_gib,omitempty"`
+	Menu     string `json:"menu,omitempty"`
+	Editor   string `json:"editor,omitempty"`
+	Replicas *int   `json:"replicas,omitempty"`
+	CIDR     string `json:"cidr,omitempty"`
 }
 
 var (
-	unsupported = regexp.MustCompile(`삭제|지워|제거|없애|취소|보류|말고|하지마|지마|지말|지않|않을|금지|건드리지|나중에|내일|이따|예약|하면|되면|그리고|동시에|이후|한뒤|후에|하고나서|여러|[2-9]대|두대|세대|비밀번호|로그|백업|복원|마이그레이션|스냅샷찍|설치|접속|포트|네트워크변경|망변경|연결해|분리해|이동|방법|어떻게|해도|할까|가능한지|수있어|초기화|[;/]`)
-	createVerb  = regexp.MustCompile(`생성|만들|추가|띄워|구성|할당해`)
-	updateVerb  = regexp.MustCompile(`변경|수정|늘려|줄여|바꿔|확장|증설|조정|설정|높여|낮춰|키워|맞춰|올려|내려`)
-	powerVerb   = map[string]*regexp.Regexp{
+	unsupported   = regexp.MustCompile(`삭제|지워|제거|없애|취소|보류|말고|하지마|지마|지말|지않|않을|금지|건드리지|나중에|내일|이따|예약|하면|되면|그리고|동시에|이후|한뒤|후에|하고나서|여러|두대|세대|비밀번호|복원|마이그레이션|접속|연결해|분리해|방법|어떻게|해도|할까|가능한지|수있어|초기화|[;]`)
+	unsupportedVM = regexp.MustCompile(`로그|백업|스냅샷찍|설치|포트|네트워크변경|망변경|이동|[2-9]대|/`)
+	createVerb    = regexp.MustCompile(`생성|만들|추가|띄워|구성|할당해`)
+	updateVerb    = regexp.MustCompile(`변경|수정|늘려|줄여|바꿔|확장|증설|조정|설정|높여|낮춰|키워|맞춰|올려|내려`)
+	powerVerb     = map[string]*regexp.Regexp{
 		"vm.start":  regexp.MustCompile(`켜|기동|가동|시작|전원올려`),
 		"vm.stop":   regexp.MustCompile(`꺼|중지|중단|종료|정지|전원내려`),
 		"vm.reboot": regexp.MustCompile(`재부팅|재기동|재시작|리부팅|다시시작`),
@@ -147,6 +153,12 @@ func parseAssistant(text string) (assistantCommand, string) {
 		return assistantCommand{}, unclear
 	}
 	cmd := assistantCommand{Action: remuIntent.predict(text)}
+	if menu, ok := parseMenu(text, compact, cmd.Action); ok {
+		return menu, ""
+	}
+	if unsupportedVM.MatchString(compact) {
+		return assistantCommand{}, unclear
+	}
 	if cmd.Action == "reject" {
 		return assistantCommand{}, unclear
 	}

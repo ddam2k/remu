@@ -1,6 +1,7 @@
 import { canCreate, canResource, groupAccess, groupName, ownershipHeaders, remu, request } from './api.js'
 import { nodeArchitecture, supportsArchitecture } from './architecture.js'
 import { canVMAction, vmActionLabels, vmStateLabel } from './vmOperations.js'
+import { findOne, menuPlan } from './assistantMenus.js'
 
 const gib = 2 ** 30
 const encode = encodeURIComponent
@@ -9,13 +10,6 @@ const read = path => remu(path, { signal: AbortSignal.timeout(30000) })
 const percent = value => value == null ? '—' : value.toFixed(1) + '%'
 const available = item => `${item.available?.cpus ?? '—'} vCPU · ${item.available?.memory_mib ?? '—'} MiB 여유`
 const result = (title, rows) => ({ title, rows })
-
-function findOne(items, name) {
-  const matches = items.filter(item => [item.id, item.name, item.display_name].includes(name))
-  if (!matches.length) throw new Error(`${name} 자원을 찾을 수 없습니다.`)
-  if (matches.length > 1) throw new Error(`${name} 이름이 중복됩니다. 그룹, 노드 또는 자원 ID를 지정하세요.`)
-  return matches[0]
-}
 
 function vmRow(vm) {
   const state = vm.unreachable ? '연결 끊김' : vmStateLabel(vm)
@@ -138,6 +132,7 @@ async function creation(cmd) {
 
 export async function planRequest(text) {
   const cmd = await request('/assistant', { method: 'POST', body: { text } })
+  if (cmd.menu) return menuPlan(cmd)
   if (cmd.action === 'cluster.status') {
     const cluster = await read('cluster/status')
     return result('클러스터 상태', [

@@ -4,6 +4,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { remu, cachedRemu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
 import ResourceShare from '../components/ResourceShare.vue'
 import PortForwardForm from '../components/PortForwardForm.vue'
+import { useAssistantEditor } from '../assistantEditor'
+const assistantEditor = useAssistantEditor()
 
 const route = useRoute()
 const router = useRouter()
@@ -15,6 +17,7 @@ const items = ref(id.value?[]:cached??[])
 const detail = ref(id.value?cached??null:null)
 const loading = ref(cached===undefined), refreshing = ref(false), removing = ref(false)
 const editor = ref(false)
+const initialName = ref('')
 const search=computed({get:()=>String(route.query.q||''),set:value=>router.replace({query:{...route.query,q:value||undefined}})})
 const error = ref(''), notice = ref('')
 let timer
@@ -71,7 +74,8 @@ async function load() {
   }
 }
 
-function openEditor() {
+function openEditor(name = '') {
+  initialName.value = name
   notice.value = ''
   editor.value = true
 }
@@ -100,9 +104,13 @@ async function remove() {
   }
 }
 
-onMounted(() => {
-  load()
+onMounted(async () => {
   timer = setInterval(() => { if (!editor.value && !removing.value) load() }, 10000)
+  await load()
+  await assistantEditor((mode, target) => {
+    if (mode === 'create' && !id.value && canEdit.value) openEditor(target)
+    if (mode === 'edit' && detail.value && canResource(detail.value,'manage')) openEditor()
+  })
 })
 onUnmounted(() => clearInterval(timer))
 </script>
@@ -115,7 +123,7 @@ onUnmounted(() => clearInterval(timer))
     </div>
     <div class="actions">
       <button class="button" :disabled="refreshing" @click="load">새로고침</button>
-      <button v-if="!id && canEdit" class="primary" @click="openEditor">규칙 추가</button>
+      <button v-if="!id && canEdit" class="primary" @click="openEditor()">규칙 추가</button>
     </div>
   </div>
   <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
@@ -126,7 +134,7 @@ onUnmounted(() => clearInterval(timer))
     <div class="detail-actions">
       <RouterLink class="button" :to="listLink">← 목록</RouterLink>
       <div v-if="detail && !detail.deleting" class="actions"><ResourceShare kind="forward" :item="detail" @changed="load" />
-        <button v-if="canResource(detail,'manage')" class="primary" :disabled="removing || refreshing" @click="openEditor">대상 수정</button>
+        <button v-if="canResource(detail,'manage')" class="primary" :disabled="removing || refreshing" @click="openEditor()">대상 수정</button>
         <button v-if="canResource(detail,'delete')" class="danger" :disabled="removing || refreshing" @click="remove">삭제</button>
       </div>
     </div>
@@ -193,7 +201,7 @@ onUnmounted(() => clearInterval(timer))
     </div>
   </section>
 
-  <PortForwardForm v-if="editor" :rule="id ? detail : null" @close="editor = false" @saved="saved" />
+  <PortForwardForm v-if="editor" :rule="id ? detail : null" :initial-name="initialName" @close="editor = false" @saved="saved" />
 </template>
 
 <style scoped>

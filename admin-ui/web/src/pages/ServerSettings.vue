@@ -3,6 +3,8 @@ import EditorDialog from '../components/EditorDialog.vue'
 import { onMounted, ref } from 'vue'
 import DomainHTTPS from '../components/DomainHTTPS.vue'
 import { request } from '../api'
+import { useAssistantEditor } from '../assistantEditor'
+const assistantEditor = useAssistantEditor()
 
 const settings = ref(null)
 const domain = ref('')
@@ -51,7 +53,10 @@ async function save(name) {
   }
 }
 
-onMounted(load)
+onMounted(async () => {
+  await load()
+  await assistantEditor(mode => { if (mode === 'edit' && settings.value) open() })
+})
 </script>
 
 <template>

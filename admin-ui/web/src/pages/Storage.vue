@@ -13,6 +13,8 @@ import QuotaSummary from '../components/QuotaSummary.vue'
 import PublicationPreview from '../components/PublicationPreview.vue'
 import { useSnapshotDemand } from '../snapshotDemand'
 import { routerViewLocationKey, useRouter } from 'vue-router'
+import { useAssistantEditor } from '../assistantEditor'
+const assistantEditor = useAssistantEditor()
 
 const route = inject(routerViewLocationKey), router=useRouter()
 const cachedNodes=cachedRemu('nodes'), nodesReady=ref(cachedNodes!==undefined)
@@ -241,6 +243,17 @@ onMounted(() => {
   load()
   loadIso()
   loadAttachments()
+  assistantEditor((mode, target) => {
+    if (mode !== 'create' || !canEdit.value) return
+    if (tab.value === 'artifact' && auth.user.role === 'admin' && groupAccess.enabled) {
+      openArtifact()
+      artifactDraft.value.name = target || ''
+    }
+    if (tab.value === 'cephfs' || tab.value === 'iso' && !isoUploadBusy.value) {
+      openCreate(tab.value)
+      createName.value = target || ''
+    }
+  })
   attachmentTimer = setInterval(()=>{if(!busy.value){load();loadRaw();loadIso();loadAttachments()}}, 10000)
 })
 onUnmounted(() => clearInterval(attachmentTimer))

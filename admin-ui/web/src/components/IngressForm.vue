@@ -10,6 +10,7 @@ const props = defineProps({
   certificates: { type: Array, required: true },
   protocols: { type: Object, required: true },
   initialVM: Object,
+  initialName: String,
   domains: { type: Object, default: () => ({ routes: {}, ports: {}, ingress_port: 0, automation: false }) },
 })
 const emit = defineEmits(['close', 'saved'])
@@ -20,7 +21,7 @@ const title = isRule ? (previous ? '인그레스 규칙 수정' : '인그레스 
 const dialog = ref(null)
 const busy = ref(false), loading = ref(false)
 const error = ref(''), targetError = ref('')
-const name = ref(previous?.name ?? '')
+const name = ref(previous?.name ?? props.initialName ?? '')
 const domain = ref(previous?.domain ?? ''), port = ref(previous?.external_port ?? 80)
 const path = ref(previous?.path ?? '/')
 const host = computed(() => domain.value.toLowerCase().replace(/\.$/, ''))

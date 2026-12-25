@@ -10,10 +10,11 @@ const props = defineProps({
   resource: { type: String, required: true },
   title: { type: String, required: true },
   initial: { type: Object, default: null },
+  initialName: String,
 })
 const emit = defineEmits(['close', 'saved'])
 const dialog = ref(null), fields = ref(null)
-const name = ref(props.initial?.name ?? '')
+const name = ref(props.initial?.name ?? props.initialName ?? '')
 const catalogs = ref({})
 const loading = ref(true), saving = ref(false), failed = ref([])
 const error = ref('')

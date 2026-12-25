@@ -4,6 +4,8 @@ import { auth, request, remu, cachedRemu, canCreate, canResource, groupAccess, m
 import ResourceShare from '../components/ResourceShare.vue'
 import IngressForm from '../components/IngressForm.vue'
 import { useRoute } from 'vue-router'
+import { useAssistantEditor } from '../assistantEditor'
+const assistantEditor = useAssistantEditor()
 
 const cachedRules=cachedRemu('ingresses'),cachedCertificates=cachedRemu('ingress-certificates')
 const rules = ref(cachedRules??[]), certificates = ref(cachedCertificates??[])
@@ -88,9 +90,9 @@ async function load(fresh = true) {
   }
 }
 
-function edit(kind, item = null) {
+function edit(kind, item = null, initialName = '') {
   actionError.value = ''
-  editor.value = { kind, item }
+  editor.value = { kind, item, initialName }
 }
 
 function saved() {
@@ -121,9 +123,14 @@ async function remove(kind, name) {
   }
 }
 
-onMounted(() => {
-  load()
+onMounted(async () => {
   timer = setInterval(() => { if (!editor.value && !removing.value) load(false) }, 5000)
+  await load()
+  await assistantEditor((mode, target) => {
+    const item = (tab.value === 'rules' ? visibleRules : visibleCertificates).value.find(item => item.name === route.query.resource)
+    if (mode === 'create' && canEdit.value) edit(tab.value, null, target)
+    if (mode === 'edit' && item && canResource(item,'manage')) edit(tab.value,item)
+  })
 })
 onUnmounted(() => clearInterval(timer))
 </script>
@@ -209,7 +216,7 @@ onUnmounted(() => clearInterval(timer))
   </section>
 
   <IngressForm
-    v-if="editor" :kind="editor.kind" :item="editor.item" :domains="domains" :certificates="certificates" :protocols="protocols"
+    v-if="editor" :kind="editor.kind" :item="editor.item" :initial-name="editor.initialName" :domains="domains" :certificates="certificates" :protocols="protocols"
     @close="editor = null" @saved="saved"
   />
 </template>
