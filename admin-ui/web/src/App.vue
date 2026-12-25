@@ -38,7 +38,7 @@ const qcow2Message = computed(() => ({
   failed: 'QCOW2 가져오기 실패',
 })[qcow2Import.value?.phase])
 const navGroups = computed(() => [
-  ['모니터링', [['/', '대시보드', '◫'], ['/operations', '작업 센터', '◷']]],
+  ['모니터링', [['/', '대시보드', '◫'], ['/assistant', '자연어 관리', '⌨'], ['/operations', '작업 센터', '◷']]],
   ['컴퓨팅', [['/vms', '가상 머신', '▣'], ['/service-groups', '서비스 그룹', '▤']]],
   ['스토리지', [['/storage', '디스크 · 공유 폴더 · ISO', '▥'], ['/snapshots', '스냅샷', '◩'],
     ...(groupAccess.enabled || auth.user?.role !== 'viewer' ? [['/archives', '아카이브', '▤']] : [])]],

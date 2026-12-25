@@ -376,6 +376,8 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch {
+	case r.URL.Path == "/api/assistant" && r.Method == "POST":
+		assistant(w, r)
 	case r.URL.Path == "/api/server-settings":
 		a.serverSettings(w, r, s)
 	case r.URL.Path == "/api/domain-routes":
