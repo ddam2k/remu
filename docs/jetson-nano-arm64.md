@@ -64,7 +64,7 @@ remu vm start --node jetson --name arm-linux --architecture aarch64 \
   --append 'rdinit=/init' --no-network --mem 256 --cpus 1
 ```
 
-ARM64 구현은 GICv2, PSCI 0.2, ARM64 가상 타이머, 연속 RAM 주소 공간, legacy virtio-mmio 블록 및 네트워크 장치와 기존 remu RAW 디스크 및 LAN 코드를 결합합니다. GICv2의 CPU 인터페이스 수에 맞추어 1–8 vCPU를 지원합니다. 각 vCPU는 별도 호스트 스레드에서 실행하고 보조 CPU는 PSCI로 시작합니다. 일시정지 상태는 모든 vCPU가 실행을 멈춘 후에 보고합니다. 직접 부팅에서는 16550 MMIO 시리얼을, UEFI에서는 PL011 시리얼과 PL031 RTC를 사용합니다. 게스트 커널은 이에 대응하는 장치 드라이버를 포함해야 합니다.
+ARM64 구현은 GICv2, PSCI 0.2, ARM64 가상 타이머, 연속 RAM 주소 공간, legacy virtio-mmio 블록 및 네트워크 장치와 기존 remu RAW 디스크 및 LAN 코드를 결합합니다. GICv2의 CPU 인터페이스 수에 맞추어 1–8 vCPU를 지원합니다. 각 vCPU는 별도 호스트 스레드에서 실행하고 보조 CPU는 PSCI로 시작합니다. 일시정지 상태는 모든 vCPU가 실행을 멈춘 후에 보고합니다. 직접 부팅에서는 16550 MMIO 시리얼을, UEFI에서는 PL011 시리얼을 사용합니다. 두 부팅 방식 모두 가상 PL031 실시간 시계(RTC)를 호스트의 현재 UTC 시각으로 초기화합니다. 게스트가 부팅 중 시스템 시각을 맞추려면 커널에 PL031 드라이버와 RTC 시각을 읽는 기능이 필요합니다.
 
 ARM64 UEFI는 내장 EDK II 펌웨어와 RAW 디스크의 EFI 시스템 파티션에서 부팅합니다. UEFI 변수는 디스크 옆의 `<disk>.arm64-uefi-vars.fd` 파일에 저장되며, Secure Boot를 등록하지 않은 기본 변수 템플릿으로 시작합니다. 폴백 부트 파일은 `EFI/BOOT/BOOTAA64.EFI`입니다.
 

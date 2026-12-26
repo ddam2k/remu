@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const CODE: &[u8] = include_bytes!("../../../firmware/edk2-aarch64-code.fd.gz");
@@ -160,83 +160,6 @@ pub(super) struct Firmware {
     cpus: u8,
     ram_size: u64,
     last_flush: Instant,
-    rtc: Rtc,
-}
-
-struct Rtc {
-    base: u32,
-    start: Instant,
-    alarm: u32,
-    enabled: bool,
-    pending: bool,
-    last: u32,
-}
-
-impl Rtc {
-    fn new() -> Self {
-        let base = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as u32;
-        Self {
-            base,
-            start: Instant::now(),
-            alarm: 0,
-            enabled: false,
-            pending: false,
-            last: base,
-        }
-    }
-
-    fn now(&self) -> u32 {
-        self.base
-            .wrapping_add(self.start.elapsed().as_secs() as u32)
-    }
-
-    fn update(&mut self) -> bool {
-        let now = self.now();
-        if now >= self.alarm && self.last < self.alarm {
-            self.pending = true;
-        }
-        self.last = now;
-        self.enabled && self.pending
-    }
-
-    fn io(&mut self, offset: usize, bytes: &mut [u8], write: bool) {
-        let mut value = [0u8; 8];
-        if write {
-            value[..bytes.len()].copy_from_slice(bytes);
-            let value = u32::from_le_bytes(value[..4].try_into().unwrap());
-            match offset {
-                4 => self.alarm = value,
-                8 => {
-                    self.base = value;
-                    self.start = Instant::now();
-                    self.last = value;
-                }
-                0x10 => self.enabled = value & 1 != 0,
-                0x1c => self.pending = false,
-                _ => (),
-            }
-        } else {
-            self.update();
-            let data = match offset {
-                0 => self.now(),
-                4 => self.alarm,
-                8 => self.base,
-                0xc => 1,
-                0x10 => u32::from(self.enabled),
-                0x14 => u32::from(self.pending),
-                0x18 => u32::from(self.pending && self.enabled),
-                0xfe0..=0xffc => {
-                    u32::from([0x31u8, 0x10, 0x04, 0, 0x0d, 0xf0, 0x05, 0xb1][(offset - 0xfe0) / 4])
-                }
-                _ => 0,
-            };
-            value[..4].copy_from_slice(&data.to_le_bytes());
-            bytes.copy_from_slice(&value[..bytes.len()]);
-        }
-    }
 }
 
 impl Firmware {
@@ -267,7 +190,6 @@ impl Firmware {
             cpus: boot.cpus,
             ram_size: u64::from(boot.memory_mib) << 20,
             last_flush: Instant::now(),
-            rtc: Rtc::new(),
         })
     }
 
@@ -290,11 +212,11 @@ impl Firmware {
         Ok(())
     }
 
-    pub(super) fn poll(&mut self) -> Result<bool> {
+    pub(super) fn poll(&mut self) -> Result<()> {
         if self.vars.dirty && self.last_flush.elapsed() >= Duration::from_secs(2) {
             self.flush()?;
         }
-        Ok(self.rtc.update())
+        Ok(())
     }
 
     fn serial_status(&self, uart: &Uart) -> u32 {
@@ -351,9 +273,6 @@ impl Firmware {
                 data[..4].copy_from_slice(&value.to_le_bytes());
                 bytes.copy_from_slice(&data[..bytes.len()]);
             }
-        } else if (board::RTC_BASE..board::RTC_BASE + 0x1000).contains(&address) {
-            self.rtc
-                .io((address - board::RTC_BASE) as usize, bytes, write);
         } else if (board::FW_CFG_BASE..board::FW_CFG_BASE + 0x18).contains(&address) {
             let offset = address - board::FW_CFG_BASE;
             if write && offset == 8 && bytes.len() == 2 {

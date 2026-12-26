@@ -1,4 +1,6 @@
 //! ARM64 Linux boot protocol and the remu virtual board's device tree.
+pub(crate) mod rtc;
+
 use crate::{api::Boot, memory::Memory};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -175,13 +177,20 @@ fn tree(
     fdt.reg(&[(UART_BASE, 0x1000)]);
     fdt.cells("interrupts", &[0, UART_SPI, 4]);
     fdt.end();
+    fdt.begin("apb-clock");
+    fdt.string("compatible", "fixed-clock");
+    fdt.cells("#clock-cells", &[0]);
+    fdt.cells("clock-frequency", &[24_000_000]);
+    fdt.cells("phandle", &[2]);
+    fdt.end();
+    fdt.begin("rtc@9010000");
+    fdt.property("compatible", b"arm,pl031\0arm,primecell\0");
+    fdt.reg(&[(RTC_BASE, 0x1000)]);
+    fdt.cells("interrupts", &[0, RTC_SPI, 4]);
+    fdt.cells("clocks", &[2]);
+    fdt.string("clock-names", "apb_pclk");
+    fdt.end();
     if uefi {
-        fdt.begin("apb-clock");
-        fdt.string("compatible", "fixed-clock");
-        fdt.cells("#clock-cells", &[0]);
-        fdt.cells("clock-frequency", &[24_000_000]);
-        fdt.cells("phandle", &[2]);
-        fdt.end();
         fdt.begin("flash@0");
         fdt.string("compatible", "cfi-flash");
         fdt.reg(&[(0, FLASH_SIZE), (FLASH_SIZE, FLASH_SIZE)]);
@@ -191,13 +200,6 @@ fn tree(
         fdt.string("compatible", "qemu,fw-cfg-mmio");
         fdt.reg(&[(FW_CFG_BASE, 0x18)]);
         fdt.property("dma-coherent", &[]);
-        fdt.end();
-        fdt.begin("rtc@9010000");
-        fdt.property("compatible", b"arm,pl031\0arm,primecell\0");
-        fdt.reg(&[(RTC_BASE, 0x1000)]);
-        fdt.cells("interrupts", &[0, RTC_SPI, 4]);
-        fdt.cells("clocks", &[2]);
-        fdt.string("clock-names", "apb_pclk");
         fdt.end();
     }
     for index in 0..=nics + usize::from(cuda) {
@@ -375,6 +377,9 @@ mod tests {
             "cpu@3",
             "memory@40000000",
             "uart@9000000",
+            "apb-clock",
+            "rtc@9010000",
+            "arm,pl031",
             "virtio_mmio@a000000",
             "virtio_mmio@a000200",
             "virtio_mmio@a000400",

@@ -481,6 +481,7 @@ fn mmio(
     disk: Option<&mut Disk>,
     devices: &mut [Option<Peripheral>],
     uart: &mut Uart,
+    rtc: &mut board::rtc::Rtc,
     firmware: Option<&mut firmware::Firmware>,
     vsock: Option<&mut crate::vsock::Device>,
     start: Instant,
@@ -488,7 +489,9 @@ fn mmio(
     bytes: &mut [u8],
     write: bool,
 ) -> Result<()> {
-    if firmware.is_some_and(|firmware| firmware.io(uart, address, bytes, write)) {
+    if rtc.io(address, bytes, write)
+        || firmware.is_some_and(|firmware| firmware.io(uart, address, bytes, write))
+    {
         return Ok(());
     }
     if (board::VSOCK_BASE..board::VSOCK_BASE + board::VIRTIO_STRIDE).contains(&address) {
@@ -705,6 +708,7 @@ pub(super) fn work(
             replacement.commit()?;
         }
         let mut uart_irq = false;
+        let mut rtc = board::rtc::Rtc::new();
         let mut rtc_irq = false;
         {
             let mut state = entry.state.lock().unwrap();
@@ -882,8 +886,9 @@ pub(super) fn work(
                     &mut uart_irq,
                 )?;
                 if let Some(firmware) = &mut firmware {
-                    update_irq(&vm, board::RTC_SPI, firmware.poll()?, &mut rtc_irq)?;
+                    firmware.poll()?;
                 }
+                update_irq(&vm, board::RTC_SPI, rtc.update(), &mut rtc_irq)?;
                 if let Some(vsock) = &mut vsock {
                     vsock.poll();
                     update_irq(&vm, board::VSOCK_SPI, vsock.interrupt(), &mut vsock_irq)?;
@@ -925,6 +930,7 @@ pub(super) fn work(
                         disk.as_mut(),
                         &mut devices,
                         &mut uart,
+                        &mut rtc,
                         firmware.as_mut(),
                         vsock.as_mut(),
                         start,
@@ -938,6 +944,7 @@ pub(super) fn work(
                             disk.as_mut(),
                             &mut devices,
                             &mut uart,
+                            &mut rtc,
                             firmware.as_mut(),
                             vsock.as_mut(),
                             start,
