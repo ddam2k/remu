@@ -566,6 +566,10 @@ impl Virtio {
         }
     }
 
+    pub(crate) fn can_receive(&self, memory: &Memory, command: u8) -> bool {
+        self.ready(command) && self.queues[0].available(memory) != 0
+    }
+
     pub fn rx(&mut self, memory: &mut Memory, network: &mut Network, command: u8) {
         if !self.ready(command) {
             return;

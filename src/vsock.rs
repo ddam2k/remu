@@ -169,6 +169,9 @@ impl Device {
     pub fn interrupt(&self) -> bool {
         self.interrupt
     }
+    pub(crate) fn call_events(&self) -> &[EventFd] {
+        &self.call
+    }
     pub fn poll(&mut self) {
         for event in &self.call {
             if event.read().is_ok() {

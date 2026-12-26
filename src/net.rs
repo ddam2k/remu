@@ -206,6 +206,21 @@ impl Network {
         }
     }
 
+    pub(crate) fn set_waker(&self, wake: Arc<crate::wake::Wake>) {
+        let Backend::Lan { port, .. } = &self.backend;
+        port.set_waker(wake);
+    }
+
+    pub(crate) fn needs_poll(&self) -> bool {
+        let Backend::Lan { tcp, nat, .. } = &self.backend;
+        tcp.as_ref().is_some_and(|tcp| tcp.active()) || nat.as_ref().is_some_and(|nat| nat.active())
+    }
+
+    pub(crate) fn has_frames(&self) -> bool {
+        let Backend::Lan { port, .. } = &self.backend;
+        !self.rx.is_empty() || port.has_frames()
+    }
+
     pub fn poll(&mut self) {
         match &mut self.backend {
             Backend::Lan { port, tcp, nat } => {

@@ -2,6 +2,7 @@ use crate::{
     boot::{p16, p32, p64},
     cephfs_virtio::Worker,
     memory::Memory,
+    wake::Wake,
 };
 use anyhow::{Context, Result, ensure};
 use kvm_bindings::kvm_msi;
@@ -138,7 +139,7 @@ pub struct VirtioFs {
     call: [EventFd; QUEUES],
     stop: EventFd,
     watcher: Option<thread::JoinHandle<()>>,
-    wake: Arc<Mutex<Option<thread::Thread>>>,
+    wake: Arc<Mutex<Option<Arc<Wake>>>>,
     pending: Arc<AtomicBool>,
     msix: Arc<Mutex<Msix>>,
     backend_features: u64,
@@ -211,7 +212,7 @@ impl VirtioFs {
         let stop = EventFd::new(libc::EFD_NONBLOCK)?;
         let pending = Arc::new(AtomicBool::new(false));
         let msix = Arc::new(Mutex::new(Msix::default()));
-        let wake = Arc::new(Mutex::new(None::<thread::Thread>));
+        let wake = Arc::new(Mutex::new(None));
         let calls = [call[0].try_clone()?, call[1].try_clone()?];
         let stop_clone = stop.try_clone()?;
         let watcher = thread::Builder::new()
@@ -286,7 +287,7 @@ impl VirtioFs {
         Ok(())
     }
 
-    pub fn set_waker(&self, worker: thread::Thread) {
+    pub(crate) fn set_waker(&self, worker: Arc<Wake>) {
         *self.wake.lock().unwrap() = Some(worker);
     }
 
@@ -627,7 +628,7 @@ fn watch(
     stop: EventFd,
     pending: Arc<AtomicBool>,
     msix: Arc<Mutex<Msix>>,
-    wake: Arc<Mutex<Option<thread::Thread>>>,
+    wake: Arc<Mutex<Option<Arc<Wake>>>>,
 ) {
     let mut descriptors = [
         libc::pollfd {
@@ -659,7 +660,7 @@ fn watch(
                 if !msix.lock().unwrap().notify(i) {
                     pending.store(true, Ordering::Release);
                     if let Some(worker) = wake.lock().unwrap().as_ref() {
-                        worker.unpark();
+                        worker.notify();
                     }
                 }
             }

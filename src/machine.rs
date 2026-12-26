@@ -808,10 +808,31 @@ impl Machine {
         self.hot_disks.iter().flatten().map(|disk| disk.disk.len).sum()
     }
 
-    pub(crate) fn set_virtiofs_waker(&self, worker: std::thread::Thread) {
+    pub(crate) fn set_waker(&self, worker: &std::sync::Arc<crate::wake::Wake>) {
+        for network in self.network.iter().chain(&self.extra_networks) {
+            network.set_waker(worker.clone());
+        }
         for fs in [&self.virtiofs, &self.transfer].into_iter().flatten() {
             fs.set_waker(worker.clone());
         }
+    }
+
+    pub(crate) fn poll_descriptors(
+        &self,
+        descriptors: &mut Vec<libc::pollfd>,
+        gpu_events: &mut Vec<std::sync::Arc<std::fs::File>>,
+    ) {
+        if let Some(vsock) = &self.vsock {
+            descriptors.extend(vsock.call_events().iter().map(crate::wake::readable));
+        }
+        // A vCPU can replace the VFIO eventfds while the board lock is released.
+        gpu_events.clear();
+        for gpu in &self.gpus {
+            gpu_events.extend_from_slice(gpu.irq_events());
+        }
+        descriptors.extend(
+            gpu_events.iter().map(|fd| crate::wake::readable(fd.as_ref())),
+        );
     }
 
     pub(crate) fn sync_virtiofs_ioevents(&mut self, vm: &kvm_ioctls::VmFd) -> Result<()> {
@@ -858,13 +879,43 @@ impl Machine {
             .chain(self.devices.cmos.deadline(now))
             .chain(self.serial_at.into_iter().flatten())
             .chain(self.cfg.memory_stats.then_some(self.next_memory_sample))
-            .chain(
-                (self.network.is_some() || !self.gpus.is_empty() || self.vsock.is_some())
-                    .then(|| now.saturating_add(1_000_000)),
-            )
             .min()
             .map(|at| Duration::from_nanos(at.saturating_sub(now)));
-        timer
+        let mut timeout = timer
+            .into_iter()
+            .chain(self.rtl.as_ref().and_then(rtl::Rtl::timer_timeout))
+            .min();
+        // A batch can leave queued packets. Only retry immediately if the guest
+        // has buffers, otherwise wait for the next receive-queue notification.
+        if let Some(network) = &self.network
+            && network.has_frames()
+        {
+            let cmd = self.devices.pci[3][4];
+            let ready = self.rtl.as_ref().map_or_else(
+                || self.devices.nic.can_receive(&self.memory, cmd),
+                |rtl| rtl.can_receive(cmd & 4 != 0),
+            );
+            if ready {
+                return Some(Duration::ZERO);
+            }
+        }
+        for (i, network) in self.extra_networks.iter().enumerate() {
+            let cmd = self.devices.pci[DEVS.len() + i][4];
+            if network.has_frames() && self.devices.extra_nics[i].virtio.can_receive(&self.memory, cmd) {
+                return Some(Duration::ZERO);
+            }
+        }
+        // Only active userspace socket pumps still require periodic service.
+        if self
+            .network
+            .iter()
+            .chain(&self.extra_networks)
+            .any(Network::needs_poll)
+        {
+            let interval = Duration::from_millis(1);
+            timeout = Some(timeout.map_or(interval, |t| t.min(interval)));
+        }
+        timeout
     }
     pub fn input(&mut self, data: &[u8]) -> bool {
         let queue = &mut self.devices.uart.input;
@@ -1084,7 +1135,10 @@ impl Machine {
                 if let Some(gpu) = self.gpus.get_mut(index) {
                     let offset = (pci & 0xfc) as usize + usize::from(port - 0xcfc);
                     gpu.config(offset, &mut data[..width], write)?;
-                    if write { gpu.sync_mappings()?; }
+                    if write {
+                        gpu.sync_mappings()?;
+                        self.wake_worker = true;
+                    }
                     return Ok(u32::from_le_bytes(data));
                 }
             }
@@ -1093,6 +1147,7 @@ impl Machine {
         if port >= 0x1000 {
             for gpu in &mut self.gpus {
                 if gpu.access(u64::from(port), &mut data[..width], write, true)? {
+                    self.wake_worker |= write;
                     return Ok(u32::from_le_bytes(data));
                 }
             }
@@ -1140,6 +1195,11 @@ impl Machine {
             return video.port(port, value, write);
         }
         if (0xcf8..=0xcff).contains(&port) && !(port == 0xcf9 && width == 1) {
+            if write && port >= 0xcfc && d.pci_addr & 0x80ff0000 == 0x80000000 {
+                let slot = ((d.pci_addr >> 11) & 31) as usize;
+                self.wake_worker |= slot == 3
+                    || (DEVS.len()..DEVS.len() + d.extra_nics.len()).contains(&slot);
+            }
             let mut out = [0; 4];
             for (i, byte) in out[..width].iter_mut().enumerate() {
                 *byte = pci_access(
@@ -1212,6 +1272,10 @@ impl Machine {
             let cmd = config[4];
             if slot == 3 && self.rtl.is_some() {
                 return self.rtl_io(offset, width, value, write);
+            }
+            if matches!(kind, Kind::Network) && write {
+                // RX buffers, TX requests and device status can all unblock work.
+                self.wake_worker = true;
             }
             if slot >= DEVS.len() && slot < DEVS.len() + d.extra_nics.len() {
                 let i = slot - DEVS.len();
@@ -1488,6 +1552,7 @@ impl Machine {
     fn rtl_io(&mut self, offset: usize, width: usize, value: u32, write: bool) -> u32 {
         let mut result = [0; 4];
         if let (Some(rtl), Some(network)) = (&mut self.rtl, &mut self.network) {
+            self.wake_worker |= write;
             let master = self.devices.pci[3][4] & 4 != 0;
             for (i, byte) in result[..width].iter_mut().enumerate() {
                 if write {
@@ -1557,6 +1622,7 @@ impl Machine {
         }
         for gpu in &mut self.gpus {
             if gpu.access(address, data, write, false)? {
+                self.wake_worker |= write;
                 return Ok(());
             }
         }
@@ -1851,6 +1917,54 @@ fn pci_access(d: &mut Devices, port: u16, value: u8, write: bool, rtl: bool) -> 
         };
     }
     config[offset]
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+    use crate::{api::LanAttachment, net::Lans};
+
+    #[test]
+    fn idle_lan_waits_for_frames_and_guest_buffers() -> Result<()> {
+        let lans = Lans::default();
+        let lan = LanAttachment {
+            name: "test".into(),
+            cidr: "10.42.0.0/24".into(),
+            nat: false,
+        };
+        let port = lans.attach(std::slice::from_ref(&lan), &[])?.remove(0);
+        let peer = lans.attach(&[lan], &[])?.remove(0);
+        let mac = port.mac();
+        let mut board = Machine::with_networks(
+            Boot { nic: "virtio-net".into(), ..Boot::default() },
+            Memory::new(256 << 20, &[], None)?,
+            None,
+            Some(Network::lan(port)?),
+            mac,
+            Vec::new(),
+            None,
+            Seed::Boot("test"),
+            None,
+        )?;
+        board.devices.pci[3][4] = 5;
+        board.io(0xc108, 4, 1, true)?;
+        board.io(0xc112, 1, 4, true)?;
+        board.poll();
+        board.take_wakeup();
+        assert_eq!(board.poll_timeout(), None);
+
+        let mut frame = [0; 60];
+        frame[..6].copy_from_slice(&mac);
+        frame[6..12].copy_from_slice(&peer.mac());
+        assert!(Network::lan(peer)?.send(&frame));
+        board.poll();
+        assert_eq!(board.poll_timeout(), None);
+        assert!(board.memory.write(8192, &[0, 0, 1, 0]));
+        board.io(0xc110, 2, 0, true)?;
+        assert!(board.take_wakeup());
+        assert_eq!(board.poll_timeout(), Some(Duration::ZERO));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

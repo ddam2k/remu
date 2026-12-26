@@ -27,4 +27,5 @@ pub mod server;
 pub mod virtio;
 pub mod virtiofs;
 mod vsock;
+mod wake;
 pub mod gpu;

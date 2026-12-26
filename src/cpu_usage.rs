@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CPU_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const CPU_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) fn register(clock: &AtomicI32) {
     let mut id = 0;

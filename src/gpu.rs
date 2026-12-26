@@ -360,7 +360,7 @@ pub(crate) struct Passthrough {
     msi: Option<usize>,
     msix: Option<Msix>,
     irq_mode: u32,
-    events: Vec<File>,
+    events: Vec<Arc<File>>,
 }
 
 fn u16_at(data: &[u8], at: usize) -> u16 {
@@ -671,7 +671,7 @@ impl Passthrough {
         self.sync_interrupts()
     }
 
-    fn set_irqs(&self, mode: u32, events: &[File]) -> Result<()> {
+    fn set_irqs(&self, mode: u32, events: &[Arc<File>]) -> Result<()> {
         let mut request = vec![
             20 + events.len() as u32 * 4,
             32 | if events.is_empty() { 1 } else { 4 },
@@ -709,7 +709,7 @@ impl Passthrough {
             if fd < 0 {
                 return Err(io::Error::last_os_error().into());
             }
-            events.push(unsafe { File::from_raw_fd(fd) });
+            events.push(Arc::new(unsafe { File::from_raw_fd(fd) }));
         }
         if mode != 0 {
             self.set_irqs(mode, &events)?;
@@ -836,6 +836,10 @@ impl Passthrough {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn irq_events(&self) -> &[Arc<File>] {
+        &self.events
     }
 
     pub(crate) fn poll_interrupts(&mut self, vm: &kvm_ioctls::VmFd) -> Result<()> {

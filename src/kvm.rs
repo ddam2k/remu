@@ -3,6 +3,7 @@ use crate::{
     boot,
     machine::{Event, Machine},
     memory::{Memory, PAGE},
+    wake::Wake,
 };
 use anyhow::{Context, Result, bail, ensure};
 use kvm_bindings::*;
@@ -238,6 +239,15 @@ impl Vm {
     pub fn run(
         &mut self,
         measure_cpu: bool,
+        tick: impl FnMut(&mut Machine, &VmFd, Option<f64>) -> Result<bool>,
+    ) -> Result<Option<Event>> {
+        self.run_with_wake(measure_cpu, &Arc::new(Wake::new()?), tick)
+    }
+
+    pub(crate) fn run_with_wake(
+        &mut self,
+        measure_cpu: bool,
+        worker: &Arc<Wake>,
         mut tick: impl FnMut(&mut Machine, &VmFd, Option<f64>) -> Result<bool>,
     ) -> Result<Option<Event>> {
         if let Some(mut clock) = self.clock.take() {
@@ -257,11 +267,9 @@ impl Vm {
         let board = &self.board;
         let vm = &self.vm;
         let map_size = self.map_size;
-        let worker = thread::current();
-        self.board
-            .lock()
-            .unwrap()
-            .set_virtiofs_waker(worker.clone());
+        self.board.lock().unwrap().set_waker(worker);
+        let mut descriptors = Vec::new();
+        let mut gpu_events = Vec::new();
         let clocks: Vec<_> = if measure_cpu {
             self.cpus.iter().map(|_| AtomicI32::new(0)).collect()
         } else {
@@ -272,7 +280,7 @@ impl Vm {
             for (index, (cpu, kick)) in self.cpus.iter_mut().zip(&kicks).enumerate() {
                 let tx = result_tx.clone();
                 let active = &active;
-                let worker = &worker;
+                let worker = worker.as_ref();
                 let clock = clocks.get(index);
                 let thread = thread::Builder::new()
                     .name(format!("remu-vcpu-{index}"))
@@ -286,7 +294,7 @@ impl Vm {
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("worker panicked")))
                         .with_context(|| format!("vCPU {index}"));
                         let _ = tx.send(result);
-                        worker.unpark();
+                        worker.notify();
                     });
                 if let Err(error) = thread {
                     active.store(false, Ordering::Release);
@@ -324,12 +332,15 @@ impl Vm {
                     if let Err(error) = machine.update_irq(vm) {
                         break Err(error);
                     }
-                    machine.poll_timeout()
+                    machine.poll_descriptors(&mut descriptors, &mut gpu_events);
+                    machine
+                        .poll_timeout()
+                        .into_iter()
+                        .chain(measure_cpu.then_some(crate::cpu_usage::CPU_SAMPLE_INTERVAL))
+                        .min()
                 };
-                // An unpark token survives an event arriving just before we wait.
-                match timeout {
-                    Some(timeout) => thread::park_timeout(timeout),
-                    None => thread::park(),
+                if let Err(error) = worker.wait(&mut descriptors, timeout) {
+                    break Err(error).context("wait for VM devices");
                 }
             };
             active.store(false, Ordering::Release);
@@ -720,7 +731,7 @@ fn run_cpu(
     active: &AtomicBool,
     kick: &Kick,
     map_size: usize,
-    worker: &thread::Thread,
+    worker: &Wake,
 ) -> Result<Option<Event>> {
     let raw = cpu.get_kvm_run() as *mut kvm_run as *mut u8;
     let exit = unsafe { AtomicU8::from_ptr(raw.add(1)) };
@@ -814,7 +825,7 @@ fn run_cpu(
             machine.sync_video_mapping(vm)?;
             machine.update_irq(vm)?;
             if machine.take_wakeup() {
-                worker.unpark();
+                worker.notify();
             }
             if let Some(event) = machine.event {
                 return Ok(Some(event));

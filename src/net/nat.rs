@@ -72,6 +72,24 @@ impl Nat {
     pub(super) fn active(&self) -> bool {
         !self.tcp.is_empty() || !self.udp.is_empty() || !self.icmp.is_empty()
     }
+
+    pub(super) fn poll_timeout(&mut self, descriptors: &mut Vec<libc::pollfd>) -> Option<Duration> {
+        // The uplink owns these sockets until it returns from the wait.
+        descriptors.extend(
+            self.udp.values().map(|flow| crate::wake::readable(&flow.socket)),
+        );
+        descriptors.extend(
+            self.icmp.iter().map(|flow| crate::wake::readable(&flow.socket)),
+        );
+        if self.tcp.values().any(|flow| !flow.guest_eof || !flow.host_eof) {
+            return Some(Duration::from_millis(1));
+        }
+        // Closed TCP streams can remain in TIME_WAIT without any host I/O.
+        let now = SimTime::from_millis(self.epoch.elapsed().as_millis() as i64);
+        self.iface
+            .poll_delay(now, &self.sockets)
+            .map(|delay| Duration::from_micros(delay.total_micros()))
+    }
     pub(super) fn tcp_sessions(&self) -> usize {
         self.tcp.len()
     }

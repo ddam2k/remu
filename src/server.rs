@@ -51,7 +51,7 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -94,7 +94,10 @@ struct Entry {
     serial_changed: [watch::Sender<()>; 2],
     screen_watchers: AtomicUsize,
     changed: Condvar,
-    worker: OnceLock<thread::Thread>,
+    #[cfg(target_arch = "aarch64")]
+    worker: std::sync::OnceLock<thread::Thread>,
+    #[cfg(target_arch = "x86_64")]
+    wake: Arc<crate::wake::Wake>,
     boot_cancel: Notify,
     transfer: Option<Arc<crate::file_transfer::Transfer>>,
     hotplug_lock: tokio::sync::Mutex<()>,
@@ -165,6 +168,9 @@ impl Entry {
 
     fn notify(&self) {
         self.changed.notify_one();
+        #[cfg(target_arch = "x86_64")]
+        self.wake.notify();
+        #[cfg(target_arch = "aarch64")]
         if let Some(worker) = self.worker.get() {
             worker.unpark();
         }
@@ -841,7 +847,10 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
         }),
         screen_watchers: AtomicUsize::new(0),
         changed: Condvar::new(),
-        worker: OnceLock::new(),
+        #[cfg(target_arch = "aarch64")]
+        worker: std::sync::OnceLock::new(),
+        #[cfg(target_arch = "x86_64")]
+        wake: Arc::new(crate::wake::Wake::new().map_err(internal)?),
         boot_cancel: Notify::new(),
         hotplug_lock: tokio::sync::Mutex::new(()),
         transfer: if guest.file_transfer {
@@ -894,6 +903,7 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
     if let Err(error) = std::thread::Builder::new()
         .name("remu-vm".into())
         .spawn(move || {
+            #[cfg(target_arch = "aarch64")]
             let _ = worker.worker.set(thread::current());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 #[cfg(target_arch = "x86_64")]
@@ -1691,7 +1701,7 @@ fn work(
             drop(state);
             let mut previous_video_mode = None;
             let mut dirty_log_failed = false;
-            let outcome = vm.run(true, |board, vm_fd, cpu| {
+            let outcome = vm.run_with_wake(true, &entry.wake, |board, vm_fd, cpu| {
                 let [data, logs] = board.ready_serial_output();
                 if !data.is_empty()
                     && boot_slot

@@ -3,7 +3,7 @@ use crate::{
     memory::Memory,
     net::Network,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct Rtl {
     registers: [u8; 256],
@@ -227,13 +227,26 @@ impl Rtl {
             _ => 0,
         }
     }
+    pub(super) fn timer_timeout(&self) -> Option<Duration> {
+        let target = le32(&self.registers, 0x54);
+        if target == 0 || self.timer_fired {
+            return None;
+        }
+        let ticks = target.saturating_sub(self.ticks());
+        Some(Duration::from_nanos((u64::from(ticks) * 1000).div_ceil(33)))
+    }
+
+    pub(super) fn can_receive(&self, master: bool) -> bool {
+        master && self.registers[0x37] & 8 != 0 && self.free() >= 1528
+    }
+
     pub fn poll(&mut self, master: bool, memory: &mut Memory, network: &mut Network) {
         let target = le32(&self.registers, 0x54);
         if target != 0 && !self.timer_fired && self.ticks() >= target {
             self.timer_fired = true;
             self.status(0x4000);
         }
-        if !master || self.registers[0x37] & 8 == 0 {
+        if !self.can_receive(master) {
             return;
         }
         let mut frame = [0; 1518];

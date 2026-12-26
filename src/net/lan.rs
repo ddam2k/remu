@@ -6,7 +6,10 @@ use super::{
     ipv4::{arp_reply, arp_target, be16, ip, udp_frame},
     nat::Nat,
 };
-use crate::api::{LanAttachment, LanLease};
+use crate::{
+    api::{LanAttachment, LanLease},
+    wake::{Wake, readable},
+};
 use anyhow::{Context, Result, bail, ensure};
 use router::Routers;
 use std::{
@@ -26,7 +29,12 @@ use std::{
 const DEFAULT_CIDR: &str = "10.42.0.0/24";
 const SERVER_MAC: [u8; 6] = [0x02, 0xff, 0, 0, 0, 1];
 const MAX_UDP_FORWARD_FLOWS: usize = 4096;
-type Frames = Mutex<VecDeque<Arc<[u8]>>>;
+#[derive(Default)]
+struct FrameQueue {
+    packets: VecDeque<Arc<[u8]>>,
+    wake: Option<Arc<Wake>>,
+}
+type Frames = Mutex<FrameQueue>;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Subnet {
@@ -115,6 +123,7 @@ pub(crate) struct Lans {
 
 struct Uplink {
     stop: Arc<AtomicBool>,
+    wake: Arc<Wake>,
     worker: Option<thread::JoinHandle<()>>,
     commands: mpsc::Sender<ForwardCommand>,
 }
@@ -243,6 +252,7 @@ struct ForwardFlow {
 impl Drop for Uplink {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.wake.notify();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -292,6 +302,7 @@ impl Lans {
             segment
                 .gateway_owner
                 .store(gateway_owner, Ordering::Release);
+            uplinks[name].wake.notify();
             return Ok(());
         }
         ensure!(
@@ -302,7 +313,13 @@ impl Lans {
         segment
             .gateway_owner
             .store(gateway_owner, Ordering::Release);
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let wake = Arc::new(Wake::new()?);
+        let worker_wake = wake.clone();
+        let queue = Arc::new(Mutex::new(FrameQueue {
+            wake: Some(wake.clone()),
+            ..Default::default()
+        }));
+        segment.gateway_in.lock().unwrap().wake = Some(wake.clone());
         segment.switch.lock().unwrap().uplink = Some(queue.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
@@ -325,6 +342,7 @@ impl Lans {
                 let mut flows: HashMap<ForwardFlow, ([u8; 6], Instant)> = HashMap::new();
                 let mut last_gc = Instant::now();
                 let mut last_stats = Instant::now();
+                let mut descriptors = Vec::new();
                 while !worker_stop.load(Ordering::Acquire) {
                     let mut worked = false;
                     let owner = segment.gateway_owner.load(Ordering::Acquire);
@@ -562,7 +580,7 @@ impl Lans {
                         }
                     }
                     for _ in 0..64 {
-                        let next = segment.gateway_in.lock().unwrap().pop_front();
+                        let next = segment.gateway_in.lock().unwrap().packets.pop_front();
                         let Some(next) = next else { break };
                         if owner {
                             if !segment.route_udp_forward(
@@ -696,7 +714,7 @@ impl Lans {
                         worked = true;
                     }
                     for _ in 0..64 {
-                        let next = queue.lock().unwrap().pop_front();
+                        let next = queue.lock().unwrap().packets.pop_front();
                         let Some(next) = next else { break };
                         if let Err(error) = tap.write_all(&next) {
                             eprintln!("LAN {worker_name} TAP write: {error}");
@@ -705,7 +723,28 @@ impl Lans {
                         worked = true;
                     }
                     if !worked {
-                        thread::sleep(Duration::from_millis(1));
+                        descriptors.push(readable(&tap));
+                        descriptors.extend(
+                            listeners.values().map(|listener| readable(&listener.listener)),
+                        );
+                        descriptors.extend(
+                            udp_listeners.values().map(|listener| readable(&listener.socket)),
+                        );
+                        let mut timeout =
+                            Duration::from_secs(1).saturating_sub(last_stats.elapsed());
+                        for nat in sessions
+                            .values_mut()
+                            .map(|(nat, _)| nat)
+                            .chain(ingress_nats.values_mut())
+                        {
+                            if let Some(delay) = nat.poll_timeout(&mut descriptors) {
+                                timeout = timeout.min(delay);
+                            }
+                        }
+                        if let Err(error) = worker_wake.wait(&mut descriptors, Some(timeout)) {
+                            eprintln!("LAN {worker_name} wait: {error}");
+                            break;
+                        }
                     }
                 }
             })?;
@@ -713,6 +752,7 @@ impl Lans {
             name.to_owned(),
             Uplink {
                 stop,
+                wake,
                 worker: Some(worker),
                 commands,
             },
@@ -721,10 +761,14 @@ impl Lans {
     }
 
     pub(crate) fn set_gateway_owner(&self, name: &str, owner: bool) -> Result<()> {
+        let uplinks = self.uplinks.lock().unwrap();
         let segments = self.segments.lock().unwrap();
         let segment = segments.get(name).context("cluster LAN is not attached")?;
         ensure!(!owner || segment.nat, "NAT owner requires NAT on the LAN");
         segment.gateway_owner.store(owner, Ordering::Release);
+        if let Some(uplink) = uplinks.get(name) {
+            uplink.wake.notify();
+        }
         Ok(())
     }
 
@@ -733,6 +777,7 @@ impl Lans {
         let uplink = uplinks.get(lan).context("forward LAN is not attached")?;
         let (reply, result) = mpsc::channel();
         uplink.commands.send(ForwardCommand::Upsert(rule, reply))?;
+        uplink.wake.notify();
         result.recv_timeout(Duration::from_secs(5))??;
         Ok(())
     }
@@ -744,6 +789,7 @@ impl Lans {
         uplink
             .commands
             .send(ForwardCommand::Delete(name.to_owned(), reply))?;
+        uplink.wake.notify();
         result.recv_timeout(Duration::from_secs(5))??;
         Ok(())
     }
@@ -1054,7 +1100,7 @@ impl Segment {
             nat,
             shared_nat: AtomicBool::new(false),
             gateway_owner: AtomicBool::new(false),
-            gateway_in: Mutex::new(VecDeque::new()),
+            gateway_in: Frames::default(),
             switch: Mutex::new(Switch {
                 next: subnet.first(),
                 ports: HashMap::new(),
@@ -1102,7 +1148,7 @@ impl Segment {
             switch.next = if next + 1 == end { first } else { next + 1 };
             Ipv4Addr::from(next)
         };
-        let frames = Arc::new(Mutex::new(VecDeque::new()));
+        let frames = Arc::new(Frames::default());
         switch.ports.insert(mac(address), frames.clone());
         Ok(Arc::new(Port {
             segment: self.clone(),
@@ -1127,6 +1173,14 @@ pub(crate) struct Port {
 }
 
 impl Port {
+    pub(super) fn set_waker(&self, wake: Arc<Wake>) {
+        self.frames.lock().unwrap().wake = Some(wake);
+    }
+
+    pub(super) fn has_frames(&self) -> bool {
+        !self.frames.lock().unwrap().packets.is_empty()
+    }
+
     pub(crate) fn shared_nat(&self) -> bool {
         self.segment.shared_nat.load(Ordering::Acquire)
     }
@@ -1243,7 +1297,7 @@ impl Port {
     }
 
     pub(super) fn receive(&self, out: &mut [u8]) -> Option<usize> {
-        let frame = self.frames.lock().unwrap().pop_front()?;
+        let frame = self.frames.lock().unwrap().packets.pop_front()?;
         let dest = out.get_mut(..frame.len())?;
         dest.copy_from_slice(&frame);
         Some(frame.len())
@@ -1271,10 +1325,14 @@ fn ingress_mac(address: Ipv4Addr) -> [u8; 6] {
     [0x02, 0xfd, a, b, c, d]
 }
 
-fn enqueue(queue: &Frames, frame: Arc<[u8]>) {
-    let mut queue = queue.lock().unwrap();
-    if queue.len() < QUEUE {
-        queue.push_back(frame);
+fn enqueue(frames: &Frames, frame: Arc<[u8]>) {
+    let mut queue = frames.lock().unwrap();
+    if queue.packets.len() < QUEUE {
+        let first = queue.packets.is_empty();
+        queue.packets.push_back(frame);
+        if first && let Some(wake) = &queue.wake {
+            wake.notify();
+        }
     }
 }
 
@@ -1315,6 +1373,25 @@ mod uplink_tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn queued_frames_wake_once_until_drained() -> Result<()> {
+        let wake = Arc::new(Wake::new()?);
+        let frames = Mutex::new(FrameQueue {
+            wake: Some(wake.clone()),
+            ..Default::default()
+        });
+        let mut descriptors = Vec::new();
+        enqueue(&frames, Arc::from([1u8; 60]));
+        assert!(wake.wait(&mut descriptors, Some(Duration::ZERO))?);
+        enqueue(&frames, Arc::from([2u8; 60]));
+        assert!(!wake.wait(&mut descriptors, Some(Duration::ZERO))?);
+        assert_eq!(frames.lock().unwrap().packets.len(), 2);
+        frames.lock().unwrap().packets.clear();
+        enqueue(&frames, Arc::from([3u8; 60]));
+        assert!(wake.wait(&mut descriptors, Some(Duration::ZERO))?);
+        Ok(())
     }
 
     #[test]
