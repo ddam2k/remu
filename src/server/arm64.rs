@@ -21,7 +21,7 @@ use std::{
     path::Path,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicI32, Ordering},
         mpsc,
     },
     thread,
@@ -323,62 +323,30 @@ impl Peripheral {
 const KICK: libc::c_int = libc::SIGURG;
 extern "C" fn kick_handler(_: libc::c_int) {}
 
-struct Ticker {
-    stop: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
-}
-impl Ticker {
-    fn new() -> Result<Self> {
-        static INSTALLED: OnceLock<i32> = OnceLock::new();
-        let status = *INSTALLED.get_or_init(|| unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = kick_handler as *const () as usize;
-            action.sa_flags = libc::SA_RESTART;
-            libc::sigemptyset(&mut action.sa_mask);
-            if libc::sigaction(KICK, &action, std::ptr::null_mut()) == 0 {
-                0
-            } else {
-                std::io::Error::last_os_error()
-                    .raw_os_error()
-                    .unwrap_or(libc::EINVAL)
-            }
-        });
-        ensure!(status == 0, "install ARM64 vCPU signal handler: {status}");
-        let mut signals = unsafe { std::mem::zeroed::<libc::sigset_t>() };
-        let status = unsafe {
-            libc::sigemptyset(&mut signals);
-            libc::sigaddset(&mut signals, KICK);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut())
-        };
-        ensure!(status == 0, "unblock ARM64 vCPU interrupt signal: {status}");
-        let target = unsafe { libc::pthread_self() };
-        let stop = Arc::new(AtomicBool::new(false));
-        let active = stop.clone();
-        let worker = thread::Builder::new()
-            .name("remu-arm64-kick".into())
-            .spawn(move || {
-                while !active.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(5));
-                    if !active.load(Ordering::Acquire) {
-                        unsafe {
-                            libc::pthread_kill(target, KICK);
-                        }
-                    }
-                }
-            })?;
-        Ok(Self {
-            stop,
-            worker: Some(worker),
-        })
-    }
-}
-impl Drop for Ticker {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+fn setup_kick() -> Result<()> {
+    static INSTALLED: OnceLock<i32> = OnceLock::new();
+    let status = *INSTALLED.get_or_init(|| unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = kick_handler as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(KICK, &action, std::ptr::null_mut()) == 0 {
+            0
+        } else {
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EINVAL)
         }
-    }
+    });
+    ensure!(status == 0, "install ARM64 vCPU signal handler: {status}");
+    let mut signals = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    let status = unsafe {
+        libc::sigemptyset(&mut signals);
+        libc::sigaddset(&mut signals, KICK);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut())
+    };
+    ensure!(status == 0, "unblock ARM64 vCPU interrupt signal: {status}");
+    Ok(())
 }
 
 enum CpuEvent {
@@ -392,12 +360,41 @@ enum CpuEvent {
 enum CpuCommand {
     Run([u8; 8]),
     Capture(mpsc::Sender<Result<snapshot::CpuState>>),
+    Stop,
+}
+
+struct CpuWorker<'scope> {
+    commands: mpsc::Sender<CpuCommand>,
+    tid: &'scope AtomicI32,
+    thread: thread::ScopedJoinHandle<'scope, ()>,
+}
+
+impl CpuWorker<'_> {
+    fn interrupt(&self) {
+        let tid = self.tid.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, KICK) };
+        }
+    }
+}
+
+impl Drop for CpuWorker<'_> {
+    fn drop(&mut self) {
+        // A signal can arrive just before KVM_RUN. Retry until the worker
+        // consumes Stop, including on partial startup and board errors.
+        let _ = self.commands.send(CpuCommand::Stop);
+        while !self.thread.is_finished() {
+            self.interrupt();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 fn next_run(cpu: &VcpuFd, commands: &mpsc::Receiver<CpuCommand>) -> Option<[u8; 8]> {
     loop {
         match commands.recv().ok()? {
             CpuCommand::Run(data) => return Some(data),
+            CpuCommand::Stop => return None,
             CpuCommand::Capture(reply) => {
                 let mut set = unsafe { std::mem::zeroed::<libc::sigset_t>() };
                 let mut previous = unsafe { std::mem::zeroed::<libc::sigset_t>() };
@@ -429,7 +426,7 @@ fn run_cpu(
     events: &mpsc::Sender<(usize, Result<CpuEvent>)>,
     commands: mpsc::Receiver<CpuCommand>,
 ) -> Result<()> {
-    let _ticker = Ticker::new()?;
+    setup_kick()?;
     if next_run(&cpu, &commands).is_none() {
         return Ok(());
     }
@@ -468,7 +465,7 @@ fn run_cpu(
             match commands.recv() {
                 Ok(CpuCommand::Run(reply)) => bytes.copy_from_slice(&reply[..bytes.len()]),
                 Ok(CpuCommand::Capture(_)) => bail!("capture requested with unfinished MMIO read"),
-                Err(_) => return Ok(()),
+                Ok(CpuCommand::Stop) | Err(_) => return Ok(()),
             }
         } else if next_run(&cpu, &commands).is_none() {
             return Ok(());
@@ -734,26 +731,37 @@ pub(super) fn work(
             entry.changed.notify_all();
         }
         let clocks: Vec<_> = cpus.iter().map(|_| AtomicI32::new(0)).collect();
+        let tids: Vec<_> = cpus.iter().map(|_| AtomicI32::new(0)).collect();
         let mut previous_cpu = None;
         let mut next_host_sample = Instant::now();
         let restart = thread::scope(|scope| -> Result<bool> {
             let (events, reports) = mpsc::channel();
-            let mut commands = Vec::with_capacity(cpus.len());
+            let mut workers = Vec::with_capacity(cpus.len());
             let mut waiting = vec![Some([0u8; 8]); cpus.len()];
             let mut safe = vec![true; cpus.len()];
             for (index, cpu) in cpus.into_iter().enumerate() {
-                let (send, receive) = mpsc::channel();
-                commands.push(send);
+                let (commands, receive) = mpsc::channel();
                 let events = events.clone();
                 let clock = &clocks[index];
-                thread::Builder::new()
+                let tid = &tids[index];
+                let thread = thread::Builder::new()
                     .name(format!("remu-arm64-vcpu-{index}"))
                     .spawn_scoped(scope, move || {
                         crate::cpu_usage::register(clock);
+                        tid.store(
+                            unsafe { libc::syscall(libc::SYS_gettid) } as i32,
+                            Ordering::Release,
+                        );
                         if let Err(error) = run_cpu(cpu, index, &events, receive) {
                             let _ = events.send((index, Err(error)));
                         }
+                        tid.store(0, Ordering::Release);
                     })?;
+                workers.push(CpuWorker {
+                    commands,
+                    tid,
+                    thread,
+                });
             }
             drop(events);
             loop {
@@ -831,10 +839,11 @@ pub(super) fn work(
                 if let Some(job) = job {
                     let paused = Instant::now();
                     let saved = (|| -> Result<crate::api::Snapshot> {
-                        let mut cpu_states = Vec::with_capacity(commands.len());
-                        for command in &commands {
+                        let mut cpu_states = Vec::with_capacity(workers.len());
+                        for worker in &workers {
                             let (send, receive) = mpsc::channel();
-                            command
+                            worker
+                                .commands
                                 .send(CpuCommand::Capture(send))
                                 .context("snapshot vCPU command channel closed")?;
                             cpu_states.push(
@@ -924,13 +933,16 @@ pub(super) fn work(
                         )?;
                     }
                 }
-                for ((command, reply), safe) in commands.iter().zip(&mut waiting).zip(&safe) {
-                    if running || !*safe {
-                        if let Some(reply) = reply.take() {
-                            command
-                                .send(CpuCommand::Run(reply))
-                                .context("ARM64 vCPU command channel closed")?;
-                        }
+                for ((worker, reply), safe) in workers.iter().zip(&mut waiting).zip(&safe) {
+                    if !running && reply.is_none() {
+                        // The last exit may have been MMIO. Once its reply is
+                        // sent, we still need an idle exit before capture.
+                        worker.interrupt();
+                    } else if (running || !*safe) && let Some(reply) = reply.take() {
+                        worker
+                            .commands
+                            .send(CpuCommand::Run(reply))
+                            .context("ARM64 vCPU command channel closed")?;
                     }
                 }
                 let (index, event) = match reports.recv_timeout(Duration::from_millis(2)) {
