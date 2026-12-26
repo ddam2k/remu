@@ -3,6 +3,7 @@
 
 import argparse
 import fcntl
+import gzip
 import hashlib
 from http.cookiejar import CookieJar
 import json
@@ -11,6 +12,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import struct
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
@@ -64,6 +66,43 @@ def exercise(http, name, number, folder=""):
     print(f"PASS {name} volume {number} round trip, binary and text edits, conflicts and deletion")
 
 
+def exercise_initrd(http, name):
+    def archive(paths):
+        return subprocess.check_output(["cpio", "-o", "-H", "newc", "--quiet"],
+                                       input="\n".join(paths).encode() + b"\n", cwd=fixture)
+
+    with tempfile.TemporaryDirectory() as fixture:
+        root = Path(fixture)
+        (root / "init").write_bytes(b"#!/bin/sh\necho test\n")
+        (root / "init").chmod(0o755)
+        (root / "link").symlink_to("init")
+        (root / "early").write_bytes(b"early")
+        prefix = archive(["early"])
+        image = prefix + gzip.compress(archive(["init", "link"]))
+    filename = "initrd-" + os.urandom(6).hex() + ".img"
+    path = f"{name}/file?volume=0&path={filename}"
+    http("PUT", path, 201, image)
+    item = next(i for i in http("GET", f"{name}/files?volume=0") if i["name"] == filename)
+    versioned = path + "&version=" + item["version"] + "&initrd="
+    listing, tag = http("GET", versioned + "list")
+    assert listing["formats"] == ["Cpio", "Gzip"]
+    init = next(i for i in listing["entries"] if i["path"] == "init")
+    assert init["mode"] == "0755" and init["editable"]
+    assert http("GET", versioned + str(init["id"])) == (b"#!/bin/sh\necho test\n", tag)
+    new = b"#!/bin/sh\necho changed\n"
+    patch = struct.pack(">II", init["id"], len(new)) + new
+    http("PUT", versioned + "edit", 409, patch, **{"If-Match": '"' + "0" * 64 + '"'})
+    http("PUT", versioned + "edit", 409, patch[:-1], **{"If-Match": tag})
+    assert http("GET", path) == image
+    http("PUT", versioned + "edit", 204, patch, **{"If-Match": tag})
+    saved = http("GET", path)
+    assert saved.startswith(prefix)
+    contents = gzip.decompress(saved[len(prefix):])
+    assert subprocess.check_output(["cpio", "-i", "--to-stdout", "--quiet", "init"], input=contents) == new
+    assert b"link -> init" in subprocess.check_output(["cpio", "-itv", "--quiet"], input=contents)
+    print(f"PASS {name} initrd listing, edit, conflict and external cpio verification")
+
+
 def admin_test(binary, root, controller, test_rbd):
     """Repeat through the Go gateway with a disposable session and CSRF token."""
     env = os.environ.copy()
@@ -100,6 +139,8 @@ def admin_test(binary, root, controller, test_rbd):
 
         assert http("GET", "linux/volumes")[0]["number"] == 0
         exercise(http, "linux", 0, "docs/")
+        if shutil.which("cpio"):
+            exercise_initrd(http, "linux")
         print("PASS admin session, Go proxy, controller and node")
         if test_rbd:
             def rbd_http(*args, **kwargs):
@@ -118,6 +159,8 @@ def admin_test(binary, root, controller, test_rbd):
             try:
                 assert rbd_http("GET", name + "/volumes")[0]["number"] == 0
                 exercise(rbd_http, name, 0)
+                if shutil.which("cpio"):
+                    exercise_initrd(rbd_http, name)
                 rbd("export", image, root / "rbd.raw")
                 subprocess.run(["e2fsck", "-fn", root / "rbd.raw"], check=True)
             finally:
@@ -135,6 +178,8 @@ def read_response(opener, req, status):
     with response:
         body = response.read()
         assert response.status == status, (req.selector, response.status, body[:512])
+        if req.get_method() == "GET" and status == 200 and "&initrd=" in req.selector:
+            return (json.loads(body) if "&initrd=list" in req.selector else body), response.headers["ETag"]
         if req.get_method() == "GET" and status == 200 and response.headers.get_content_type() == "application/octet-stream":
             assert response.headers["Content-Disposition"].startswith("attachment;")
             assert response.headers["Cache-Control"] == "no-store"
@@ -233,6 +278,8 @@ def main():
                 admin_test(args.admin, root, listen, args.test_rbd)
             else:
                 exercise(http, "linux", 0, "docs/")
+                if shutil.which("cpio"):
+                    exercise_initrd(http, "linux")
             subprocess.run(["e2fsck", "-fn", raw], check=True)
             http("POST", "child/overlay", 201, json.dumps({"source": {"type": "raw", "name": "linux"}}).encode(),
                  **{"Content-Type": "application/json"})
@@ -274,7 +321,12 @@ def main():
                     subprocess.run([*check, path], check=True)
         finally:
             daemon.terminate()
-            daemon.wait(timeout=10)
+            try:
+                daemon.wait(timeout=40)
+            except subprocess.TimeoutExpired:
+                daemon.kill()
+                daemon.wait()
+                raise
 
 
 if __name__ == "__main__":

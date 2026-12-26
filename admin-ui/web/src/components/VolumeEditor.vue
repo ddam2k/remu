@@ -10,7 +10,7 @@ const props = defineProps({
   path: { type: String, required: true },
   item: { type: Object, required: true },
 })
-const emit = defineEmits(['close', 'saved'])
+const emit = defineEmits(['close', 'saved', 'archive'])
 const dialog = ref(null), picker = ref(null), error = ref(''), loading = ref(true), saving = ref(false)
 const original = shallowRef(null), doc = shallowRef(null), replacement = shallowRef(null)
 const text = ref(''), rows = ref([]), offset = ref(0), address = ref('0'), paging = ref(false)
@@ -159,6 +159,8 @@ onBeforeUnmount(() => {
     <div v-else-if="original">
       <div class="actions tools">
         <strong>{{ replacement ? '파일 교체' : binary ? '16진수 편집' : doc.encoding }}</strong>
+        <button v-if="binary && !dirty" class="button small" :disabled="saving"
+          @click="emit('archive')">initrd 내부 파일</button>
         <button class="button small" @click="download(original.blob, item.name)">원본 다운로드</button>
         <input ref="picker" type="file" hidden @change="replace">
         <button class="button small" :disabled="saving" @click="picker.click()">새 파일로 교체</button>

@@ -4,6 +4,7 @@ import { readScope, remu } from '../api'
 import { fileSize, joinPath, volumeBrowser } from '../volumeFiles'
 import { MAX_EDIT } from '../volumeEditor'
 import VolumeEditor from './VolumeEditor.vue'
+import InitrdEditor from './InitrdEditor.vue'
 
 const props = defineProps({
   endpoint: { type: String, required: true },
@@ -12,6 +13,11 @@ const props = defineProps({
 const emit = defineEmits(['close', 'changed'])
 const dialog = ref(null), input = ref(null), search = ref('')
 const editing = ref(null)
+const archive = ref(false)
+function edit(item, initrd = false) {
+  archive.value = initrd
+  editing.value = item
+}
 const { state, open, filePath, refresh, send, cancel, remove } = volumeBrowser(props.endpoint, remu)
 const busy = computed(() => state.loading || !!state.operation)
 const crumbs = computed(() => {
@@ -111,7 +117,10 @@ onBeforeUnmount(() => { cancel(); dialog.value.close() })
                 <div v-if="item.regular" class="actions">
                   <button v-if="item.version && item.size_bytes != null && item.size_bytes <= MAX_EDIT"
                     class="button small" :disabled="busy" :aria-label="item.name + ' 편집'"
-                    @click="editing = item">편집</button>
+                    @click="edit(item)">편집</button>
+                  <button v-if="item.version && item.size_bytes <= MAX_EDIT && /^(initrd|initramfs)/i.test(item.name)"
+                    class="button small" :disabled="busy" :aria-label="item.name + ' 내부 파일'"
+                    @click="edit(item, true)">내부 파일</button>
                   <a v-if="!busy" class="button small" :href="'/api/remu/' + filePath(item.name)" :download="item.name"
                     target="_blank" rel="noopener" :aria-label="item.name + ' 다운로드'">다운로드</a>
                   <button class="danger small" :disabled="busy" :aria-label="item.name + ' 삭제'" @click="deleteFile(item)">삭제</button>
@@ -132,8 +141,8 @@ onBeforeUnmount(() => { cancel(); dialog.value.close() })
       <button class="button" :disabled="!!state.operation" @click="emit('close')">닫기</button>
     </footer>
   </dialog>
-  <VolumeEditor v-if="editing" :item="editing" :path="joinPath(state.path, editing.name)"
-    :url="filePath(editing.name, { version: editing.version })" @close="editing = null" @saved="saved" />
+  <component :is="archive ? InitrdEditor : VolumeEditor" v-if="editing" :item="editing" :path="joinPath(state.path, editing.name)"
+    :url="filePath(editing.name, { version: editing.version })" @close="editing = null" @saved="saved" @archive="archive = true" />
 </template>
 
 <style scoped>

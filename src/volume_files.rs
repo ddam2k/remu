@@ -1,4 +1,6 @@
 //! Shared by the RAW storage node and the controller's RBD handler.
+mod initrd;
+
 use crate::disk::{Disk, MAX_DISK, files};
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -20,12 +22,15 @@ struct Params {
     #[serde(default)]
     path: String,
     version: Option<String>,
+    initrd: Option<String>,
 }
 
 enum Action {
     Volumes,
     List,
     Download(Option<String>),
+    Initrd(String, initrd::Request),
+    EditInitrd(u64, Edit),
     Upload(u64, Option<Edit>),
     Delete(String),
 }
@@ -55,6 +60,7 @@ impl Operation {
             volume,
             path,
             version,
+            initrd,
         }) = Query::try_from_uri(uri).map_err(|_| anyhow::anyhow!("invalid volume file query"))?;
         ensure!(
             files::valid_path(&path) && (resource == "files" || !path.is_empty()),
@@ -71,8 +77,21 @@ impl Operation {
             tag.is_none() || (method == Method::PUT && version.is_some()),
             "unexpected If-Match"
         );
+        ensure!(
+            initrd.is_none() || (resource == "file" && method != Method::DELETE),
+            "invalid initrd operation"
+        );
         let action = match (resource, method) {
             ("files", &Method::GET) => Action::List,
+            ("file", &Method::GET) if initrd.is_some() => {
+                let version = version.context("file version required")?;
+                let request = match initrd.as_deref() {
+                    Some("list") => initrd::Request::List,
+                    Some(id) => initrd::Request::Read(id.parse()?),
+                    None => unreachable!(),
+                };
+                Action::Initrd(version, request)
+            }
             ("file", &Method::GET) => Action::Download(version),
             ("file", &Method::PUT) => {
                 let len = headers
@@ -99,7 +118,15 @@ impl Operation {
                 } else {
                     None
                 };
-                Action::Upload(len, edit)
+                if let Some(mode) = initrd {
+                    ensure!(
+                        mode == "edit" && (1..=initrd::MAX_PATCH).contains(&len),
+                        "invalid initrd changes"
+                    );
+                    Action::EditInitrd(len, edit.context("file version required")?)
+                } else {
+                    Action::Upload(len, edit)
+                }
             }
             ("file", &Method::DELETE) => Action::Delete(version.context("file version required")?),
             _ => anyhow::bail!("unsupported volume operation"),
@@ -112,7 +139,10 @@ impl Operation {
     }
 
     pub fn writable(&self) -> bool {
-        matches!(self.action, Action::Upload(..) | Action::Delete(_))
+        matches!(
+            self.action,
+            Action::Upload(..) | Action::Delete(_) | Action::EditInitrd(..)
+        )
     }
 
     pub async fn serve(self, disk: Disk, guard: impl Send + 'static, body: Body) -> Response {
@@ -147,6 +177,39 @@ impl Operation {
         let response = match self.action {
             Action::Volumes => unreachable!(),
             Action::List => Ok(Json(files::list(fs, &self.path)?).into_response()),
+            Action::Initrd(version, request) => {
+                let (reply, tag) = read_initrd(fs, &self.path, &version, request, None)?;
+                let mut response = match reply {
+                    initrd::Reply::List(listing) => Json(listing).into_response(),
+                    initrd::Reply::Data(data) => {
+                        ([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response()
+                    }
+                };
+                response.headers_mut().insert(header::ETAG, tag.parse()?);
+                Ok(response)
+            }
+            Action::EditInitrd(len, edit) => {
+                let reader = SyncIoBridge::new(StreamReader::new(
+                    body.into_data_stream().map_err(io::Error::other),
+                ));
+                ExactUpload::new(reader, len).and_then(|mut data| {
+                    let changes = initrd::Request::changes(&mut data, len)?;
+                    let (reply, _) =
+                        read_initrd(fs, &self.path, &edit.version, changes, Some(&edit.tag))?;
+                    let initrd::Reply::Data(image) = reply else {
+                        unreachable!()
+                    };
+                    files::overwrite(
+                        fs,
+                        &self.path,
+                        &edit.version,
+                        &edit.tag,
+                        &mut image.as_slice(),
+                        image.len() as u64,
+                    )?;
+                    Ok(StatusCode::NO_CONTENT.into_response())
+                })
+            }
             Action::Download(version) => {
                 let (file, tag) = files::download(fs, &self.path, version.as_deref())?;
                 let len = file.len();
@@ -202,6 +265,24 @@ impl Operation {
         }
         response
     }
+}
+
+fn read_initrd(
+    fs: &dyn atlas_fs_core::fs::FileSystem,
+    path: &str,
+    version: &str,
+    request: initrd::Request,
+    expected: Option<&str>,
+) -> Result<(initrd::Reply, String)> {
+    let (file, tag) = files::download(fs, path, Some(version))?;
+    let tag = tag.context("missing initrd tag")?;
+    ensure!(
+        expected.is_none_or(|value| value == tag),
+        "file changed; refresh the directory"
+    );
+    let mut bytes = vec![0; file.len() as usize];
+    file.read_bulk(0, &mut bytes)?;
+    Ok((request.process(&bytes)?, tag))
 }
 
 // The filesystem consumes exactly the declared bytes. Check the end of the

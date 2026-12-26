@@ -1030,6 +1030,20 @@ func validVolumeQuery(op, method, raw string) bool {
 	}
 	q.Del("volume")
 	q.Del("path")
+	if q.Has("initrd") {
+		if op != "file" || len(q["initrd"]) != 1 || !q.Has("version") {
+			return false
+		}
+		mode := q.Get("initrd")
+		if method == "GET" {
+			if _, err := strconv.ParseUint(mode, 10, 32); mode != "list" && err != nil {
+				return false
+			}
+		} else if method != "PUT" || mode != "edit" {
+			return false
+		}
+		q.Del("initrd")
+	}
 	if method == "DELETE" || (op == "file" && q.Has("version")) {
 		return len(q) == 1 && len(q["version"]) == 1 && validName(q.Get("version"))
 	}
@@ -1071,7 +1085,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 				fail(w, 400, "file edits require both version and If-Match")
 				return
 			}
-			if edit && r.ContentLength > 512<<20 {
+			if edit && (r.ContentLength > 512<<20 || (r.URL.Query().Has("initrd") && r.ContentLength > 32<<20)) {
 				fail(w, 413, "file is too large to edit")
 				return
 			}
