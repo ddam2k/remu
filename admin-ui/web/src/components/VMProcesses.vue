@@ -35,7 +35,8 @@ const rows = computed(() => {
   })
 })
 
-watch(() => [props.vm.id, running.value], ([id, active], _, onCleanup) => {
+// VM metrics replace the VM object every two seconds. Only restart polling on an identity or state change.
+watch([() => props.vm.id, running], ([id, active], _, onCleanup) => {
   report.value = null
   error.value = ''
   if (!active) return
@@ -54,7 +55,7 @@ watch(() => [props.vm.id, running.value], ([id, active], _, onCleanup) => {
         error.value = ''
       } catch (err) {
         if (controller.signal.aborted) return
-        report.value = null
+        if ([401, 403, 404].includes(err.status)) report.value = null
         error.value = err.message
       }
     }
@@ -68,7 +69,7 @@ watch(() => [props.vm.id, running.value], ([id, active], _, onCleanup) => {
   <section class="panel padded">
     <VMUsage :vm="vm" />
     <p v-if="!running" class="muted">VM이 실행 중일 때 프로세스를 조회할 수 있습니다.</p>
-    <template v-else-if="error">
+    <template v-else-if="error && !report">
       <p class="error-banner" role="alert">프로세스 조회 실패 · {{ error }}</p>
       <p class="muted">게스트에 최신 Guest Agent를 설치하고 VM 설정에서 Guest Agent를 켜세요.</p>
     </template>
@@ -99,6 +100,7 @@ watch(() => [props.vm.id, running.value], ([id, active], _, onCleanup) => {
           </tbody>
         </table>
       </div>
+      <p v-if="error" class="error-banner" role="status">프로세스 갱신 실패 · 마지막 조회 결과를 표시합니다. {{ error }}</p>
       <p class="muted">프로세스 CPU는 vCPU 1개 기준으로 표시합니다. 첫 측정 후 3초마다 갱신됩니다. RSS에는 공유 메모리가 포함됩니다.</p>
     </template>
   </section>
@@ -107,7 +109,7 @@ watch(() => [props.vm.id, running.value], ([id, active], _, onCleanup) => {
 <style scoped>
 .process-tools { margin-top: 1rem; flex-wrap: wrap; gap: .75rem; }
 .process-tools input { width: min(100%, 18rem); }
-.process-table { max-height: 60vh; overflow: auto; }
+.process-table { max-height: 60vh; overflow: auto; overflow-anchor: none; }
 .process-table th button { padding: 0; background: none; border: none; color: inherit; font: inherit; white-space: nowrap; cursor: pointer; }
 .process-table td { font-variant-numeric: tabular-nums; }
 </style>
