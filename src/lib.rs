@@ -15,6 +15,7 @@ mod cpu_usage;
 pub mod disk;
 mod dxg;
 mod file_transfer;
+mod volume_files;
 mod ingress;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm;

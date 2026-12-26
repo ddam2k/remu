@@ -1,0 +1,265 @@
+//! Shared by the RAW storage node and the controller's RBD handler.
+use crate::disk::{Disk, MAX_DISK, files};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json,
+    body::Body,
+    extract::Query,
+    http::{HeaderMap, Method, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+};
+use futures_util::{TryStreamExt, stream};
+use serde::Deserialize;
+use std::io::{self, Read};
+use tokio_util::io::{StreamReader, SyncIoBridge};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Params {
+    volume: u32,
+    #[serde(default)]
+    path: String,
+    version: Option<String>,
+}
+
+enum Action {
+    Volumes,
+    List,
+    Download,
+    Upload(u64),
+    Delete(String),
+}
+
+pub(crate) struct Operation {
+    volume: u32,
+    path: String,
+    action: Action,
+}
+
+impl Operation {
+    pub fn parse(method: &Method, uri: &Uri, headers: &HeaderMap) -> Result<Self> {
+        let resource = uri.path().rsplit('/').next().unwrap_or_default();
+        if resource == "volumes" && method == Method::GET && uri.query().is_none() {
+            return Ok(Self {
+                volume: 0,
+                path: String::new(),
+                action: Action::Volumes,
+            });
+        }
+        let Query(Params {
+            volume,
+            path,
+            version,
+        }) = Query::try_from_uri(uri).map_err(|_| anyhow::anyhow!("invalid volume file query"))?;
+        ensure!(
+            files::valid_path(&path) && (resource == "files" || !path.is_empty()),
+            "invalid volume path"
+        );
+        ensure!(
+            method == Method::DELETE || version.is_none(),
+            "unexpected file version"
+        );
+        let action = match (resource, method) {
+            ("files", &Method::GET) => Action::List,
+            ("file", &Method::GET) => Action::Download,
+            ("file", &Method::PUT) => {
+                let len = headers
+                    .get("x-remu-upload-length")
+                    .or_else(|| headers.get(header::CONTENT_LENGTH))
+                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                    .filter(|n| *n <= MAX_DISK)
+                    .context("valid file content length required")?;
+                Action::Upload(len)
+            }
+            ("file", &Method::DELETE) => Action::Delete(
+                version
+                    .filter(|v| !v.is_empty() && v.len() <= 80)
+                    .context("file version required")?,
+            ),
+            _ => anyhow::bail!("unsupported volume operation"),
+        };
+        Ok(Self {
+            volume,
+            path,
+            action,
+        })
+    }
+
+    pub fn writable(&self) -> bool {
+        matches!(self.action, Action::Upload(_) | Action::Delete(_))
+    }
+
+    pub async fn serve(self, disk: Disk, guard: impl Send + 'static, body: Body) -> Response {
+        let result = tokio::task::spawn_blocking(move || self.run(disk, guard, body)).await;
+        let mut response = match result {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response(),
+            Err(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "volume operation failed"})),
+            )
+                .into_response(),
+        };
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+        response
+    }
+
+    fn run(self, disk: Disk, guard: impl Send + 'static, body: Body) -> Result<Response> {
+        let device = files::Device::new(disk);
+        if matches!(self.action, Action::Volumes) {
+            return Ok(Json(device.volumes()?).into_response());
+        }
+        let fs = device.open(self.volume, self.writable())?;
+        let fs = fs.as_ref();
+        let response = match self.action {
+            Action::Volumes => unreachable!(),
+            Action::List => Ok(Json(files::list(fs, &self.path)?).into_response()),
+            Action::Download => {
+                let file = files::download(fs, &self.path)?;
+                let len = file.len();
+                let name = self.path.rsplit('/').next().unwrap();
+                let escaped: String = name.bytes().map(|b| format!("%{b:02X}")).collect();
+                let data =
+                    stream::try_unfold((file, guard, 0), move |(file, guard, offset)| async move {
+                        if offset == len {
+                            return Ok::<_, io::Error>(None);
+                        }
+                        tokio::task::spawn_blocking(move || {
+                            let mut chunk = vec![0; (len - offset).min(256 << 10) as usize];
+                            file.read_bulk(offset, &mut chunk)
+                                .map_err(io::Error::other)?;
+                            let next = offset + chunk.len() as u64;
+                            Ok(Some((chunk, (file, guard, next))))
+                        })
+                        .await?
+                    });
+                Ok(Response::builder()
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_LENGTH, len)
+                    .header(
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename*=UTF-8''{escaped}"),
+                    )
+                    .body(Body::from_stream(data))?)
+            }
+            Action::Upload(len) => {
+                let reader = SyncIoBridge::new(StreamReader::new(
+                    body.into_data_stream().map_err(io::Error::other),
+                ));
+                ExactUpload::new(reader, len)
+                    .and_then(|mut data| files::upload(fs, &self.path, &mut data, len))
+                    .map(|()| StatusCode::CREATED.into_response())
+            }
+            Action::Delete(version) => files::delete(fs, &self.path, &version)
+                .map(|()| StatusCode::NO_CONTENT.into_response()),
+        };
+        // Always close, including when the client disconnects during a write.
+        if let Some(writer) = fs.writer() {
+            writer.close()?;
+        }
+        response
+    }
+}
+
+// The filesystem consumes exactly the declared bytes. Check the end of the
+// HTTP stream before releasing the last bytes to the filesystem writer.
+struct ExactUpload<R> {
+    reader: R,
+    remaining: u64,
+}
+
+impl<R: Read> ExactUpload<R> {
+    fn new(reader: R, remaining: u64) -> Result<Self> {
+        let mut upload = Self { reader, remaining };
+        if remaining == 0 {
+            upload.check_end()?;
+        }
+        Ok(upload)
+    }
+
+    fn check_end(&mut self) -> io::Result<()> {
+        if self.reader.read(&mut [0])? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "upload exceeds declared size",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for ExactUpload<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let size = buf.len().min(self.remaining as usize);
+        if size == 0 {
+            return Ok(0);
+        }
+        let n = self.reader.read(&mut buf[..size])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete upload",
+            ));
+        }
+        self.remaining -= n as u64;
+        if self.remaining == 0 {
+            self.check_end()?;
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_queries_are_scoped_to_a_partition_and_relative_path() {
+        let parse =
+            |method, uri: &str| Operation::parse(&method, &uri.parse().unwrap(), &HeaderMap::new());
+        assert!(parse(Method::GET, "/files?volume=0").is_ok());
+        assert!(parse(Method::GET, "/file?volume=1&path=dir%2Fa%2Bb").is_ok());
+        for uri in [
+            "/file?volume=1",
+            "/file?path=a",
+            "/files?volume=0&volume=1",
+            "/files?volume=0&path=a&path=b",
+            "/files?volume=0&path=../etc",
+            "/file?volume=0&path=a%2F..%2Fb",
+            "/file?volume=1&path=%2Fabsolute",
+            "/file?volume=1&path=foo%00",
+            "/file?volume=0&path=a%5Cb",
+        ] {
+            assert!(parse(Method::GET, uri).is_err(), "{uri}");
+        }
+        assert!(parse(Method::PUT, "/file?volume=0&path=a").is_err());
+        assert!(parse(Method::DELETE, "/file?volume=0&path=a").is_err());
+        assert!(parse(Method::DELETE, "/file?volume=0&path=a&version=1-0-1").is_ok());
+    }
+
+    #[test]
+    fn upload_length_must_match_even_for_empty_uploads() {
+        for (bytes, size, ok) in [
+            ("", 0, true),
+            ("x", 0, false),
+            ("123", 3, true),
+            ("123", 2, false),
+            ("123", 4, false),
+        ] {
+            let mut out = Vec::new();
+            let result = ExactUpload::new(bytes.as_bytes(), size)
+                .and_then(|mut data| Ok(data.read_to_end(&mut out)?));
+            assert_eq!(result.is_ok(), ok);
+            if ok {
+                assert_eq!(out, bytes.as_bytes());
+            }
+        }
+    }
+}

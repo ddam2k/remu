@@ -833,6 +833,9 @@ func allowedRemu(method string, p []string) bool {
 		if len(p) < 2 {
 			return false
 		}
+		if op := volumeFileOperation(p); op != "" {
+			return method == "GET" || (op == "file" && (method == "PUT" || method == "DELETE"))
+		}
 		switch p[1] {
 		case "attachments":
 			return len(p) == 2 && method == "GET"
@@ -988,6 +991,51 @@ func rawQCOW2Path(parts []string) bool {
 		validName(parts[2]) && validName(parts[3]) && parts[4] == "qcow2"
 }
 
+func volumeFileOperation(p []string) string {
+	if len(p) < 4 || p[0] != "storage" {
+		return ""
+	}
+	raw := len(p) == 5 && p[1] == "raw" && validName(p[2]) && validName(p[3])
+	rbd := len(p) == 4 && p[1] == "rbd" && validRBDName(p[2]) && p[2] != "." && p[2] != ".."
+	if raw || rbd {
+		switch op := p[len(p)-1]; op {
+		case "volumes", "files", "file":
+			return op
+		}
+	}
+	return ""
+}
+
+func validVolumeQuery(op, method, raw string) bool {
+	if op == "volumes" {
+		return raw == ""
+	}
+	q, err := url.ParseQuery(raw)
+	if err != nil || len(q["volume"]) != 1 || len(q["path"]) > 1 {
+		return false
+	}
+	if _, err := strconv.ParseUint(q.Get("volume"), 10, 32); err != nil {
+		return false
+	}
+	name := q.Get("path")
+	if len(name) > 4096 || (op == "file" && name == "") || strings.ContainsAny(name, "\\\x00") {
+		return false
+	}
+	if name != "" {
+		for _, part := range strings.Split(name, "/") {
+			if part == "" || part == "." || part == ".." || len(part) > 255 {
+				return false
+			}
+		}
+	}
+	q.Del("volume")
+	q.Del("path")
+	if method == "DELETE" {
+		return len(q) == 1 && len(q["version"]) == 1 && validName(q.Get("version"))
+	}
+	return len(q) == 0
+}
+
 func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/remu/"), "/")
 	if !allowedRemu(r.Method, parts) {
@@ -995,13 +1043,14 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		return
 	}
 	qcow2 := rawQCOW2Path(parts)
+	volumeOp := volumeFileOperation(parts)
 	transfer := len(parts) >= 3 && parts[0] == "vms" && parts[2] == "transfer"
-	transferFile := transfer && len(parts) == 4 && parts[3] == "file"
+	transferFile := (transfer && len(parts) == 4 && parts[3] == "file") || volumeOp == "file"
 	streamDownload := (qcow2 || transferFile) && r.Method == "GET"
 	streamUpload := (qcow2 && r.Method == "POST") || (transferFile && r.Method == "PUT")
 	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && (parts[2] == "container-env" || parts[2] == "autostart" || parts[2] == "processes" || parts[2] == "delete-plan")
 	restoreCheck := len(parts) == 5 && parts[0] == "vms" && parts[4] == "restore-check"
-	if (r.Method != "GET" || qcow2 || vmEnvironment || transfer || restoreCheck) && s.User.Role == "viewer" && r.Header.Get("X-Remu-Group-Mode") != "true" && !s.APIToken {
+	if (r.Method != "GET" || qcow2 || vmEnvironment || transfer || volumeOp != "" || restoreCheck) && s.User.Role == "viewer" && r.Header.Get("X-Remu-Group-Mode") != "true" && !s.APIToken {
 		groups := a.sessionGroups(r.Context(), s)
 		if groups == nil || !groups.Enabled {
 			fail(w, 403, "operator required")
@@ -1010,7 +1059,13 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	readConsole := len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" && r.Method == "GET"
 	deleteOptions := len(parts) == 2 && parts[0] == "vms" && r.Method == "DELETE"
-	if r.URL.RawQuery != "" && !readConsole && !deleteOptions && !(transfer && len(parts) == 4) {
+	if volumeOp != "" {
+		w.Header().Set("Cache-Control", "no-store")
+		if !validVolumeQuery(volumeOp, r.Method, r.URL.RawQuery) {
+			fail(w, 400, "invalid volume file query")
+			return
+		}
+	} else if r.URL.RawQuery != "" && !readConsole && !deleteOptions && !(transfer && len(parts) == 4) {
 		fail(w, 400, "unsupported query")
 		return
 	}
@@ -1256,7 +1311,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		return
 	}
 	limit := int64(2 << 20)
-	if transfer && len(parts) == 4 && parts[3] == "files" {
+	if volumeOp == "files" || (transfer && len(parts) == 4 && parts[3] == "files") {
 		limit = 16 << 20
 	}
 	if len(parts) == 3 && parts[0] == "vms" && parts[2] == "screen" {

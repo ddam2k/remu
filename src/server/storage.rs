@@ -67,6 +67,12 @@ pub(super) fn routes() -> Router<App> {
             "/v1/node/storage/raw/{name}/qcow2",
             get(qcow2::export).post(qcow2::import),
         )
+        .route("/v1/node/storage/raw/{name}/volumes", get(volume_files))
+        .route("/v1/node/storage/raw/{name}/files", get(volume_files))
+        .route(
+            "/v1/node/storage/raw/{name}/file",
+            get(volume_files).put(volume_files).delete(volume_files),
+        )
         .route("/v1/node/storage/raw/{name}/overlay", post(create_overlay))
         .route("/v1/node/storage/raw/{name}/docker", post(create_docker))
         .route(
@@ -81,6 +87,30 @@ pub(super) fn routes() -> Router<App> {
             "/v1/node/storage/cephfs/{name}",
             get(share_show).put(share_quota).delete(share_remove),
         )
+}
+
+async fn volume_files(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    request: axum::extract::Request,
+) -> Http<axum::response::Response> {
+    app.auth(request.headers())?;
+    let action =
+        crate::volume_files::Operation::parse(request.method(), request.uri(), request.headers())
+            .map_err(bad)?;
+    let directory = root(&app)?;
+    let writable = action.writable();
+    let (disk, guard) = tokio::task::spawn_blocking(move || -> Http<_> {
+        let guard = operation_lock(&directory, &name)?;
+        let path = image_path(&directory, &name)?;
+        describe(&path, name)?;
+        let disk = disk::files::open_raw(&directory, &path, writable)
+            .map_err(|e| conflict(&format!("{e:#}")))?;
+        Ok((disk, guard))
+    })
+    .await
+    .map_err(internal)??;
+    Ok(action.serve(disk, guard, request.into_body()).await)
 }
 
 async fn raw_root(State(app): State<App>, headers: HeaderMap) -> Http<Json<serde_json::Value>> {

@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Exercise a disposable remud node, or its controller with --combined."""
+
+import argparse
+import fcntl
+from http.cookiejar import CookieJar
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
+
+
+def address():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return f"127.0.0.1:{sock.getsockname()[1]}"
+
+
+def exercise(http, name, number, folder=""):
+    base = f"{name}/"
+    query = urlencode({"volume": number, "path": folder.rstrip("/")})
+    filename = "한글 + #&.bin"
+    file = base + "file?" + urlencode({"volume": number, "path": folder + filename})
+    listing = base + "files?" + query
+    data = bytes(range(256)) * 10003
+    http("PUT", file, 201, data)
+    http("PUT", file, 409, b"must not overwrite")
+    items = http("GET", listing)
+    item = next(item for item in items if item["name"] == filename)
+    assert item["regular"] and item["size_bytes"] == len(data), item
+    assert http("GET", file) == data
+    http("DELETE", file + "&version=stale", 409)
+    http("DELETE", file + "&version=" + item["version"], 204)
+    assert not any(item["name"] == filename for item in http("GET", listing))
+    http("PUT", file, 201, b"")
+    assert http("GET", file) == b""
+    print(f"PASS {name} volume {number} file round trip, duplicate and stale delete")
+
+
+def admin_test(binary, root, controller, test_rbd):
+    """Repeat through the Go gateway with a disposable session and CSRF token."""
+    env = os.environ.copy()
+    env.pop("REMU_DATABASE_URL", None)
+    listen = address()
+    command = [binary, "--db", root / "test.db", "--token-file", root / "api.token",
+               "--listen", listen, "--web-dir", "admin-ui/web/dist", "--secure-cookie=false",
+               "--remu-url", "http://" + controller]
+    password = os.urandom(24).hex()
+    subprocess.run(command + ["--username", "tester", "create-admin"], env=env, check=True,
+                   input=password.encode())
+    admin = subprocess.Popen(command, env=env)
+    try:
+        client = build_opener(HTTPCookieProcessor(CookieJar()))
+        login = Request(f"http://{listen}/api/auth/login", headers={"Content-Type": "application/json"},
+                        data=json.dumps({"username": "tester", "password": password}).encode())
+        for _ in range(50):
+            try:
+                with client.open(login, timeout=5) as response:
+                    csrf = json.load(response)["csrf"]
+                break
+            except URLError:
+                if admin.poll() is not None:
+                    raise RuntimeError("admin exited")
+                time.sleep(0.2)
+        else:
+            raise RuntimeError("admin unavailable")
+
+        def http(method, path, status=200, data=None, storage="raw/test-node"):
+            url = f"http://{listen}/api/remu/storage/{storage}/{path}"
+            req = Request(url, method=method, data=data, headers={
+                "Content-Type": "application/octet-stream", "X-CSRF-Token": csrf})
+            return read_response(client.open, req, status)
+
+        assert http("GET", "linux/volumes")[0]["number"] == 0
+        exercise(http, "linux", 0, "docs/")
+        print("PASS admin session, Go proxy, controller and node")
+        if test_rbd:
+            def rbd_http(*args):
+                return http(*args, storage="rbd")
+
+            def rbd(*args):
+                run = ["rbd", "--conf", env["REMU_CEPH_CONF"], "--id",
+                       env.get("REMU_CEPH_ID", "remu").removeprefix("client.")]
+                if "REMU_CEPH_KEYRING" in env:
+                    run += ["--keyring", env["REMU_CEPH_KEYRING"]]
+                subprocess.run([*run, *args], check=True, timeout=60)
+
+            name = "test-files-" + os.urandom(12).hex()
+            image = "remu-vm/" + name
+            rbd("import", "--image-feature", "layering,exclusive-lock", root / "volumes/linux.raw", image)
+            try:
+                assert rbd_http("GET", name + "/volumes")[0]["number"] == 0
+                exercise(rbd_http, name, 0)
+                rbd("export", image, root / "rbd.raw")
+                subprocess.run(["e2fsck", "-fn", root / "rbd.raw"], check=True)
+            finally:
+                rbd("rm", image)
+    finally:
+        admin.terminate()
+        admin.wait(timeout=10)
+
+
+def read_response(opener, req, status):
+    try:
+        response = opener(req, timeout=30)
+    except HTTPError as err:
+        response = err
+    with response:
+        body = response.read()
+        assert response.status == status, (req.selector, response.status, body[:512])
+        if req.get_method() == "GET" and status == 200 and response.headers.get_content_type() == "application/octet-stream":
+            assert response.headers["Content-Disposition"].startswith("attachment;")
+            assert response.headers["Cache-Control"] == "no-store"
+            return body
+        return json.loads(body) if body else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--remud", default="target/debug/remud")
+    parser.add_argument("--combined", action="store_true", help="requires disposable REMU_DATABASE_URL")
+    parser.add_argument("--admin", help="also test the Go server binary with --combined and a built web UI")
+    parser.add_argument("--test-rbd", action="store_true",
+                        help="create and remove a temporary image in a disposable remu-vm pool")
+    args = parser.parse_args()
+    if args.admin and not args.combined:
+        parser.error("--admin requires --combined")
+    if args.combined and not os.environ.get("REMU_DATABASE_URL"):
+        parser.error("set REMU_DATABASE_URL")
+    if args.test_rbd and not (args.admin and os.environ.get("REMU_CEPH_CONF")):
+        parser.error("--test-rbd requires --admin and REMU_CEPH_CONF for a disposable cluster")
+    with tempfile.TemporaryDirectory(prefix="remu-volumes-") as tmp:
+        root = Path(tmp)
+        volumes = root / "volumes"
+        volumes.mkdir()
+        token = os.urandom(32).hex()
+        (root / "api.token").write_text(token)
+        (root / "api.token").chmod(0o600)
+        listen = address()
+        cmd = [args.remud, "--listen", listen, "--snapshots", tmp]
+        if args.combined:
+            cmd += ["--role", "combined", "--node-name", "test-node", "--node-listen", address(),
+                    "--cluster", "test-" + os.urandom(8).hex(), "--ingress-bind", "127.0.0.1"]
+            base = f"http://{listen}/v1/storage/raw/test-node/"
+        else:
+            cmd += ["--role", "node"]
+            base = f"http://{listen}/v1/node/storage/raw/"
+
+        def http(method, path, status=200, data=None, **headers):
+            headers.setdefault("Authorization", "Bearer " + token)
+            req = Request(base + path, method=method, data=data, headers=headers)
+            return read_response(urlopen, req, status)
+
+        raw = volumes / "linux.raw"
+        raw.touch()
+        os.truncate(raw, 64 << 20)
+        seed = root / "seed"
+        (seed / "docs").mkdir(parents=True)
+        (seed / "many").mkdir()
+        for i in range(300):
+            (seed / "many" / str(i)).touch()
+        (seed / "link").symlink_to("docs")
+        subprocess.run(["mkfs.ext4", "-qF", "-d", seed, raw], check=True)
+        daemon = subprocess.Popen(cmd)
+        try:
+            for _ in range(100):
+                try:
+                    http("GET", "linux/volumes")
+                    break
+                except (URLError, AssertionError):
+                    if daemon.poll() is not None:
+                        raise RuntimeError("remud exited")
+                    time.sleep(0.2)
+            assert http("GET", "linux/volumes")[0]["number"] == 0
+            assert len(http("GET", "linux/files?volume=0&path=many")) == 300
+            http("GET", "linux/volumes", 401, Authorization="Bearer invalid")
+            if args.combined:
+                for resource in ["volumes", "files?volume=0", "file?volume=0&path=docs"]:
+                    http("GET", "linux/" + resource, 403, **{"X-Remu-Actor": "reader", "X-Remu-Role": "viewer"})
+            with raw.open("rb") as locked:
+                fcntl.flock(locked, fcntl.LOCK_EX)
+                http("GET", "linux/volumes", 409)
+                http("PUT", "linux/file?volume=0&path=busy", 409, b"data")
+            for path in ("..", "%2Fetc", "a%2F..%2Fb", "a%00", "a%5Cb", "a%2F%2Fb"):
+                http("GET", "linux/files?volume=0&path=" + path, 400)
+            http("GET", "linux/files?volume=1", 409)
+            http("GET", "linux/files?volume=0&path=link", 409)
+            http("PUT", "linux/file?volume=0&path=link/x", 409, b"data")
+            http("DELETE", "linux/file?volume=0&path=docs&version=0", 409)
+            http("PUT", "linux/file?volume=0&path=short", 409, b"bad", **{"X-Remu-Upload-Length": "9"})
+            assert not any(i["name"] == "short" for i in http("GET", "linux/files?volume=0"))
+            if args.admin:
+                admin_test(args.admin, root, listen, args.test_rbd)
+            else:
+                exercise(http, "linux", 0, "docs/")
+            subprocess.run(["e2fsck", "-fn", raw], check=True)
+            http("POST", "child/overlay", 201, json.dumps({"source": {"type": "raw", "name": "linux"}}).encode(),
+                 **{"Content-Type": "application/json"})
+            http("PUT", "linux/file?volume=0&path=protected", 409, b"data")
+            exercise(http, "child", 0)
+            assert not any(i["name"].endswith(".bin") for i in http("GET", "linux/files?volume=0"))
+            partitioned = volumes / "partitioned.raw"
+            for label in ("gpt", "dos"):
+                with partitioned.open("wb") as disk:
+                    disk.truncate(140 << 20)
+                table = f"label: {label}\nstart=2048,size=131072\nstart=133120,size=131072\n".encode()
+                subprocess.run(["sfdisk", "--quiet", partitioned], input=table, check=True)
+                with partitioned.open("r+b") as disk, raw.open("rb") as source:
+                    disk.seek(1 << 20)
+                    shutil.copyfileobj(source, disk)
+                    source.seek(0)
+                    shutil.copyfileobj(source, disk)
+                assert [v["number"] for v in http("GET", "partitioned/volumes")] == [1, 2]
+                exercise(http, "partitioned", 2)
+                assert not any(i["name"].endswith(".bin") for i in http("GET", "partitioned/files?volume=1"))
+                subprocess.run(["sfdisk", "--verify", partitioned], check=True)
+            for fmt, options, check in (
+                ("ext2", ["-qF"], ["e2fsck", "-fn"]),
+                ("ext3", ["-qF"], ["e2fsck", "-fn"]),
+                ("fat", [], ["fsck.fat", "-n"]),
+                ("ntfs", ["-QF"], ["ntfsfix", "-n"]),
+                ("xfs", ["-qf"], ["xfs_repair", "-n", "-f"]),
+            ):
+                tool = "mkfs." + fmt
+                if not shutil.which(tool):
+                    print("SKIP", tool)
+                    continue
+                path = volumes / (fmt + ".raw")
+                path.touch()
+                os.truncate(path, 512 << 20)
+                subprocess.run([tool, *options, path], check=True)
+                exercise(http, fmt, 0)
+                if shutil.which(check[0]):
+                    subprocess.run([*check, path], check=True)
+        finally:
+            daemon.terminate()
+            daemon.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    main()

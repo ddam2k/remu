@@ -98,6 +98,18 @@ pub(super) async fn upload(
 ) -> Http<Response> {
     auth(&controller, &headers)?;
     let (node, url, id) = endpoint(&controller, &vm, &uri).await?;
+    let revoked = access::watch_vm(controller.clone(), id, access::current());
+    upload_to(&controller, node, url, headers, body, revoked).await
+}
+
+pub(super) async fn upload_to(
+    controller: &Controller,
+    node: Endpoint,
+    url: String,
+    headers: HeaderMap,
+    body: Body,
+    revoked: impl Future<Output = ()> + Send + 'static,
+) -> Http<Response> {
     let agent = controller.0.artifact_agent.clone();
     // Close the streaming request on permission revocation, like console streams.
     let length = headers
@@ -110,11 +122,7 @@ pub(super) async fn upload(
     let stream = body
         .into_data_stream()
         .map_err(io::Error::other)
-        .take_until(Box::pin(access::watch_vm(
-            controller.clone(),
-            id,
-            access::current(),
-        )));
+        .take_until(Box::pin(revoked));
     let mut reader = SyncIoBridge::new(StreamReader::new(stream));
     let reply = tokio::task::spawn_blocking(move || {
         agent
@@ -140,6 +148,16 @@ pub(super) async fn download(
 ) -> Http<Response> {
     auth(&controller, &headers)?;
     let (node, url, id) = endpoint(&controller, &vm, &uri).await?;
+    let revoked = access::watch_vm(controller.clone(), id, access::current());
+    download_from(&controller, node, url, revoked).await
+}
+
+pub(super) async fn download_from(
+    controller: &Controller,
+    node: Endpoint,
+    url: String,
+    revoked: impl Future<Output = ()> + Send + 'static,
+) -> Http<Response> {
     let agent = controller.0.artifact_agent.clone();
     let reply = tokio::task::spawn_blocking(move || {
         agent
@@ -182,7 +200,7 @@ pub(super) async fn download(
     let stream = stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|chunk| (chunk, rx))
     })
-    .take_until(access::watch_vm(controller, id, access::current()));
+    .take_until(revoked);
     let mut response = (head.status, Body::from_stream(stream)).into_response();
     for key in [
         header::CONTENT_TYPE,

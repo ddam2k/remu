@@ -486,6 +486,10 @@ impl Controller {
             || path == "/v1/node/boot-profile"
             || path == "/v1/node/storage/docker-config"
             || path.starts_with("/v1/node/storage/cephfs")
+            || (path.starts_with("/v1/node/storage/raw/")
+                && (path.ends_with("/volumes")
+                    || path.contains("/files?")
+                    || path.contains("/file?")))
             || (method == Method::POST
                 && path.starts_with("/v1/node/storage/raw/")
                 && path.ends_with("/docker"))

@@ -9,6 +9,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 pub mod container;
+pub(crate) mod files;
 pub(crate) mod overlay;
 
 pub const BLOCK: usize = 4096;

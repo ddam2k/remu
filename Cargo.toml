@@ -14,6 +14,12 @@ path = "src/bin/remu.rs"
 
 [dependencies]
 anyhow = "1"
+atlas-ext = "=26.2.0-a"
+atlas-fat = "=26.2.0-a"
+atlas-fs-core = "=26.2.0-a"
+atlas-ntfs = { version = "=26.2.0-a", default-features = false }
+atlas-partition = "=26.2.0-a"
+atlas-xfs = "=26.2.0-a"
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }
 docker_credential = "1.4"

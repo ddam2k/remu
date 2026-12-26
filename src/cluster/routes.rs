@@ -35,6 +35,7 @@ pub(super) mod inventory_cache;
 mod raw_qcow2;
 mod storage_attachments;
 mod transfer;
+mod volume_files;
 mod vm_settings;
 
 pub(super) struct Error(
@@ -162,6 +163,17 @@ pub(super) fn router(controller: Controller) -> Router {
             get(raw_qcow2::export).post(raw_qcow2::import),
         )
         .route(
+            "/v1/storage/raw/{node}/{name}/volumes",
+            get(volume_files::raw),
+        )
+        .route("/v1/storage/raw/{node}/{name}/files", get(volume_files::raw))
+        .route(
+            "/v1/storage/raw/{node}/{name}/file",
+            get(volume_files::raw)
+                .put(volume_files::raw)
+                .delete(volume_files::raw),
+        )
+        .route(
             "/v1/storage/raw/{node}/{name}/overlay",
             axum::routing::post(raw_overlay_create),
         )
@@ -177,6 +189,14 @@ pub(super) fn router(controller: Controller) -> Router {
         .route(
             "/v1/storage/rbd/{name}",
             get(rbd_show).put(rbd_resize).delete(rbd_delete),
+        )
+        .route("/v1/storage/rbd/{name}/volumes", get(volume_files::rbd))
+        .route("/v1/storage/rbd/{name}/files", get(volume_files::rbd))
+        .route(
+            "/v1/storage/rbd/{name}/file",
+            get(volume_files::rbd)
+                .put(volume_files::rbd)
+                .delete(volume_files::rbd),
         )
         .route(
             "/v1/storage/cephfs",

@@ -103,6 +103,67 @@ dependencies = [
 ]
 
 [[package]]
+name = "atlas-casefold"
+version = "26.2.0-a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7320e3b1edad54490e48b00b0eaaa1eac08c96c241ccc0b1f398f1bfe1f0e447"
+
+[[package]]
+name = "atlas-ext"
+version = "26.2.0-a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "892b33e11be32deed781936f4ec56fd7f00c08c8fc7de14468da1035e5346b8d"
+dependencies = [
+ "atlas-casefold",
+ "atlas-fs-core",
+]
+
+[[package]]
+name = "atlas-fat"
+version = "26.2.0-a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3cf47cc4420be3d0ff384ae0d0acfda750d4091bfd435c8c4d0c6c7b8b7ea051"
+dependencies = [
+ "atlas-fs-core",
+]
+
+[[package]]
+name = "atlas-fs-core"
+version = "26.2.0-a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11c4df6e452894058f1585741f21b1818ab4d85c753b4cbb598740b0a85e729b"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "atlas-ntfs"
+version = "26.2.0-a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11eca9a57e9ebd2b9b7a9af55e7e4e7e0006d310a841ca9286fe27efa1d7d852"
+dependencies = [
+ "atlas-fs-core",
+]
+
+[[package]]
+name = "atlas-partition"
+version = "26.2.0-a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "171c6c7efd80b1c894fdf6ce31e95e8447ff971af3e140802b98693e8c26da02"
+dependencies = [
+ "atlas-fs-core",
+]
+
+[[package]]
+name = "atlas-xfs"
+version = "26.2.0-a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d64607b793b9ab12f9ddc20015eedd3a111c529bcf9b68561283fb1e224d13db"
+dependencies = [
+ "atlas-fs-core",
+]
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2061,6 +2122,12 @@ name = "remu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "atlas-ext",
+ "atlas-fat",
+ "atlas-fs-core",
+ "atlas-ntfs",
+ "atlas-partition",
+ "atlas-xfs",
  "axum",
  "clap",
  "crc",

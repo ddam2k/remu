@@ -1763,6 +1763,10 @@ pub(super) async fn watch_export(controller: Controller, key: String, context: O
     watch_resource(controller, "raw", key, context, Action::Manage).await;
 }
 
+pub(super) async fn watch_rbd(controller: Controller, key: String, context: Option<Context>) {
+    watch_resource(controller, "rbd", key, context, Action::Manage).await;
+}
+
 async fn watch_resource(
     controller: Controller,
     kind: &str,
@@ -3354,6 +3358,7 @@ async fn guard(
                 || path.ends_with("/restore-check")
                 || path.ends_with("/delete-plan")
                 || path.ends_with("/qcow2")
+                || volume_files::is_route(&parts)
                 || path.ends_with("/container-env")
                 || path.ends_with("/autostart")
                 || (parts.first() == Some(&"vms") && parts.get(2) == Some(&"processes"))
@@ -3824,7 +3829,10 @@ async fn guard(
     {
         return iso_upload_request(controller, &item, &parts, request, next).await;
     }
-    if item.pending && method != Method::GET && !(method == Method::DELETE && !nested) {
+    if item.pending
+        && (volume_files::is_route(&parts)
+            || (method != Method::GET && !(method == Method::DELETE && !nested)))
+    {
         return Err(conflict("resource operation pending"));
     }
     let _deletion = if method == Method::DELETE && !nested {

@@ -136,6 +136,7 @@ pub(super) async fn invoke(
         || method == Method::GET
         || path.contains("/chunks/")
         || path.contains("/transfer")
+        || volume_files::is_route(&parts)
         || path.contains("/hotplug")
         || path.contains("/development")
         || path.contains("/container-env")
