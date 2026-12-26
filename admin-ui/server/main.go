@@ -870,7 +870,7 @@ func allowedRemu(method string, p []string) bool {
 				return method == "POST"
 			}
 			if rawBootPath(p) {
-				return method == "GET" || method == "DELETE"
+				return method == "GET" || method == "PUT" || method == "DELETE"
 			}
 			if len(p) == 5 && validName(p[2]) && validName(p[3]) && (p[4] == "overlay" || p[4] == "docker") {
 				return method == "POST"
@@ -1006,6 +1006,14 @@ func rawBootPath(p []string) bool {
 	return len(p) == 5 && p[0] == "storage" && p[1] == "raw" && validName(p[2]) && validName(p[3]) && p[4] == "boot"
 }
 
+func validInitrdMode(method, mode string) bool {
+	if method == "GET" {
+		_, err := strconv.ParseUint(mode, 10, 32)
+		return mode == "list" || err == nil
+	}
+	return method == "PUT" && mode == "edit"
+}
+
 func volumeFileOperation(p []string) string {
 	if len(p) < 4 || p[0] != "storage" {
 		return ""
@@ -1049,12 +1057,7 @@ func validVolumeQuery(op, method, raw string) bool {
 		if op != "file" || len(q["initrd"]) != 1 || !q.Has("version") {
 			return false
 		}
-		mode := q.Get("initrd")
-		if method == "GET" {
-			if _, err := strconv.ParseUint(mode, 10, 32); mode != "list" && err != nil {
-				return false
-			}
-		} else if method != "PUT" || mode != "edit" {
+		if !validInitrdMode(method, q.Get("initrd")) {
 			return false
 		}
 		q.Del("initrd")
@@ -1075,8 +1078,8 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	rawUpload, rawBoot := rawUploadPath(parts), rawBootPath(parts)
 	volumeOp := volumeFileOperation(parts)
 	transfer := len(parts) >= 3 && parts[0] == "vms" && parts[2] == "transfer"
-	transferFile := (transfer && len(parts) == 4 && parts[3] == "file") || volumeOp == "file"
-	streamDownload := (qcow2 || transferFile || rawBoot) && r.Method == "GET"
+	transferFile := (transfer && len(parts) == 4 && parts[3] == "file") || volumeOp == "file" || rawBoot
+	streamDownload := (qcow2 || transferFile) && r.Method == "GET"
 	streamUpload := ((qcow2 || rawUpload) && r.Method == "POST") || (transferFile && r.Method == "PUT")
 	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && (parts[2] == "container-env" || parts[2] == "autostart" || parts[2] == "processes" || parts[2] == "delete-plan")
 	restoreCheck := len(parts) == 5 && parts[0] == "vms" && parts[4] == "restore-check"
@@ -1089,7 +1092,20 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	readConsole := len(parts) == 3 && parts[0] == "vms" && parts[2] == "console" && r.Method == "GET"
 	deleteOptions := len(parts) == 2 && parts[0] == "vms" && r.Method == "DELETE"
-	if volumeOp != "" {
+	if rawBoot {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.URL.RawQuery != "" || r.Method == "PUT" {
+			q, err := url.ParseQuery(r.URL.RawQuery)
+			if err != nil || len(q) != 1 || len(q["initrd"]) != 1 || !validInitrdMode(r.Method, q.Get("initrd")) {
+				fail(w, 400, "invalid initrd operation")
+				return
+			}
+			if r.Method == "PUT" && (r.Header.Get("If-Match") == "" || r.ContentLength <= 0) {
+				fail(w, 400, "initrd edits require If-Match and content length")
+				return
+			}
+		}
+	} else if volumeOp != "" {
 		w.Header().Set("Cache-Control", "no-store")
 		if !validVolumeQuery(volumeOp, r.Method, r.URL.RawQuery) {
 			fail(w, 400, "invalid volume file query")
@@ -1169,6 +1185,9 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		}
 		if transferFile {
 			limit = 128 << 30
+			if rawBoot {
+				limit = 32 << 20
+			}
 			if r.ContentLength < 0 {
 				fail(w, 400, "file content length required")
 				return
@@ -1177,6 +1196,8 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		if r.ContentLength > limit {
 			if rawUpload {
 				fail(w, 413, "RAW upload too large")
+			} else if rawBoot {
+				fail(w, 413, "initrd edit exceeds 32 MiB")
 			} else if transferFile {
 				fail(w, 413, "file upload exceeds 128 GiB")
 			} else {
@@ -1265,7 +1286,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	actorHeaders(req.Header, s)
-	if volumeOp == "file" && r.Method == "PUT" && r.Header.Get("If-Match") != "" {
+	if (volumeOp == "file" || rawBoot) && r.Method == "PUT" && r.Header.Get("If-Match") != "" {
 		req.Header.Set("If-Match", r.Header.Get("If-Match"))
 	}
 	if r.Method == "GET" && r.Header.Get("X-Remu-Inventory-Cache") == "true" {
@@ -1315,7 +1336,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		}
 	}
 	client := a.client
-	if qcow2 || transferFile || rawBoot || rawUpload {
+	if qcow2 || transferFile || rawUpload {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(qcow2TransferTimeout))
 		transferClient := *client
 		transferClient.Timeout = qcow2TransferTimeout

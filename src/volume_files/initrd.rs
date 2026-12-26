@@ -1,4 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
+use axum::{
+    Json,
+    http::header,
+    response::{IntoResponse, Response},
+};
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
 use lzma_rust2::{CheckType, XzOptions, XzReader, XzWriter};
 use serde::Serialize;
@@ -9,7 +14,7 @@ use std::{
 };
 
 const LIMIT: usize = 512 << 20;
-pub(super) const MAX_PATCH: u64 = 32 << 20;
+pub(crate) const MAX_PATCH: u64 = 32 << 20;
 const MAX_FILE: usize = 16 << 20;
 const MAX_ENTRIES: usize = 100_000;
 const LZ4_BLOCK: usize = 8 << 20;
@@ -137,7 +142,7 @@ struct Entry {
 }
 
 #[derive(Default, Serialize)]
-pub(super) struct Listing {
+pub(crate) struct Listing {
     entries: Vec<Entry>,
     formats: Vec<Format>,
 }
@@ -260,18 +265,42 @@ fn rewrite(
     Ok(Some(output))
 }
 
-pub(super) enum Request {
+pub(crate) enum Request {
     List,
     Read(usize),
     Save(BTreeMap<usize, Vec<u8>>),
 }
 
-pub(super) enum Reply {
+pub(crate) enum Reply {
     List(Listing),
     Data(Vec<u8>),
 }
 
+impl Reply {
+    pub fn response(self, tag: &str) -> Result<Response> {
+        let mut response = match self {
+            Self::List(listing) => Json(listing).into_response(),
+            Self::Data(data) => {
+                ([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response()
+            }
+        };
+        response.headers_mut().insert(header::ETAG, tag.parse()?);
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, "no-store".parse()?);
+        Ok(response)
+    }
+}
+
 impl Request {
+    pub fn read(mode: &str) -> Result<Self> {
+        if mode == "list" {
+            Ok(Self::List)
+        } else {
+            Ok(Self::Read(mode.parse::<u32>()? as usize))
+        }
+    }
+
     // Each record is a big-endian entry number, length and replacement bytes.
     pub fn changes(reader: &mut dyn Read, mut remaining: u64) -> Result<Self> {
         let mut changes = BTreeMap::new();

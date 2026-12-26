@@ -1,5 +1,5 @@
 //! Shared by the RAW storage node and the controller's RBD handler.
-mod initrd;
+pub(crate) mod initrd;
 
 use crate::disk::{Disk, MAX_DISK, files};
 use anyhow::{Context, Result, ensure};
@@ -85,11 +85,7 @@ impl Operation {
             ("files", &Method::GET) => Action::List,
             ("file", &Method::GET) if initrd.is_some() => {
                 let version = version.context("file version required")?;
-                let request = match initrd.as_deref() {
-                    Some("list") => initrd::Request::List,
-                    Some(id) => initrd::Request::Read(id.parse()?),
-                    None => unreachable!(),
-                };
+                let request = initrd::Request::read(initrd.as_deref().unwrap())?;
                 Action::Initrd(version, request)
             }
             ("file", &Method::GET) => Action::Download(version),
@@ -179,14 +175,7 @@ impl Operation {
             Action::List => Ok(Json(files::list(fs, &self.path)?).into_response()),
             Action::Initrd(version, request) => {
                 let (reply, tag) = read_initrd(fs, &self.path, &version, request, None)?;
-                let mut response = match reply {
-                    initrd::Reply::List(listing) => Json(listing).into_response(),
-                    initrd::Reply::Data(data) => {
-                        ([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response()
-                    }
-                };
-                response.headers_mut().insert(header::ETAG, tag.parse()?);
-                Ok(response)
+                reply.response(&tag)
             }
             Action::EditInitrd(len, edit) => {
                 let reader = SyncIoBridge::new(StreamReader::new(

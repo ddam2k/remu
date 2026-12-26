@@ -73,7 +73,7 @@ pub(super) fn routes() -> Router<App> {
         .route("/v1/node/storage/raw/{name}/volumes", get(volume_files))
         .route("/v1/node/storage/raw/{name}/files", get(volume_files))
         .route("/v1/node/storage/raw/{name}/upload/{kind}", axum::routing::put(upload::store))
-        .route("/v1/node/storage/boot/{hash}", get(upload::download))
+        .route("/v1/node/storage/boot/{hash}", get(upload::download).put(upload::edit_initrd))
         .route(
             "/v1/node/storage/raw/{name}/file",
             get(volume_files).put(volume_files).delete(volume_files),

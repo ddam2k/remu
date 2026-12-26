@@ -1,11 +1,13 @@
 use super::*;
 use crate::server::artifacts;
+use crate::volume_files::initrd;
 use axum::{
-    body::Body,
+    body::{Body, to_bytes},
+    extract::Query,
     http::header,
     response::{IntoResponse, Response},
 };
-use std::io::Read;
+use std::io::{Read, Write};
 use tokio_util::io::ReaderStream;
 
 const MAX_BOOT: u64 = 512 << 20;
@@ -115,12 +117,98 @@ pub(super) async fn store(
     .map_err(internal)?
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BootQuery {
+    initrd: Option<String>,
+}
+
+fn read_initrd(app: &App, hash: &str, request: initrd::Request) -> Http<initrd::Reply> {
+    let path = artifacts::stored_artifact(app, hash)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(internal)?;
+    let size = file.metadata().map_err(internal)?.len();
+    if size == 0 || size > MAX_BOOT {
+        return Err(bad("initrd size limit"));
+    }
+    let mut image = Vec::with_capacity(size as usize);
+    file.take(size + 1)
+        .read_to_end(&mut image)
+        .map_err(internal)?;
+    if image.len() as u64 != size {
+        return Err(conflict("file changed"));
+    }
+    request
+        .process(&image)
+        .map_err(|e| conflict(&e.to_string()))
+}
+
+pub(super) async fn edit_initrd(
+    State(app): State<App>,
+    Path(hash): Path<String>,
+    Query(query): Query<BootQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Http<Response> {
+    app.auth(&headers)?;
+    if query.initrd.as_deref() != Some("edit") {
+        return Err(bad("invalid initrd operation"));
+    }
+    let tag = headers
+        .get(header::IF_MATCH)
+        .ok_or_else(|| bad("original file ETag required"))?;
+    if tag.as_bytes() != format!("\"{hash}\"").as_bytes() {
+        return Err(conflict("file changed"));
+    }
+    let size = headers
+        .get("x-remu-upload-length")
+        .or_else(|| headers.get(header::CONTENT_LENGTH))
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+        .filter(|n| (1..=initrd::MAX_PATCH).contains(n))
+        .ok_or_else(|| bad("invalid initrd changes"))?;
+    let patch = to_bytes(body, size as usize).await.map_err(bad)?;
+    if patch.len() as u64 != size {
+        return Err(conflict("incomplete initrd changes"));
+    }
+    let changes = initrd::Request::changes(&mut patch.as_ref(), size).map_err(bad)?;
+    tokio::task::spawn_blocking(move || {
+        let initrd::Reply::Data(image) = read_initrd(&app, &hash, changes)? else {
+            return Err(internal("expected edited initrd"));
+        };
+        let root = artifacts::root(&app).map_err(internal)?;
+        let mut staged = tempfile::tempfile_in(&root).map_err(internal)?;
+        staged.write_all(&image).map_err(internal)?;
+        let artifact = artifacts::import_open_file(&root, staged, Some(image.len() as u64))
+            .map_err(internal)?;
+        Ok(Json(serde_json::json!({
+            "path": artifact.path, "size_bytes": artifact.size, "format": format("initrd", &image)?
+        }))
+        .into_response())
+    })
+    .await
+    .map_err(internal)?
+}
+
 pub(super) async fn download(
     State(app): State<App>,
     Path(hash): Path<String>,
+    Query(query): Query<BootQuery>,
     headers: HeaderMap,
 ) -> Http<Response> {
     app.auth(&headers)?;
+    if let Some(mode) = query.initrd {
+        let request = initrd::Request::read(&mode).map_err(bad)?;
+        return tokio::task::spawn_blocking(move || {
+            read_initrd(&app, &hash, request)?
+                .response(&format!("\"{hash}\""))
+                .map_err(internal)
+        })
+        .await
+        .map_err(internal)?;
+    }
     let path = artifacts::stored_artifact(&app, &hash)?;
     let file = OpenOptions::new()
         .read(true)

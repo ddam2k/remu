@@ -34,6 +34,8 @@ const pageSize = 100
 const visible = computed(() => entries.value.slice(page.value * pageSize, (page.value + 1) * pageSize))
 const dirty = computed(() => changes.size > 0)
 const formats = computed(() => listing.value?.formats.join(' + '))
+const bootFile = computed(() => props.item.kind === 'initrd')
+const archiveUrl = mode => props.url + (props.url.includes('?') ? '&' : '?') + 'initrd=' + mode
 watch([folder, query], () => { page.value = 0 })
 
 function navigate(path) {
@@ -44,7 +46,7 @@ function navigate(path) {
 }
 
 async function read(mode) {
-  const result = await remu(props.url + '&initrd=' + mode, {
+  const result = await remu(archiveUrl(mode), {
     responseType: 'versionedBlob', signal: controller.signal,
   })
   if (tag.value && result.tag !== tag.value) throw new Error('file changed')
@@ -110,12 +112,13 @@ async function save() {
   if (!dirty.value || busy.value || conflict.value) return
   await run('다시 압축하고 저장하는 중…', async () => {
     const body = archiveChanges(changes)
-    if (!window.confirm('/' + props.path + '\n내부 파일 ' + changes.size + '개를 수정하고 다시 저장할까요?\n잘못 변경하면 VM이 부팅되지 않을 수 있습니다.')) return
-    await remu(props.url + '&initrd=edit', {
+    const copy = bootFile.value ? '\nVM이 참조 중이면 편집본을 새 파일로 저장합니다.' : ''
+    if (!window.confirm('/' + props.path + '\n내부 파일 ' + changes.size + '개를 수정하고 다시 저장할까요?' + copy + '\n잘못 변경하면 VM이 부팅되지 않을 수 있습니다.')) return
+    const result = await remu(archiveUrl('edit'), {
       method: 'PUT', body, signal: controller.signal,
       headers: { 'Content-Type': 'application/octet-stream', 'If-Match': tag.value },
     })
-    emit('saved')
+    emit('saved', result)
   })
 }
 

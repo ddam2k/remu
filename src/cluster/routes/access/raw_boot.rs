@@ -187,37 +187,93 @@ pub(in crate::cluster::routes) async fn upload(
     result
 }
 
-pub(in crate::cluster::routes) async fn download(
-    State(controller): State<Controller>,
-    Path((node, id)): Path<(String, String)>,
-) -> Http<Response> {
-    let context = ctx()?;
-    let slot = controller.db().await.map_err(internal)?;
-    let client = slot.as_ref().unwrap();
-    let cluster = &controller.0.name;
-    let path = if context.enabled {
-        let item = resource(client, cluster, "artifact", &id)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::cluster::routes) struct BootQuery {
+    initrd: Option<String>,
+}
+
+struct Registered {
+    name: String,
+    path: String,
+    resource: Option<Resource>,
+}
+
+async fn registered(
+    client: &impl GenericClient,
+    cluster: &str,
+    context: &Context,
+    node: &str,
+    id: &str,
+    initrd: bool,
+) -> Http<Registered> {
+    let item = if context.enabled {
+        let item = resource(client, cluster, "artifact", id)
             .await
             .map_err(internal)?
-            .filter(|item| !item.pending && item.node.as_deref() == Some(&node))
+            .filter(|item| !item.pending && item.node.as_deref() == Some(node))
             .ok_or_else(|| missing("RAW boot file not found"))?;
         require(
-            rights(client, cluster, &context, &item)
+            rights(client, cluster, context, &item)
                 .await
                 .map_err(internal)?,
             Action::Manage,
         )?;
-        item.reference
-            .ok_or_else(|| missing("RAW boot file not found"))?
+        Some(item)
     } else {
-        client.query_opt("SELECT path FROM remu_cluster_raw_boot WHERE cluster=$1 AND node=$2 AND id=$3 AND NOT grouped",
-            &[cluster,&node,&id]).await.map_err(internal)?
-            .ok_or_else(|| missing("RAW boot file not found"))?.get(0)
+        None
     };
+    let row = client.query_opt(
+        "SELECT name,path,kind FROM remu_cluster_raw_boot WHERE cluster=$1 AND node=$2 AND id=$3 AND grouped=$4",
+        &[&cluster, &node, &id, &context.enabled],
+    ).await.map_err(internal)?;
+    let (name, path, kind) = match (item.as_ref(), row) {
+        (Some(item), row) => (
+            item.name.clone(),
+            item.reference
+                .clone()
+                .ok_or_else(|| missing("RAW boot file not found"))?,
+            row.map(|r| r.get(2))
+                .unwrap_or_else(|| legacy_format(&item.name).0),
+        ),
+        (None, Some(row)) => (row.get(0), row.get(1), row.get(2)),
+        (None, None) => return Err(missing("RAW boot file not found")),
+    };
+    if initrd && kind != "initrd" {
+        return Err(bad("expected an initrd image"));
+    }
+    Ok(Registered {
+        name,
+        path,
+        resource: item,
+    })
+}
+
+pub(in crate::cluster::routes) async fn download(
+    State(controller): State<Controller>,
+    Path((node, id)): Path<(String, String)>,
+    Query(query): Query<BootQuery>,
+) -> Http<Response> {
+    let context = ctx()?;
+    let slot = controller.db().await.map_err(internal)?;
+    let file = registered(
+        slot.as_ref().unwrap(),
+        &controller.0.name,
+        &context,
+        &node,
+        &id,
+        query.initrd.is_some(),
+    )
+    .await?;
     drop(slot);
-    let hash = disk_artifact(&path).ok_or_else(|| bad("invalid boot file path"))?;
+    let hash = disk_artifact(&file.path).ok_or_else(|| bad("invalid boot file path"))?;
     let target = raw_node(&controller, &node).await?;
-    let url = format!("{}/v1/node/storage/boot/{hash}", target.url);
+    let mut url = format!("{}/v1/node/storage/boot/{hash}", target.url);
+    if let Some(mode) = query.initrd {
+        crate::volume_files::initrd::Request::read(&mode)
+            .map_err(|_| bad("invalid initrd operation"))?;
+        url.push_str(&format!("?initrd={mode}"));
+    }
     let revoked = watch_resource(
         controller.clone(),
         "artifact",
@@ -226,6 +282,151 @@ pub(in crate::cluster::routes) async fn download(
         Action::Manage,
     );
     transfer::download_from(&controller, target, url, revoked).await
+}
+
+pub(super) async fn referenced(
+    client: &impl GenericClient,
+    cluster: &str,
+    node: Option<&str>,
+    path: Option<&str>,
+) -> Http<bool> {
+    Ok(client.query_opt(
+        "SELECT 1 FROM remu_cluster_vm
+         WHERE cluster=$1 AND node=$2 AND $3 IN (request#>>'{boot,kernel}',request#>>'{boot,initrd}',request#>>'{boot,seed}',request#>>'{boot,bios}')
+         UNION ALL
+         SELECT 1 FROM remu_cluster_service_group
+         WHERE cluster=$1 AND source_node=$2 AND $3 IN (automatic_snapshot_boot->>'kernel',automatic_snapshot_boot->>'initrd',automatic_snapshot_boot->>'seed',automatic_snapshot_boot->>'bios')
+         LIMIT 1",
+        &[&cluster, &node, &path],
+    ).await.map_err(internal)?.is_some())
+}
+
+pub(in crate::cluster::routes) async fn save(
+    State(controller): State<Controller>,
+    Path((node, id)): Path<(String, String)>,
+    Query(query): Query<BootQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Http<Response> {
+    if query.initrd.as_deref() != Some("edit") {
+        return Err(bad("invalid initrd operation"));
+    }
+    let context = ctx()?;
+    let _guard = operations::lock(&controller, "artifact", &id).await?;
+    let cluster = &controller.0.name;
+    let slot = controller.db().await.map_err(internal)?;
+    let file = registered(slot.as_ref().unwrap(), cluster, &context, &node, &id, true).await?;
+    drop(slot);
+    let hash = disk_artifact(&file.path).ok_or_else(|| bad("invalid boot file path"))?;
+    let tag = headers
+        .get(header::IF_MATCH)
+        .ok_or_else(|| bad("original file ETag required"))?;
+    if tag.as_bytes() != format!("\"{hash}\"").as_bytes() {
+        return Err(conflict("file changed"));
+    }
+    let target = raw_node(&controller, &node).await?;
+    let url = format!("{}/v1/node/storage/boot/{hash}?initrd=edit", target.url);
+    let revoked = watch_resource(
+        controller.clone(),
+        "artifact",
+        id.clone(),
+        Some(context.clone()),
+        Action::Manage,
+    );
+    let response = transfer::upload_to(&controller, target, url, headers, body, revoked).await?;
+    if !response.status().is_success() {
+        return Ok(response);
+    }
+    let edited: Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 << 10)
+            .await
+            .map_err(internal)?,
+    )
+    .map_err(internal)?;
+    let path = edited["path"]
+        .as_str()
+        .ok_or_else(|| internal("missing initrd path"))?;
+    let new_hash = disk_artifact(path).ok_or_else(|| internal("invalid initrd path"))?;
+    let size = edited["size_bytes"]
+        .as_i64()
+        .filter(|n| (1..=512 << 20).contains(n))
+        .ok_or_else(|| internal("invalid initrd size"))?;
+    let format = edited["format"]
+        .as_str()
+        .ok_or_else(|| internal("missing initrd format"))?;
+
+    // The node publishes an immutable hash first. Only the registration changes
+    // in the transaction, after checking permissions, the original and VM links.
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot
+        .as_mut()
+        .unwrap()
+        .transaction()
+        .await
+        .map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    let current = registered(&tx, cluster, &context, &node, &id, true).await?;
+    if current.path != file.path {
+        return Err(conflict("file changed"));
+    }
+    let mut copy = referenced(&tx, cluster, Some(&node), Some(&file.path)).await?;
+    if let Some(item) = &current.resource {
+        copy |= has_dependents(&tx, cluster, item).await?;
+    }
+    copy &= file.path != path;
+    let (key, name) = if copy {
+        let prefix: String = current.name.chars().take(32).collect();
+        (
+            new_backend_name()?,
+            format!("{prefix}-edit-{}", &new_hash[..8]),
+        )
+    } else {
+        (id.clone(), current.name)
+    };
+    if let Some(mut item) = current.resource {
+        if tx.query_opt("SELECT 1 FROM remu_access_resource WHERE cluster=$1 AND node=$2 AND kind='artifact' AND reference=$3 AND resource_key<>$4 AND NOT pending",
+            &[cluster,&node,&path,&id]).await.map_err(internal)?.is_some() {
+            return Err(conflict("boot file already registered"));
+        }
+        let amount = Amount {
+            disk_bytes: size,
+            ..item.amount
+        };
+        if copy {
+            validate_create(&tx, cluster, &context, &item.group).await?;
+            if allowed_nodes(&tx, cluster, &item.group)
+                .await?
+                .is_some_and(|nodes| !nodes.contains(&node))
+            {
+                return Err(forbidden("node_not_allowed"));
+            }
+            item.key = key.clone();
+            item.name = name.clone();
+            item.owner = context.actor.id.clone();
+            item.visibility = "private".into();
+            item.public_use = false;
+            item.reference = Some(path.into());
+            item.amount = amount;
+            reserve_resource(&tx, cluster, &item).await?;
+        } else {
+            adjustment(&tx, cluster, &item, amount).await?;
+            tx.execute("UPDATE remu_access_resource SET reference=$3 WHERE cluster=$1 AND kind='artifact' AND resource_key=$2",
+                &[cluster,&id,&path]).await.map_err(internal)?;
+        }
+    }
+    let changed = tx.execute(
+        "INSERT INTO remu_cluster_raw_boot(cluster,node,id,name,kind,format,path,size_bytes,grouped)
+         VALUES($1,$2,$3,$4,'initrd',$5,$6,$7,$8)
+         ON CONFLICT(cluster,node,id) DO UPDATE SET format=EXCLUDED.format,path=EXCLUDED.path,size_bytes=EXCLUDED.size_bytes",
+        &[cluster,&node,&key,&name,&format,&path,&size,&context.enabled],
+    ).await.map_err(|e| if e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) {
+        conflict("boot file already registered")
+    } else { internal(e) })?;
+    if changed != 1 {
+        return Err(conflict("file changed"));
+    }
+    tx.commit().await.map_err(internal)?;
+    Ok(Json(json!({"name":key,"display_name":name,"path":path,"kind":"initrd","format":format,"size_bytes":size,"copy":copy})).into_response())
 }
 
 pub(in crate::cluster::routes) async fn remove(
@@ -247,11 +448,7 @@ pub(in crate::cluster::routes) async fn remove(
     let row = tx.query_opt("SELECT path FROM remu_cluster_raw_boot WHERE cluster=$1 AND node=$2 AND id=$3 AND NOT grouped",
         &[cluster,&node,&id]).await.map_err(internal)?.ok_or_else(|| missing("RAW boot file not found"))?;
     let path: String = row.get(0);
-    if tx.query_opt(
-        "SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND node=$2 AND $3 IN (request#>>'{boot,kernel}',request#>>'{boot,initrd}')
-         UNION ALL SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND source_node=$2 AND $3 IN (automatic_snapshot_boot->>'kernel',automatic_snapshot_boot->>'initrd') LIMIT 1",
-        &[cluster,&node,&path],
-    ).await.map_err(internal)?.is_some() {
+    if referenced(&tx, cluster, Some(&node), Some(&path)).await? {
         return Err(conflict("resource_in_use"));
     }
     tx.execute(

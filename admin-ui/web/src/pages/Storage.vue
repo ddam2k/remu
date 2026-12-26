@@ -8,6 +8,7 @@ import { architectureLabel, nodeArchitecture, supportsArchitecture, volumeArchit
 import { containerJobs, submitContainerJob } from '../containerJobs'
 import StorageVMs from '../components/StorageVMs.vue'
 import VolumeFiles from '../components/VolumeFiles.vue'
+import InitrdEditor from '../components/InitrdEditor.vue'
 import { fileSize, volumeBusy } from '../volumeFiles'
 import { isRawDisk, rawFormat, rawUpload, uploadRawFiles } from '../rawFiles'
 import ResourceShare from '../components/ResourceShare.vue'
@@ -45,6 +46,16 @@ const rawUploads = ref([]), uploadingName = ref('')
 const uploadLocked = computed(() => creation.value === 'upload' && (busy.value || rawUploads.value.some(row => row.uploaded)))
 const resizing = ref(null), newSize = ref(8)
 const fileTarget = ref(null)
+const editingInitrd = ref(null)
+function editInitrd(item) {
+  const name = item.display_name || item.name
+  editingInitrd.value = { item: { ...item, name }, path: name, url: path('raw', item.name) + '/boot' }
+}
+async function savedInitrd(result) {
+  editingInitrd.value = null
+  notice.value = result.copy ? result.display_name + ' 파일로 저장했습니다. VM 부팅 설정에서 편집본을 선택할 수 있습니다.' : result.display_name + ' 파일을 다시 압축해 저장했습니다.'
+  await loadRaw(true)
+}
 function browse(kind, item) {
   const location = kind === 'raw' ? 'RAW · ' + node.value : 'RBD'
   fileTarget.value = { endpoint: path(kind, item.name), title: location + ' · ' + (item.display_name || item.name) }
@@ -439,6 +450,8 @@ function removeIso(item) {
               <button v-if="canResource(item,'manage')" class="button small" :disabled="busy || Boolean(item.overlay_base && minimumResizeSize(item) > maxSizeGiB)" @click="beginResize('raw',item)">확장</button>
               </template>
               <template v-else>
+                <button v-if="item.kind === 'initrd' && canResource(item,'manage')" type="button" class="button small"
+                  :disabled="busy" @click="editInitrd(item)">initrd 편집</button>
                 <a v-if="canResource(item,'manage')" class="button small" :href="'/api/remu/' + path('raw', item.name) + '/boot'" :download="item.display_name || item.name">다운로드</a>
                 <RouterLink v-if="canResource(item,'use_resource') && ['kernel','initrd'].includes(item.kind)"
                   class="button small" :to="vmLink({ rawNode:node, [item.kind]:item.path })">VM 부팅에 사용</RouterLink>
@@ -470,6 +483,7 @@ function removeIso(item) {
   </section>
   <VolumeFiles v-if="fileTarget" v-bind="fileTarget" @close="fileTarget = null"
     @changed="fileTarget?.endpoint.startsWith('storage/raw/') && loadRaw(true)" />
+  <InitrdEditor v-if="editingInitrd" v-bind="editingInitrd" @close="editingInitrd = null" @saved="savedInitrd" />
   <dialog ref="createDialog" class="modal storage-create-dialog" aria-labelledby="storage-create-title" @cancel.prevent="closeCreate" @click.self="closeCreate" @close="creation = '';nodeOptionsVersion++;rawOptionsVersion++;snapshotOptionsVersion++">
     <form v-if="creation" @submit.prevent="submitCreate">
       <div v-if="groupAccess.enabled" class="field-grid">

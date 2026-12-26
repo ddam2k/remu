@@ -66,7 +66,7 @@ def exercise(http, name, number, folder=""):
     print(f"PASS {name} volume {number} round trip, binary and text edits, conflicts and deletion")
 
 
-def exercise_initrd(http, name):
+def initrd_fixture():
     def archive(paths):
         return subprocess.check_output(["cpio", "-o", "-H", "newc", "--quiet"],
                                        input="\n".join(paths).encode() + b"\n", cwd=fixture)
@@ -79,6 +79,11 @@ def exercise_initrd(http, name):
         (root / "early").write_bytes(b"early")
         prefix = archive(["early"])
         image = prefix + gzip.compress(archive(["init", "link"]))
+    return prefix, image
+
+
+def exercise_initrd(http, name):
+    prefix, image = initrd_fixture()
     filename = "initrd-" + os.urandom(6).hex() + ".img"
     path = f"{name}/file?volume=0&path={filename}"
     http("PUT", path, 201, image)
@@ -103,6 +108,36 @@ def exercise_initrd(http, name):
     print(f"PASS {name} initrd listing, edit, conflict and external cpio verification")
 
 
+def raw_initrd(http, headers):
+    prefix, image = initrd_fixture()
+    item = http("POST", "archive/upload/initrd", 201, image, **headers)
+    path = item["name"] + "/boot"
+    listing, tag = http("GET", path + "?initrd=list", **headers)
+    assert tag == '"' + hashlib.sha256(image).hexdigest() + '"'
+    assert listing["formats"] == ["Cpio", "Gzip"]
+    init = next(i for i in listing["entries"] if i["path"] == "init")
+    entry = path + "?initrd=" + str(init["id"])
+    assert http("GET", entry, **headers) == (b"#!/bin/sh\necho test\n", tag)
+    new = b"#!/bin/sh\necho edited initrd\n"
+    patch = struct.pack(">II", init["id"], len(new)) + new
+    save = path + "?initrd=edit"
+    http("PUT", save, 400, patch, **headers)
+    http("PUT", save, 400, patch[:-1], **headers, **{"If-Match": tag})
+    assert http("GET", path, **headers) == image
+    result = http("PUT", save, 200, patch, **headers, **{"If-Match": tag})
+    assert not result["copy"] and result["path"] != item["path"] and result["name"] == item["name"]
+    saved = http("GET", path, **headers)
+    assert saved.startswith(prefix) and len(saved) == result["size_bytes"]
+    contents = gzip.decompress(saved[len(prefix):])
+    assert subprocess.check_output(["cpio", "-i", "--to-stdout", "--quiet", "init"], input=contents) == new
+    assert b"link -> init" in subprocess.check_output(["cpio", "-itv", "--quiet"], input=contents)
+    assert http("GET", entry, **headers) == (new, '"' + hashlib.sha256(saved).hexdigest() + '"')
+    http("PUT", save, 409, patch, **headers, **{"If-Match": tag})
+    assert next(i for i in http("GET", "", **headers) if i["name"] == item["name"])["path"] == result["path"]
+    http("DELETE", path, 204, **headers)
+    print("PASS RAW initrd edit, repack, stale ETag and registration update")
+
+
 def raw_uploads(http, headers=None):
     headers = headers or {}
     kernel = bytes(0x202) + b"HdrS"
@@ -116,6 +151,8 @@ def raw_uploads(http, headers=None):
         created.append(item)
         if kind != "disk":
             assert http("GET", item["name"] + "/boot", **headers) == data
+        if kind == "kernel":
+            http("GET", item["name"] + "/boot?initrd=list", 400, **headers)
     items = http("GET", "", **headers)
     assert {i["name"] for i in created} <= {i["name"] for i in items}, items
     http("POST", "wrong/upload/disk", 400, b"invalid", **headers)
@@ -125,6 +162,8 @@ def raw_uploads(http, headers=None):
         suffix = "" if item["kind"] == "disk" else "/boot"
         http("DELETE", item["name"] + suffix, 204, **headers)
     print("PASS unified RAW disk, kernel and initrd uploads, downloads and removal")
+    if shutil.which("cpio"):
+        raw_initrd(http, headers)
 
 
 def admin_test(binary, root, controller, test_rbd):
@@ -203,8 +242,8 @@ def read_response(opener, req, status):
     with response:
         body = response.read()
         assert response.status == status, (req.selector, response.status, body[:512])
-        if req.get_method() == "GET" and status == 200 and "&initrd=" in req.selector:
-            return (json.loads(body) if "&initrd=list" in req.selector else body), response.headers["ETag"]
+        if req.get_method() == "GET" and status == 200 and "initrd=" in req.selector:
+            return (json.loads(body) if "initrd=list" in req.selector else body), response.headers["ETag"]
         if req.get_method() == "GET" and status == 200 and response.headers.get_content_type() == "application/octet-stream":
             assert response.headers["Content-Disposition"].startswith("attachment")
             assert response.headers["Cache-Control"] == "no-store"
@@ -372,6 +411,8 @@ def main():
                 other = {"X-Remu-Actor": "outsider", "X-Remu-Role": "user"}
                 assert http("GET", "", **other) == []
                 http("GET", item["name"] + "/boot", 404, **other)
+                http("GET", item["name"] + "/boot?initrd=list", 404, **other)
+                http("PUT", item["name"] + "/boot?initrd=edit", 404, b"missing", **other, **{"If-Match": '"test"'})
                 http("DELETE", item["name"] + "/boot", 404, **other)
                 print("PASS RAW boot file group isolation")
         finally:

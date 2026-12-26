@@ -21,6 +21,7 @@ export function message(error) {
     return '사용 중인 디스크입니다. VM을 중지하거나 디스크를 분리한 후 다시 시도하세요.'
   if (/already exists/.test(error.message)) return '같은 이름의 파일이나 폴더가 있습니다. 이름을 바꿔 업로드하세요.'
   if (/file changed/.test(error.message)) return '원본 파일이 변경되어 작업을 중단했습니다. 목록을 새로고침한 뒤 다시 열어 주세요.'
+  if (/boot file already registered/.test(error.message)) return '같은 내용의 부팅 파일이 이미 RAW 목록에 있습니다.'
   if (/file not found|folder not found/.test(error.message)) return '파일 또는 폴더를 찾을 수 없습니다. 목록을 새로고침하세요.'
   if (/file is not editable/.test(error.message)) return '이 파일은 현재 파일시스템에서 수정할 수 없습니다.'
   if (/unsupported initrd format/.test(error.message)) return '지원하지 않는 initrd 형식입니다. CPIO, gzip, XZ, Zstandard, LZ4 이미지를 확인하세요.'

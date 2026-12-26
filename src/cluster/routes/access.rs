@@ -732,15 +732,7 @@ async fn unregister_boot(controller: &Controller, id: &str, node: Option<&str>) 
     )?;
     // Older VMs and captured service templates may predate dependency tracking.
     if has_dependents(&tx, &controller.0.name, &item).await?
-        || tx.query_opt(
-            "SELECT 1 FROM remu_cluster_vm
-             WHERE cluster=$1 AND node=$2 AND $3 IN (request#>>'{boot,kernel}',request#>>'{boot,initrd}',request#>>'{boot,seed}',request#>>'{boot,bios}')
-             UNION ALL
-             SELECT 1 FROM remu_cluster_service_group
-             WHERE cluster=$1 AND source_node=$2 AND $3 IN (automatic_snapshot_boot->>'kernel',automatic_snapshot_boot->>'initrd',automatic_snapshot_boot->>'seed',automatic_snapshot_boot->>'bios')
-             LIMIT 1",
-            &[&controller.0.name, &item.node, &item.reference],
-        ).await.map_err(internal)?.is_some()
+        || raw_boot::referenced(&tx, &controller.0.name, item.node.as_deref(), item.reference.as_deref()).await?
     {
         return Err(conflict("resource_in_use"));
     }

@@ -41,6 +41,8 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`이다. CephFS 생성
 
 부팅 파일은 응답의 `name`을 사용해 `GET /v1/storage/raw/{node}/{name}/boot`로 다운로드하고 `DELETE`로 등록을 삭제한다. VM이 참조 중이면 삭제 요청은 `409`다. 등록을 삭제해도 부팅 캐시에서 공유하는 해시 파일은 유지한다. VM 설정에는 파일의 `path`를 `boot.kernel` 또는 `boot.initrd`로 지정한다.
 
+등록한 initrd는 같은 `/boot` 경로에 `GET ?initrd=list` 또는 `GET ?initrd={id}`를 보내 내부 목록과 파일을 조회한다. `PUT ?initrd=edit`는 조회한 `ETag`를 `If-Match`로 받고 아래 볼륨 파일 편집과 같은 바이너리 레코드를 사용한다. 원본이 바뀌면 `409`다. 저장 성공 시 `200`과 `name,display_name,path,kind,format,size_bytes,copy`를 반환한다. VM이나 서비스가 참조하는 파일을 변경할 때는 `copy:true`와 새 등록 이름을 반환한다. 그룹 사용 시 편집본은 같은 그룹의 편집자에게 비공개로 등록된다. 참조가 없으면 기존 등록의 경로와 크기를 갱신한다.
+
 `GET /v1/storage/raw/{node}/qcow2/capabilities`는 노드가 QCOW2 전송을 지원하는지 `{"supported":true}` 또는 `{"supported":false}`로 반환한다. 파일을 전송하기 전에 호출할 수 있다.
 
 `POST /v1/storage/raw/{node}/{name}/overlay`는 대상 노드의 관리형 RAW 오버레이를 생성하고 `201`과 RAW 메타데이터를 반환한다. 같은 노드의 RAW를 원본으로 쓰려면 `{"source":{"type":"raw","name":"base"}}`를 보낸다. 완료된 스냅샷을 원본으로 쓰려면 `{"source":{"type":"snapshot","id":"snap-0123456789abcdef0123456789abcdef","node":"node-a"}}`를 보낸다. 스냅샷 디스크가 대상 노드에 없으면 먼저 전송한다. `size_bytes`를 생략하면 원본과 같은 용량을 사용한다. 지정 시 원본 용량부터 128 GiB까지 512바이트 배수로 입력한다. 스냅샷 아티팩트와 볼륨은 같은 파일시스템에 있어야 한다.
