@@ -1,8 +1,9 @@
-import { computed, ref } from 'vue'
-import { auth, remu } from './api.js'
+import { computed, ref, toRef } from 'vue'
+import { auth, remu, readScope } from './api.js'
+import { readState } from './readState.js'
 
-export const containerJobs = ref([])
-let pending
+export const containerJobSource = readState('컨테이너 작업', 'container-jobs')
+export const containerJobs = toRef(containerJobSource, 'data')
 const terminal = job => ['complete', 'failed', 'deleted', 'delete_failed'].includes(job.state)
 const jobKey = job => `${job.id}:${job.state}`
 const storageKey = () => `remu:container-jobs:dismissed:${auth.user.principal}`
@@ -35,21 +36,17 @@ export function dismissContainerJob(job) {
 }
 
 export function resetContainerJobs() {
-  containerJobs.value = []
+  containerJobSource.reset()
   dismissed.value = loadDismissed()
 }
 export async function refreshContainerJobs() {
   if (!auth.user) return
-  if (pending) return pending
-  const user = auth.user
-  pending = remu('container-jobs').then(jobs => {
-    if (auth.user === user) containerJobs.value = jobs
-  }).catch(() => {}).finally(() => { pending = null })
-  return pending
+  return containerJobSource.refresh()
 }
 export async function submitContainerJob(body, headers) {
+  const scope = readScope()
   const job = await remu('container-jobs', { method: 'POST', headers, body })
-  containerJobs.value = [job, ...containerJobs.value.filter(item => item.id !== job.id)]
+  if (scope === readScope()) containerJobs.value = [job, ...containerJobs.value.filter(item => item.id !== job.id)]
   return job
 }
 export function containerJobText(job) {

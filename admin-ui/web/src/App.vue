@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { auth, request, groupAccess, loadGroups, finishGroupChoice } from './api'
+import { auth, request, groupAccess, loadGroups, finishGroupChoice, readScope } from './api'
 import { adminMenus } from './adminMenus.js'
 import AccountMenu from './components/AccountMenu.vue'
 import PublicationPreview from './components/PublicationPreview.vue'
@@ -52,7 +52,8 @@ const pageRoute = shallowRef(router.resolve('/vms'))
 watch(router.currentRoute, current => {
   if (current.path !== '/vms/new') pageRoute.value = current
 }, { immediate: true })
-const routeKey = computed(() => pageRoute.value.path + '|' + groupAccess.selected)
+const scopeRevision = ref(0)
+const routeKey = computed(() => pageRoute.value.path + '|' + scopeRevision.value)
 const scrollPositions = new Map()
 watch(() => route.fullPath, () => {
   error.value = ''
@@ -64,7 +65,13 @@ watch(routeKey, async (next, previous) => {
   await nextTick()
   contentScroll.value?.scrollTo(0,scrollPositions.get(next)||0)
 })
-watch(() => auth.user, () => { closeMenu(); scrollPositions.clear(); resetContainerJobs(); refreshContainerJobs() })
+watch(readScope, () => {
+  scopeRevision.value++
+  closeMenu()
+  scrollPositions.clear()
+  resetContainerJobs()
+  refreshContainerJobs()
+})
 
 function openMenu() {
   sidebar.value.showModal()

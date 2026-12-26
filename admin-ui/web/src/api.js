@@ -9,22 +9,26 @@ let cacheGeneration = 0, readSequence = 0, inventoryBlockedUntil = 0
 const cacheableRemu = /^\/remu\/(?:cluster\/status|vms(?:\/[^/]+)?|nodes(?:\/[^/]+)?|networks(?:\/[^/]+)?|routers(?:\/[^/]+(?:\/nodes)?)?|service-groups(?:\/[^/]+)?|network-forwards(?:\/[^/]+)?|ingresses|ingress-certificates|snapshots|storage\/(?:rbd|cephfs|iso|attachments|raw\/[^/]+))$/
 const cacheableSettings = /^(?:\/groups(?:\/[^/]+(?:\/(?:quota|nodes|network-policy|members|resources|deletion-blockers))?)?|\/operations|\/resources\/artifacts|\/catalog\/resources|\/users|\/audit|\/ssh-keys|\/auth\/tokens)$/
 
-function cacheKey(path, headers = {}) {
-  if (!auth.user || (!cacheableRemu.test(path) && !cacheableSettings.test(path))) return null
-  const scope = [auth.user.principal, auth.user.role, auth.csrf, groupAccess.enabled, groupAccess.selected,
-    groupAccess.groups.map(group => [group.id, group.role]).sort()]
-  const viewHeaders = Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'x-remu-inventory-cache').sort()
-  return JSON.stringify([scope, path, viewHeaders])
+export function readScope() {
+  return JSON.stringify([auth.user?.principal, auth.user?.role, auth.csrf, groupAccess.enabled, groupAccess.selected,
+    groupAccess.groups.map(group => [group.id, group.role]).sort()])
 }
 
-export function cachedRequest(path, {headers} = {}) {
+function cacheKey(path, headers = {}) {
+  if (!auth.user || (!cacheableRemu.test(path) && !cacheableSettings.test(path))) return null
+  const viewHeaders = Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'x-remu-inventory-cache').sort()
+  return JSON.stringify([readScope(), path, viewHeaders])
+}
+
+export function cachedRequest(path, {headers, withTimestamp} = {}) {
   const key = cacheKey(path, headers)
   const entry = listCache.get(key)
   if (!entry || Date.now() - entry.at > cacheLifetime) {
     listCache.delete(key)
     return undefined
   }
-  return structuredClone(entry.data)
+  const data = structuredClone(entry.data)
+  return withTimestamp ? { data, at:entry.at } : data
 }
 
 function invalidateReads() {
@@ -221,7 +225,7 @@ function remuHeaders(options = {}) {
 }
 
 export function cachedRemu(path, options = {}) {
-  return cachedRequest('/remu/' + path, {headers: remuHeaders(options)})
+  return cachedRequest('/remu/' + path, {headers: remuHeaders(options), withTimestamp:options.withTimestamp})
 }
 
 export async function remu(path, { inventory, ...options } = {}) {

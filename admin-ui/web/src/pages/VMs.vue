@@ -1,18 +1,19 @@
 <script setup>
-import { inject, computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { inject, computed, onMounted, onUnmounted, ref, toRef, watch } from 'vue'
 import { routerViewLocationKey, useRouter } from 'vue-router'
-import { auth, remu, cachedRemu, groupAccess, canCreate, canResource, matchesOwnership, resourceLabel } from '../api'
+import { auth, remu, groupAccess, canCreate, canResource, matchesOwnership, resourceLabel } from '../api'
 import { bytes, guestMemory, rawDisk } from '../vmMetrics'
 import { abnormalVM, canVMAction, vmActionLabels, vmStateLabel, vmStates } from '../vmOperations'
 import VMDeleteDialog from '../components/VMDeleteDialog.vue'
 import VMArchiveDialog from '../components/VMArchiveDialog.vue'
 import ContainerVMCreate from '../components/ContainerVMCreate.vue'
 import UsageMeter from '../components/UsageMeter.vue'
+import ReadWarnings from '../components/ReadWarnings.vue'
+import { listMessage, readState } from '../readState'
 
 const route = inject(routerViewLocationKey), router = useRouter()
-const cached = cachedRemu('vms')
-const vms = ref(cached ?? []), loadError = ref(''), actionError = ref(''), notice = ref('')
-const loading = ref(cached === undefined), refreshing = ref(false)
+const source = readState('VM 현황', 'vms')
+const vms = toRef(source, 'data'), actionError = ref(''), notice = ref('')
 const deleteDialog = ref(null), archiveDialog = ref(null), containerDialog = ref(null)
 const selected = ref([]), pending = ref(new Set()), submitted = ref(new Map())
 const defaults = ['cpu', 'memory']
@@ -30,7 +31,7 @@ const columns = computed({
 })
 const shown = key => columns.value.includes(key)
 const nodes = computed(() => [...new Set(vms.value.map(v=>v.node).filter(Boolean))].sort())
-const canOperate = computed(() => groupAccess.enabled || auth.user.role !== 'viewer')
+const canOperate = computed(() => groupAccess.enabled || auth.user?.role !== 'viewer')
 const filtered = computed(() => {
   const items = vms.value.filter(v => matchesOwnership(v) &&
     (!state.value || (state.value==='abnormal'?abnormalVM(v):state.value==='unreachable'?v.unreachable:v.state===state.value)) &&
@@ -55,30 +56,29 @@ function toggleAll(event) {
   selected.value = event.target.checked ? selectableVMs.value.map(vm=>vm.id) : []
 }
 watch([search,state,node,()=>groupAccess.ownership],()=>{selected.value=[]})
-const available = (vm,action) => !pending.value.has(vm.id) && !submitted.value.has(vm.id) && canVMAction(vm,action)
+const available = (vm,action) => source.confirmed && !pending.value.has(vm.id) && !submitted.value.has(vm.id) && canVMAction(vm,action)
 const detail = (vm, tab) => ({path:'/vms/'+encodeURIComponent(vm.id),query:{tab,back:route.value.fullPath}})
 const sortable = (key) => {
   router.replace({query:{...route.value.query,sort:key,order:sort.value===key&&direction.value==='asc'?'desc':'asc'}})
 }
 const sortMark = key => sort.value===key?(direction.value==='asc'?' ↑':' ↓'):''
-let timer, loadRound=0
-async function load() {
-  if(refreshing.value)return
-  refreshing.value=true
-  const round=++loadRound
-  try {
-    const items=await remu('vms')
-    if(round!==loadRound)return
-    vms.value=items;loadError.value=''
-    const now=Date.now()
-    for(const [id,operation] of submitted.value) {
-      const vm=items.find(item=>item.id===id)
-      if(!vm||vm.state!==operation.state||now-operation.at>30000)submitted.value.delete(id)
-    }
-  } catch(e) {
-    if(round===loadRound){if([403,404].includes(e.status))vms.value=[];loadError.value=e.message}
-  } finally {if(round===loadRound){loading.value=false;refreshing.value=false}}
+const emptyMessage = computed(() => listMessage(source, filtered.value.length))
+function resetFilters() {
+  groupAccess.ownership = 'all'
+  router.replace({query:{...route.value.query,q:undefined,state:undefined,node:undefined}})
 }
+let timer
+const load = source.refresh
+watch(() => source.confirmed, confirmed => {
+  if (!confirmed) selected.value = []
+})
+watch(vms, items => {
+  const now = Date.now()
+  for (const [id, operation] of submitted.value) {
+    const vm = items.find(item => item.id === id)
+    if (!vm || vm.state !== operation.state || now - operation.at > 30000) submitted.value.delete(id)
+  }
+})
 async function runAction(action, targets) {
   const items=targets.filter(vm=>available(vm,action))
   if(!items.length)return
@@ -109,9 +109,10 @@ onUnmounted(()=>clearInterval(timer))
 <template>
   <div class="page-head">
     <div><h1>가상 머신</h1><p>상태, 사용 자원과 실행 작업을 확인합니다.</p></div>
-    <div class="actions"><button class="button" :disabled="refreshing" @click="load">↻ 새로고침</button><button v-if="canCreate()" class="button" @click="containerDialog.open()">컨테이너 VM 생성</button><RouterLink v-if="canCreate()" class="primary" to="/vms/new">+ VM 생성</RouterLink></div>
+    <div class="actions"><button class="button" :disabled="source.loading" @click="load">↻ 새로고침</button><button v-if="canCreate()" class="button" @click="containerDialog.open()">컨테이너 VM 생성</button><RouterLink v-if="canCreate()" class="primary" to="/vms/new">+ VM 생성</RouterLink></div>
   </div>
-  <p v-if="loadError" class="error-banner" role="alert">{{loadError}}</p>
+  <ReadWarnings :sources="[source]" />
+  <p v-if="source.known&&!source.confirmed" class="muted">마지막 조회 결과입니다. 최신 상태를 확인하면 VM을 제어할 수 있습니다.</p>
   <p v-if="actionError" class="error-banner preserve-lines" role="alert">{{actionError}}</p>
   <p v-if="notice" class="success-banner" role="status">{{notice}}</p>
   <section class="panel">
@@ -120,11 +121,11 @@ onUnmounted(()=>clearInterval(timer))
       <select v-model="state" aria-label="VM 상태"><option value="">모든 상태</option><option value="abnormal">장애 및 연결 끊김</option><option value="unreachable">연결 끊김</option><option v-for="(label,key) in vmStates" :key="key" :value="key">{{label}}</option></select>
       <select v-model="node" aria-label="VM 노드"><option value="">모든 노드</option><option v-if="node&&!nodes.includes(node)" :value="node">{{node}}</option><option v-for="x in nodes" :key="x">{{x}}</option></select>
       <details class="column-picker"><summary class="button">표시 열</summary><div class="column-options"><label v-for="[key,label] in extraColumns" :key="key" class="inline-check"><input v-model="columns" type="checkbox" :value="key">{{label}}</label></div></details>
-      <span class="muted">{{filtered.length}}개 VM</span>
-      <button v-if="search||state||node" class="button small" @click="router.replace({query:{}})">필터 초기화</button>
+      <span class="muted">{{source.known ? filtered.length+'개 VM' : 'VM —'}}</span>
+      <button v-if="search||state||node||groupAccess.ownership!=='all'" class="button small" @click="resetFilters">필터 초기화</button>
     </div>
     <div v-if="selectedVMs.length" class="toolbar bulk-toolbar"><strong>{{selectedVMs.length}}대 선택</strong><div class="actions"><button v-for="action in ['start','resume','stop','reboot']" :key="action" :class="action==='stop'?'danger':'button'" :disabled="!eligible(action).length" @click="runAction(action,eligible(action))">{{vmActionLabels[action]}} {{eligible(action).length}}대</button><button class="button" @click="selected=[]">선택 해제</button></div></div>
-    <div v-if="loading" class="empty">불러오는 중…</div><div v-else-if="!filtered.length" class="empty">조건에 맞는 VM이 없습니다.</div>
+    <div v-if="emptyMessage" class="empty">{{emptyMessage}}</div>
     <div v-else class="table-scroll"><table class="vm-list-table"><thead><tr>
       <th v-if="canOperate" class="select-cell"><input type="checkbox" aria-label="모든 제어 가능한 VM 선택" :checked="allSelected" :disabled="!selectableVMs.length" @change="toggleAll"></th>
       <th><button class="sort-button" @click="sortable('name')">이름{{sortMark('name')}}</button></th><th v-if="shown('type')">타입</th>
@@ -144,7 +145,7 @@ onUnmounted(()=>clearInterval(timer))
         <td v-if="shown('host')">{{vm.state==='running'&&!vm.unreachable?bytes(vm.host_memory_resident_bytes):'—'}}</td>
         <td v-if="shown('disk')">{{vm.unreachable?'—':rawDisk(vm)}}</td>
         <td v-if="shown('network')">{{Math.round((vm.network_stats?.rx_bytes||0)/1024)}} / {{Math.round((vm.network_stats?.tx_bytes||0)/1024)}} KiB</td>
-        <td class="vm-row-actions"><div class="actions">
+        <td class="vm-row-actions"><span v-if="!source.confirmed" class="muted">상태 확인 필요</span><div v-else class="actions">
           <RouterLink v-if="!groupAccess.enabled||canResource(vm,'use_resource')" class="button small" :to="detail(vm,vm.graphics?'screen':'console')">콘솔</RouterLink>
           <button v-if="available(vm,'start')||available(vm,'resume')" class="primary small" @click="runAction(vm.state==='paused'?'resume':'start',[vm])">{{vm.state==='paused'?'재개':'시작'}}</button>
           <button v-if="available(vm,'stop')" class="button small" @click="runAction('stop',[vm])">중지</button>
@@ -160,6 +161,6 @@ onUnmounted(()=>clearInterval(timer))
     <p class="muted vm-metrics-note">CPU는 할당된 vCPU 대비 사용률입니다. 게스트 메모리는 VirtIO 드라이버 또는 Guest Agent의 통계를 사용합니다. RAW 할당량은 호스트 파일의 사용량이며 RBD 실제 할당량은 제공되지 않습니다.</p>
   </section>
   <ContainerVMCreate ref="containerDialog" @submitted="load" />
-  <VMArchiveDialog ref="archiveDialog" />
-  <VMDeleteDialog ref="deleteDialog" @deleted="load" />
+  <VMArchiveDialog v-if="source.confirmed" ref="archiveDialog" />
+  <VMDeleteDialog v-if="source.confirmed" ref="deleteDialog" @deleted="load" />
 </template>
