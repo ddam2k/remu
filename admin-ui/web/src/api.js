@@ -167,6 +167,7 @@ async function fetchRequest(path, { responseType, ...options } = {}) {
   if (!response.ok) {
     if (response.status === 401 && path !== '/auth/login') { invalidateReads(); auth.user = null; auth.csrf = '' }
     let message=data?.error || `${response.status} ${response.statusText}`
+    if(message==='service_policy_changed')message='서비스 그룹 설정이 변경되었습니다. 창을 닫고 새로고침한 후 다시 확인하세요.'
     if(message==='share_in_use')message='다른 사용자 또는 그룹이 이 리소스를 사용 중입니다. 필요한 그룹에 조회 + 사용 권한을 부여하거나 연결을 해제한 후 권한을 변경하세요.'
     if(message==='quota_exceeded'&&data.details){
       const labels={cpus:['vCPU',1],memory_mib:['메모리 (GiB)',1024],disk_bytes:['디스크 (GiB)',2**30],vms:['VM 대수',1]}

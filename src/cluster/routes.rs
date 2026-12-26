@@ -2008,7 +2008,8 @@ async fn service_group_list(
     let client = slot.client();
     let rows = client
         .query(
-            "SELECT config,error,deleting,automatic_snapshot_id,snapshot_phase,automatic_snapshot_vm FROM remu_cluster_service_group
+            "SELECT config,error,deleting,automatic_snapshot_id,snapshot_phase,automatic_snapshot_vm,
+                    policy_generation,saved_autoscale FROM remu_cluster_service_group
         WHERE cluster=$1 ORDER BY name",
             &[&controller.0.name],
         )
@@ -2060,12 +2061,15 @@ async fn service_group_list(
             automatic_snapshot_id: row.get(3),
             snapshot_phase: row.get(4),
             original_vm_id: row.get(5),
+            policy_generation: row.get(6),
+            saved_autoscale: row.get::<_, Option<serde_json::Value>>(7)
+                .map(serde_json::from_value).transpose().map_err(internal)?,
         });
     }
     Ok(Json(groups))
 }
 
-async fn service_group_show(
+pub(super) async fn service_group_show(
     State(controller): State<Controller>,
     headers: HeaderMap,
     Path(name): Path<String>,
@@ -2198,17 +2202,25 @@ async fn save_service_group(
     controller.lock(&tx).await.map_err(internal)?;
     let previous = tx
         .query_opt(
-            "SELECT config, deleting FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2 FOR UPDATE",
+            "SELECT config, deleting, policy_generation, saved_autoscale FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2 FOR UPDATE",
             &[&controller.0.name, &config.name],
         )
         .await
         .map_err(internal)?;
     let mut prepare_source = !update;
+    let expected = config.expected_generation.take();
+    let mut saved_autoscale = None;
     match previous {
         Some(_) if !update => return Err(conflict("service group name already exists")),
         None if update => return Err(missing("service group not found")),
         Some(row) => {
+            if expected != Some(row.get(2)) {
+                return Err(conflict("service_policy_changed"));
+            }
             let saved: ServiceGroupConfig = serde_json::from_value(row.get(0)).map_err(internal)?;
+            if config.autoscale.min == config.autoscale.max {
+                saved_autoscale = previous_autoscale(&saved, row.get(3))?;
+            }
             let converting = saved.vm_ids.is_some() && config.source_vm_id.is_some();
             let template_changed = saved.source_vm_id != config.source_vm_id
                 || saved.vm_ids.is_some() != config.vm_ids.is_some()
@@ -2298,6 +2310,8 @@ async fn save_service_group(
         "INSERT INTO remu_cluster_service_group(cluster,name,config,source_node,snapshot_phase)
         VALUES($1,$2,$3,$4,CASE WHEN $5 THEN 'warming' ELSE NULL END)
         ON CONFLICT(cluster,name) DO UPDATE SET config=EXCLUDED.config,
+          policy_generation=EXCLUDED.policy_generation,
+          saved_autoscale=$6,
           source_node=EXCLUDED.source_node,
           snapshot_phase=COALESCE(remu_cluster_service_group.snapshot_phase,EXCLUDED.snapshot_phase),
           next_attempt=clock_timestamp(),updated_at=clock_timestamp(),error=NULL,low_since=NULL",
@@ -2307,6 +2321,7 @@ async fn save_service_group(
             &serde_json::to_value(&config).map_err(internal)?,
             &source,
             &(config.live_snapshot || config.source_vm_id.is_some()),
+            &saved_autoscale,
         ],
     )
     .await
@@ -2327,7 +2342,21 @@ async fn save_service_group(
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GroupScale {
-    replicas: u16,
+    replicas: Option<u16>,
+    mode: Option<String>,
+    expected_generation: Option<i64>,
+}
+
+// The reconciler and placement queries consume config.autoscale as the effective
+// range. A fixed target must never replace the last independent automatic policy.
+fn previous_autoscale(
+    config: &ServiceGroupConfig,
+    saved: Option<serde_json::Value>,
+) -> Http<Option<serde_json::Value>> {
+    if config.autoscale.min < config.autoscale.max {
+        return Ok(Some(serde_json::to_value(&config.autoscale).map_err(internal)?));
+    }
+    Ok(saved)
 }
 
 async fn service_group_scale(
@@ -2338,25 +2367,49 @@ async fn service_group_scale(
 ) -> Http<StatusCode> {
     auth(&controller, &headers)?;
     access::check_resource(&controller, "service_group", &group, "manage").await?;
-    if scale.replicas > 128 {
-        return Err(bad("replicas must be between 0 and 128"));
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot.as_mut().unwrap().transaction().await.map_err(internal)?;
+    controller.lock(&tx).await.map_err(internal)?;
+    let row = tx.query_opt(
+        "SELECT config,policy_generation,saved_autoscale FROM remu_cluster_service_group
+         WHERE cluster=$1 AND name=$2 AND NOT deleting FOR UPDATE",
+        &[&controller.0.name, &group],
+    ).await.map_err(internal)?.ok_or_else(|| missing("service group not found"))?;
+    let config: ServiceGroupConfig = serde_json::from_value(row.get(0)).map_err(internal)?;
+    if config.vm_ids.is_some() {
+        return Err(conflict("edit the selected VMs instead of scaling this group"));
     }
-    let slot = controller.db().await.map_err(internal)?;
-    let client = slot.as_ref().unwrap();
-    let updated = client.execute(
-        "UPDATE remu_cluster_service_group SET config=jsonb_set(jsonb_set(config,'{autoscale,min}',to_jsonb($3::integer)),'{autoscale,max}',to_jsonb($3::integer)),next_attempt=clock_timestamp() WHERE cluster=$1 AND name=$2 AND NOT deleting AND NOT (config ? 'vm_ids') AND ($3>0 OR config ? 'source_vm_id')",
-        &[&controller.0.name, &group, &i32::from(scale.replicas)],
+    // Legacy replicas-only clients set a manual target on the latest policy.
+    if scale.expected_generation.is_some_and(|v| v != row.get::<_, i64>(1)) {
+        return Err(conflict("service_policy_changed"));
+    }
+    let (effective, saved) = match (scale.mode.as_deref(), scale.replicas) {
+        (None, Some(replicas)) => {
+            if replicas > 128 {
+                return Err(bad("replicas must be between 0 and 128"));
+            }
+            if replicas == 0 && config.source_vm_id.is_none() {
+                return Err(conflict("zero replicas require a VM clone group"));
+            }
+            let saved = previous_autoscale(&config, row.get(2))?;
+            let fixed = GroupAutoscale { min: replicas, max: replicas, ..config.autoscale };
+            (serde_json::to_value(fixed).map_err(internal)?, saved)
+        }
+        (Some("auto"), None) if scale.expected_generation.is_some() => {
+            let policy = row.get::<_, Option<serde_json::Value>>(2)
+                .ok_or_else(|| conflict("no saved automatic policy"))?;
+            (policy, None)
+        }
+        _ => return Err(bad("specify replicas or mode auto with expected_generation")),
+    };
+    tx.execute(
+        "UPDATE remu_cluster_service_group SET config=jsonb_set(config,'{autoscale}',$3),
+         saved_autoscale=$4,policy_generation=nextval('remu_service_policy_generation'),
+         low_since=NULL,next_attempt=clock_timestamp(),updated_at=clock_timestamp()
+         WHERE cluster=$1 AND name=$2",
+        &[&controller.0.name, &group, &effective, &saved],
     ).await.map_err(internal)?;
-    if updated == 0 {
-        if scale.replicas == 0 {
-            return Err(conflict("zero replicas require a VM clone group"));
-        }
-        if client.query_opt("SELECT 1 FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2 AND config ? 'vm_ids'",
-            &[&controller.0.name, &group]).await.map_err(internal)?.is_some() {
-            return Err(conflict("edit the selected VMs instead of scaling this group"));
-        }
-        return Err(missing("service group not found"));
-    }
+    tx.commit().await.map_err(internal)?;
     Ok(StatusCode::ACCEPTED)
 }
 

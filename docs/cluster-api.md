@@ -847,7 +847,7 @@ HTTP/1.1 202 Accepted
  "readiness":{"type":"http_get","port":8080,"path":"/health"}}
 ```
 
-기존 VM 그룹은 부팅 원본이나 자동 확장 정책 없이 구성한다. `PUT /v1/service-groups/{name}`에 같은 형식으로 전체 목록을 보내 멤버와 헬스체크를 수정한다. 그룹에서 VM을 제외하거나 그룹을 삭제해도 VM의 상태와 소유권은 유지된다. VM을 삭제하려면 먼저 그룹에서 제외해야 한다. 그룹 권한이 활성화된 경우 해당 그룹에 LAN과 VM 사용 권한이 필요하다. 클러스터 관리자는 소유 그룹에 등록되지 않은 VM도 연결할 수 있다.
+기존 VM 그룹은 부팅 원본이나 자동 확장 정책 없이 구성한다. `PUT /v1/service-groups/{name}`에 전체 목록과 조회한 `policy_generation`을 `expected_generation`으로 보내 멤버와 헬스체크를 수정한다. 그룹에서 VM을 제외하거나 그룹을 삭제해도 VM의 상태와 소유권은 유지된다. VM을 삭제하려면 먼저 그룹에서 제외해야 한다. 그룹 권한이 활성화된 경우 해당 그룹에 LAN과 VM 사용 권한이 필요하다. 클러스터 관리자는 소유 그룹에 등록되지 않은 VM도 연결할 수 있다.
 
 ### 기존 VM 복제 및 0대까지 자동 축소
 
@@ -914,7 +914,16 @@ CLI에서는 `remu service-group create inference --lan app --source-node node-a
 
 ### PUT /v1/service-groups/{name}/scale
 
-`{"replicas":3}`을 보내면 목표 대수를 고정하고 `202 Accepted`를 반환한다. 기존 조정기가 리플리카를 생성하거나 연결을 배수한 뒤 축소한다. 기존 VM 복제 그룹의 목표 대수는 0~128이고 스냅샷 및 부팅 템플릿 그룹의 목표 대수는 1~128이다. CLI는 `remu service-group scale inference 3`을 사용한다.
+먼저 서비스 그룹을 조회해 `policy_generation`을 읽는다. 이 값은 생성과 설정 변경 시마다 새로 발급된다. 변경 후에는 다시 조회한다. 그룹 전체 수정과 자동 복귀에는 `expected_generation`이 필요하다. 버전 충돌 시 `409 service_policy_changed`를 반환하므로 새 정책을 확인한 뒤 다시 요청한다.
+
+| 요청 예시 | 동작 |
+| --- | --- |
+| `{"replicas":4,"expected_generation":7}` | 4대로 고정한다. 자동 정책 전체를 `saved_autoscale`에 보존한다. 고정 대수를 다시 바꿔도 보존한 정책은 유지된다. |
+| `{"mode":"auto","expected_generation":9}` | 보존한 정책을 다시 적용한다. 보존된 정책이 없으면 409로 거절한다. |
+
+두 요청 모두 승인 시 `202 Accepted`를 반환한다. 조정기는 현재 적용할 범위인 `autoscale`을 읽어 복제본을 생성하거나 연결을 배수한 뒤 축소한다. 직접 연결 그룹은 멤버를 편집해야 한다. VM 복제 그룹은 0~128대, 스냅샷·부팅 템플릿 그룹은 1~128대를 지원한다. 버전 없는 기존 `{"replicas":3}` 호출은 최신 자동 정책을 보존하며 수동 대수를 변경한다. 이 호환 호출은 동시 변경을 감지할 수 없으므로 새 클라이언트에는 버전을 지정한다.
+
+CLI는 `remu service-group scale inference 4`와 `remu service-group resume-auto inference`를 사용한다. 자연어 관리에서는 ‘서비스 그룹 api1 리플리카 4대로 변경’과 ‘서비스 그룹 api1 자동 확장으로 복귀’를 확인 후 실행할 수 있다.
 
 ### GET /v1/service-groups 및 GET /v1/service-groups/{name}
 
@@ -925,7 +934,7 @@ Authorization: Bearer <cluster-token>
 HTTP/1.1 200 OK
 Content-Type: application/json
 
-{"name":"web","lan":"app","source_node":"node-a","protocol":"tcp",
+{"name":"web","lan":"app","source_node":"node-a","protocol":"tcp","policy_generation":7,
  "guest_port":80,"snapshot_id":"snap-0123456789abcdef0123456789abcdef",
  "boot":null,"readiness":{"type":"tcp_connect","port":80},
  "autoscale":{"min":1,"max":2,"connections_per_second":20,

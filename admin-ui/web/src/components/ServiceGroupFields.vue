@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { vmStateLabel } from '../vmOperations'
 import { remu, groupAccess, ownershipHeaders } from '../api'
 import { useSnapshotDemand } from '../snapshotDemand'
+import { policyLabel } from '../serviceScale'
 
 const props = defineProps({ catalogs: { type: Object, required: true }, ownerGroup: String, initial: Object })
 const lan = ref(props.initial?.lan ?? ''), guestPort = ref(props.initial?.guest_port ?? '')
@@ -11,11 +12,12 @@ const vmMode = ref(props.initial?.source_vm_id ? 'clone' : 'direct')
 const sourceVM = ref(props.initial?.source_vm_id ?? '')
 const source = ref('vm'), snapshotId = ref(''), sourceNode = ref('')
 const liveSnapshot = ref(props.initial?.live_snapshot ?? false), customBoot = ref('')
-const policy = props.initial?.source_vm_id ? props.initial.autoscale : null
+const activePolicy = props.initial?.source_vm_id ? props.initial.autoscale : null
+const policy = props.initial?.saved_autoscale ?? activePolicy
 const min = ref(policy?.min ?? 1), max = ref(policy?.max || 4)
 const connections = ref(policy?.connections_per_second ?? 20)
 const cpuPercent = ref(policy?.cpu_target_percent ?? 65), memoryPercent = ref(policy?.memory_target_percent ?? 0)
-const scaleMode = ref(policy && policy.min !== policy.max ? 'auto' : 'manual'), replicas = ref(policy?.min ?? 1)
+const scaleMode = ref(activePolicy && activePolicy.min !== activePolicy.max ? 'auto' : 'manual'), replicas = ref(activePolicy?.min ?? 1)
 const readinessPort = ref(props.initial?.readiness?.port ?? '')
 const requestTimeout = ref(policy?.request_timeout_secs ?? 120), scaleInDelay = ref(policy?.scale_in_delay_secs ?? 120)
 const readinessType = ref(props.initial?.readiness?.type ?? 'tcp_connect')
@@ -232,6 +234,9 @@ defineExpose({ payload, requested })
     <legend>{{ direct ? '헬스체크' : 'VM 대수' }}</legend>
     <template v-if="!direct">
     <label>확장 방식<select v-model="scaleMode"><option value="manual">고정 리플리카</option><option value="auto">자동 확장</option></select></label>
+    <p v-if="activePolicy && scaleMode==='manual' && policy.min!==policy.max" class="muted form-note">
+      {{policyLabel(activePolicy)}} → 고정 {{replicas}}대 · {{policyLabel(policy)}} 정책을 보존합니다.
+    </p>
     <label v-if="scaleMode==='manual'">리플리카 수<input v-model.number="replicas" required type="number" :min="cloning ? 0 : 1" max="128" step="1"></label>
     <div v-else class="field-grid">
       <label>최소 VM 수<input v-model.number="min" required type="number" :min="liveSnapshot && !cloning ? 1 : 0" :max="max || 128" step="1"></label>

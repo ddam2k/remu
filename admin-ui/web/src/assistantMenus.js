@@ -2,6 +2,7 @@ import { auth, canCreate, canResource, groupAccess, ownershipHeaders, remu, requ
 import { menuFor } from './adminMenus.js'
 import { proxyLabel, cudaDevices } from './gpu.js'
 import { parseSubnet } from './resourceAddresses.js'
+import { applyScale, memberCounts, policyLabel, scaleChange } from './serviceScale.js'
 
 const read = path => remu(path, { signal: AbortSignal.timeout(30000) })
 const settings = path => request(path, { signal: AbortSignal.timeout(30000) })
@@ -11,8 +12,9 @@ const gib = bytes => bytes == null ? '—' : (bytes / 2 ** 30).toFixed(2) + ' Gi
 const state = item => item.error ? '오류' : item.state || '—'
 const resources = {
   service: ['service-groups', item => {
-    const ready = (item.members || []).filter(m => m.ready && !m.draining).length
-    return `준비 ${ready}대 · 목표 ${item.vm_ids?.length ?? item.autoscale?.min ?? '—'}대`
+    const {ready, draining, waiting} = memberCounts(item)
+    const target = item.vm_ids ? '직접 연결 ' + item.vm_ids.length + '대' : policyLabel(item.autoscale)
+    return `${target} · 준비 ${ready}대 · 축소 중 ${draining}대 · 대기 ${waiting}대`
   }],
   archive: ['archives', item => `${item.node} · ${state(item)}`],
   network: ['networks', item => `${item.cidr} · ${item.gateway_ready ? '게이트웨이 준비됨' : state(item)}`],
@@ -181,23 +183,17 @@ export async function menuPlan(cmd) {
       execute: () => remu('vms/' + id(vm.id) + '/snapshots', {method:'POST',body}),
     }
   }
-  if (action === 'service.scale') {
+  if (action === 'service.scale' || action === 'service.resume') {
     const item = findOne(await read('service-groups'), name)
     if (!canResource(item,'manage') || item.vm_ids || item.deleting || (!item.source_vm_id && cmd.replicas === 0)) {
       throw new Error('리플리카 수를 조절할 수 있는 서비스 그룹을 선택하세요.')
     }
     const path = 'service-groups/' + id(item.name)
     const current = await read(path)
-    if (!current.autoscale) throw new Error('현재 리플리카 설정을 확인할 수 없습니다.')
-    const {min, max} = current.autoscale
-    const goal = min === max ? min : `${min}~${max}`
+    const change = scaleChange(current, action === 'service.resume' ? null : cmd.replicas)
     return {
-      title:'리플리카 수 변경', rows:[[titleOf(item),item.name],['목표',`${goal}대 → ${cmd.replicas}대 고정`]],
-      async execute() {
-        const fresh = await read(path)
-        if (fresh.autoscale?.min !== min || fresh.autoscale?.max !== max) throw new Error('서비스 그룹 설정이 변경되었습니다. 다시 조회하세요.')
-        await remu(path+'/scale', {method:'PUT',body:{replicas:cmd.replicas}})
-      },
+      title:'리플리카 수 변경', rows:[[titleOf(item),item.name],['목표',change.summary],['변경 영향',change.impact]],
+      execute: () => applyScale(current, change),
     }
   }
   if (action === 'network.create') {

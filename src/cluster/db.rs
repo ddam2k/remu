@@ -447,6 +447,14 @@ impl Controller {
                 ALTER TABLE remu_cluster_service_member ADD COLUMN IF NOT EXISTS managed boolean NOT NULL DEFAULT true;").await?;
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(31)", &[]).await?;
         }
+        if version < 32 {
+            // A recreated group with the same name must not accept an old confirmation.
+            tx.batch_execute("CREATE SEQUENCE remu_service_policy_generation AS bigint;
+                ALTER TABLE remu_cluster_service_group
+                    ADD COLUMN policy_generation bigint NOT NULL DEFAULT nextval('remu_service_policy_generation'),
+                    ADD COLUMN saved_autoscale jsonb;").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(32)", &[]).await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],
@@ -1839,6 +1847,20 @@ mod tests {
             state.clone(), headers.clone(), axum::Json(config.clone())
         ).await.map_err(|e| anyhow::anyhow!(e.1))?;
         assert_eq!(created.members.len(), 2);
+        let scale = |body: serde_json::Value| {
+            use tower::ServiceExt;
+            let router = routes::router(controller.clone());
+            async move {
+                let request = axum::http::Request::put("/v1/service-groups/selected/scale")
+                    .header("authorization", "Bearer test")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string())).unwrap();
+                router.oneshot(request).await.unwrap().status()
+            }
+        };
+        assert_eq!(scale(serde_json::json!({"replicas":2,"expected_generation":created.policy_generation})).await,
+            StatusCode::CONFLICT);
+        config.expected_generation = Some(created.policy_generation);
         // A successful probe cannot publish a starting or draining VM.
         controller.set_member_ready(&created.config, &first.id, true).await?;
         {
@@ -1877,7 +1899,8 @@ mod tests {
         controller.reconcile_group_once().await?;
         let clone: ServiceGroupConfig = serde_json::from_value(serde_json::json!({
             "name":"selected", "lan":"app", "guest_port":8080, "source_vm_id":second.id,
-            "autoscale":{"min":0,"max":2,"connections_per_second":1}
+            "expected_generation":updated.policy_generation,
+            "autoscale":{"min":2,"max":8,"connections_per_second":1,"cpu_target_percent":67,"scale_in_delay_secs":90}
         }))?;
         let axum::Json(converted) = routes::service_group_update(
             state.clone(), headers.clone(), path(), axum::Json(clone.clone())
@@ -1885,7 +1908,46 @@ mod tests {
         assert!(converted.members.is_empty());
         assert_eq!(converted.config.source_node, "node");
         assert_eq!(converted.snapshot_phase.as_deref(), Some("warming"));
+        let show = || routes::service_group_show(state.clone(), headers.clone(), path());
+        let initial = converted.policy_generation;
+        assert_eq!(scale(serde_json::json!({"replicas":4,"expected_generation":initial})).await,
+            StatusCode::ACCEPTED);
+        let fixed = show().await.map_err(|e| anyhow::anyhow!(e.1))?.0;
+        assert_eq!((fixed.config.autoscale.min, fixed.config.autoscale.max), (4, 4));
+        assert!(fixed.policy_generation > initial);
+        assert_eq!(serde_json::to_value(fixed.saved_autoscale)?, serde_json::to_value(&converted.config.autoscale)?);
+        assert_eq!(scale(serde_json::json!({"replicas":6,"expected_generation":initial})).await,
+            StatusCode::CONFLICT);
+        let mut stale = clone.clone();
+        stale.expected_generation = Some(initial);
+        assert!(routes::service_group_update(state.clone(), headers.clone(), path(), axum::Json(stale)).await.is_err());
+        assert_eq!(scale(serde_json::json!({"mode":"auto","expected_generation":fixed.policy_generation})).await,
+            StatusCode::ACCEPTED);
+        let restored = show().await.map_err(|e| anyhow::anyhow!(e.1))?.0;
+        assert_eq!(serde_json::to_value(restored.config.autoscale)?, serde_json::to_value(&converted.config.autoscale)?);
+        assert!(restored.saved_autoscale.is_none());
+        assert_eq!(scale(serde_json::json!({"replicas":129})).await, StatusCode::BAD_REQUEST);
+        let simultaneous = |replicas: u16| scale(serde_json::json!({
+            "replicas":replicas, "expected_generation":restored.policy_generation
+        }));
+        let (first_write, second_write) = tokio::join!(simultaneous(3), simultaneous(5));
+        assert!(matches!((first_write, second_write),
+            (StatusCode::ACCEPTED, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::ACCEPTED)));
+        let latest = show().await.map_err(|e| anyhow::anyhow!(e.1))?.0;
+        let mut edit = clone.clone();
+        edit.expected_generation = Some(latest.policy_generation);
+        edit.autoscale = latest.config.autoscale;
+        edit.guest_port = 8081;
+        let edited = routes::service_group_update(state.clone(), headers.clone(), path(), axum::Json(edit))
+            .await.map_err(|e| anyhow::anyhow!(e.1))?.0;
+        assert_eq!(edited.saved_autoscale.unwrap().cpu_target_percent, 67);
+        assert_eq!(scale(serde_json::json!({"replicas":1})).await, StatusCode::ACCEPTED);
+        assert_eq!(scale(serde_json::json!({"replicas":0})).await, StatusCode::ACCEPTED);
+        let zero = show().await.map_err(|e| anyhow::anyhow!(e.1))?.0;
+        assert_eq!(zero.config.autoscale.max, 0);
+        assert_eq!(zero.saved_autoscale.unwrap().max, 8);
         let mut changed = clone;
+        changed.expected_generation = Some(zero.policy_generation);
         changed.source_vm_id = Some(first.id.clone());
         assert!(routes::service_group_update(state.clone(), headers.clone(), path(), axum::Json(changed)).await.is_err());
         let status = routes::service_group_delete(state, headers, axum::extract::Path("selected".into()))
@@ -1919,6 +1981,9 @@ mod tests {
                 .await?;
             client
                 .execute("DELETE FROM remu_cluster_node WHERE cluster=$1", &[&name])
+                .await?;
+            client
+                .execute("DELETE FROM remu_access_audit WHERE cluster=$1", &[&name])
                 .await?;
             client
                 .execute("DELETE FROM remu_cluster WHERE name=$1", &[&name])

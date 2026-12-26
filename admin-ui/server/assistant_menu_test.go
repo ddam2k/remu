@@ -43,6 +43,7 @@ func TestAssistantMenuActions(t *testing.T) {
 		"라우터 gw1 설정 수정":            {Action: "menu.editor", Menu: "router", Editor: "edit", Name: "gw1"},
 		"ISO 업로드":                  {Action: "menu.editor", Menu: "iso", Editor: "create"},
 		"서비스 그룹 생성":                {Action: "menu.editor", Menu: "service", Editor: "create"},
+		"서비스 그룹 api1 자동 확장으로 복귀":   {Action: "service.resume", Menu: "service", Name: "api1"},
 		"노드 등록":                    {Action: "menu.editor", Menu: "node", Editor: "create"},
 		"그룹 생성":                    {Action: "menu.editor", Menu: "group", Editor: "create"},
 	} {

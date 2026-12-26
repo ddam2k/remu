@@ -230,6 +230,9 @@ enum ServiceGroupCommand {
         name: String,
         replicas: u16,
     },
+    ResumeAuto {
+        name: String,
+    },
     Delete {
         name: String,
     },
@@ -833,6 +836,7 @@ impl Client {
                     .transpose()?;
                 let config = cluster::ServiceGroupConfig {
                     name,
+                    expected_generation: None,
                     lan,
                     source_node,
                     vm_ids: None,
@@ -868,11 +872,18 @@ impl Client {
                 let group: serde_json::Value = self.get(&named_resource(PATH, &name)?)?;
                 println!("{}", serde_json::to_string_pretty(&group)?);
             }
-            ServiceGroupCommand::Scale { name, replicas } => {
-                checked(self.agent.put(format!("{}{}/scale", self.url, named_resource(PATH, &name)?))
+            ServiceGroupCommand::Scale { ref name, .. } | ServiceGroupCommand::ResumeAuto { ref name } => {
+                let path = named_resource(PATH, name)?;
+                let group: serde_json::Value = self.get(&path)?;
+                let generation = group["policy_generation"].as_i64().context("policy generation missing")?;
+                let change = match command {
+                    ServiceGroupCommand::Scale { replicas, .. } => serde_json::json!({"replicas":replicas,"expected_generation":generation}),
+                    _ => serde_json::json!({"mode":"auto","expected_generation":generation}),
+                };
+                checked(self.agent.put(format!("{}{}/scale", self.url, path))
                     .header("Authorization", format!("Bearer {}", self.token))
-                    .send_json(serde_json::json!({"replicas":replicas}))?)?;
-                println!("{name} scale requested: {replicas}");
+                    .send_json(change)?)?;
+                println!("{name} scale requested");
             }
             ServiceGroupCommand::Delete { name } => {
                 let response = checked(

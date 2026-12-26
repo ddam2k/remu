@@ -26,6 +26,7 @@ const forms = {
 }
 const fieldComponent = computed(() => forms[props.resource])
 const editing = computed(() => Boolean(props.initial))
+const initialGeneration = props.initial?.policy_generation
 const ownerGroup = ref(props.initial?.group_id || groupAccess.selected), visibility = ref('private')
 const requested = computed(()=> {
   if (props.resource!=='service-groups') return null
@@ -99,6 +100,7 @@ async function save() {
   error.value = ''
   try {
     const body = { name: name.value, ...fields.value.payload() }
+    if (editing.value && props.resource === 'service-groups') body.expected_generation = initialGeneration
     const path = editing.value ? `${props.resource}/${encodeURIComponent(props.initial.name)}` : props.resource
     const result = await remu(path, { method: editing.value ? 'PUT' : 'POST', headers:headers(), body })
     dialog.value?.close()

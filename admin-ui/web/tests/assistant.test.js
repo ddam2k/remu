@@ -158,7 +158,7 @@ test('group-scoped audit and user-facing quotas use the selected group', async t
 })
 
 test('snapshot, LAN and scale requests require explicit execution', async t => {
-  const group = {name:'api1',autoscale:{min:2,max:2}}
+  const group = {name:'api1',autoscale:{min:2,max:8},policy_generation:7}
   const calls = mockAPI(t, {}, {
     '/api/remu/vms': [{name:'web1',id:'vm1',can_snapshot:true}],
     '/api/remu/networks': [{name:'default',mtu:1450}],
@@ -174,5 +174,23 @@ test('snapshot, LAN and scale requests require explicit execution', async t => {
   for (const plan of plans) await plan.execute()
   const writes = calls.filter(call => call.method)
   assert.deepEqual(writes.map(call => call.path),['/api/remu/vms/vm1/snapshots','/api/remu/networks','/api/remu/service-groups/api1/scale'])
-  assert.deepEqual(JSON.parse(writes[2].body),{replicas:3})
+  assert.deepEqual(plans[2].rows[1], ['목표','자동 2~8대 → 고정 3대'])
+  assert.match(plans[2].rows[2][1], /보존/)
+  assert.deepEqual(JSON.parse(writes[2].body),{replicas:3,expected_generation:7})
+})
+
+test('automatic resume confirms the stored range and refuses a concurrent policy edit', async t => {
+  const group = {name:'api1',autoscale:{min:4,max:4},saved_autoscale:{min:2,max:8},policy_generation:9}
+  const calls = mockAPI(t, {}, {
+    '/api/remu/service-groups': [group],
+    '/api/remu/service-groups/api1': group,
+  })
+  const cmd = {action:'service.resume', menu:'service', name:'api1'}
+  const stale = await menuPlan(cmd)
+  assert.equal(stale.rows[1][1], '고정 4대 → 자동 2~8대')
+  group.policy_generation++
+  await assert.rejects(stale.execute(), /설정이 변경/)
+  assert.ok(calls.every(call => !call.method))
+  await (await menuPlan(cmd)).execute()
+  assert.deepEqual(JSON.parse(calls.at(-1).body), {mode:'auto',expected_generation:10})
 })

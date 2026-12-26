@@ -18,7 +18,7 @@
 | 배치 | 가용 자원과 LAN 및 그룹의 허용 노드 | 동일 제약을 유지하고 리비전별 배치 사용 |
 | 템플릿 | RAW 또는 완료된 스냅샷. CoW는 같은 노드 | 리비전별 불변 템플릿, RBD 후속 지원 |
 
-현재 `PUT /v1/service-groups/{group}/scale`은 두 자동 확장 한도를 같은 값으로 갱신한다. 이전 자동 정책을 기억하지 않으므로 수동 확장 후의 자동 모드 전환을 추가할 필요가 있다. 기존 자동 정책이 이미 덮어써진 그룹에는 운영자가 새 범위를 지정한다.
+**P0 구현 범위** — 스키마 32부터 [기존 scale API](cluster-api.md#put-v1service-groupsnamescale)에서 고정 전환, 자동 복귀, 정책 세대 검사를 지원한다. 기존 조정기용 `autoscale`에는 유효 범위를 두고 `saved_autoscale`에 자동 정책 전체를 보존한다. VM 복제 그룹은 기존의 고정 0대 동작을 유지한다. 도입 전에 이미 덮어쓴 범위는 운영자가 새로 지정해야 한다. 아래 전용 정책 API와 조정 세대 기록 등은 후속 설계다.
 
 구현 참조: [클러스터 타입](../src/cluster.rs), [서비스 그룹 API](../src/cluster/routes.rs), [서비스 그룹 조정기](../src/cluster/groups.rs), [관리 UI](../admin-ui/web/src/pages/Resources.vue), [기존 API 명세](cluster-api.md#서비스-그룹-api)
 

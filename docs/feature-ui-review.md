@@ -2,7 +2,16 @@
 
 2026-12-26 · 검토 기준 `master`의 `1246b33` · 개선 제안
 
-**VM을 멈추거나 데이터를 삭제하기 전에 작업 대상과 실행 조건을 확인할 수 있어야 한다.** 현재 스냅샷 복원은 VM을 멈춘 뒤에야 일부 호환성 검사를 수행한다. 삭제 창에서는 스냅샷 수를 확인하지 못해도 함께 삭제하도록 요청할 수 있다. 모니터링 화면에서는 조회 실패가 사용량 0으로 보이기도 한다.
+**P0 4개 항목을 구현하고 검증했다.** 아래 검토 내용과 착수 순서는 검토 기준 커밋 당시의 기록이다. 구현 후의 동작과 검증 범위는 다음 표에 정리했다.
+
+| 항목 | 적용 결과 | 주요 검증 |
+| --- | --- | --- |
+| 01 | [복원 사전 검사](cluster-api.md#get-v1vmsvmsnapshotsidrestore-check) 후 확인하고 중지 직전에 다시 검사한다. | [실제 VM의 권한·상태·복원](../tests/group_access.py), [검사 실패 시 중지 0회와 실패 단계 표시](../admin-ui/web/tests/restore-snapshot.test.js) |
+| 02 | [삭제 계획](cluster-api.md#get-v1vmsvmdelete-plan)의 확인 버전과 최신 목록이 일치해야 함께 삭제한다. | [기본 보존·조회 실패·재조회](../admin-ui/web/tests/vm-deletion.test.js), 실제 VM에서 증분 스냅샷 추가 후 이전 계획 거절과 두 파일 보존 |
+| 03 | [조회 상태](admin-ui-usability.md#대시보드-및-작업-센터)를 항목별로 관리하며 이전 값으로는 VM을 제어할 수 없다. | [Vue 렌더링](../admin-ui/web/tests/inventory-render.test.js), [503·빈 목록·필터·권한 변경·부분 측정](../admin-ui/web/tests/read-state.test.js) |
+| 04 | [고정 대수 변경과 자동 복귀](cluster-api.md#put-v1service-groupsnamescale)에서 버전을 확인하고 이전 자동 정책을 보존한다. | [PostgreSQL에서 2~8대 → 4대 → 자동, 버전 충돌·직접 연결·0대](../src/cluster/db.rs), [자연어 확인](../admin-ui/web/tests/assistant.test.js) |
+
+격리된 PostgreSQL과 KVM을 사용했다. 운영 CephFS의 실제 컨테이너 공유 볼륨 정리는 검증 범위에서 제외했다.
 
 ## 검토 범위와 우선순위
 

@@ -334,6 +334,9 @@ impl Default for GroupAutoscale {
 #[serde(deny_unknown_fields)]
 pub struct ServiceGroupConfig {
     pub name: String,
+    /// Only supplied on edits. Never persisted in the effective configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<i64>,
     pub lan: String,
     #[serde(default)]
     pub source_node: String,
@@ -390,6 +393,10 @@ pub struct ServiceGroupMember {
 pub struct ServiceGroupStatus {
     #[serde(flatten)]
     pub config: ServiceGroupConfig,
+    #[serde(default)]
+    pub policy_generation: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_autoscale: Option<GroupAutoscale>,
     pub members: Vec<ServiceGroupMember>,
     pub error: Option<String>,
     pub deleting: bool,

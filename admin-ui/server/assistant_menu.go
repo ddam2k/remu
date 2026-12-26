@@ -46,6 +46,7 @@ var (
 	menuEdit      = regexp.MustCompile("수정|변경|편집|교체|바꿔|이름바꾸|설정해")
 	menuRead      = regexp.MustCompile("목록|리스트|조회|확인|보여|상태|정보|현황|알려|얼마|몇|뭐|내역|이력|기록|만료|상세|사용량|남은|잔여|관리|설정|보기|있어|있니")
 	replicaCount  = regexp.MustCompile(`\b([0-9]+)\s*(?:대|개|리플리카)`)
+	resumeScale   = regexp.MustCompile(`^서비스그룹[a-z0-9_.-]+자동확장(으로)?복귀(해|해줘|해주세요)?$`)
 	networkPrefix = regexp.MustCompile(`[0-9]+(?:\.[0-9]+){3}/[0-9]+`)
 )
 
@@ -158,6 +159,8 @@ func parseMenu(text, compact, intent string) (assistantCommand, bool) {
 		if strings.Contains(compact, "증분") {
 			cmd.Kind = "incremental"
 		}
+	} else if key == "service" && cmd.Name != "" && resumeScale.MatchString(compact) {
+		cmd.Action = "service.resume"
 	} else if cmd.Replicas != nil && !open && !menuRead.MatchString(compact) {
 		cmd.Action = "service.scale"
 	} else if cmd.CIDR != "" && !open && !menuRead.MatchString(compact) {
@@ -188,7 +191,7 @@ func parseMenu(text, compact, intent string) (assistantCommand, bool) {
 	if cmd.Action != "menu.read" && cmd.Action != "menu.open" && strings.ContainsAny(text, "?？") {
 		return assistantCommand{}, false
 	}
-	if cmd.Action == "service.scale" || cmd.Action == "network.create" {
+	if cmd.Action == "service.scale" || cmd.Action == "service.resume" || cmd.Action == "network.create" {
 		if cmd.Name == "" || len(cmd.Name) > 48 {
 			return assistantCommand{}, false
 		}
