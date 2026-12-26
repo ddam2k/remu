@@ -83,21 +83,19 @@ impl Controller {
 
     pub(super) async fn prepare_group_boot(
         &self,
+        service: &str,
         source: &Endpoint,
         target: &Endpoint,
         snapshot_id: Option<&str>,
         boot: Option<Boot>,
     ) -> Result<Boot> {
         let mut boot = if let Some(snapshot_id) = snapshot_id {
-            self.prepare_snapshot_boot(source, target, snapshot_id)
+            self.prepare_snapshot_boot(source, target, snapshot_id, Some(service))
                 .await?
         } else {
-            self.copy_boot(
-                source,
-                target,
-                boot.context("service group needs a snapshot or boot template")?,
-            )
-            .await?
+            let boot = boot.context("service group needs a snapshot or boot template")?;
+            self.check_template_artifacts(source, &boot, Some(service)).await?;
+            self.copy_boot(source, target, boot).await?
         };
         boot.create_disk_gib = 0;
         boot.no_network = false;
@@ -109,8 +107,10 @@ impl Controller {
         source: &Endpoint,
         target: &Endpoint,
         snapshot_id: &str,
+        service: Option<&str>,
     ) -> Result<Boot> {
         let template = self.export_snapshot(source, snapshot_id).await?;
+        self.check_template_artifacts(source, &template.boot, service).await?;
         let disk = self
             .transfer_artifact(source, target, template.disk)
             .await?;
@@ -129,6 +129,19 @@ impl Controller {
         }
         boot.create_disk_gib = 0;
         Ok(boot)
+    }
+
+    async fn check_template_artifacts(
+        &self,
+        source: &Endpoint,
+        boot: &Boot,
+        service: Option<&str>,
+    ) -> Result<()> {
+        let slot = self.read_db().await?;
+        routes::access::check_boot_artifacts(
+            slot.client(), &self.0.name, boot, Some(&source.name),
+            service.map(|name| ("service_group", name)),
+        ).await.map_err(|error| anyhow::anyhow!(error.1))
     }
 
     pub(super) async fn prepare_snapshot_disk(

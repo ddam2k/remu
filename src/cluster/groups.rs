@@ -836,6 +836,7 @@ impl Controller {
             boot
         } else {
             self.prepare_group_boot(
+                &config.name,
                 source,
                 target,
                 snapshot.as_deref().or_else(|| (!config.snapshot_id.is_empty()).then_some(config.snapshot_id.as_str())),
@@ -995,7 +996,7 @@ impl Controller {
                     ).await?.is_some();
                     drop(slot);
                     ensure!(unchanged, "source VM changed during template preparation");
-                    let template = self.prepare_group_boot(endpoint, endpoint, None, Some(boot.clone())).await?;
+                    let template = self.prepare_group_boot(&config.name, endpoint, endpoint, None, Some(boot.clone())).await?;
                     let slot = self.db().await?;
                     slot.as_ref().unwrap().execute(
                         "UPDATE remu_cluster_service_group SET automatic_snapshot_boot=$3,snapshot_phase='ready'

@@ -722,7 +722,18 @@ async fn artifact_unregister(
             .map_err(internal)?,
         Action::Delete,
     )?;
-    if has_dependents(&tx, &controller.0.name, &item).await? {
+    // Older VMs and captured service templates may predate dependency tracking.
+    if has_dependents(&tx, &controller.0.name, &item).await?
+        || tx.query_opt(
+            "SELECT 1 FROM remu_cluster_vm
+             WHERE cluster=$1 AND node=$2 AND $3 IN (request#>>'{boot,kernel}',request#>>'{boot,initrd}',request#>>'{boot,seed}',request#>>'{boot,bios}')
+             UNION ALL
+             SELECT 1 FROM remu_cluster_service_group
+             WHERE cluster=$1 AND source_node=$2 AND $3 IN (automatic_snapshot_boot->>'kernel',automatic_snapshot_boot->>'initrd',automatic_snapshot_boot->>'seed',automatic_snapshot_boot->>'bios')
+             LIMIT 1",
+            &[&controller.0.name, &item.node, &item.reference],
+        ).await.map_err(internal)?.is_some()
+    {
         return Err(conflict("resource_in_use"));
     }
     if item.pending {
@@ -5025,6 +5036,22 @@ async fn validate_named_references(
                     // Legacy VMs have no access record. Only a cluster admin can attach one.
                     // The service member FK protects it from deletion without assigning ownership.
                     let source = resource(client, cluster, "vm", id).await.map_err(internal)?;
+                    if config.source_vm_id.is_some() {
+                        let row = client.query_one(
+                            "SELECT node,request FROM remu_cluster_vm WHERE cluster=$1 AND id=$2",
+                            &[&cluster, &id],
+                        ).await.map_err(internal)?;
+                        let node: String = row.get(0);
+                        let request: crate::api::Request = serde_json::from_value(row.get(1)).map_err(internal)?;
+                        if let Some(boot) = request.boot {
+                            for path in boot_artifacts(&boot) {
+                                let artifact = authorized_reference(
+                                    client, cluster, &["artifact"], path, Some(&node), group, context,
+                                ).await?;
+                                refs.push((artifact.kind, artifact.key));
+                            }
+                        }
+                    }
                     if context.actor.admin && source.is_none() {
                         continue;
                     }
@@ -5182,6 +5209,14 @@ pub(in crate::cluster) async fn vm_admission(
             )
             .await?;
             let mut refs = vec![(snapshot.kind, snapshot.key)];
+            if let Some(boot) = &request.boot {
+                for path in boot_artifacts(boot) {
+                    let item = authorized_reference(
+                        client, cluster, &["artifact"], path, Some(&source.source_node), &group, &context,
+                    ).await?;
+                    refs.push((item.kind, item.key));
+                }
+            }
             if !request.boot.as_ref().is_some_and(|b| b.no_network) {
                 for lan in crate::net::lan_requests(request).map_err(|e| bad(e.to_string()))? {
                     let item = resource(client, cluster, "network", &lan.name)
@@ -5291,6 +5326,60 @@ async fn snapshot_use(
     .ok_or_else(|| forbidden("snapshot owner is unknown"))?;
     group_can_use(client, cluster, &parent, group, context).await?;
     Ok(snapshot)
+}
+
+fn boot_artifacts(boot: &crate::api::Boot) -> impl Iterator<Item = &str> {
+    [&boot.kernel, &boot.initrd, &boot.seed, &boot.bios]
+        .into_iter()
+        .map(String::as_str)
+        .filter(|path| !path.is_empty())
+}
+
+// A cached copy is usable only through the registration that authorized it.
+// Legacy VMs have no owner record, so require an exact node and path match.
+pub(in crate::cluster) async fn check_boot_artifacts(
+    client: &impl GenericClient,
+    cluster: &str,
+    boot: &crate::api::Boot,
+    node: Option<&str>,
+    consumer: Option<(&str, &str)>,
+) -> Http<()> {
+    let paths: Vec<_> = boot_artifacts(boot).collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    if client.query_opt(
+        "SELECT 1 FROM remu_access_enabled WHERE cluster=$1", &[&cluster],
+    ).await.map_err(internal)?.is_none() {
+        return Ok(());
+    }
+    let (kind, key) = consumer.unwrap_or(("", ""));
+    let rows = client.query(
+        "SELECT a.node, a.reference, d.target_key IS NOT NULL
+         FROM remu_access_resource a
+         LEFT JOIN remu_access_resource c ON c.cluster=a.cluster AND c.kind=$2 AND c.resource_key=$3
+         LEFT JOIN remu_access_dependency d ON d.cluster=a.cluster AND d.consumer_kind=$2
+            AND d.consumer_key=$3 AND d.target_kind=a.kind AND d.target_key=a.resource_key
+         WHERE a.cluster=$1 AND a.kind='artifact' AND NOT a.pending
+           AND (a.reference=ANY($4) OR d.target_key IS NOT NULL)
+           AND (c.resource_key IS NULL OR d.target_key IS NOT NULL OR a.public_use
+                OR (a.group_id=c.group_id AND a.owner_id=c.owner_id))",
+        &[&cluster, &kind, &key, &paths],
+    ).await.map_err(internal)?;
+    for path in paths {
+        let registered = rows.iter().any(|row| {
+            let source: Option<&str> = row.get(0);
+            let Some(reference) = row.get::<_, Option<&str>>(1) else { return false };
+            let linked: bool = row.get(2);
+            (node.is_none_or(|node| source == Some(node)) && reference == path)
+                || (linked && crate::server::artifacts::disk_artifact(path)
+                    .is_some_and(|hash| crate::server::artifacts::disk_artifact(reference) == Some(hash)))
+        });
+        if !registered {
+            return Err(forbidden("registered boot artifact required on the VM node"));
+        }
+    }
+    Ok(())
 }
 
 async fn vm_references(
@@ -5444,6 +5533,15 @@ pub(super) async fn validate_vm_request(
         ));
     }
     let Some(group) = context.group.as_deref() else {
+        if context.enabled && let Some(boot) = &request.boot {
+            let source = if request.source_node.is_empty() {
+                target
+            } else {
+                Some(request.source_node.as_str())
+            };
+            let slot = controller.read_db().await.map_err(internal)?;
+            check_boot_artifacts(slot.client(), &controller.0.name, boot, source, None).await?;
+        }
         return Ok(None);
     };
     let slot = controller.db().await.map_err(internal)?;
@@ -6022,6 +6120,9 @@ pub(super) async fn validate_vm_settings(
         .await
         .map_err(internal)?
     else {
+        if current().is_some_and(|ctx| ctx.enabled) && let Some(boot) = &request.boot {
+            check_boot_artifacts(client, cluster, boot, guest.node.as_deref(), None).await?;
+        }
         return Ok(());
     };
     let context = ctx()?;
@@ -6145,6 +6246,9 @@ pub(super) async fn validate_vm_settings(
         }
     }
     set_dependencies(client, cluster, "vm", vm, &references).await?;
+    if context.enabled && let Some(boot) = &request.boot {
+        check_boot_artifacts(client, cluster, boot, item.node.as_deref(), Some(("vm", vm))).await?;
+    }
     if request.name != item.name {
         group_name(&request.name)?;
         client.execute("UPDATE remu_access_resource SET display_name=$3 WHERE cluster=$1 AND kind='vm' AND resource_key=$2",&[&cluster,&vm,&request.name]).await.map_err(|_|conflict("resource name already exists"))?;
@@ -6618,6 +6722,25 @@ mod tests {
         overflow.name = "over".into();
         overflow.amount.cpus = 3;
         assert!(reserve_resource(&tx, &cluster, &overflow).await.is_err());
+        tx.execute("INSERT INTO remu_access_enabled(cluster) VALUES($1)", &[&cluster]).await?;
+        let kernel = format!("/store/artifacts/{}", "a".repeat(64));
+        let mut boot = crate::api::Boot { kernel: kernel.clone(), ..Default::default() };
+        let consumer = Some(("vm", "vm-test"));
+        assert!(check_boot_artifacts(&tx, &cluster, &boot, Some("node-c"), None).await.is_err());
+        tx.execute(
+            "INSERT INTO remu_access_resource(cluster,kind,resource_key,group_id,owner_id,visibility,display_name,node,reference)
+             VALUES($1,'artifact','kernel','a','owner','private','kernel','node-c',$2)",
+            &[&cluster, &kernel],
+        ).await?;
+        assert!(check_boot_artifacts(&tx, &cluster, &boot, Some("node-c"), None).await.is_ok());
+        assert!(check_boot_artifacts(&tx, &cluster, &boot, Some("node-b"), consumer).await.is_err());
+        set_dependencies(&tx, &cluster, "vm", "vm-test", &[("artifact".into(), "kernel".into())])
+            .await.map_err(|error| anyhow::anyhow!(error.1))?;
+        assert!(check_boot_artifacts(&tx, &cluster, &boot, Some("node-b"), consumer).await.is_ok());
+        boot.initrd = "/hidden/initrd".into();
+        assert!(check_boot_artifacts(&tx, &cluster, &boot, Some("node-c"), consumer).await.is_err());
+        set_dependencies(&tx, &cluster, "vm", "vm-test", &[]).await.map_err(|error| anyhow::anyhow!(error.1))?;
+        release_resource(&tx, &cluster, "artifact", "kernel").await?;
         let viewer = Actor {
             id: "viewer".into(),
             admin: false,

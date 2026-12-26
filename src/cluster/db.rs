@@ -1185,6 +1185,11 @@ impl Controller {
                 return Ok(Reservation::AccessDenied(error));
             }
         }
+        if let Err(error) = routes::access::check_boot_artifacts(
+            &tx, &self.0.name, boot, Some(&node.endpoint.name), Some(("vm", &guest.id)),
+        ).await {
+            return Ok(Reservation::AccessDenied(error));
+        }
         for uri in &rbd_disks {
             tx.execute(
                 "INSERT INTO remu_cluster_disk_lease(cluster,uri,vm_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
@@ -1453,7 +1458,25 @@ impl Controller {
             .as_str()
             .filter(|disk| disk_artifact(disk).is_some())
             .filter(|_| request["template_disk"].as_bool() != Some(true));
-        let disk_error = if let Some(source) = source {
+        // Recoveries can dispatch reservations written before the group policy
+        // was enabled. Settle denied starts through the normal failure path.
+        let authorization = {
+            let slot = self.read_db().await?;
+            let boot = serde_json::from_value(request["boot"].clone())?;
+            routes::access::check_boot_artifacts(
+                slot.client(), &self.0.name, &boot, Some(&endpoint.name), Some(("vm", &id)),
+            ).await
+        };
+        let disk_error = if let Err(error) = authorization {
+            if error.0 != StatusCode::FORBIDDEN {
+                return Ok(());
+            }
+            Some(NodeReply {
+                status: StatusCode::BAD_REQUEST,
+                headers: Default::default(),
+                body: serde_json::to_vec(&serde_json::json!({"error": error.1}))?,
+            })
+        } else if let Some(source) = source {
             let copy = DiskCopy {
                 vm: id.clone(),
                 source: source.to_owned(),

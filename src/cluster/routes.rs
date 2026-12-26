@@ -2260,6 +2260,11 @@ async fn save_service_group(
         }
         super::groups::validate_source_vm(&config, &guest, &request).map_err(|e| conflict(e.to_string()))?;
         config.source_node = row.get(0);
+        if let Some(boot) = &request.boot {
+            access::check_boot_artifacts(
+                &tx, &controller.0.name, boot, Some(&config.source_node), Some(("service_group", &config.name)),
+            ).await?;
+        }
     } else if tx
         .query_opt(
             "SELECT 1 FROM remu_cluster_node WHERE cluster=$1 AND name=$2",
@@ -2270,6 +2275,11 @@ async fn save_service_group(
         .is_none()
     {
         return Err(bad("source node is not registered"));
+    }
+    if let Some(boot) = &config.boot {
+        access::check_boot_artifacts(
+            &tx, &controller.0.name, boot, Some(&config.source_node), Some(("service_group", &config.name)),
+        ).await?;
     }
     if config.live_snapshot
         && let Some(resource) = access::resource(&tx, &controller.0.name, "service_group", &config.name).await.map_err(internal)?
@@ -4139,7 +4149,7 @@ async fn vm_start(
         for node in targets {
             let copied = if template {
                 controller
-                    .prepare_snapshot_boot(&source, &node.endpoint, &request.snapshot_template_id)
+                    .prepare_snapshot_boot(&source, &node.endpoint, &request.snapshot_template_id, None)
                     .await
             } else {
                 controller
