@@ -103,6 +103,30 @@ def exercise_initrd(http, name):
     print(f"PASS {name} initrd listing, edit, conflict and external cpio verification")
 
 
+def raw_uploads(http, headers=None):
+    headers = headers or {}
+    kernel = bytes(0x202) + b"HdrS"
+    initrd = gzip.compress(b"070701")
+    disk = b"\0" * 1024
+    values = [("disk", disk, "RAW"), ("kernel", kernel, "bzImage"), ("initrd", initrd, "gzip")]
+    created = []
+    for kind, data, fmt in values:
+        item = http("POST", f"sample-{kind}/upload/{kind}", 201, data, **headers)
+        assert item["kind"] == kind and item["format"] == fmt, item
+        created.append(item)
+        if kind != "disk":
+            assert http("GET", item["name"] + "/boot", **headers) == data
+    items = http("GET", "", **headers)
+    assert {i["name"] for i in created} <= {i["name"] for i in items}, items
+    http("POST", "wrong/upload/disk", 400, b"invalid", **headers)
+    http("POST", "wrong/upload/kernel", 400, initrd, **headers)
+    http("POST", "duplicate/upload/kernel", 409, kernel, **headers)
+    for item in created:
+        suffix = "" if item["kind"] == "disk" else "/boot"
+        http("DELETE", item["name"] + suffix, 204, **headers)
+    print("PASS unified RAW disk, kernel and initrd uploads, downloads and removal")
+
+
 def admin_test(binary, root, controller, test_rbd):
     """Repeat through the Go gateway with a disposable session and CSRF token."""
     env = os.environ.copy()
@@ -132,12 +156,13 @@ def admin_test(binary, root, controller, test_rbd):
             raise RuntimeError("admin unavailable")
 
         def http(method, path, status=200, data=None, storage="raw/test-node", **headers):
-            url = f"http://{listen}/api/remu/storage/{storage}/{path}"
+            url = f"http://{listen}/api/remu/storage/{storage}/{path}".rstrip("/")
             req = Request(url, method=method, data=data, headers={
                 "Content-Type": "application/octet-stream", "X-CSRF-Token": csrf, **headers})
             return read_response(client.open, req, status)
 
         assert http("GET", "linux/volumes")[0]["number"] == 0
+        raw_uploads(http)
         exercise(http, "linux", 0, "docs/")
         if shutil.which("cpio"):
             exercise_initrd(http, "linux")
@@ -181,7 +206,7 @@ def read_response(opener, req, status):
         if req.get_method() == "GET" and status == 200 and "&initrd=" in req.selector:
             return (json.loads(body) if "&initrd=list" in req.selector else body), response.headers["ETag"]
         if req.get_method() == "GET" and status == 200 and response.headers.get_content_type() == "application/octet-stream":
-            assert response.headers["Content-Disposition"].startswith("attachment;")
+            assert response.headers["Content-Disposition"].startswith("attachment")
             assert response.headers["Cache-Control"] == "no-store"
             if "&version=" in req.selector:
                 return body, response.headers["ETag"]
@@ -222,7 +247,7 @@ def main():
 
         def http(method, path, status=200, data=None, **headers):
             headers.setdefault("Authorization", "Bearer " + token)
-            req = Request(base + path, method=method, data=data, headers=headers)
+            req = Request((base + path).rstrip("/"), method=method, data=data, headers=headers)
             return read_response(urlopen, req, status)
 
         raw = volumes / "linux.raw"
@@ -277,6 +302,8 @@ def main():
             if args.admin:
                 admin_test(args.admin, root, listen, args.test_rbd)
             else:
+                if args.combined:
+                    raw_uploads(http)
                 exercise(http, "linux", 0, "docs/")
                 if shutil.which("cpio"):
                     exercise_initrd(http, "linux")
@@ -319,6 +346,34 @@ def main():
                 exercise(http, fmt, 0)
                 if shutil.which(check[0]):
                     subprocess.run([*check, path], check=True)
+            if args.combined:
+                def group_api(path, payload, method="POST", status=201):
+                    req = Request(f"http://{listen}/v1/{path}", method=method, data=json.dumps(payload).encode(),
+                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                                           "X-Remu-Role": "admin", "X-Remu-Actor": "admin"})
+                    return read_response(urlopen, req, status)
+                group = group_api("groups", {"name": "boot-test", "limits": {"disk_bytes": 1 << 30}})["id"]
+                group_api(f"groups/{group}/members/owner", {"role": "member"}, "PUT", 204)
+                owner = {"X-Remu-Actor": "owner", "X-Remu-Role": "user", "X-Remu-Group": group,
+                         "X-Remu-View-Group": group}
+                raw_uploads(http, owner)
+                legacy = root / "old-initrd"
+                legacy.write_bytes(gzip.compress(b"old-initrd"))
+                registered = group_api("resources/artifacts", {
+                    "name": "old-initrd", "node": "test-node", "path": str(legacy),
+                    "size_bytes": legacy.stat().st_size, "group_id": group, "owner_id": "owner"
+                })
+                old = next(i for i in http("GET", "", **owner) if i["name"] == registered["id"])
+                assert old["kind"] == "initrd" and old["path"] == registered["path"]
+                assert http("GET", old["name"] + "/boot", **owner) == legacy.read_bytes()
+                http("DELETE", old["name"] + "/boot", 204, **owner)
+                print("PASS existing boot registration in RAW")
+                item = http("POST", "private/upload/initrd", 201, gzip.compress(b"private"), **owner)
+                other = {"X-Remu-Actor": "outsider", "X-Remu-Role": "user"}
+                assert http("GET", "", **other) == []
+                http("GET", item["name"] + "/boot", 404, **other)
+                http("DELETE", item["name"] + "/boot", 404, **other)
+                print("PASS RAW boot file group isolation")
         finally:
             daemon.terminate()
             try:

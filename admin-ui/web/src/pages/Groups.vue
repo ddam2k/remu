@@ -170,7 +170,8 @@ async function stopVM(item){await run(async()=>{await remu(resourcePath(item)+'/
 async function deleteItem(item){
   if(item.kind==='vm'){deleteDialog.value.open(item);return}
   if(!confirm(`${item.name||item.id} 리소스를 삭제할까요?`))return
-  await run(async()=>{if(item.kind==='artifact')await request('/resources/'+resourcePath(item),{method:'DELETE'});else await remu(resourcePath(item),{method:'DELETE'});await refreshResources()},'리소스를 삭제했습니다.')
+  const path = item.kind === 'artifact' ? 'storage/raw/' + encodeURIComponent(item.node) + '/' + encodeURIComponent(item.id) + '/boot' : resourcePath(item)
+  await run(async()=>{await remu(path,{method:'DELETE'});await refreshResources()},'리소스를 삭제했습니다.')
 }
 async function retryOperation(item){await run(async()=>{await request('/operations/retry',{method:'POST',body:{kind:item.kind,id:item.id}});operations.value=await request('/operations')},'정산 재시도를 요청했습니다.')}
 async function loadTransferMembers(){

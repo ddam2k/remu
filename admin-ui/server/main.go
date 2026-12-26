@@ -866,6 +866,12 @@ func allowedRemu(method string, p []string) bool {
 			if rawQCOW2Path(p) {
 				return method == "GET" || method == "POST"
 			}
+			if rawUploadPath(p) {
+				return method == "POST"
+			}
+			if rawBootPath(p) {
+				return method == "GET" || method == "DELETE"
+			}
 			if len(p) == 5 && validName(p[2]) && validName(p[3]) && (p[4] == "overlay" || p[4] == "docker") {
 				return method == "POST"
 			}
@@ -991,6 +997,15 @@ func rawQCOW2Path(parts []string) bool {
 		validName(parts[2]) && validName(parts[3]) && parts[4] == "qcow2"
 }
 
+func rawUploadPath(p []string) bool {
+	return len(p) == 6 && p[0] == "storage" && p[1] == "raw" && validName(p[2]) && validName(p[3]) &&
+		p[4] == "upload" && (p[5] == "disk" || p[5] == "kernel" || p[5] == "initrd")
+}
+
+func rawBootPath(p []string) bool {
+	return len(p) == 5 && p[0] == "storage" && p[1] == "raw" && validName(p[2]) && validName(p[3]) && p[4] == "boot"
+}
+
 func volumeFileOperation(p []string) string {
 	if len(p) < 4 || p[0] != "storage" {
 		return ""
@@ -1057,14 +1072,15 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		return
 	}
 	qcow2 := rawQCOW2Path(parts)
+	rawUpload, rawBoot := rawUploadPath(parts), rawBootPath(parts)
 	volumeOp := volumeFileOperation(parts)
 	transfer := len(parts) >= 3 && parts[0] == "vms" && parts[2] == "transfer"
 	transferFile := (transfer && len(parts) == 4 && parts[3] == "file") || volumeOp == "file"
-	streamDownload := (qcow2 || transferFile) && r.Method == "GET"
-	streamUpload := (qcow2 && r.Method == "POST") || (transferFile && r.Method == "PUT")
+	streamDownload := (qcow2 || transferFile || rawBoot) && r.Method == "GET"
+	streamUpload := ((qcow2 || rawUpload) && r.Method == "POST") || (transferFile && r.Method == "PUT")
 	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && (parts[2] == "container-env" || parts[2] == "autostart" || parts[2] == "processes" || parts[2] == "delete-plan")
 	restoreCheck := len(parts) == 5 && parts[0] == "vms" && parts[4] == "restore-check"
-	if (r.Method != "GET" || qcow2 || vmEnvironment || transfer || volumeOp != "" || restoreCheck) && s.User.Role == "viewer" && r.Header.Get("X-Remu-Group-Mode") != "true" && !s.APIToken {
+	if (r.Method != "GET" || qcow2 || rawBoot || vmEnvironment || transfer || volumeOp != "" || restoreCheck) && s.User.Role == "viewer" && r.Header.Get("X-Remu-Group-Mode") != "true" && !s.APIToken {
 		groups := a.sessionGroups(r.Context(), s)
 		if groups == nil || !groups.Enabled {
 			fail(w, 403, "operator required")
@@ -1141,6 +1157,16 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	isoChunk := r.Method == "PUT" && len(parts) == 5 && parts[0] == "storage" && parts[1] == "iso" && parts[3] == "chunks"
 	if streamUpload {
 		limit := int64(qcow2UploadLimit)
+		if rawUpload {
+			limit = 128 << 30
+			if parts[5] != "disk" {
+				limit = 512 << 20
+			}
+			if r.ContentLength <= 0 || (parts[5] == "disk" && r.ContentLength%512 != 0) {
+				fail(w, 400, "invalid RAW upload size")
+				return
+			}
+		}
 		if transferFile {
 			limit = 128 << 30
 			if r.ContentLength < 0 {
@@ -1149,7 +1175,9 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 			}
 		}
 		if r.ContentLength > limit {
-			if transferFile {
+			if rawUpload {
+				fail(w, 413, "RAW upload too large")
+			} else if transferFile {
 				fail(w, 413, "file upload exceeds 128 GiB")
 			} else {
 				fail(w, 413, "QCOW2 upload exceeds 129 GiB")
@@ -1207,7 +1235,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	up.Path = "/v1/" + strings.Join(parts, "/")
 	up.RawQuery = r.URL.RawQuery
 	upstreamContext := r.Context()
-	if streamDownload || (transferFile && streamUpload) {
+	if streamDownload || (transferFile && streamUpload) || rawUpload {
 		var cancel context.CancelFunc
 		upstreamContext, cancel = context.WithCancel(upstreamContext)
 		defer cancel()
@@ -1287,7 +1315,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		}
 	}
 	client := a.client
-	if qcow2 || transferFile {
+	if qcow2 || transferFile || rawBoot || rawUpload {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(qcow2TransferTimeout))
 		transferClient := *client
 		transferClient.Timeout = qcow2TransferTimeout

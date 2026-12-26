@@ -35,6 +35,12 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`이다. CephFS 생성
 
 `POST /v1/storage/raw/{node}/{name}/qcow2`에 QCOW2 파일을 `application/octet-stream` 본문으로 전송하면 같은 이름의 새 희소 RAW 이미지가 생성되고 `201`과 RAW 메타데이터를 반환한다. 업로드는 최대 129 GiB이고, 가상 디스크 크기는 512바이트의 배수이면서 최대 128 GiB여야 한다. 독립형 비암호화 QCOW2 v2·v3의 현재 디스크 내용을 읽으며, 압축 클러스터(Deflate·Zstandard)와 확장 L2 항목을 처리한다. `GET`은 사용 중이지 않은 RAW 디스크를 희소 QCOW2 v3 첨부 파일로 반환한다. 이미 이름이 존재하거나 내보낼 디스크를 사용 중이면 `409`를 반환한다.
 
+`GET /v1/storage/raw/{node}`는 디스크와 부팅 파일을 함께 반환한다. `kind`는 `disk`, `kernel`, `initrd` 중 하나이며 `format`에는 감지한 파일 형식이 표시된다. 기존 부팅 파일은 등록 이름으로 종류를 추정하며 판별이 어려우면 `kind`가 `boot`다.
+
+`POST /v1/storage/raw/{node}/{name}/upload/{kind}`는 파일 하나를 `application/octet-stream` 본문으로 받는다. `Content-Length`를 지정해야 한다. `disk`는 512바이트 배수로 최대 128 GiB, `kernel`과 `initrd`는 각각 최대 512 MiB다. 성공 시 `201`과 파일 메타데이터를 반환한다. 부팅 파일은 SHA-256 해시 경로로 저장하며 같은 노드에 이미 등록한 내용이면 `409`를 반환한다.
+
+부팅 파일은 응답의 `name`을 사용해 `GET /v1/storage/raw/{node}/{name}/boot`로 다운로드하고 `DELETE`로 등록을 삭제한다. VM이 참조 중이면 삭제 요청은 `409`다. 등록을 삭제해도 부팅 캐시에서 공유하는 해시 파일은 유지한다. VM 설정에는 파일의 `path`를 `boot.kernel` 또는 `boot.initrd`로 지정한다.
+
 `GET /v1/storage/raw/{node}/qcow2/capabilities`는 노드가 QCOW2 전송을 지원하는지 `{"supported":true}` 또는 `{"supported":false}`로 반환한다. 파일을 전송하기 전에 호출할 수 있다.
 
 `POST /v1/storage/raw/{node}/{name}/overlay`는 대상 노드의 관리형 RAW 오버레이를 생성하고 `201`과 RAW 메타데이터를 반환한다. 같은 노드의 RAW를 원본으로 쓰려면 `{"source":{"type":"raw","name":"base"}}`를 보낸다. 완료된 스냅샷을 원본으로 쓰려면 `{"source":{"type":"snapshot","id":"snap-0123456789abcdef0123456789abcdef","node":"node-a"}}`를 보낸다. 스냅샷 디스크가 대상 노드에 없으면 먼저 전송한다. `size_bytes`를 생략하면 원본과 같은 용량을 사용한다. 지정 시 원본 용량부터 128 GiB까지 512바이트 배수로 입력한다. 스냅샷 아티팩트와 볼륨은 같은 파일시스템에 있어야 한다.

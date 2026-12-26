@@ -38,7 +38,7 @@ async function load() {
   if(values[0].status==='fulfilled')disks.value=values[0].value
   else error.value=values[0].reason.message
   if(values[1].status==='fulfilled')rbd.value=values[1].value
-  if(values[2].status==='fulfilled')raw.value=values[2].value
+  if(values[2].status==='fulfilled')raw.value=values[2].value.filter(item => !item.kind || item.kind === 'disk')
   agent.value=values[3]?.status==='fulfilled'?values[3].value:null
   session.value=values[4]?.status==='fulfilled'?values[4].value:null
   if(values[5]?.status==='fulfilled')ingresses.value=values[5].value

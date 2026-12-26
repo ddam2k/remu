@@ -14,6 +14,7 @@ import { useSnapshotDemand } from '../snapshotDemand'
 import { environmentRows, environmentValues } from '../containerEnv'
 import { architectures, architectureLabel, nodeArchitecture, supportsArchitecture, volumeArchitectureLabel } from '../architecture'
 import { cudaDevices, proxyLabel } from '../gpu'
+import { bootFiles, isRawDisk, rawFormat } from '../rawFiles'
 const router=useRouter(),route=useRoute(),nodes=ref([]),networks=ref([]),rbdImages=ref([]),shares=ref([]),isoImages=ref([]),error=ref(''),busy=ref(false),advanced=ref(false),raw=ref('')
 const dialog = ref(null)
 const step=ref(0),formRef=ref(null),dirty=ref(false),containerDialog=ref(null),choicesLoading=ref(false)
@@ -51,7 +52,7 @@ const groupQuota=ref(null)
 const targetNodes=computed(()=>nodes.value.filter(node=>node.placement_allowed!==false&&node.state==='ready'&&!node.network_only&&nodeArchitecture(node)===architecture.value))
 const sourceNodes=computed(()=>nodes.value.filter(node=>nodeArchitecture(node)===architecture.value))
 const rawSourceNode=computed(()=>nodes.value.find(node=>node.name===(sourceNode.value||targetNode.value)))
-const compatibleRawChoices=computed(()=>rawChoices.value.filter(image=>supportsArchitecture(image,'raw',architecture.value,rawSourceNode.value)))
+const compatibleRawChoices=computed(()=>rawChoices.value.filter(image=>isRawDisk(image)&&supportsArchitecture(image,'raw',architecture.value,rawSourceNode.value)))
 const compatibleRbd=computed(()=>rbdImages.value.filter(image=>supportsArchitecture(image,'rbd',architecture.value)))
 const selectedDataDisks=computed(()=>dataDisks.value.split('\n').map(value=>value.trim()).filter(Boolean))
 const availableDataDisks=computed(()=>compatibleRbd.value.filter(image=>image.uri!==disk.value&&!selectedDataDisks.value.includes(image.uri)))
@@ -69,8 +70,7 @@ watch(gpuDevices, devices => { if (devices.length) freePages.value = false })
 watch(dxgProxy, enabled => { if (enabled) freePages.value = false; else { dxgVramMaxMib.value=0; dxgVramFixedMib.value=0 } })
 const groupHeaders=()=>ownerGroup.value?{'X-Remu-View-Group':ownerGroup.value}:{}
 const availableToGroup=item=>!groupAccess.enabled||(ownerGroup.value?item.group_use===true:item.permissions?.use_resource===true)
-const artifacts = ref([])
-const compatibleArtifacts=computed(()=>artifacts.value.filter(item=>sourceNodes.value.some(node=>node.name===item.node)))
+const bootChoices = computed(() => rawChoices.value.filter(item => supportsArchitecture(item,'raw',architecture.value,rawSourceNode.value)))
 const fileTransfer = ref(false)
 const guestAgent = ref(false)
 const shareMountPath = ref('/mnt/remu-share')
@@ -226,12 +226,14 @@ function storageProblem(){
   if(sourceNode.value&&!sourceNodes.value.some(node=>node.name===sourceNode.value))return '부팅 파일 원본 노드의 아키텍처가 일치하지 않습니다.'
   if(source.value==='disk'){
     const managed=rawChoices.value.find(image=>image.path===disk.value)
+    if(managed&&!isRawDisk(managed))return '커널과 initrd는 직접 부팅 설정에서 선택하세요.'
     if(managed&&!supportsArchitecture(managed,'raw',architecture.value,rawSourceNode.value))return '선택한 RAW 디스크는 이 아키텍처에서 지원되지 않습니다.'
     if(disk.value.startsWith('rbd:')&&(arm64.value||rbdImages.value.some(image=>image.uri===disk.value&&!supportsArchitecture(image,'rbd',architecture.value))))return '선택한 RBD 디스크는 이 아키텍처에서 지원되지 않습니다.'
     if(selectedDataDisks.value.some(uri=>rbdImages.value.some(image=>image.uri===uri&&!supportsArchitecture(image,'rbd',architecture.value))))return '선택한 RBD 데이터 디스크는 이 아키텍처에서 지원되지 않습니다.'
+    if(!kernel.value&&(initrd.value||append.value))return 'initrd와 커널 인수를 사용하려면 커널을 선택하세요.'
     if(arm64.value&&!kernel.value&&!bootDisk.value)return 'ARM64 VM에 직접 부팅 커널 또는 UEFI RAW 디스크를 지정하세요.'
   }
-  if(mode.value==='existing'&&!bootDisk.value&&!(arm64.value&&kernel.value))return '기존 부트 디스크를 선택하거나 경로를 입력하세요.'
+  if(mode.value==='existing'&&!bootDisk.value&&!kernel.value)return '기존 부트 디스크를 선택하거나 경로를 입력하세요.'
   if(mode.value==='iso'&&!cdrom.value)return '설치 ISO를 선택하거나 경로를 입력하세요.'
   if(mode.value==='new'&&!creatingDisk.value)return '새 RAW 디스크 용량을 입력하세요.'
   if(mode.value==='overlay'&&!selectedBase.value)return '원본 RAW 디스크를 선택하세요.'
@@ -353,7 +355,7 @@ watch([overlayEnabled,targetNode,ownerGroup],async ([enabled,node])=>{
   try{
     const images=await remu(`storage/raw/${encodeURIComponent(node)}`,{headers:groupHeaders()})
     if(request!==baseRequest)return
-    overlayImages.value=images.filter(image=>availableToGroup(image)&&supportsArchitecture(image,'raw',architecture.value,nodes.value.find(item=>item.name===node)))
+    overlayImages.value=images.filter(image=>isRawDisk(image)&&availableToGroup(image)&&supportsArchitecture(image,'raw',architecture.value,nodes.value.find(item=>item.name===node)))
     overlayBase.value=overlayImages.value.find(image=>image.name===previous)?.name
       ?? overlayImages.value.find(image=>node===route.query.rawNode&&image.path===route.query.rawPath)?.name
       ?? ''
@@ -366,9 +368,9 @@ async function loadChoices(){
   groupQuota.value=null
   choicesLoading.value=true
   try{
-  const [nodeList,lanList,storage,registered,quota]=await Promise.all([
+  const [nodeList,lanList,storage,quota]=await Promise.all([
     remu('nodes',{headers}),remu('networks',{headers}),Promise.allSettled(['storage/rbd','storage/cephfs','storage/iso'].map(path=>remu(path,{headers}))),
-    groupAccess.enabled?request('/resources/artifacts',{headers}):[],ownerGroup.value?request(`/groups/${encodeURIComponent(ownerGroup.value)}/quota`):null
+    ownerGroup.value?request(`/groups/${encodeURIComponent(ownerGroup.value)}/quota`):null
   ])
   if(generation!==choiceRequest)return
   nodes.value=nodeList;networks.value=lanList.filter(availableToGroup);groupQuota.value=quota
@@ -378,7 +380,6 @@ async function loadChoices(){
   if(storage[1].status==='fulfilled')shares.value=storage[1].value
   if(storage[2].status==='fulfilled')isoImages.value=storage[2].value
   rbdImages.value=rbdImages.value.filter(availableToGroup);shares.value=shares.value.filter(availableToGroup);isoImages.value=isoImages.value.filter(availableToGroup)
-  artifacts.value=registered.filter(availableToGroup)
   if(groupAccess.enabled&&!shares.value.some(item=>item.export===shareExport.value))shareExport.value=shares.value[0]?.export||''
   }finally{if(generation===choiceRequest)choicesLoading.value=false}
 }
@@ -396,10 +397,15 @@ watch([sourceNode,targetNode,ownerGroup,architecture],async([sourceNodeValue,tar
 })
 onMounted(async()=>{try{
   await loadChoices()
-  if(route.query.rawPath){
+  if(route.query.rawPath||route.query.kernel||route.query.initrd){
     const node=nodes.value.find(item=>item.name===route.query.rawNode)
     architecture.value=nodeArchitecture(node)||'x86_64'
-    disk.value=String(route.query.rawPath);targetNode.value=String(route.query.rawNode||'')
+    disk.value=String(route.query.rawPath||'');targetNode.value=String(route.query.rawNode||'')
+    if(route.query.kernel||route.query.initrd){
+      await nextTick()
+      kernel.value=String(route.query.kernel||'')
+      initrd.value=String(route.query.initrd||'')
+    }
   }
   if(route.query.isoPath){cdrom.value=String(route.query.isoPath);order.value='cdrom'}
   if(route.query.bootRbd)disk.value=String(route.query.bootRbd)
@@ -419,7 +425,7 @@ watch([sourceNode, targetNode, disk, ownerGroup, usingOverlay], async ([source, 
   onCleanup(() => controller.abort())
   try {
     const images = await remu(`storage/raw/${encodeURIComponent(node)}`, { headers:groupHeaders(), signal:controller.signal })
-    if (!controller.signal.aborted) copiedDiskSize.value = images.find(image => image.path === path)?.size_bytes ?? artifacts.value.find(item => item.path === path)?.size_bytes ?? null
+    if (!controller.signal.aborted) copiedDiskSize.value = images.find(image => image.path === path)?.size_bytes ?? null
   } catch { /* The node may be unavailable during preview. */ }
 })
 const requestedInstances = computed(() => !advanced.value && usingMemoryClone.value ? (Number(cloneCount.value) || 1) : 1)
@@ -562,7 +568,7 @@ async function submit(){
       <button type="button" class="icon-button" aria-label="닫기" :disabled="busy" @click="close">×</button>
     </div>
     <p v-if="error" class="error-banner creation-error" role="alert">{{error}}</p>
-    <div class="wizard-steps" aria-label="VM 생성 단계"><button v-for="(label,index) in steps" :key="label" class="wizard-step" :class="{active:step===index,complete:index<step}" :aria-current="step===index?'step':undefined" :disabled="busy" type="button" @click="goStep(index)"><span>{{index+1}}</span>{{label}}</button></div><form ref="formRef" class="form-layout" novalidate @input.capture="markDirty" @change.capture="markDirty" @submit.prevent="submit"><datalist id="boot-artifacts"><option v-for="item in compatibleArtifacts" :key="item.id" :value="item.path">{{item.display_name}} ({{item.node}})</option></datalist>
+    <div class="wizard-steps" aria-label="VM 생성 단계"><button v-for="(label,index) in steps" :key="label" class="wizard-step" :class="{active:step===index,complete:index<step}" :aria-current="step===index?'step':undefined" :disabled="busy" type="button" @click="goStep(index)"><span>{{index+1}}</span>{{label}}</button></div><form ref="formRef" class="form-layout" novalidate @input.capture="markDirty" @change.capture="markDirty" @submit.prevent="submit"><datalist id="raw-seeds"><option v-for="item in bootFiles(bootChoices,'seed')" :key="item.name" :value="item.path">{{item.display_name}} · {{item.node}}</option></datalist>
       <div class="form-main">
         <section v-if="groupAccess.enabled" v-show="step===0" data-step="0" class="panel padded"><h2>소유권 및 공개 범위</h2><div class="field-grid"><label>소유 그룹<select v-model="ownerGroup" required :disabled="busy"><option value="">그룹 선택</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label><label>공개 범위<select v-model="visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label></div><QuotaSummary :quota="groupQuota" :requested="requestedQuota"/><PublicationPreview :name="previewName" :visibility="visibility"/></section>
         <section v-show="step===0" data-step="0" class="panel padded">
@@ -604,17 +610,40 @@ async function submit(){
             </template>
             <template v-if="!overlayEnabled&&!creatingDisk">
                <label>부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in sourceNodes" :key="n.name" :value="n.name">{{n.name}} · {{architectureLabel(nodeArchitecture(n))}}</option></select></label>
-               <label>관리형 RAW 부트 디스크<select v-model="disk" :disabled="!compatibleRawChoices.length"><option value="">직접 입력 / 선택 안 함</option><option v-for="image in compatibleRawChoices" :key="image.name" :value="image.path">{{image.name}} · {{bytes(image.size_bytes)}} · {{volumeArchitectureLabel(image,'raw',rawSourceNode)}}</option></select><small v-if="rawSourceNode&&!compatibleRawChoices.length">이 아키텍처에서 선택할 수 있는 RAW 디스크가 없습니다.</small></label>
+               <label>관리형 RAW 부트 디스크<select v-model="disk" :disabled="!compatibleRawChoices.length"><option value="">직접 입력 / 선택 안 함</option><option v-for="image in compatibleRawChoices" :key="image.name" :value="image.path">{{image.display_name||image.name}} · {{bytes(image.size_bytes)}} · {{volumeArchitectureLabel(image,'raw',rawSourceNode)}}</option></select><small v-if="rawSourceNode&&!compatibleRawChoices.length">이 아키텍처에서 선택할 수 있는 RAW 디스크가 없습니다.</small></label>
                <p v-if="rawChoicesError" class="muted wide">RAW 목록 조회 실패 · {{rawChoicesError}}</p>
              </template>
              <label v-if="!overlayEnabled&&!creatingDisk">{{arm64?'RAW 부트 디스크 경로':'부트 디스크 경로 또는 RBD URI'}}<input v-model="disk" :placeholder="arm64?'/var/lib/remu/volumes/arm64.raw':'/srv/remu/alpine.img 또는 rbd:pool/image'"></label>
             <label v-if="!arm64&&!overlayEnabled&&!creatingDisk">관리형 RBD 부트 이미지<select v-model="disk"><option value="">직접 입력 / 선택 안 함</option><option v-for="image in compatibleRbd" :key="image.uri" :value="image.uri">{{image.name}} · {{(image.size_bytes/1073741824).toFixed(1)}} GiB · {{volumeArchitectureLabel(image,'rbd')}}</option></select></label>
+            <details class="wide advanced-fields" :open="!!kernel || !!initrd">
+              <summary>커널 및 initrd 직접 부팅</summary>
+              <div class="field-grid">
+                <label>커널
+                  <select v-model="kernel">
+                    <option value="">선택 안 함</option>
+                    <option v-if="kernel && !bootFiles(bootChoices,'kernel').some(item=>item.path===kernel)" :value="kernel">{{kernel}}</option>
+                    <option v-for="item in bootFiles(bootChoices,'kernel')" :key="item.name" :value="item.path">{{item.display_name||item.name}} · {{rawFormat(item)}}</option>
+                  </select>
+                  <input v-if="!groupAccess.enabled" v-model.trim="kernel" placeholder="커널 경로 직접 입력">
+                </label>
+                <label>initrd
+                  <select v-model="initrd">
+                    <option value="">선택 안 함</option>
+                    <option v-if="initrd && !bootFiles(bootChoices,'initrd').some(item=>item.path===initrd)" :value="initrd">{{initrd}}</option>
+                    <option v-for="item in bootFiles(bootChoices,'initrd')" :key="item.name" :value="item.path">{{item.display_name||item.name}} · {{rawFormat(item)}}</option>
+                  </select>
+                  <input v-if="!groupAccess.enabled" v-model.trim="initrd" placeholder="initrd 경로 직접 입력">
+                </label>
+                <label class="wide">커널 인수<input v-model="append" placeholder="직접 커널 부팅에서만 사용"></label>
+              </div>
+              <small v-if="!rawSourceNode">배치 노드 또는 부팅 파일 원본 노드를 선택하세요.</small>
+            </details>
             <label v-if="!usingOverlay">새 RAW 디스크 용량 (GiB)<input v-model.number="createDisk" type="number" min="0" max="128"></label>
             <label v-if="creatingDisk" class="wide">새 RAW 디스크 경로<input v-model.trim="newDiskPath" :placeholder="suggestedDiskPath"><small>비워두면 {{suggestedDiskPath}}에 생성합니다.</small></label>
             <template v-if="!arm64">
               <label>CD-ROM ISO 경로<input v-model="cdrom" placeholder="/var/lib/remu/iso/installer.iso"></label>
               <label>공유 ISO<select v-model="cdrom"><option value="">없음 / 직접 입력</option><option v-for="image in compatibleIso" :key="image.name" :value="image.path">{{image.name}} · {{(image.size_bytes/1048576).toFixed(1)}} MiB · {{volumeArchitectureLabel(image,'iso')}}</option></select></label>
-              <label>Seed 이미지<input v-model="seed" list="boot-artifacts" placeholder="/srv/remu/seed.iso" :disabled="cloudInitEnabled"></label>
+              <label>Seed 이미지<input v-model="seed" list="raw-seeds" placeholder="/srv/remu/seed.iso" :disabled="cloudInitEnabled"></label>
               <label v-if="!usingOverlay" class="wide">RBD 데이터 디스크 URI (줄마다 하나, 최대 7개)<textarea v-model="dataDisks" rows="2" placeholder="rbd:remu-vm/data-1"></textarea></label>
               <label v-if="!usingOverlay">관리형 RBD 데이터 디스크<select :disabled="!availableDataDisks.length||selectedDataDisks.length>=7" @change="addDataDisk"><option value="">데이터 디스크 추가</option><option v-for="image in availableDataDisks" :key="image.uri" :value="image.uri">{{image.name}} · {{bytes(image.size_bytes)}} · {{volumeArchitectureLabel(image,'rbd')}}</option></select></label>
               <p class="muted wide">CD-ROM에서 설치하려면 부팅 순서를 CD-ROM으로 지정합니다.</p>
@@ -720,8 +749,6 @@ async function submit(){
                 <label v-if="!arm64">디스크 컨트롤러<select v-model="diskController"><option value="virtio-blk">VirtIO 블록</option><option value="ide">IDE</option></select></label>
                 <label v-if="!arm64">부팅 순서<select v-model="order"><option value="disk">디스크</option><option value="cdrom">CD-ROM</option></select></label>
                 <label v-if="!arm64">NIC<select v-model="nic"><option value="virtio-net">VirtIO 네트워크</option><option value="rtl8139">RTL8139</option></select></label>
-                <label>직접 부팅 커널<input v-model="kernel" list="boot-artifacts" placeholder="선택 사항"></label><label>initrd<input v-model="initrd" list="boot-artifacts" placeholder="선택 사항"></label>
-                <label class="wide">커널 인수<input v-model="append" placeholder="직접 커널 부팅에서만 사용"></label>
               </div>
               <div class="checks"><template v-if="!arm64"><label><input v-model="serialLog" type="checkbox"> 추가 시리얼 로그 (ttyS1)</label><label v-if="!usingOverlay"><input v-model="fastBoot" type="checkbox"> 빠른 부팅</label><label><input v-model="freePages" type="checkbox" :disabled="gpuDevices.length || dxgProxy"> 빈 페이지 회수</label><label><input v-model="memoryStats" type="checkbox"> 메모리 통계</label><label><input v-model="debugFirmware" type="checkbox"> 펌웨어 디버그</label><label><input v-model="fileTransfer" type="checkbox"> 로컬 파일 전송 장치 (스냅샷 제한)</label></template><label><input v-model="guestAgent" type="checkbox"> Guest Agent · 프로세스 조회{{arm64?' 및 메모리 계측':' 및 디스크 핫플러그'}} (스냅샷 제한)</label></div>
             </details>

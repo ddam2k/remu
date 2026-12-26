@@ -145,7 +145,7 @@ pub(crate) fn disk_artifact(path: &str) -> Option<&str> {
         .then_some(hash)
 }
 
-fn root(app: &App) -> Result<PathBuf> {
+pub(super) fn root(app: &App) -> Result<PathBuf> {
     let root = app.0.store.root.join("artifacts");
     fs::create_dir_all(&root)?;
     Ok(root)
@@ -317,7 +317,7 @@ fn import_file(root: &Path, source: &str, expected_size: Option<u64>) -> Result<
     import_open_file(root, source, expected_size)
 }
 
-fn import_open_file(root: &Path, source: File, expected_size: Option<u64>) -> Result<Artifact> {
+pub(super) fn import_open_file(root: &Path, source: File, expected_size: Option<u64>) -> Result<Artifact> {
     let original = source.metadata()?;
     ensure!(
         original.is_file() && original.len() <= MAX_DISK,

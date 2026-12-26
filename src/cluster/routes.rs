@@ -33,6 +33,7 @@ mod ingress;
 pub(super) mod hotplug;
 pub(super) mod inventory_cache;
 mod raw_qcow2;
+mod raw_upload;
 mod storage_attachments;
 mod transfer;
 mod volume_files;
@@ -167,6 +168,8 @@ pub(super) fn router(controller: Controller) -> Router {
             get(volume_files::raw),
         )
         .route("/v1/storage/raw/{node}/{name}/files", get(volume_files::raw))
+        .route("/v1/storage/raw/{node}/{name}/upload/{kind}", axum::routing::post(raw_upload::upload))
+        .route("/v1/storage/raw/{node}/{name}/boot", get(access::raw_boot::download).delete(access::raw_boot::remove))
         .route(
             "/v1/storage/raw/{node}/{name}/file",
             get(volume_files::raw)

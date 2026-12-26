@@ -79,7 +79,8 @@ test('VM creation uses the selected group and node only after confirmation', asy
 test('disk resize uses the actual RAW name and refuses shrinking', async t => {
   const disk = {name:'disk1', display_name:'cache', size_bytes:20 * 2**30}
   const command = {action:'disk.resize', node:'host1', kind:'raw', name:'cache', size_gib:10}
-  const calls = mockAPI(t, command, {'/api/remu/storage/raw/host1': [disk]})
+  const kernel = {name:'boot1', display_name:'cache', kind:'kernel', format:'bzImage'}
+  const calls = mockAPI(t, command, {'/api/remu/storage/raw/host1': [kernel, disk]})
   await assert.rejects(planRequest('cache 확장'), /큰 최종 용량/)
   command.size_gib = 30
   const plan = await planRequest('cache 확장')

@@ -455,6 +455,17 @@ impl Controller {
                     ADD COLUMN saved_autoscale jsonb;").await?;
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(32)", &[]).await?;
         }
+        if version < 33 {
+            tx.batch_execute("CREATE TABLE remu_cluster_raw_boot (
+                cluster text NOT NULL REFERENCES remu_cluster(name) ON DELETE CASCADE,
+                node text NOT NULL, id text NOT NULL, name text NOT NULL,
+                kind text NOT NULL CHECK (kind IN ('kernel','initrd')), format text NOT NULL,
+                path text NOT NULL, size_bytes bigint NOT NULL CHECK (size_bytes>0),
+                grouped boolean NOT NULL,
+                PRIMARY KEY(cluster,node,id), UNIQUE(cluster,node,path));
+                CREATE UNIQUE INDEX remu_raw_boot_name ON remu_cluster_raw_boot(cluster,node,name) WHERE NOT grouped;").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(33)", &[]).await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],

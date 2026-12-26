@@ -21,12 +21,15 @@ use std::{
 };
 
 mod qcow2;
+mod upload;
 pub(crate) mod archive;
 
 #[derive(Serialize)]
 struct RawImage {
     name: String,
     path: String,
+    kind: &'static str,
+    format: &'static str,
     supported_architectures: Vec<crate::api::Architecture>,
     size_bytes: u64,
     allocated_bytes: u64,
@@ -69,6 +72,8 @@ pub(super) fn routes() -> Router<App> {
         )
         .route("/v1/node/storage/raw/{name}/volumes", get(volume_files))
         .route("/v1/node/storage/raw/{name}/files", get(volume_files))
+        .route("/v1/node/storage/raw/{name}/upload/{kind}", axum::routing::put(upload::store))
+        .route("/v1/node/storage/boot/{hash}", get(upload::download))
         .route(
             "/v1/node/storage/raw/{name}/file",
             get(volume_files).put(volume_files).delete(volume_files),
@@ -323,6 +328,8 @@ fn describe(path: &FsPath, name: String) -> Http<RawImage> {
         let overlay = disk::overlay::info(path).map_err(|error| conflict(&format!("{error:#}")))?;
         return Ok(RawImage {
             name,
+            kind: "disk",
+            format: "RAW overlay",
             path: path.to_string_lossy().into_owned(),
             supported_architectures: if cfg!(target_arch = "x86_64") {
                 vec![crate::api::Architecture::X86_64]
@@ -344,6 +351,8 @@ fn describe(path: &FsPath, name: String) -> Http<RawImage> {
     }
     Ok(RawImage {
         name,
+        kind: "disk",
+        format: "RAW",
         path: path.to_string_lossy().into_owned(),
         supported_architectures: vec![crate::api::Architecture::native()],
         size_bytes: meta.len(),

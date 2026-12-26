@@ -109,7 +109,6 @@ async function execute() {
             <button class="button small" :disabled="busy" @click="text = queries.storage">스토리지 현황</button>
             <button class="button small" :disabled="busy" @click="text = '공유 폴더 목록'">공유 폴더</button>
             <button class="button small" :disabled="busy" @click="text = 'ISO 목록'">ISO</button>
-            <button v-if="groupAccess.enabled" class="button small" :disabled="busy" @click="text = '부팅 아티팩트 목록'">부팅 아티팩트</button>
           </template>
           <button v-else-if="queries[key]" class="button small" :disabled="busy" @click="text = queries[key]">{{ label }}</button>
         </template>

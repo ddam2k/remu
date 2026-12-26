@@ -97,8 +97,17 @@ pub(super) async fn import(
 
 async fn receive(
     body: Body,
+    destination: Option<&mut File>,
+    expected: Option<&str>,
+) -> Http<()> {
+    receive_sparse(body, destination, expected, MAX_UPLOAD).await
+}
+
+pub(super) async fn receive_sparse(
+    body: Body,
     mut destination: Option<&mut File>,
     expected: Option<&str>,
+    limit: u64,
 ) -> Http<()> {
     let mut stream = body.into_data_stream();
     let mut received = 0;
@@ -112,10 +121,10 @@ async fn receive(
             digest.update(&chunk);
         }
         received += chunk.len() as u64;
-        if received > MAX_UPLOAD {
+        if received > limit {
             return Err(ApiError(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "QCOW2 upload exceeds 129 GiB".into(),
+                "upload exceeds allowed length".into(),
             ));
         }
         if let Some(file) = &mut destination {

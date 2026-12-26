@@ -3,6 +3,7 @@ import EditorDialog from './EditorDialog.vue'
 import { computed, ref, watch, onMounted, toRaw } from 'vue'
 import { auth, groupAccess, remu } from '../api'
 import GpuFields from './GpuFields.vue'
+import { bootFiles, rawFormat } from '../rawFiles'
 
 const props = defineProps({ id: String, node: String, stopped: Boolean, unreachable: Boolean, busy: Boolean, section: String })
 const emit = defineEmits(['busy', 'saved'])
@@ -15,6 +16,7 @@ const loading = ref(false)
 const shares = ref([])
 const networks = ref([])
 const nodeGpus = ref([])
+const bootChoices = ref([])
 const nodeDxg = ref(false)
 const nodeCuda = ref(false)
 const arm64 = ref(false)
@@ -91,6 +93,18 @@ async function save() {
 }
 
 watch(() => [props.id, props.stopped], load, { immediate: true })
+watch(() => [props.node, props.stopped, groupAccess.selected], async ([node, stopped], _, onCleanup) => {
+  bootChoices.value = []
+  if (!node || !stopped) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  try {
+    const images = await remu('storage/raw/' + encodeURIComponent(node), { signal: controller.signal })
+    if (!controller.signal.aborted) bootChoices.value = images.filter(item => !groupAccess.enabled || item.permissions?.use_resource)
+  } catch {
+    // Preserve the current settings if the node is offline.
+  }
+}, { immediate: true })
 watch(() => [props.node, props.stopped], async ([node], _, onCleanup) => {
   nodeGpus.value = []
   nodeDxg.value = false
@@ -219,8 +233,10 @@ onMounted(async () => {
             <summary>커널 및 펌웨어 고급 설정</summary>
             <div class="field-grid">
               <label>사용자 정의 BIOS<input v-model.trim="form.boot.bios"></label>
-              <label>직접 부팅 커널<input v-model.trim="form.boot.kernel"></label>
-              <label>initrd<input v-model.trim="form.boot.initrd"></label>
+              <label>직접 부팅 커널<input v-model.trim="form.boot.kernel" list="vm-kernels"></label>
+              <label>initrd<input v-model.trim="form.boot.initrd" list="vm-initrds"></label>
+              <datalist id="vm-kernels"><option v-for="item in bootFiles(bootChoices,'kernel')" :key="item.name" :value="item.path">{{item.display_name}} · {{rawFormat(item)}}</option></datalist>
+              <datalist id="vm-initrds"><option v-for="item in bootFiles(bootChoices,'initrd')" :key="item.name" :value="item.path">{{item.display_name}} · {{rawFormat(item)}}</option></datalist>
               <label class="wide">커널 인수<input v-model="form.boot.append"></label>
             </div>
             <label class="inline-check"><input v-model="form.boot.debug_firmware" type="checkbox"> 펌웨어 디버그</label>

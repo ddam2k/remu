@@ -25,13 +25,12 @@ const resources = {
   share: ['storage/cephfs', item => `${item.export || item.name} · ${item.quota_bytes ? gib(item.quota_bytes) : '한도 미지정'}`],
   iso: ['storage/iso', item => gib(item.size_bytes)],
   snapshot: ['snapshots', item => `${item.vm_name || item.vm_id} · ${state(item)} · ${gib(item.stored_bytes)}`],
-  artifact: ['/resources/artifacts', item => `${item.node} · ${gib(item.size_bytes)}`],
   user: ['/users', item => `${item.display_name || item.username} · ${item.role} · ${item.active ? '활성' : '비활성'}`],
   ssh: ['/ssh-keys', item => `${item.key_type} · ${item.fingerprint}`],
   token: ['/auth/tokens', item => `만료 ${new Date(item.expires_at * 1000).toLocaleString('ko-KR')}`],
   catalog: ['/catalog/resources', item => `${item.kind} · ${item.public_use ? '조회 + 사용' : '조회'}`],
 }
-const submenus = { share:'공유 폴더', iso:'ISO', artifact:'부팅 아티팩트', certificate:'TLS 인증서' }
+const submenus = { share:'공유 폴더', iso:'ISO', certificate:'TLS 인증서' }
 
 export function findOne(items, name) {
   const matches = items.filter(item => [item.id, item.name, item.display_name, item.username].includes(name))
@@ -45,7 +44,8 @@ function linkFor(key, name) {
   const [path, search] = url.split('?')
   const query = Object.fromEntries(new URLSearchParams(search))
   if (key === 'share') query.kind = 'cephfs'
-  if (key === 'iso' || key === 'artifact') query.kind = key
+  if (key === 'iso') query.kind = key
+  if (key === 'artifact') query.kind = 'raw'
   if (key === 'certificate') query.kind = 'certificate'
   if (name && ['node','vm','router','forward','service','network'].includes(key)) {
     return { path: path + '/' + id(name), query }
@@ -92,9 +92,14 @@ async function menuRows(cmd) {
     const summary = await read('cluster/status')
     return [['전체 디스크 여유', gib(summary.available?.disk_bytes)], ['Ceph 여유', gib(summary.ceph?.available_bytes)]]
   }
+  if (menu === 'artifact') {
+    const nodes = (await read('nodes')).filter(node => node.state === 'ready' && !node.network_only)
+    const results = await Promise.all(nodes.map(node => read('storage/raw/' + id(node.name))))
+    return results.flat().filter(item => item.kind && item.kind !== 'disk' && (!name || titleOf(item) === name))
+      .map(item => [titleOf(item), `${item.node} · ${item.format} · ${gib(item.size_bytes)}`])
+  }
   const [path, describe] = resources[menu]
-  const items = menu === 'artifact' ? await request(path, {headers: groupAccess.selected ? {'X-Remu-View-Group':groupAccess.selected} : {}})
-    : await (path.startsWith('/') ? settings(path) : read(path))
+  const items = await (path.startsWith('/') ? settings(path) : read(path))
   const selected = !name ? items : menu === 'snapshot'
     ? items.filter(item => [item.vm_id,item.vm_name,item.id].includes(name)) : [findOne(items, name)]
   return selected.map(item => [menu === 'user' ? item.username : titleOf(item), describe(item)])

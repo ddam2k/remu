@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use tokio_postgres::GenericClient;
 
 mod idempotency;
+pub(super) mod raw_boot;
 pub(in crate::cluster) mod operations;
 
 pub(in crate::cluster) async fn reconcile_operations(
@@ -703,6 +704,10 @@ async fn artifact_unregister(
     State(controller): State<Controller>,
     Path(id): Path<String>,
 ) -> Http<StatusCode> {
+    unregister_boot(&controller, &id, None).await
+}
+
+async fn unregister_boot(controller: &Controller, id: &str, node: Option<&str>) -> Http<StatusCode> {
     let context = ctx()?;
     let mut slot = controller.db().await.map_err(internal)?;
     let tx = slot
@@ -716,6 +721,9 @@ async fn artifact_unregister(
         .await
         .map_err(internal)?
         .ok_or_else(|| missing("boot artifact not found"))?;
+    if node.is_some() && node != item.node.as_deref() {
+        return Err(missing("RAW boot file not found"));
+    }
     require(
         rights(&tx, &controller.0.name, &context, &item)
             .await
@@ -1835,6 +1843,12 @@ pub(in crate::cluster) async fn release_resource(
     kind: &str,
     key: &str,
 ) -> anyhow::Result<()> {
+    if kind == "artifact" {
+        client.execute(
+            "DELETE FROM remu_cluster_raw_boot WHERE cluster=$1 AND id=$2 AND grouped",
+            &[&cluster, &key],
+        ).await?;
+    }
     client
         .execute(
             "DELETE FROM remu_access_resource WHERE cluster=$1 AND kind=$2 AND resource_key=$3",
@@ -2988,7 +3002,7 @@ fn decorate(value: &mut Value, item: &Resource, rights: Rights, restricted: bool
             object.retain(|key, _| {
                 matches!(
                     key.as_str(),
-                    "id" | "name"
+                    "id" | "name" | "format"
                         | "state"
                         | "cpus"
                         | "memory_mib"
@@ -3352,9 +3366,9 @@ async fn guard(
     {
         return Ok(next.run(request).await);
     }
-    if !context.enabled {
-        if context.actor.viewer
+    if !context.enabled && context.actor.viewer
             && (request.method() != Method::GET
+                || (path.ends_with("/boot") && parts.get(0..2) == Some(&["storage", "raw"]))
                 || path.ends_with("/restore-check")
                 || path.ends_with("/delete-plan")
                 || path.ends_with("/qcow2")
@@ -3363,12 +3377,18 @@ async fn guard(
                 || path.ends_with("/autostart")
                 || (parts.first() == Some(&"vms") && parts.get(2) == Some(&"processes"))
                 || parts.get(2) == Some(&"transfer"))
-        {
-            return Err(forbidden("operator required"));
-        }
-        return Ok(next.run(request).await);
+    {
+        return Err(forbidden("operator required"));
     }
     let method = request.method().clone();
+    if let ["storage", "raw", node] = parts.as_slice()
+        && method == Method::GET
+    {
+        return raw_boot::collection(controller, context, node, next.run(request).await).await;
+    }
+    if !context.enabled || matches!(parts.as_slice(), ["storage", "raw", _, _, "boot"] | ["storage", "raw", _, _, "upload", "kernel" | "initrd"]) {
+        return Ok(next.run(request).await);
+    }
     if parts[0] == "nodes" && method == Method::GET {
         let allowed = eligible_for_context(controller, context).await?;
         let mut visible = allowed.clone();
@@ -3713,7 +3733,8 @@ async fn guard(
     if kind == "raw"
         && method == Method::POST
         && nested
-        && matches!(parts.last(), Some(&"overlay" | &"docker" | &"qcow2"))
+        && (matches!(parts.last(), Some(&"overlay" | &"docker" | &"qcow2"))
+            || parts.get(4..) == Some(&["upload", "disk"]))
     {
         if context.group.is_none() && context.actor.id == "system" {
             return Ok(next.run(request).await);
@@ -4229,7 +4250,10 @@ async fn create_raw_variant(
     let (request_parts, body) = request.into_parts();
     let action = parts[4];
     let mut dependencies = vec![];
-    let (size, payload, stream) = if action == "qcow2" {
+    let (size, payload, stream) = if action == "upload" {
+        let size = raw_upload::length(&request_parts.headers, "disk")?;
+        (size as i64, None, Some(body))
+    } else if action == "qcow2" {
         let length = request_parts
             .headers
             .get(header::CONTENT_LENGTH)
@@ -4411,6 +4435,7 @@ async fn create_raw_variant(
             )
             .await
         }
+        "upload" => raw_upload::disk(controller, &node, &backend, request_parts.headers, stream.unwrap()).await,
         "qcow2" => {
             raw_qcow2::import(
                 State(controller.clone()),

@@ -393,6 +393,9 @@ pub(super) async fn reconcile_one(
         return Ok(());
     }
     if operation == "create" && kind == "artifact" && item.reference.is_none() {
+        if detail["raw_upload"] == true {
+            return abandon_artifact(controller, &item).await;
+        }
         let path = detail["path"]
             .as_str()
             .ok_or_else(|| bad("artifact source missing"))?;

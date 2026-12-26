@@ -2,6 +2,7 @@ import { canCreate, canResource, groupAccess, groupName, ownershipHeaders, remu,
 import { nodeArchitecture, supportsArchitecture } from './architecture.js'
 import { canVMAction, vmActionLabels, vmStateLabel } from './vmOperations.js'
 import { findOne, menuPlan } from './assistantMenus.js'
+import { isRawDisk } from './rawFiles.js'
 
 const gib = 2 ** 30
 const encode = encodeURIComponent
@@ -59,7 +60,7 @@ async function diskPlan(cmd) {
   if (!rbd && !cmd.node) throw new Error('RAW 디스크의 노드 이름 또는 RBD를 입력하세요.')
   const collection = rbd ? 'storage/rbd' : 'storage/raw/' + encode(cmd.node)
   const location = rbd ? 'RBD' : 'RAW · ' + cmd.node
-  const disks = await read(collection)
+  const disks = (await read(collection)).filter(isRawDisk)
   const row = disk => [nameOf(disk), `${location} · ${disk.size_bytes / gib} GiB`]
   if (cmd.action === 'disk.list') {
     return result(cmd.node ? 'RAW 디스크' : 'RBD 디스크', disks.map(row))
@@ -100,7 +101,7 @@ async function creation(cmd) {
       if (architecture === 'aarch64' && cmd.cpus > 8) throw new Error('ARM64 VM은 최대 8 vCPU까지 지원합니다.')
       let disk
       if (cmd.boot_disk) {
-        const image = findOne(await read('storage/raw/' + encode(node.name)), cmd.boot_disk)
+        const image = findOne((await read('storage/raw/' + encode(node.name))).filter(isRawDisk), cmd.boot_disk)
         if (!image.path || !canResource(image, 'use_resource') || !supportsArchitecture(image, 'raw', architecture, node)) {
           throw new Error('선택한 노드에서 사용할 수 있는 RAW 부팅 디스크를 지정하세요.')
         }

@@ -1,15 +1,15 @@
 <script setup>
 import EditorDialog from '../components/EditorDialog.vue'
 import { inject, computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { auth, remu, request, cachedRemu, cachedRequest, groupAccess, canCreate, canResource, resourceLabel, matchesOwnership } from '../api'
+import { remu, request, cachedRemu, groupAccess, canCreate, canResource, resourceLabel, matchesOwnership } from '../api'
 import { isoUpload, isoUploadBusy, uploadIso } from '../isoUpload'
 import { qcow2Import, qcow2ImportBusy, startQCOW2Import, qcow2ImportBytes } from '../qcow2Import'
-import { bytes } from '../vmMetrics'
 import { architectureLabel, nodeArchitecture, supportsArchitecture, volumeArchitectureLabel } from '../architecture'
 import { containerJobs, submitContainerJob } from '../containerJobs'
 import StorageVMs from '../components/StorageVMs.vue'
 import VolumeFiles from '../components/VolumeFiles.vue'
-import { volumeBusy } from '../volumeFiles'
+import { fileSize, volumeBusy } from '../volumeFiles'
+import { isRawDisk, rawFormat, rawUpload, uploadRawFiles } from '../rawFiles'
 import ResourceShare from '../components/ResourceShare.vue'
 import QuotaSummary from '../components/QuotaSummary.vue'
 import PublicationPreview from '../components/PublicationPreview.vue'
@@ -32,47 +32,17 @@ const attachments = ref(cachedRemu('storage/attachments')??[]), attachmentError 
 let attachmentTimer, attachmentRequest
 let inventoryRound=0,rawRound=0
 const listRounds={}
-const tab = ref(['raw','rbd','cephfs','iso','artifact'].includes(route.value.query.kind)?route.value.query.kind:'raw')
-watch(()=>route.value.query.kind,kind=>{if(['raw','rbd','cephfs','iso','artifact'].includes(kind))tab.value=kind;else if(!kind)tab.value='raw'})
+const tab = ref(['raw','rbd','cephfs','iso'].includes(route.value.query.kind)?route.value.query.kind:'raw')
+watch(()=>route.value.query.kind,kind=>{if(['raw','rbd','cephfs','iso'].includes(kind))tab.value=kind;else tab.value='raw'})
 watch(()=>route.value.query.node,value=>{if(value)node.value=String(value)})
 const search=computed({get:()=>String(route.value.query.q||''),set:value=>router.replace({query:{...route.value.query,q:value||undefined}})})
 const visibleItems=(items,kind)=>items.filter(item=>(route.value.query.vm||matchesOwnership(item))&&
-  (!route.value.query.resource||item.id===route.value.query.resource||item.name===route.value.query.resource||`${node.value}/${item.name}`===route.value.query.resource)&&
+  (!route.value.query.resource||item.id===route.value.query.resource||item.name===route.value.query.resource||item.display_name===route.value.query.resource||`${node.value}/${item.name}`===route.value.query.resource)&&
   (!route.value.query.vm||attachedVMs(kind,kind==='rbd'?item.uri:kind==='cephfs'?item.export:item.path)?.some(attachment=>attachment.vm_id===route.value.query.vm))&&
-  [item.display_name,item.name,item.path,item.uri,item.export].some(value=>String(value||'').toLowerCase().includes(search.value.toLowerCase())))
-const storageTabs = computed(()=>[['raw', 'RAW'], ['rbd', 'RBD'], ['cephfs', 'CephFS'], ['iso', 'ISO'], ...(groupAccess.enabled?[['artifact','부팅 아티팩트']]:[])])
-const registeringArtifact = ref(false)
-const artifacts=ref(cachedRequest('/resources/artifacts',{headers:groupAccess.selected?{'X-Remu-View-Group':groupAccess.selected}:{}})??[])
-const artifactMembers=ref([]), artifactQuota=ref(null), artifactDraft=ref(null)
-async function loadArtifacts(){if(!groupAccess.enabled)return;try{artifacts.value=await request('/resources/artifacts',{headers:groupAccess.selected?{'X-Remu-View-Group':groupAccess.selected}:{}});listErrors.value.artifact=''}catch(e){listErrors.value.artifact=e.message}}
-async function loadArtifactMembers(){
-  createError.value = ''
-  artifactDraft.value.owner_id='';artifactMembers.value=[];artifactQuota.value=null
-  const group=artifactDraft.value.group_id
-  if(!group)return
-  try{
-    const path=`/groups/${encodeURIComponent(group)}`
-    const [members,quota]=await Promise.all([request(path+'/members'),request(path+'/quota')])
-    if(artifactDraft.value.group_id===group){artifactMembers.value=members;artifactQuota.value=quota}
-  }catch(e){if(artifactDraft.value.group_id===group)createError.value=e.message}
-}
-function openArtifact() {
-  artifactDraft.value = { name:'', node:'', path:'', size_bytes:0, group_id:groupAccess.selected, owner_id:'', visibility:'private' }
-  registeringArtifact.value = true
-  loadArtifactMembers()
-}
-async function registerArtifact() {
-  busy.value = true
-  createError.value = ''
-  try {
-    await request('/resources/artifacts', { method:'POST', body:artifactDraft.value })
-    registeringArtifact.value = false
-    notice.value = '부팅 아티팩트를 등록했습니다.'
-    await loadArtifacts()
-  } catch (e) { createError.value = e.message }
-  finally { busy.value = false }
-}
-async function deleteArtifact(item){if(!confirm(`${item.display_name} 부팅 아티팩트를 삭제할까요?`))return;busy.value=true;try{await request(`/resources/artifacts/${item.id}`,{method:'DELETE'});await loadArtifacts()}catch(e){error.value=e.message}finally{busy.value=false}}
+  [item.display_name,item.name,item.path,item.uri,item.export,item.format,item.kind].some(value=>String(value||'').toLowerCase().includes(search.value.toLowerCase())))
+const storageTabs = [['raw', 'RAW'], ['rbd', 'RBD'], ['cephfs', 'CephFS'], ['iso', 'ISO']]
+const rawUploads = ref([]), uploadingName = ref('')
+const uploadLocked = computed(() => creation.value === 'upload' && (busy.value || rawUploads.value.some(row => row.uploaded)))
 const resizing = ref(null), newSize = ref(8)
 const fileTarget = ref(null)
 function browse(kind, item) {
@@ -85,7 +55,7 @@ const createGroup=ref(groupAccess.selected), createVisibility=ref('private'), cr
 const createNodes=ref([]), createRaw=ref([]), createQuota=ref(null), createQCOW2=ref(false)
 const createRbd=ref([]), rbdCloneFrom=ref('')
 let nodeOptionsVersion=0, rawOptionsVersion=0
-const localCreation=computed(()=>['raw','overlay','docker','qcow2'].includes(creation.value))
+const localCreation=computed(()=>['raw','overlay','docker','qcow2','upload'].includes(creation.value))
 const createHeaders=()=>createGroup.value?{'X-Remu-Group':createGroup.value,'X-Remu-View-Group':createGroup.value,'X-Remu-Visibility':createVisibility.value}:{}
 const creationPath=name=>`storage/raw/${encodeURIComponent(createNode.value)}/${encodeURIComponent(name)}`
 const qcow2Bytes=ref(null)
@@ -99,7 +69,7 @@ watch(createFile, async (file, _, onCleanup) => {
     if (!cancelled) qcow2Bytes.value = size
   } catch { /* Invalid files will be rejected by the controller. */ }
 })
-const creationRequest=computed(()=>({cpus:0,memory_mib:0,vms:0,disk_bytes:creation.value==='iso'?createFile.value?.size:creation.value==='qcow2'?qcow2Bytes.value:(createSize.value===''?(overlayType.value==='snapshot'?snapshotDemand.value?.disk_bytes:selectedRawBase.value?.size_bytes):Math.ceil(Number(createSize.value)*bytesPerGiB))}))
+const creationRequest=computed(()=>({cpus:0,memory_mib:0,vms:0,disk_bytes:creation.value==='upload'?rawUploads.value.filter(row=>!row.uploaded).reduce((sum,row)=>sum+row.file.size,0):creation.value==='iso'?createFile.value?.size:creation.value==='qcow2'?qcow2Bytes.value:(createSize.value===''?(overlayType.value==='snapshot'?snapshotDemand.value?.disk_bytes:selectedRawBase.value?.size_bytes):Math.ceil(Number(createSize.value)*bytesPerGiB))}))
 async function loadCreationNodes(){
   const version=++nodeOptionsVersion
   ++rawOptionsVersion
@@ -136,13 +106,13 @@ const dockerImage = ref(''), dockerEnv = ref('')
 const overlayType = ref('raw'), rawBase = ref(''), snapshotChoice = ref('')
 const snapshots = ref([]), snapshotsLoading = ref(false), snapshotsError = ref('')
 const qcow2Supported = ref(null), qcow2CheckError = ref('')
-const createTitles = { raw: 'RAW 생성', overlay: '오버레이 생성', docker: 'Docker 이미지 가져오기', qcow2: 'QCOW2 가져오기', rbd: 'RBD 생성', cephfs: '폴더 생성', iso: 'ISO 업로드' }
+const createTitles = { raw: 'RAW 생성', upload: 'RAW 파일 업로드', overlay: '오버레이 생성', docker: 'Docker 이미지 가져오기', qcow2: 'QCOW2 가져오기', rbd: 'RBD 생성', cephfs: '폴더 생성', iso: 'ISO 업로드' }
 const rawNamePattern = '[A-Za-z0-9_\\-]{1,48}', rbdNamePattern = '[A-Za-z0-9._\\-]{1,128}'
 const canEdit = computed(() => canCreate())
 const bytesPerGiB = 2 ** 30
 const maxSizeGiB = 128
 const gib = bytes => bytes == null ? '—' : (bytes / bytesPerGiB).toFixed(1) + ' GiB'
-const rawBases = computed(() => (creation.value?createRaw.value:raw.value).filter(item => !item.overlay_base && supportsArchitecture(item,'raw','x86_64',creation.value?createNodes.value.find(n=>n.name===createNode.value):selectedStorageNode.value)))
+const rawBases = computed(() => (creation.value?createRaw.value:raw.value).filter(item => isRawDisk(item) && !item.overlay_base && supportsArchitecture(item,'raw','x86_64',creation.value?createNodes.value.find(n=>n.name===createNode.value):selectedStorageNode.value)))
 const containerBase = computed(() => ['container-base', 'ubuntu-24.04-uki-base', 'ubuntu-oci-24-04-uki-base']
   .map(name => rawBases.value.find(item => (item.display_name||item.name) === name)).find(Boolean))
 const selectedRawBase = computed(() => rawBases.value.find(item => item.name === rawBase.value))
@@ -246,16 +216,12 @@ watch([creation, overlayType], ([kind, type]) => {
   if (kind === 'overlay' && type === 'snapshot' && !snapshots.value.length) loadSnapshots()
 })
 onMounted(() => {
-  loadArtifacts()
   load()
   loadIso()
   loadAttachments()
   assistantEditor((mode, target) => {
     if (mode !== 'create' || !canEdit.value) return
-    if (tab.value === 'artifact' && auth.user.role === 'admin' && groupAccess.enabled) {
-      openArtifact()
-      artifactDraft.value.name = target || ''
-    }
+    if (tab.value === 'raw') openCreate('upload')
     if (tab.value === 'cephfs' || tab.value === 'iso' && !isoUploadBusy.value) {
       openCreate(tab.value)
       createName.value = target || ''
@@ -289,6 +255,7 @@ async function loadSnapshots() {
 async function openCreate(kind) {
   creation.value = kind
   createGroup.value=groupAccess.selected;createVisibility.value='private';createNode.value=node.value
+  rawUploads.value = []; uploadingName.value = ''
   createName.value = ''; createFile.value = null; createError.value = ''
   rbdCloneFrom.value = ''
   sharePermissions.value = { ...defaultSharePermissions }
@@ -303,6 +270,12 @@ async function openCreate(kind) {
 function closeCreate() {
   if (!busy.value) createDialog.value.close()
 }
+async function selectRawFiles(event) {
+  const files = Array.from(event.target.files)
+  createError.value = ''
+  try { rawUploads.value = await Promise.all(files.map(rawUpload)) }
+  catch (e) { rawUploads.value = []; createError.value = e.message }
+}
 function selectCreateFile(event) {
   createFile.value = event.target.files?.[0] || null
   const extension = creation.value === 'iso' ? /\.iso$/i : /\.(qcow2|img)$/i
@@ -315,6 +288,22 @@ async function submitCreate() {
   if(groupAccess.enabled&&!createGroup.value){createError.value='소유 그룹을 선택하세요.';return}
   if(localCreation.value&&!createNode.value){createError.value='허용된 생성 노드를 선택하세요.';return}
   const selection={group:createGroup.value,visibility:createVisibility.value}
+  if (kind === 'upload') {
+    busy.value = true
+    try {
+      await uploadRawFiles(rawUploads.value, createNode.value, createHeaders(), remu, name => { uploadingName.value = name })
+      notice.value = rawUploads.value.length + '개 파일을 업로드했습니다.'
+      node.value = createNode.value
+      createDialog.value.close()
+    } catch (e) {
+      createError.value = uploadingName.value ? uploadingName.value + ' · ' + e.message : e.message
+    } finally {
+      uploadingName.value = ''
+      busy.value = false
+      await loadRaw(true)
+    }
+    return
+  }
   if (uploadCreation.value) {
     try {
       if (kind === 'qcow2' && createRaw.value.some(image => (image.display_name||image.name) === name)) {
@@ -378,6 +367,11 @@ async function resize() {
   finally { busy.value = false }
 }
 function remove(kind, item) {
+  if (kind === 'raw' && !isRawDisk(item)) {
+    if (!window.confirm((item.display_name || item.name) + ' 부팅 파일을 RAW 목록에서 삭제할까요?')) return
+    change(() => remu(path('raw', item.name) + '/boot', { method: 'DELETE' }), '부팅 파일을 삭제했습니다.')
+    return
+  }
   if (!window.confirm(`${item.name}을(를) 삭제할까요? 저장된 데이터는 복구할 수 없습니다.`)) return
   change(() => remu(path(kind, item.name), { method: 'DELETE' }), `${item.name} 삭제 완료`)
 }
@@ -393,24 +387,25 @@ function removeIso(item) {
   <div class="metrics storage-metrics">
     <div class="metric"><span>VM 배치 가능 용량</span><strong>{{ gib(status?.available?.disk_bytes) }}</strong><small>준비된 노드의 디스크 예약 반영</small></div>
     <div class="metric"><span>Ceph 가용량</span><strong>{{ gib(status?.ceph?.available_bytes) }}</strong><small>RBD와 CephFS가 공유하는 공간</small></div>
-    <div class="metric"><span>관리형 이미지</span><strong>{{ listReady.raw && listReady.rbd ? raw.length + rbd.length : '—' }}</strong><small>선택한 노드의 RAW와 클러스터 RBD</small></div>
+    <div class="metric"><span>관리형 파일</span><strong>{{ listReady.raw && listReady.rbd ? raw.length + rbd.length : '—' }}</strong><small>선택한 노드의 RAW와 클러스터 RBD</small></div>
   </div>
 
   <div class="tabs" role="group" aria-label="스토리지 종류">
     <button v-for="[kind, label] in storageTabs" :key="kind" type="button"
       :class="{ active: tab === kind }" :aria-pressed="tab === kind" @click="tab = kind;router.replace({query:{...route.query,kind,resource:undefined}})">{{ label }}</button>
   </div>
-  <div class="toolbar storage-search"><input v-model="search" aria-label="스토리지 검색" placeholder="이름, 경로, URI 검색"></div>
+  <div class="toolbar storage-search"><input v-model="search" aria-label="스토리지 검색" placeholder="이름, 형식, 경로, URI 검색"></div>
   <p v-if="listErrors[tab]" class="error-banner" role="alert">{{ listErrors[tab] }}</p>
   <p v-if="attachmentError" class="error-banner" role="alert">VM 연결 정보를 불러오지 못했습니다. {{ attachmentError }}</p>
-  <div v-if="tab !== 'artifact' && !listReady[tab]" class="empty">불러오는 중…</div>
+  <div v-if="!listReady[tab]" class="empty">불러오는 중…</div>
 
   <section v-show="tab === 'raw' && listReady.raw" class="panel">
     <div class="panel-head storage-panel-head">
-      <div><div class="eyebrow">HOST STORAGE</div><h2>RAW 호스트 디스크</h2></div>
+      <div><div class="eyebrow">HOST STORAGE</div><h2>RAW 디스크 및 부팅 파일</h2></div>
       <div class="actions">
         <label class="storage-node">노드<select v-model="node" :disabled="busy" @change="router.replace({query:{...route.query,node}})"><option v-for="n in nodes" :key="n.name" :value="n.name">{{ n.name }} · {{ architectureLabel(nodeArchitecture(n)) }} · {{ n.state }}</option></select></label>
         <template v-if="canEdit">
+          <button class="button" type="button" :disabled="busy || !node" @click="openCreate('upload')">파일 업로드</button>
           <button v-if="qcow2Supported" class="button" type="button" :disabled="busy || !node || qcow2ImportBusy" @click="openCreate('qcow2')">QCOW2 가져오기</button>
           <button class="button" type="button" :disabled="busy || !node" @click="openCreate('docker')">Docker 이미지 가져오기</button>
           <button class="button" type="button" :disabled="busy || !node" @click="openCreate('overlay')">오버레이 생성</button>
@@ -418,29 +413,36 @@ function removeIso(item) {
         </template>
       </div>
     </div>
-    <p class="storage-description">선택한 노드에 희소 RAW 이미지를 만듭니다. 볼륨 안의 파일을 관리하려면 VM을 중지하거나 디스크를 분리하세요.</p>
+    <p class="storage-description">RAW 디스크, 커널, initrd를 한 번에 업로드할 수 있습니다. 볼륨 안의 파일을 관리하려면 VM을 중지하거나 디스크를 분리하세요.</p>
     <p v-if="canEdit && node && !qcow2Supported" class="storage-description" role="status">
       <template v-if="qcow2CheckError">QCOW2 지원 여부를 확인할 수 없습니다. {{ qcow2CheckError }}</template>
       <template v-else-if="qcow2Supported === false">{{ node }}에서는 QCOW2를 사용할 수 없습니다. 다른 노드를 선택하세요.</template>
       <template v-else>QCOW2 지원 여부를 확인하는 중…</template>
     </p>
-    <div v-if="!visibleItems(raw,'raw').length" class="empty">관리형 RAW 이미지가 없습니다.</div>
+    <div v-if="!visibleItems(raw,'raw').length" class="empty">관리형 RAW 파일이 없습니다.</div>
     <div v-else class="table-scroll">
       <table>
-        <thead><tr><th>이름</th><th>지원 아키텍처</th><th>가상 용량</th><th>호스트 할당량</th><th>경로</th><th>연결된 VM</th><th>작업</th></tr></thead>
+        <thead><tr><th>이름</th><th>형식</th><th>지원 아키텍처</th><th>크기</th><th>호스트 할당량</th><th>경로</th><th>연결된 VM</th><th>작업</th></tr></thead>
         <tbody>
           <tr v-for="item in visibleItems(raw,'raw')" :key="item.name">
-            <td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small><small v-if="item.overlay_base">오버레이 · {{ item.snapshot_base ? '스냅샷 ' : '' }}{{ item.overlay_base }}</small></td><td>{{volumeArchitectureLabel(item,'raw',selectedStorageNode)}}</td><td>{{ gib(item.size_bytes) }}</td>
-            <td>{{ bytes(item.allocated_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td>
-            <td><StorageVMs :items="attachedVMs('raw', item.path)" /></td>
+            <td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small><small v-if="item.overlay_base">오버레이 · {{ item.snapshot_base ? '스냅샷 ' : '' }}{{ item.overlay_base }}</small></td><td>{{ rawFormat(item) }}</td><td>{{volumeArchitectureLabel(item,'raw',selectedStorageNode)}}</td><td>{{ fileSize(item.size_bytes) }}</td>
+            <td>{{ isRawDisk(item) ? fileSize(item.allocated_bytes) : '—' }}</td><td class="mono storage-path">{{ item.path }}</td>
+            <td><StorageVMs v-if="isRawDisk(item)" :items="attachedVMs('raw', item.path)" /><span v-else>—</span></td>
             <td><div class="actions">
-              <ResourceShare kind="raw" :node="node" :item="item" @changed="loadRaw" />
+              <ResourceShare :kind="isRawDisk(item) ? 'raw' : 'artifact'" :node="node" :item="item" @changed="loadRaw" />
+              <template v-if="isRawDisk(item)">
               <button v-if="canResource(item,'manage')" class="button small"
                 :disabled="busy || volumeBusy(attachedVMs('raw', item.path))" @click="browse('raw', item)">파일 관리</button>
               <RouterLink v-if="canResource(item,'use_resource')&&supportsArchitecture(item,'raw',nodeArchitecture(selectedStorageNode),selectedStorageNode)" class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node,rawOverlay:item.overlay_base?'1':undefined})">VM 부트로 사용</RouterLink>
               <a v-if="qcow2Supported&&canResource(item,'manage')" class="button small" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
                 target="_blank" rel="noopener" title="VM에서 사용 중이지 않은 RAW 디스크를 다운로드합니다.">QCOW2 내보내기</a>
               <button v-if="canResource(item,'manage')" class="button small" :disabled="busy || Boolean(item.overlay_base && minimumResizeSize(item) > maxSizeGiB)" @click="beginResize('raw',item)">확장</button>
+              </template>
+              <template v-else>
+                <a v-if="canResource(item,'manage')" class="button small" :href="'/api/remu/' + path('raw', item.name) + '/boot'" :download="item.display_name || item.name">다운로드</a>
+                <RouterLink v-if="canResource(item,'use_resource') && ['kernel','initrd'].includes(item.kind)"
+                  class="button small" :to="vmLink({ rawNode:node, [item.kind]:item.path })">VM 부팅에 사용</RouterLink>
+              </template>
               <button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('raw',item)">삭제</button>
             </div></td>
           </tr>
@@ -466,20 +468,15 @@ function removeIso(item) {
     <p class="storage-description"><code>remu-share</code> 파일시스템에 VM용 하위 폴더를 만듭니다. VM 내부의 VirtIO-fs 태그는 <code>remu-share</code>입니다.</p>
     <div v-if="!visibleItems(shares,'cephfs').length" class="empty">관리형 공유 폴더가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>지원 아키텍처</th><th>VM 할당 값</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(shares,'cephfs')" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td>{{volumeArchitectureLabel(item,'cephfs')}}</td><td class="mono">{{ item.export }}</td><td><StorageVMs :items="attachedVMs('cephfs', item.export)" /></td><td><div class="actions"><ResourceShare kind="cephfs" :item="item" @changed="load" /><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'cephfs',share:item.export})">새 VM에 연결</RouterLink><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('cephfs',item)">삭제</button></div></td></tr></tbody></table></div>
   </section>
-  <section v-if="groupAccess.enabled" v-show="tab==='artifact'" class="panel padded"><div class="panel-head">
-    <h2>부팅 아티팩트</h2>
-    <button v-if="auth.user?.role==='admin'" class="primary" :disabled="busy" @click="openArtifact">+ 부팅 아티팩트 등록</button>
-  </div>
-  <div class="table-scroll"><table><thead><tr><th>이름</th><th>경로</th><th>노드</th><th>용량</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(artifacts,'artifact')" :key="item.id"><td>{{item.display_name}}<small>{{resourceLabel(item)}}</small></td><td class="mono">{{item.path||'—'}}</td><td>{{item.node||'—'}}</td><td>{{item.size_bytes}}</td><td><div class="actions"><ResourceShare kind="artifact" :item="item" @changed="loadArtifacts"/><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="deleteArtifact(item)">삭제</button></div></td></tr></tbody></table></div></section>
   <VolumeFiles v-if="fileTarget" v-bind="fileTarget" @close="fileTarget = null"
     @changed="fileTarget?.endpoint.startsWith('storage/raw/') && loadRaw(true)" />
   <dialog ref="createDialog" class="modal storage-create-dialog" aria-labelledby="storage-create-title" @cancel.prevent="closeCreate" @click.self="closeCreate" @close="creation = '';nodeOptionsVersion++;rawOptionsVersion++;snapshotOptionsVersion++">
     <form v-if="creation" @submit.prevent="submitCreate">
       <div v-if="groupAccess.enabled" class="field-grid">
-        <label>소유 그룹<select v-model="createGroup" required :disabled="!!groupAccess.selected"><option value="">그룹 선택</option><option v-for="g in groupAccess.groups" :key="g.id" :value="g.id">{{g.name}}</option></select></label>
-        <label>공개 범위<select v-model="createVisibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label>
+        <label>소유 그룹<select v-model="createGroup" required :disabled="!!groupAccess.selected || uploadLocked"><option value="">그룹 선택</option><option v-for="g in groupAccess.groups" :key="g.id" :value="g.id">{{g.name}}</option></select></label>
+        <label>공개 범위<select v-model="createVisibility" :disabled="uploadLocked"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label>
       </div>
-      <label v-if="localCreation">생성 노드<select v-model="createNode" required><option value="">허용된 노드 선택</option><option v-for="n in createNodes" :key="n.name" :value="n.name">{{n.name}} · {{architectureLabel(nodeArchitecture(n))}}</option></select></label>
+      <label v-if="localCreation">생성 노드<select v-model="createNode" required :disabled="uploadLocked"><option value="">허용된 노드 선택</option><option v-for="n in createNodes" :key="n.name" :value="n.name">{{n.name}} · {{architectureLabel(nodeArchitecture(n))}}</option></select></label>
       <QuotaSummary v-if="groupAccess.enabled" :quota="createQuota" :requested="creationRequest"/>
       <PublicationPreview v-if="groupAccess.enabled" :name="createName" :visibility="createVisibility"/>
 
@@ -487,11 +484,24 @@ function removeIso(item) {
         <h2 id="storage-create-title">{{ createTitles[creation] }}</h2>
         <button class="icon-button" type="button" aria-label="닫기" :disabled="busy" @click="closeCreate">×</button>
       </div>
-      <p v-if="['raw', 'overlay', 'docker', 'qcow2'].includes(creation)" class="muted">배치 노드 {{ createNode }} · {{architectureLabel(nodeArchitecture(createNodes.find(n=>n.name===createNode)))}}</p>
+      <p v-if="localCreation" class="muted">배치 노드 {{ createNode }} · {{architectureLabel(nodeArchitecture(createNodes.find(n=>n.name===createNode)))}}</p>
       <label v-if="uploadCreation">{{ creation === 'iso' ? 'ISO 파일' : 'QCOW2 파일' }}
         <input type="file" :accept="creation === 'iso' ? '.iso,application/x-iso9660-image' : '.qcow2,.img'" required autofocus @change="selectCreateFile">
       </label>
-      <label>{{ creation === 'cephfs' ? '공유 폴더 이름' : '이름' }}
+      <template v-if="creation === 'upload'">
+        <label>RAW 디스크, 커널, initrd 선택
+          <input type="file" multiple required :disabled="uploadLocked" @change="selectRawFiles">
+        </label>
+        <div v-for="(row, i) in rawUploads" :key="i" class="field-grid">
+          <p class="wide muted">{{ row.file.name }} · {{ fileSize(row.file.size) }}{{ row.uploaded ? ' · 업로드 완료' : '' }}</p>
+          <label>형식<select v-model="row.kind" :disabled="busy || row.uploaded">
+            <option value="disk">RAW 디스크</option><option value="kernel">Kernel</option><option value="initrd">initrd</option>
+          </select></label>
+          <label>이름<input v-model.trim="row.name" :pattern="rawNamePattern" maxlength="48" required :disabled="busy || row.uploaded"></label>
+        </div>
+        <p v-if="uploadingName" role="status">{{ uploadingName }} 업로드 중…</p>
+      </template>
+      <label v-else>{{ creation === 'cephfs' ? '공유 폴더 이름' : '이름' }}
         <input v-model.trim="createName" :pattern="creation === 'rbd' ? rbdNamePattern : rawNamePattern" :maxlength="creation === 'rbd' ? 128 : 48" :autofocus="!uploadCreation" :disabled="busy" required>
       </label>
       <div v-if="creation === 'cephfs'" class="field-grid">
@@ -548,24 +558,10 @@ function removeIso(item) {
       <p v-if="createError" class="error-banner" role="alert">{{ createError }}</p>
       <div class="actions end">
         <button class="button" type="button" :disabled="busy" @click="closeCreate">취소</button>
-        <button class="primary"  :disabled="busy || (groupAccess.enabled&&!createGroup) || (localCreation&&!createNode) || (creation==='qcow2'&&!createQCOW2) || (uploadCreation && !createFile) || (creation === 'overlay' && !(overlayType === 'raw' ? selectedRawBase : selectedSnapshot))">{{ busy ? '생성 중…' : createTitles[creation] }}</button>
+        <button class="primary"  :disabled="busy || (groupAccess.enabled&&!createGroup) || (localCreation&&!createNode) || (creation==='qcow2'&&!createQCOW2) || (creation === 'upload' && !rawUploads.length) || (uploadCreation && !createFile) || (creation === 'overlay' && !(overlayType === 'raw' ? selectedRawBase : selectedSnapshot))">{{ busy ? (creation === 'upload' ? '업로드 중…' : '생성 중…') : createTitles[creation] }}</button>
       </div>
     </form>
   </dialog>
-  <EditorDialog v-if="registeringArtifact" title="부팅 아티팩트 등록" submit-label="등록" :busy="busy"
-    :error="createError" @close="registeringArtifact = false" @submit="registerArtifact">
-    <div class="field-grid">
-      <label>이름<input v-model="artifactDraft.name" required></label>
-      <label>노드<select v-model="artifactDraft.node" required><option value="">노드 선택</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}}</option></select></label>
-      <label>원본 파일 경로<input v-model="artifactDraft.path" required placeholder="/srv/remu/vmlinuz"></label>
-      <label>용량 (바이트)<input v-model.number="artifactDraft.size_bytes" type="number" min="1" required></label>
-      <label>소유 그룹<select v-model="artifactDraft.group_id" :disabled="!!groupAccess.selected" required @change="loadArtifactMembers"><option value="">그룹 선택</option><option v-for="g in groupAccess.groups" :key="g.id" :value="g.id">{{g.name}}</option></select></label>
-      <label>공개 범위<select v-model="artifactDraft.visibility"><option value="private">개인 전용</option><option value="group">그룹 공유</option><option value="public">공개</option></select></label>
-      <label>소유자<select v-model="artifactDraft.owner_id" required><option value="">멤버 선택</option><option v-for="m in artifactMembers" :key="m.user_id" :value="m.user_id">{{m.user_id}}</option></select></label>
-      <QuotaSummary class="wide" :quota="artifactQuota" :requested="{cpus:0,memory_mib:0,disk_bytes:artifactDraft.size_bytes,vms:0}"/>
-      <PublicationPreview class="wide" :name="artifactDraft.name" :visibility="artifactDraft.visibility"/>
-    </div>
-  </EditorDialog>
   <EditorDialog v-if="resizing" :title="resizing.item.name + ' 확장'" submit-label="확장" :busy="busy"
     :error="createError" @close="resizing = null" @submit="resize">
       <p v-if="resizing.item.overlay_base" class="muted">이 오버레이를 연결한 VM을 중지한 뒤 확장하세요. 기존 데이터와 {{ resizing.item.snapshot_base ? '원본 스냅샷' : '원본 RAW' }}는 유지됩니다.</p>
