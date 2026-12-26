@@ -8,6 +8,7 @@ use atlas_fs_core::{
     io::block::{BlockSource, BlockTarget, WritableSlice, check_range},
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     fs::OpenOptions,
     io::Read,
@@ -298,12 +299,87 @@ fn regular(fs: &dyn FileSystem, dir: NodeId, name: &str) -> Result<atlas_fs_core
     Ok(info)
 }
 
-pub(crate) fn download(fs: &dyn FileSystem, path: &str) -> Result<Arc<dyn BlockSource>> {
+pub(crate) const MAX_EDIT: u64 = 512 << 20;
+
+fn checked_file<'a>(
+    fs: &dyn FileSystem,
+    path: &'a str,
+    expected: Option<&str>,
+) -> Result<(NodeId, &'a str, atlas_fs_core::fs::Metadata)> {
     let (dir, name) = parent(fs, path)?;
     let info = regular(fs, dir, name)?;
+    if let Some(expected) = expected {
+        ensure!(
+            version(info.node, info.size, info.modified) == expected,
+            "file changed; refresh the directory"
+        );
+    }
+    Ok((dir, name, info))
+}
+
+// Timestamp resolution can be as coarse as two seconds on FAT. Compare the
+// original bytes too, under the same disk lock as the read or overwrite.
+fn edit_tag(file: &dyn BlockSource) -> Result<String> {
+    ensure!(file.len() <= MAX_EDIT, "file is too large to edit");
+    let mut hash = Sha256::new();
+    let mut chunk = vec![0; 256 << 10];
+    let mut offset = 0;
+    while offset < file.len() {
+        let n = (file.len() - offset).min(chunk.len() as u64) as usize;
+        file.read_bulk(offset, &mut chunk[..n])?;
+        hash.update(&chunk[..n]);
+        offset += n as u64;
+    }
+    let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("\"{hex}\""))
+}
+
+pub(crate) fn download(
+    fs: &dyn FileSystem,
+    path: &str,
+    expected: Option<&str>,
+) -> Result<(Arc<dyn BlockSource>, Option<String>)> {
+    let (_, _, info) = checked_file(fs, path, expected)?;
     let file = fs.open(info.node, Stream::Data)?;
     ensure!(file.len() <= super::MAX_DISK, "file is too large");
-    Ok(file)
+    let tag = expected.map(|_| edit_tag(file.as_ref())).transpose()?;
+    Ok((file, tag))
+}
+
+pub(crate) fn overwrite(
+    fs: &dyn FileSystem,
+    path: &str,
+    expected: &str,
+    tag: &str,
+    data: &mut dyn Read,
+    len: u64,
+) -> Result<()> {
+    ensure!(len <= MAX_EDIT, "file is too large to edit");
+    let (_, _, info) = checked_file(fs, path, Some(expected))?;
+    let writer = fs.writer().context("read-only volume")?;
+    ensure!(
+        writer.write_support(info.node).overwrite.is_yes(),
+        "file is not editable"
+    );
+    let file = fs.open(info.node, Stream::Data)?;
+    ensure!(
+        edit_tag(file.as_ref())? == tag,
+        "file changed; refresh the directory"
+    );
+    drop(file);
+    // Use the filesystem's block swap. Removing the original first would
+    // lose its permissions and expose partial data on a failed upload.
+    writer.overwrite(
+        info.node,
+        data,
+        len,
+        &NewTimes {
+            created: info.created,
+            modified: Some(Timestamp::from_system_time(SystemTime::now())),
+        },
+        &mut |_| ControlFlow::Continue(()),
+    )?;
+    Ok(())
 }
 
 pub(crate) fn upload(fs: &dyn FileSystem, path: &str, data: &mut dyn Read, len: u64) -> Result<()> {
@@ -329,12 +405,7 @@ pub(crate) fn upload(fs: &dyn FileSystem, path: &str, data: &mut dyn Read, len: 
 }
 
 pub(crate) fn delete(fs: &dyn FileSystem, path: &str, expected: &str) -> Result<()> {
-    let (dir, name) = parent(fs, path)?;
-    let info = regular(fs, dir, name)?;
-    ensure!(
-        version(info.node, info.size, info.modified) == expected,
-        "file changed; refresh the directory"
-    );
+    let (dir, name, info) = checked_file(fs, path, Some(expected))?;
     let writer = fs.writer().context("read-only volume")?;
     if writer.write_support(info.node).links.is_yes() {
         writer.remove_name(dir, name)?;

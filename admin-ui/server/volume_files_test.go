@@ -19,6 +19,7 @@ func TestVolumeFilesProxy(t *testing.T) {
 	query := "volume=2&path=" + url.QueryEscape(name)
 	data := bytes.Repeat([]byte{0, 0xff, 0x21}, 1<<20)
 	const attachment = "attachment; filename*=UTF-8''example.txt"
+	tag := `"` + strings.Repeat("a", 64) + `"`
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/groups" {
 			writeJSON(w, 200, map[string]bool{"enabled": false})
@@ -40,8 +41,18 @@ func TestVolumeFilesProxy(t *testing.T) {
 				if err != nil || !bytes.Equal(got, data) || r.Header.Get("X-Remu-Upload-Length") != strconv.Itoa(len(data)) {
 					t.Error("upload changed")
 				}
-				w.WriteHeader(201)
+				if r.URL.Query().Has("version") {
+					if r.Header.Get("If-Match") != tag {
+						t.Error("missing edit precondition")
+					}
+					w.WriteHeader(204)
+				} else {
+					w.WriteHeader(201)
+				}
 			case "GET":
+				if r.URL.Query().Has("version") {
+					w.Header().Set("ETag", tag)
+				}
 				w.Header().Set("Content-Type", "application/octet-stream")
 				w.Header().Set("Content-Disposition", attachment)
 				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
@@ -59,7 +70,7 @@ func TestVolumeFilesProxy(t *testing.T) {
 	defer up.Close()
 	app.upstream, _ = url.Parse(up.URL)
 	for _, base := range []string{"storage/raw/node-a/ubuntu/", "storage/rbd/data.img/"} {
-		call := func(method, path string, cookie *http.Cookie, token string, status int) *httptest.ResponseRecorder {
+		call := func(method, path string, cookie *http.Cookie, token string, status int, match ...string) *httptest.ResponseRecorder {
 			t.Helper()
 			var body io.Reader
 			if method == "PUT" {
@@ -69,6 +80,9 @@ func TestVolumeFilesProxy(t *testing.T) {
 			r.AddCookie(cookie)
 			r.Header.Set("X-CSRF-Token", token)
 			r.Header.Set("Content-Type", "application/octet-stream")
+			if len(match) > 0 {
+				r.Header.Set("If-Match", match[0])
+			}
 			w := httptest.NewRecorder()
 			app.api(w, r)
 			if w.Code != status {
@@ -87,6 +101,15 @@ func TestVolumeFilesProxy(t *testing.T) {
 			}
 		}
 		call("PUT", "file?"+query, admin, csrf, 201)
+		edit := "file?" + query + "&version=12-5-42"
+		if call("GET", edit, admin, "", 200).Header().Get("ETag") != tag {
+			t.Fatal("original file ETag missing")
+		}
+		call("PUT", edit, admin, csrf, 204, tag)
+		call("PUT", edit, admin, csrf, 400)
+		call("PUT", "file?"+query, admin, csrf, 400, tag)
+		call("PUT", edit, admin, "", 403, tag)
+		call("GET", edit, viewer, "", 403)
 		call("DELETE", "file?"+query+"&version=12-5-42", admin, csrf, 204)
 		call("DELETE", "file?"+query+"&version=12-5-42", admin, "", 403)
 		call("DELETE", "file?"+query, admin, csrf, 400)

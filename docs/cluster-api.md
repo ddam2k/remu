@@ -134,13 +134,17 @@ VM 생성 시 ISO 응답의 `path`를 `boot.cdrom`에 넣는다. 모든 노드�
 | `GET /files?volume=1&path=docs` | 현재 폴더의 `[{name,directory,regular,size_bytes,modified_unix,version}]`. 폴더를 먼저 표시한다. 수정 시간은 Unix 초 단위다. |
 | `GET /file?volume=1&path=docs%2Freport.txt` | 일반 파일을 `application/octet-stream` 첨부 파일로 내려받는다. |
 | `PUT /file?volume=1&path=docs%2Freport.txt` | `Content-Length`와 바이너리 본문을 보내 새 파일을 만든다. 성공 시 `201`을 반환한다. 기존 항목은 덮어쓰지 않는다. |
+| `GET /file?volume=1&path=docs%2Freport.txt&version={version}` | 목록에서 받은 버전을 확인한 뒤 편집할 원본과 내용의 SHA-256을 따옴표로 감싼 `ETag` 헤더를 반환한다. |
+| `PUT /file?volume=1&path=docs%2Freport.txt&version={version}` | 같은 버전과 함께 원본의 `ETag`를 `If-Match` 헤더로 보내고, `Content-Length`와 수정본 전체를 바이너리로 전송한다. 파일 내용을 변경하고 `204`를 반환한다. |
 | `DELETE /file?volume=1&path=docs%2Freport.txt&version={version}` | 목록에서 받은 버전과 현재 파일의 식별자·크기·수정 시간이 일치하면 파일을 삭제하고 `204`를 반환한다. |
+
+편집할 때 원본과 수정본은 각각 512 MiB 이하여야 한다. 서버는 디스크 잠금을 획득하고 버전과 내용이 모두 일치할 때 파일시스템의 덮어쓰기 기능으로 저장한다. 새 데이터를 기록할 여유 공간이 필요하다. 버전 또는 내용이 달라지면 `409`를 반환한다. 변경된 원본을 다시 조회한 뒤 수정 내용을 검토한다. 새 파일 업로드에는 `version`과 `If-Match`를 모두 생략한다.
 
 `path`는 선택한 볼륨의 루트를 기준으로 한 UTF-8 상대 경로를 URL 인코딩한다. 루트 목록은 `path`를 생략한다. 절대 경로, 빈 경로 조각, `.`, `..`, 역슬래시와 제어 문자는 허용하지 않는다. 심볼릭 링크를 따라가지 않으며 폴더를 삭제할 수 없다. 경로는 4,096바이트, 각 이름은 255바이트, 폴더당 5,000개 항목, 파일당 128 GiB까지 지원한다. 잘못된 쿼리는 `400`, 사용 중인 디스크, 중복 이름, 삭제 버전 불일치 등은 `409`를 반환한다.
 
 RAW 오버레이는 원본과 변경분을 합쳐 읽는다. 다른 오버레이가 참조하는 원본에는 쓸 수 없다. 파일시스템은 ext2/3/4, XFS, FAT, NTFS를 지원한다. XFS 쓰기는 v5에서 지원하며 파일시스템 기능이나 정상 종료 여부에 따라 쓰기가 거부될 수 있다. 암호화와 LVM은 지원하지 않는다. Disk Atlas `26.2.0-a`는 사전 출시 버전이므로 변경 전 백업을 권장한다. [파일시스템 라이선스 고지](../licenses/volume-files-third-party-notices.txt)
 
-Linux에서 `python3 tests/volume_files.py --remud target/debug/remud`로 임시 RAW 디스크를 검증한다. KVM 접근 권한과 `mkfs.ext4`, `e2fsck`, `sfdisk`가 필요하다. 추가 파일시스템 도구가 설치되어 있으면 해당 형식도 검사한다. 임시 PostgreSQL 데이터베이스를 `REMU_DATABASE_URL`로 지정하고 웹 UI를 빌드한 뒤 `--combined --admin /path/to/remu-admin`을 추가하면 로그인부터 어드민 프록시, 컨트롤러, 노드까지 함께 검증한다.
+Linux에서 `python3 tests/volume_files.py --remud target/debug/remud`로 임시 RAW 디스크를 검증한다. KVM 접근 권한과 `mkfs.ext4`, `debugfs`, `e2fsck`, `sfdisk`가 필요하다. 추가 파일시스템 도구가 설치되어 있으면 해당 형식도 검사한다. 임시 PostgreSQL 데이터베이스를 `REMU_DATABASE_URL`로 지정하고 웹 UI를 빌드한 뒤 `--combined --admin /path/to/remu-admin`을 추가하면 로그인부터 어드민 프록시, 컨트롤러, 노드까지 함께 검증한다.
 
 격리된 테스트용 Ceph 클러스터가 있으면 `REMU_CEPH_CONF`를 해당 설정 파일로 지정하고 위 통합 테스트에 `--test-rbd`를 추가한다. `rbd` 명령으로 `remu-vm` 풀에 임시 이미지를 만들어 파일 작업을 수행하고, 내보낸 이미지를 검사한 뒤 임시 이미지를 삭제한다.
 

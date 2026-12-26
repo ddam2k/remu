@@ -13,14 +13,17 @@ export function fileSize(size) {
   return (size / 1024 ** unit).toFixed(1) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][unit]
 }
 
-function message(error) {
+export function message(error) {
   if (error.name === 'AbortError') return '업로드를 취소했습니다.'
   if (error.status === 403) return '이 볼륨의 파일을 관리할 권한이 없습니다.'
   if (error.status === 404) return '디스크 또는 파일을 찾을 수 없습니다. 노드의 파일 관리 지원 여부도 확인하세요.'
   if (/in use|active VM|reserved for hotplug|lock overlay disk|acquire exclusive RBD lock/.test(error.message))
     return '사용 중인 디스크입니다. VM을 중지하거나 디스크를 분리한 후 다시 시도하세요.'
   if (/already exists/.test(error.message)) return '같은 이름의 파일이나 폴더가 있습니다. 이름을 바꿔 업로드하세요.'
-  if (/file changed/.test(error.message)) return '파일이 변경되어 삭제하지 않았습니다. 새 목록을 확인하세요.'
+  if (/file changed/.test(error.message)) return '원본 파일이 변경되어 작업을 중단했습니다. 목록을 새로고침한 뒤 다시 열어 주세요.'
+  if (/file not found|folder not found/.test(error.message)) return '파일 또는 폴더를 찾을 수 없습니다. 목록을 새로고침하세요.'
+  if (/file is not editable/.test(error.message)) return '이 파일은 현재 파일시스템에서 수정할 수 없습니다.'
+  if (/too large to edit/.test(error.message)) return '512 MiB 이하의 파일을 편집할 수 있습니다.'
   if (/operation in progress/.test(error.message)) return '다른 작업이 끝난 후 다시 시도하세요.'
   if (/base of a persistent overlay|parent of another overlay/.test(error.message)) return '다른 오버레이가 참조하는 원본은 변경할 수 없습니다.'
   if (/more than 5000 entries/.test(error.message)) return '항목이 5,000개를 넘는 폴더는 열 수 없습니다.'

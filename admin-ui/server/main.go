@@ -1030,7 +1030,7 @@ func validVolumeQuery(op, method, raw string) bool {
 	}
 	q.Del("volume")
 	q.Del("path")
-	if method == "DELETE" {
+	if method == "DELETE" || (op == "file" && q.Has("version")) {
 		return len(q) == 1 && len(q["version"]) == 1 && validName(q.Get("version"))
 	}
 	return len(q) == 0
@@ -1064,6 +1064,17 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		if !validVolumeQuery(volumeOp, r.Method, r.URL.RawQuery) {
 			fail(w, 400, "invalid volume file query")
 			return
+		}
+		if r.Method == "PUT" {
+			edit := r.URL.Query().Has("version")
+			if edit != (r.Header.Get("If-Match") != "") {
+				fail(w, 400, "file edits require both version and If-Match")
+				return
+			}
+			if edit && r.ContentLength > 512<<20 {
+				fail(w, 413, "file is too large to edit")
+				return
+			}
 		}
 	} else if r.URL.RawQuery != "" && !readConsole && !deleteOptions && !(transfer && len(parts) == 4) {
 		fail(w, 400, "unsupported query")
@@ -1212,6 +1223,9 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	actorHeaders(req.Header, s)
+	if volumeOp == "file" && r.Method == "PUT" && r.Header.Get("If-Match") != "" {
+		req.Header.Set("If-Match", r.Header.Get("If-Match"))
+	}
 	if r.Method == "GET" && r.Header.Get("X-Remu-Inventory-Cache") == "true" {
 		req.Header.Set("X-Remu-Inventory-Cache", "true")
 	}
@@ -1301,7 +1315,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		a.audit(&s.User, r.Method, auditPath, result)
 	}
 	if streamDownload && resp.StatusCode == http.StatusOK {
-		for _, header := range []string{"Content-Disposition", "Content-Length", "Cache-Control"} {
+		for _, header := range []string{"Content-Disposition", "Content-Length", "Cache-Control", "ETag"} {
 			if value := resp.Header.Get(header); value != "" {
 				w.Header().Set(header, value)
 			}

@@ -25,9 +25,14 @@ struct Params {
 enum Action {
     Volumes,
     List,
-    Download,
-    Upload(u64),
+    Download(Option<String>),
+    Upload(u64, Option<Edit>),
     Delete(String),
+}
+
+struct Edit {
+    version: String,
+    tag: String,
 }
 
 pub(crate) struct Operation {
@@ -56,12 +61,19 @@ impl Operation {
             "invalid volume path"
         );
         ensure!(
-            method == Method::DELETE || version.is_none(),
-            "unexpected file version"
+            version
+                .as_ref()
+                .is_none_or(|v| resource == "file" && !v.is_empty() && v.len() <= 80),
+            "invalid file version"
+        );
+        let tag = headers.get(header::IF_MATCH);
+        ensure!(
+            tag.is_none() || (method == Method::PUT && version.is_some()),
+            "unexpected If-Match"
         );
         let action = match (resource, method) {
             ("files", &Method::GET) => Action::List,
-            ("file", &Method::GET) => Action::Download,
+            ("file", &Method::GET) => Action::Download(version),
             ("file", &Method::PUT) => {
                 let len = headers
                     .get("x-remu-upload-length")
@@ -69,13 +81,27 @@ impl Operation {
                     .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
                     .filter(|n| *n <= MAX_DISK)
                     .context("valid file content length required")?;
-                Action::Upload(len)
+                let edit = if let Some(version) = version {
+                    ensure!(len <= files::MAX_EDIT, "file is too large to edit");
+                    let tag = tag
+                        .and_then(|v| v.to_str().ok())
+                        .filter(|v| {
+                            v.len() == 66
+                                && v.starts_with('"')
+                                && v.ends_with('"')
+                                && v.as_bytes()[1..65].iter().all(u8::is_ascii_hexdigit)
+                        })
+                        .context("original file ETag required")?;
+                    Some(Edit {
+                        version,
+                        tag: tag.to_owned(),
+                    })
+                } else {
+                    None
+                };
+                Action::Upload(len, edit)
             }
-            ("file", &Method::DELETE) => Action::Delete(
-                version
-                    .filter(|v| !v.is_empty() && v.len() <= 80)
-                    .context("file version required")?,
-            ),
+            ("file", &Method::DELETE) => Action::Delete(version.context("file version required")?),
             _ => anyhow::bail!("unsupported volume operation"),
         };
         Ok(Self {
@@ -86,7 +112,7 @@ impl Operation {
     }
 
     pub fn writable(&self) -> bool {
-        matches!(self.action, Action::Upload(_) | Action::Delete(_))
+        matches!(self.action, Action::Upload(..) | Action::Delete(_))
     }
 
     pub async fn serve(self, disk: Disk, guard: impl Send + 'static, body: Body) -> Response {
@@ -121,8 +147,8 @@ impl Operation {
         let response = match self.action {
             Action::Volumes => unreachable!(),
             Action::List => Ok(Json(files::list(fs, &self.path)?).into_response()),
-            Action::Download => {
-                let file = files::download(fs, &self.path)?;
+            Action::Download(version) => {
+                let (file, tag) = files::download(fs, &self.path, version.as_deref())?;
                 let len = file.len();
                 let name = self.path.rsplit('/').next().unwrap();
                 let escaped: String = name.bytes().map(|b| format!("%{b:02X}")).collect();
@@ -140,7 +166,11 @@ impl Operation {
                         })
                         .await?
                     });
-                Ok(Response::builder()
+                let mut response = Response::builder();
+                if let Some(tag) = tag {
+                    response = response.header(header::ETAG, tag);
+                }
+                Ok(response
                     .header(header::CONTENT_TYPE, "application/octet-stream")
                     .header(header::CONTENT_LENGTH, len)
                     .header(
@@ -149,13 +179,19 @@ impl Operation {
                     )
                     .body(Body::from_stream(data))?)
             }
-            Action::Upload(len) => {
+            Action::Upload(len, edit) => {
                 let reader = SyncIoBridge::new(StreamReader::new(
                     body.into_data_stream().map_err(io::Error::other),
                 ));
-                ExactUpload::new(reader, len)
-                    .and_then(|mut data| files::upload(fs, &self.path, &mut data, len))
-                    .map(|()| StatusCode::CREATED.into_response())
+                ExactUpload::new(reader, len).and_then(|mut data| {
+                    if let Some(edit) = edit {
+                        files::overwrite(fs, &self.path, &edit.version, &edit.tag, &mut data, len)?;
+                        Ok(StatusCode::NO_CONTENT.into_response())
+                    } else {
+                        files::upload(fs, &self.path, &mut data, len)?;
+                        Ok(StatusCode::CREATED.into_response())
+                    }
+                })
             }
             Action::Delete(version) => files::delete(fs, &self.path, &version)
                 .map(|()| StatusCode::NO_CONTENT.into_response()),
@@ -242,6 +278,30 @@ mod tests {
         assert!(parse(Method::PUT, "/file?volume=0&path=a").is_err());
         assert!(parse(Method::DELETE, "/file?volume=0&path=a").is_err());
         assert!(parse(Method::DELETE, "/file?volume=0&path=a&version=1-0-1").is_ok());
+    }
+
+    #[test]
+    fn edits_require_a_version_and_a_strong_original_tag() {
+        let plain = "/file?volume=0&path=initrd".parse().unwrap();
+        let edit = "/file?volume=0&path=initrd&version=1-2-3".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, "42".parse().unwrap());
+        assert!(Operation::parse(&Method::GET, &edit, &headers).is_ok());
+        assert!(Operation::parse(&Method::PUT, &edit, &headers).is_err());
+        headers.insert(header::IF_MATCH, "*".parse().unwrap());
+        assert!(Operation::parse(&Method::PUT, &edit, &headers).is_err());
+        headers.insert(
+            header::IF_MATCH,
+            format!("\"{}\"", "a".repeat(64)).parse().unwrap(),
+        );
+        assert!(Operation::parse(&Method::PUT, &plain, &headers).is_err());
+        assert!(
+            Operation::parse(&Method::PUT, &edit, &headers)
+                .unwrap()
+                .writable()
+        );
+        headers.insert(header::CONTENT_LENGTH, (files::MAX_EDIT + 1).into());
+        assert!(Operation::parse(&Method::PUT, &edit, &headers).is_err());
     }
 
     #[test]

@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { readScope, remu } from '../api'
 import { fileSize, joinPath, volumeBrowser } from '../volumeFiles'
+import { MAX_EDIT } from '../volumeEditor'
+import VolumeEditor from './VolumeEditor.vue'
 
 const props = defineProps({
   endpoint: { type: String, required: true },
@@ -9,6 +11,7 @@ const props = defineProps({
 })
 const emit = defineEmits(['close', 'changed'])
 const dialog = ref(null), input = ref(null), search = ref('')
+const editing = ref(null)
 const { state, open, filePath, refresh, send, cancel, remove } = volumeBrowser(props.endpoint, remu)
 const busy = computed(() => state.loading || !!state.operation)
 const crumbs = computed(() => {
@@ -20,6 +23,14 @@ const shown = computed(() => {
   return state.entries?.filter(entry => entry.name.toLowerCase().includes(key)) || []
 })
 const formatted = new Intl.DateTimeFormat('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })
+
+async function saved() {
+  const name = editing.value.name
+  editing.value = null
+  emit('changed')
+  await open(state.path)
+  state.notice = name + ' 파일을 저장했습니다.'
+}
 
 async function deleteFile(item) {
   const path = joinPath(state.path, item.name)
@@ -98,6 +109,9 @@ onBeforeUnmount(() => { cancel(); dialog.value.close() })
               <td class="date">{{ item.modified_unix == null ? '—' : formatted.format(item.modified_unix * 1000) }}</td>
               <td>
                 <div v-if="item.regular" class="actions">
+                  <button v-if="item.version && item.size_bytes != null && item.size_bytes <= MAX_EDIT"
+                    class="button small" :disabled="busy" :aria-label="item.name + ' 편집'"
+                    @click="editing = item">편집</button>
                   <a v-if="!busy" class="button small" :href="'/api/remu/' + filePath(item.name)" :download="item.name"
                     target="_blank" rel="noopener" :aria-label="item.name + ' 다운로드'">다운로드</a>
                   <button class="danger small" :disabled="busy" :aria-label="item.name + ' 삭제'" @click="deleteFile(item)">삭제</button>
@@ -114,10 +128,12 @@ onBeforeUnmount(() => { cancel(); dialog.value.close() })
       읽을 수 있는 볼륨이 없습니다. 디스크가 ext2/3/4, XFS, FAT 또는 NTFS로 포맷되어 있는지 확인하세요.
     </div>
     <footer>
-      <span>{{ state.entries ? shown.length + '개 항목 · ' : '' }}같은 이름의 파일은 덮어쓰지 않습니다.</span>
+      <span>{{ state.entries ? shown.length + '개 항목 · ' : '' }}편집은 512 MiB까지 가능합니다. 일반 업로드는 기존 파일을 덮어쓰지 않습니다.</span>
       <button class="button" :disabled="!!state.operation" @click="emit('close')">닫기</button>
     </footer>
   </dialog>
+  <VolumeEditor v-if="editing" :item="editing" :path="joinPath(state.path, editing.name)"
+    :url="filePath(editing.name, { version: editing.version })" @close="editing = null" @saved="saved" />
 </template>
 
 <style scoped>

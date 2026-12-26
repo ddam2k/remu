@@ -125,11 +125,15 @@ pub(super) async fn upload_to(
         .take_until(Box::pin(revoked));
     let mut reader = SyncIoBridge::new(StreamReader::new(stream));
     let reply = tokio::task::spawn_blocking(move || {
-        agent
+        let mut request = agent
             .put(url)
             .header(header::AUTHORIZATION, format!("Bearer {}", node.token))
             .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header("X-Remu-Upload-Length", length.to_string())
+            .header("X-Remu-Upload-Length", length.to_string());
+        if let Some(tag) = headers.get(header::IF_MATCH) {
+            request = request.header(header::IF_MATCH, tag);
+        }
+        request
             .config()
             .timeout_global(Some(Duration::from_secs(4 * 3600)))
             .build()
@@ -206,6 +210,7 @@ pub(super) async fn download_from(
         header::CONTENT_TYPE,
         header::CONTENT_LENGTH,
         header::CONTENT_DISPOSITION,
+        header::ETAG,
         header::CACHE_CONTROL,
     ] {
         if let Some(value) = head.headers.get(&key) {

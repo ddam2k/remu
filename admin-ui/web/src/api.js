@@ -161,6 +161,11 @@ async function fetchRequest(path, { responseType, ...options } = {}) {
   const response = await fetch('/api' + path, { ...options, headers, credentials: 'same-origin' })
   if (response.ok && fingerprint) retryKeys.delete(fingerprint)
   if (response.status === 204) return null
+  if (response.ok && responseType === 'versionedBlob') {
+    const tag = response.headers.get('ETag')
+    if (!/^"[0-9a-f]{64}"$/.test(tag || '')) throw new Error('원본 파일을 확인할 수 없습니다. 서버 버전을 확인하세요.')
+    return { tag, blob: await response.blob() }
+  }
   if (response.ok && responseType === 'blob') return response.blob()
   const type = response.headers.get('content-type') || ''
   const data = type.includes('application/json') ? await response.json() : await response.text()

@@ -3,6 +3,7 @@
 
 import argparse
 import fcntl
+import hashlib
 from http.cookiejar import CookieJar
 import json
 import os
@@ -36,12 +37,31 @@ def exercise(http, name, number, folder=""):
     item = next(item for item in items if item["name"] == filename)
     assert item["regular"] and item["size_bytes"] == len(data), item
     assert http("GET", file) == data
+    edit = file + "&version=" + item["version"]
+    original, tag = http("GET", edit)
+    assert original == data and tag == '"' + hashlib.sha256(data).hexdigest() + '"'
+    http("GET", file + "&version=stale", 409)
+    http("PUT", edit, 400, b"missing tag")
+    http("PUT", edit, 409, b"conflict", **{"If-Match": '"' + "0" * 64 + '"'})
+    assert http("GET", file) == original
+    changed = data[:11] + b"\xff" + data[12:]
+    http("PUT", edit, 204, changed, **{"If-Match": tag})
+    assert http("GET", file) == changed
+    http("PUT", edit, 409, b"stale", **{"If-Match": tag})
+    item = next(i for i in http("GET", listing) if i["name"] == filename)
+    edit = file + "&version=" + item["version"]
+    content, tag = http("GET", edit)
+    assert content == changed
+    text = "kernel /boot/vmlinuz\r\ninitrd /boot/한글.img\r\n".encode()
+    http("PUT", edit, 204, text, **{"If-Match": tag})
+    assert http("GET", file) == text
+    item = next(i for i in http("GET", listing) if i["name"] == filename)
     http("DELETE", file + "&version=stale", 409)
     http("DELETE", file + "&version=" + item["version"], 204)
     assert not any(item["name"] == filename for item in http("GET", listing))
     http("PUT", file, 201, b"")
     assert http("GET", file) == b""
-    print(f"PASS {name} volume {number} file round trip, duplicate and stale delete")
+    print(f"PASS {name} volume {number} round trip, binary and text edits, conflicts and deletion")
 
 
 def admin_test(binary, root, controller, test_rbd):
@@ -72,18 +92,18 @@ def admin_test(binary, root, controller, test_rbd):
         else:
             raise RuntimeError("admin unavailable")
 
-        def http(method, path, status=200, data=None, storage="raw/test-node"):
+        def http(method, path, status=200, data=None, storage="raw/test-node", **headers):
             url = f"http://{listen}/api/remu/storage/{storage}/{path}"
             req = Request(url, method=method, data=data, headers={
-                "Content-Type": "application/octet-stream", "X-CSRF-Token": csrf})
+                "Content-Type": "application/octet-stream", "X-CSRF-Token": csrf, **headers})
             return read_response(client.open, req, status)
 
         assert http("GET", "linux/volumes")[0]["number"] == 0
         exercise(http, "linux", 0, "docs/")
         print("PASS admin session, Go proxy, controller and node")
         if test_rbd:
-            def rbd_http(*args):
-                return http(*args, storage="rbd")
+            def rbd_http(*args, **kwargs):
+                return http(*args, storage="rbd", **kwargs)
 
             def rbd(*args):
                 run = ["rbd", "--conf", env["REMU_CEPH_CONF"], "--id",
@@ -118,6 +138,8 @@ def read_response(opener, req, status):
         if req.get_method() == "GET" and status == 200 and response.headers.get_content_type() == "application/octet-stream":
             assert response.headers["Content-Disposition"].startswith("attachment;")
             assert response.headers["Cache-Control"] == "no-store"
+            if "&version=" in req.selector:
+                return body, response.headers["ETag"]
             return body
         return json.loads(body) if body else None
 
@@ -167,6 +189,9 @@ def main():
         for i in range(300):
             (seed / "many" / str(i)).touch()
         (seed / "link").symlink_to("docs")
+        script = seed / "init"
+        script.write_bytes(b"#!/bin/sh\necho ok\n")
+        script.chmod(0o755)
         subprocess.run(["mkfs.ext4", "-qF", "-d", seed, raw], check=True)
         daemon = subprocess.Popen(cmd)
         try:
@@ -196,6 +221,14 @@ def main():
             http("DELETE", "linux/file?volume=0&path=docs&version=0", 409)
             http("PUT", "linux/file?volume=0&path=short", 409, b"bad", **{"X-Remu-Upload-Length": "9"})
             assert not any(i["name"] == "short" for i in http("GET", "linux/files?volume=0"))
+            init = next(i for i in http("GET", "linux/files?volume=0") if i["name"] == "init")
+            edit = "linux/file?volume=0&path=init&version=" + init["version"]
+            original, tag = http("GET", edit)
+            http("PUT", edit, 409, b"short", **{"If-Match": tag, "X-Remu-Upload-Length": "3000"})
+            assert http("GET", edit) == (original, tag)
+            http("PUT", edit, 204, b"#!/bin/sh\necho edited\n", **{"If-Match": tag})
+            stat = subprocess.check_output(["debugfs", "-R", "stat /init", raw], text=True)
+            assert "0755" in stat and "Inode: " + init["version"].split("-")[0] in stat, stat
             if args.admin:
                 admin_test(args.admin, root, listen, args.test_rbd)
             else:
