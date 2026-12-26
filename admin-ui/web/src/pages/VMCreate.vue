@@ -567,7 +567,7 @@ async function submit(){
     <div class="panel-head">
       <h2 id="vm-create-title">VM 생성</h2>
       <div class="actions">
-        <button type="button" class="button small" aria-haspopup="dialog" @click="emit('open-assistant')">자연어 관리</button>
+        <button type="button" class="button small" aria-haspopup="dialog" @click="emit('open-assistant')">에이전트</button>
         <button type="button" class="icon-button" aria-label="닫기" :disabled="busy" @click="close">×</button>
       </div>
     </div>

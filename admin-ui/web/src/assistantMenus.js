@@ -158,7 +158,9 @@ async function editorLink(cmd, link) {
 
 export async function menuPlan(cmd) {
   const {menu, action, name} = cmd
-  if (menu === 'assistant' && action === 'menu.open') return { help: true }
+  if (menu === 'assistant' && action === 'menu.open') {
+    return { message: '관리할 대상과 원하는 작업을 한 번에 하나씩 입력해 주세요. 자원 상태를 조회하거나 관리 화면을 열 수 있어요. 생성과 변경은 내용을 확인한 뒤 실행해 주세요.' }
+  }
   const [, label] = menuFor(menu)
   const title = submenus[menu] || label
   const link = linkFor(menu, name)

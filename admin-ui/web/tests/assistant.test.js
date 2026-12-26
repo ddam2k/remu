@@ -126,9 +126,12 @@ test('every visible admin menu has a natural-language route and hidden menus sta
   assert.equal(calls.length,0)
 })
 
-test('assistant help shows examples inside the popup without navigating', async t => {
+test('assistant help returns a chat reply without navigating or preparing a change', async t => {
   const calls = mockAPI(t, {action:'menu.open', menu:'assistant'}, {})
-  assert.deepEqual(await planRequest('명령 예시'), {help:true})
+  const reply = await planRequest('명령 예시')
+  assert.match(reply.message, /한 번에 하나씩/)
+  assert.equal(reply.link, undefined)
+  assert.equal(reply.execute, undefined)
   assert.equal(calls.length, 1)
 })
 
