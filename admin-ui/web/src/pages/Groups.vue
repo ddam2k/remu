@@ -4,7 +4,7 @@ import { useAssistantEditor } from '../assistantEditor'
 import { useRoute } from 'vue-router'
 const assistantEditor = useAssistantEditor()
 const route = useRoute()
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { auth, groupAccess, loadGroups, remu, request, cachedRequest } from '../api'
 import VMDeleteDialog from '../components/VMDeleteDialog.vue'
 import ResourceShare from '../components/ResourceShare.vue'
@@ -51,6 +51,9 @@ async function select(id) {
     if(failed)throw failed.reason
   })
 }
+watch(() => route.query.group, id => {
+  if (id !== selected.value && groupAccess.groups.some(group => group.id === id)) select(id)
+})
 async function refresh(){
   const linked = groupAccess.groups.find(group=>group.id===route.query.group)
   const initial=selected.value||linked?.id||groupAccess.selected||groupAccess.groups[0]?.id||''

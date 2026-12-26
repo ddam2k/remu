@@ -15,6 +15,7 @@ import { environmentRows, environmentValues } from '../containerEnv'
 import { architectures, architectureLabel, nodeArchitecture, supportsArchitecture, volumeArchitectureLabel } from '../architecture'
 import { cudaDevices, proxyLabel } from '../gpu'
 import { bootFiles, isRawDisk, rawFormat } from '../rawFiles'
+const emit = defineEmits(['open-assistant'])
 const router=useRouter(),route=useRoute(),nodes=ref([]),networks=ref([]),rbdImages=ref([]),shares=ref([]),isoImages=ref([]),error=ref(''),busy=ref(false),advanced=ref(false),raw=ref('')
 const dialog = ref(null)
 const step=ref(0),formRef=ref(null),dirty=ref(false),containerDialog=ref(null),choicesLoading=ref(false)
@@ -565,7 +566,10 @@ async function submit(){
   <dialog ref="dialog" class="modal vm-create-dialog" aria-labelledby="vm-create-title" @cancel.prevent="close">
     <div class="panel-head">
       <h2 id="vm-create-title">VM 생성</h2>
-      <button type="button" class="icon-button" aria-label="닫기" :disabled="busy" @click="close">×</button>
+      <div class="actions">
+        <button type="button" class="button small" aria-haspopup="dialog" @click="emit('open-assistant')">자연어 관리</button>
+        <button type="button" class="icon-button" aria-label="닫기" :disabled="busy" @click="close">×</button>
+      </div>
     </div>
     <p v-if="error" class="error-banner creation-error" role="alert">{{error}}</p>
     <div class="wizard-steps" aria-label="VM 생성 단계"><button v-for="(label,index) in steps" :key="label" class="wizard-step" :class="{active:step===index,complete:index<step}" :aria-current="step===index?'step':undefined" :disabled="busy" type="button" @click="goStep(index)"><span>{{index+1}}</span>{{label}}</button></div><form ref="formRef" class="form-layout" novalidate @input.capture="markDirty" @change.capture="markDirty" @submit.prevent="submit"><datalist id="raw-seeds"><option v-for="item in bootFiles(bootChoices,'seed')" :key="item.name" :value="item.path">{{item.display_name}} · {{item.node}}</option></datalist>

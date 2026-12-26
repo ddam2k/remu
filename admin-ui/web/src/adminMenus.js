@@ -2,7 +2,7 @@ import { computed } from 'vue'
 import { auth, groupAccess } from './api.js'
 
 export const adminMenus = computed(() => [
-  ['모니터링', [['/', '대시보드', '◫', 'dashboard'], ['/assistant', '자연어 관리', '⌨', 'assistant'], ['/operations', '작업 센터', '◷', 'operations']]],
+  ['모니터링', [['/', '대시보드', '◫', 'dashboard'], ['/operations', '작업 센터', '◷', 'operations']]],
   ['컴퓨팅', [['/vms', '가상 머신', '▣', 'vm'], ['/service-groups', '서비스 그룹', '▤', 'service']]],
   ['스토리지', [['/storage', '디스크 · 공유 폴더 · ISO', '▥', 'storage'], ['/snapshots', '스냅샷', '◩', 'snapshot'],
     ...(groupAccess.enabled || auth.user?.role !== 'viewer' ? [['/archives', '아카이브', '▤', 'archive']] : [])]],

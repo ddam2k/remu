@@ -111,7 +111,8 @@ test('every visible admin menu has a natural-language route and hidden menus sta
   auth.user.role = 'admin'
   groupAccess.enabled = true
   const menus = adminMenus.value.flatMap(([, items]) => items)
-  assert.equal(menus.length, 21)
+  assert.equal(menus.length, 20)
+  assert.ok(menus.every(([path,,,menu]) => path !== '/assistant' && menu !== 'assistant'))
   for (const [path,,,menu] of menus) {
     const plan = await menuPlan({action:'menu.open', menu})
     assert.equal(plan.link.path, path.split('?')[0])
@@ -123,6 +124,12 @@ test('every visible admin menu has a natural-language route and hidden menus sta
     await assert.rejects(menuPlan({action:'menu.read',menu}), /사용할 수 없는/)
   }
   assert.equal(calls.length,0)
+})
+
+test('assistant help shows examples inside the popup without navigating', async t => {
+  const calls = mockAPI(t, {action:'menu.open', menu:'assistant'}, {})
+  assert.deepEqual(await planRequest('명령 예시'), {help:true})
+  assert.equal(calls.length, 1)
 })
 
 test('account listings expose metadata only and editors never submit automatically', async t => {

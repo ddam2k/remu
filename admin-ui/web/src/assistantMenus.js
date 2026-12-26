@@ -158,6 +158,7 @@ async function editorLink(cmd, link) {
 
 export async function menuPlan(cmd) {
   const {menu, action, name} = cmd
+  if (menu === 'assistant' && action === 'menu.open') return { help: true }
   const [, label] = menuFor(menu)
   const title = submenus[menu] || label
   const link = linkFor(menu, name)

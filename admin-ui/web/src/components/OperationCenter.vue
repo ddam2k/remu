@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, toRef } from 'vue'
+import { computed, onMounted, onUnmounted, ref, toRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { auth, groupAccess, request } from '../api'
 import { readState } from '../readState'
@@ -24,7 +24,10 @@ if (groupAccess.enabled && auth.user?.role === 'admin') jobs.push(operationSourc
 const sources = [...jobs, auditSource]
 const incomplete = computed(() => jobs.some(item => !item.known))
 const loading = computed(() => sources.some(item => item.loading))
-const actionError=ref(''),retrying=ref(''),filter=ref(props.status || (['pending','failed','complete'].includes(route.query.status)?route.query.status:'all')),search=ref('')
+const actionError=ref(''),retrying=ref(''),filter=ref('all'),search=ref('')
+watch(() => props.status || route.query.status, status => {
+  filter.value = ['pending','failed','complete'].includes(status) ? status : 'all'
+}, { immediate: true })
 let timer
 const sameGroup=item=>!groupAccess.selected||!item.group_id||item.group_id===groupAccess.selected
 const matchVM=item=>!props.vmId||item.vmId===props.vmId

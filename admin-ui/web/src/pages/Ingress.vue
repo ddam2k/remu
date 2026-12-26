@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { auth, request, remu, cachedRemu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
 import ResourceShare from '../components/ResourceShare.vue'
 import IngressForm from '../components/IngressForm.vue'
@@ -16,6 +16,7 @@ const groupNames = computed(() => new Map(groups.value.map(group => [group.name,
 const domains = ref({ routes: {}, ports: {}, ingress_port: 0, automation: false })
 const route = useRoute()
 const tab = ref(route.query.kind==='certificate'?'certificates':'rules'), editor = ref(null)
+watch(() => route.query.kind, kind => { tab.value = kind === 'certificate' ? 'certificates' : 'rules' })
 const visibleRules=computed(()=>rules.value.filter(item=>matchesOwnership(item)&&(!route.query.resource||item.name===route.query.resource)))
 const visibleCertificates=computed(()=>certificates.value.filter(item=>matchesOwnership(item)&&(!route.query.resource||item.name===route.query.resource)))
 const ready=ref({rules:cachedRules!==undefined,certificates:cachedCertificates!==undefined})

@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { auth, request, groupAccess, loadGroups, finishGroupChoice, readScope } from './api'
 import { adminMenus } from './adminMenus.js'
 import AccountMenu from './components/AccountMenu.vue'
+import AssistantAgent from './components/AssistantAgent.vue'
 import PublicationPreview from './components/PublicationPreview.vue'
 import { cancelIsoUpload, dismissIsoUpload, isoUpload, isoUploadBusy } from './isoUpload'
 import { displayedContainerJobs, refreshContainerJobs, resetContainerJobs, dismissContainerJob, containerJobTerminal, containerJobText } from './containerJobs'
@@ -17,7 +18,11 @@ const narrowScreen = window.matchMedia('(max-width: 700px)')
 const compactLayout = ref(narrowScreen.matches)
 const sidebar = ref(null)
 const menuOpen = ref(false)
+const assistant = ref(null)
 const groupChoice = ref(null)
+watch([assistant, () => route.redirectedFrom?.path], ([agent, from]) => {
+  if (from === '/assistant') agent?.open()
+}, {flush:'post'})
 watch(() => groupAccess.pending, pending => {
   if (pending) groupChoice.value?.showModal()
   else groupChoice.value?.close()
@@ -149,6 +154,7 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
           <label v-if="groupAccess.enabled" class="group-selector" aria-label="그룹 선택"><select v-model="groupAccess.selected" aria-label="그룹 선택" :disabled="route.path==='/vms/new'" :title="route.path==='/vms/new'?'생성 화면에서 소유 그룹을 선택하세요.':undefined"><option value="">전체 그룹</option><option v-for="group in groupAccess.groups" :key="group.id" :value="group.id">{{group.name}}</option></select></label>
           <label v-if="groupAccess.enabled && /^\/(vms|storage|snapshots|networks|routers|network-forwards|ingresses|service-groups)$/.test(route.path)" class="group-selector"><select v-model="groupAccess.ownership" aria-label="리소스 소유 범위"><option value="all">모든 리소스</option><option value="mine">내 리소스</option><option value="group">그룹 리소스</option></select></label>
           <RouterLink class="cluster-indicator" to="/operations">작업 센터</RouterLink>
+          <AssistantAgent ref="assistant" />
           <AccountMenu @logout="logout" @password-changed="accountNotice = '비밀번호를 변경했습니다.'" />
         </div>
       </div>
@@ -197,7 +203,7 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
             </section>
           </div>
           <RouterView :route="pageRoute" :key="routeKey" />
-          <RouterView v-if="creatingVM" key="vm-create" />
+          <RouterView v-if="creatingVM" key="vm-create" @open-assistant="assistant.open()" />
         </div>
       </div>
     </main>
@@ -307,6 +313,8 @@ dialog.sidebar > .nav-label { margin-top: 28px; }
 }
 .breadcrumb { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .top-right { flex-shrink: 0; gap: 16px; }
+.group-selector { margin: 0; min-width: 0; }
+.group-selector select { margin: 0; max-width: min(180px, 15vw); }
 .cluster-indicator { display: flex; align-items: center; gap: 8px; }
 .menu-toggle { flex-shrink: 0; min-height: 40px; padding-inline: 10px; }
 .menu-icon {
@@ -318,11 +326,25 @@ dialog.sidebar > .nav-label { margin-top: 28px; }
 }
 @media (max-width: 1000px) {
   .sidebar { flex-basis: 200px; }
+  .topbar { padding-inline: 18px; gap: 8px; }
+  .top-right { gap: 8px; }
+  .group-selector select { max-width: 135px; }
+}
+@media (max-width: 850px) {
+  .top-right :deep(.account-name) { display: none; }
+  .top-right :deep(.account-toggle) { padding-inline: 0; }
 }
 @media (max-width: 700px) {
-  .topbar { gap: 12px; padding: 0 18px; }
+  .topbar { height: auto; padding: 8px 16px; }
+  .top-right { gap: 6px; max-width: 100%; margin-left: auto; flex-wrap: nowrap; }
+  .group-selector select { padding-inline: 6px; }
   .breadcrumb { flex: 1; }
   .content { padding: 25px 16px; }
   .cluster-indicator { display: none; }
+}
+@media (max-width: 480px) {
+  .top-right:has(.group-selector) { width: 100%; }
+  .group-selector { flex: 1; }
+  .top-right .group-selector select { max-width: 100%; }
 }
 </style>
