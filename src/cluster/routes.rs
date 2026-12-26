@@ -234,6 +234,7 @@ pub(super) fn router(controller: Controller) -> Router {
             get(autostart::get).put(autostart::update),
         )
         .route("/v1/vms/{vm}", get(vm_status).delete(vm_delete))
+        .route("/v1/vms/{vm}/delete-plan", get(vm_delete_plan))
         .route("/v1/vms/{vm}/start", axum::routing::post(vm_restart))
         .route("/v1/vms/{vm}/hotplug", get(hotplug::list).post(hotplug::attach))
         .route("/v1/vms/{vm}/hotplug/{id}", axum::routing::delete(hotplug::detach))
@@ -3669,6 +3670,49 @@ struct VmDelete {
     delete_root_volume: bool,
     #[serde(default)]
     delete_snapshots: bool,
+    snapshot_version: Option<String>,
+}
+
+async fn deletion_snapshots(controller: &Controller, guest: &Guest) -> Http<Vec<api::Snapshot>> {
+    let snapshots = if let Some(node) = guest.node.as_deref() {
+        snapshots_on_node(controller, node).await?
+    } else {
+        all_snapshots(controller).await?
+    };
+    Ok(snapshots.into_iter().filter(|item| item.vm_id == guest.id).collect())
+}
+
+fn deletion_plan(vm: &str, snapshots: &[api::Snapshot]) -> Http<(Vec<String>, String)> {
+    use sha2::Digest;
+    let mut ids: Vec<_> = snapshots.iter().map(|s| s.id.clone()).collect();
+    ids.sort_unstable();
+    let bytes = serde_json::to_vec(&(vm, &ids)).map_err(internal)?;
+    let version = sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    Ok((ids, version))
+}
+
+async fn vm_delete_plan(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(vm): Path<String>,
+) -> Http<Json<serde_json::Value>> {
+    auth(&controller, &headers)?;
+    let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+    let guest = lookup(guests(&nodes, &tracked), &vm)?;
+    access::check_resource(&controller, "vm", &guest.id, "delete").await?;
+    let snapshots = deletion_snapshots(&controller, &guest).await?;
+    let (ids, version) = deletion_plan(&guest.id, &snapshots)?;
+    Ok(Json(json!({"vm_id":guest.id, "snapshots":ids, "snapshot_version":version})))
+}
+
+impl VmDelete {
+    fn verify_snapshots(&self, vm: &str, snapshots: &[api::Snapshot]) -> Http<()> {
+        let (_, version) = deletion_plan(vm, snapshots)?;
+        if self.snapshot_version.as_deref() != Some(&version) {
+            return Err(conflict("snapshot_set_changed"));
+        }
+        Ok(())
+    }
 }
 
 async fn vm_delete(
@@ -3734,14 +3778,7 @@ async fn vm_delete(
         }
     }
     let snapshots = if options.delete_snapshots || owned_vm.is_some() {
-        (if let Some(node) = guest.node.as_deref() {
-            snapshots_on_node(&controller, node).await?
-        } else {
-            all_snapshots(&controller).await?
-        })
-        .into_iter()
-        .filter(|snapshot| snapshot.vm_id == guest.id)
-        .collect::<Vec<_>>()
+        deletion_snapshots(&controller, &guest).await?
     } else {
         Vec::new()
     };
@@ -3867,6 +3904,7 @@ async fn vm_delete(
         snapshot_ids = serde_json::from_value(previous_plan.as_ref().unwrap()["snapshots"].clone())
             .map_err(internal)?;
     } else if options.delete_snapshots {
+        options.verify_snapshots(&guest.id, &snapshots)?;
         for snapshot in &snapshots {
             if let Some(record) =
                 access::resource(&tx, &controller.0.name, "snapshot", &snapshot.id)

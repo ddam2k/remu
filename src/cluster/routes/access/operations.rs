@@ -735,6 +735,7 @@ async fn resume_delete(controller: &Controller, item: &Resource, detail: &Value)
                     Query(VmDelete {
                         delete_root_volume: detail["delete_root_volume"].as_bool().unwrap_or(false),
                         delete_snapshots: detail["delete_snapshots"].as_bool().unwrap_or(false),
+                        snapshot_version: detail["snapshot_version"].as_str().map(str::to_owned),
                     }),
                 )
                 .await

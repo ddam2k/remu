@@ -919,7 +919,7 @@ func allowedRemu(method string, p []string) bool {
 			if p[2] == "console" {
 				return method == "GET" || method == "POST"
 			}
-			if p[2] == "screen" {
+			if p[2] == "screen" || p[2] == "delete-plan" {
 				return method == "GET"
 			}
 			if p[2] == "input" {
@@ -999,7 +999,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	transferFile := transfer && len(parts) == 4 && parts[3] == "file"
 	streamDownload := (qcow2 || transferFile) && r.Method == "GET"
 	streamUpload := (qcow2 && r.Method == "POST") || (transferFile && r.Method == "PUT")
-	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && (parts[2] == "container-env" || parts[2] == "autostart" || parts[2] == "processes")
+	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && (parts[2] == "container-env" || parts[2] == "autostart" || parts[2] == "processes" || parts[2] == "delete-plan")
 	restoreCheck := len(parts) == 5 && parts[0] == "vms" && parts[4] == "restore-check"
 	if (r.Method != "GET" || qcow2 || vmEnvironment || transfer || restoreCheck) && s.User.Role == "viewer" && r.Header.Get("X-Remu-Group-Mode") != "true" && !s.APIToken {
 		groups := a.sessionGroups(r.Context(), s)
@@ -1026,6 +1026,14 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 		if err != nil {
 			fail(w, 400, "invalid delete options")
 			return
+		}
+		if query.Get("delete_snapshots") == "true" {
+			decoded, err := hex.DecodeString(query.Get("snapshot_version"))
+			if err != nil || len(decoded) != sha256.Size || len(query["snapshot_version"]) != 1 {
+				fail(w, 400, "snapshot_version required")
+				return
+			}
+			query.Del("snapshot_version")
 		}
 		for name, values := range query {
 			if (name != "delete_root_volume" && name != "delete_snapshots") || len(values) != 1 || (values[0] != "true" && values[0] != "false") {

@@ -237,7 +237,7 @@ VM 삭제와 스냅샷 생성은 동일한 VM 단위로 직렬화한다. 이미 
 | `/api/remu/…` 리소스 목록·생성 경로 | 전체 보기에서는 목록의 `group_id` 필터를 생략하고 특정 그룹 보기에서는 해당 그룹 ID를 전달한다. 목록은 현재 사용자 권한에 따라 소유 리소스와 공유받은 리소스 및 작업별 유효 권한을 반환한다. 독립 리소스는 생성 시 유효한 `group_id`가 필수이며 `visibility` 기본값은 `private`이다. 리소스 ID를 사용해 그룹 간 표시 이름 충돌을 구분한다. 자동 생성 작업은 부모 리소스에서 그룹을 상속한다. VM 대상 노드와 RAW 경로의 노드는 그룹 정책을 검증한다. |
 | `GET/POST /api/remu/vms/{vmId}/snapshots`, `GET /api/remu/vms/{vmId}/snapshots/{id}`, `GET /api/remu/snapshots`, `GET/DELETE /api/remu/snapshots/{id}` | 원본 VM에서 소유자·그룹·공개 범위·그룹별 공유 권한을 확인한다. 스냅샷 생성 요청에는 별도의 `group_id`, `owner_id`, `visibility`를 받지 않는다. |
 | `DELETE /api/remu/...` 리소스 삭제 경로 | 시스템 관리자, 소유 그룹 관리자, 리소스 소유자만 삭제할 수 있다. 컨트롤러가 각 삭제 대상의 권한을 확인한다. |
-| `DELETE /api/remu/vms/{vmId}` | 쿼리 `delete_snapshots=true`는 연결된 스냅샷도 삭제한다. 생략하거나 `false`를 보내면 스냅샷을 보존한다. 기존의 `delete_root_volume`과 함께 지정할 수 있으며 요청된 모든 삭제 대상을 검사한다. |
+| `DELETE /api/remu/vms/{vmId}` | 스냅샷 동시 삭제 시 `GET /api/remu/vms/{vmId}/delete-plan`으로 목록을 확인하고 `delete_snapshots=true&snapshot_version=<확인한 버전>`을 보낸다. 생략하거나 `false`를 보내면 스냅샷을 보존한다. 기존의 `delete_root_volume`과 함께 지정할 수 있으며 요청된 모든 삭제 대상을 검사한다. |
 | `POST /api/remu/vms/{vmId}/stop` | 소유 그룹 관리자는 해당 그룹의 개인 전용 VM도 중지할 수 있다. 공유받은 그룹에는 VM 사용 권한을 검사한다. |
 | `DELETE /api/remu/nodes/{nodeId}` | 시스템 관리자 전용. 등록 해제 전 리소스·작업·그룹 노드 할당·네트워크 참조 관계를 확인한다. |
 | `DELETE /api/remu/networks/{id}` | 그룹 LAN의 삭제 권한 및 사용 중인 의존 관계를 검사하고 노드별 구성을 정리한다. |

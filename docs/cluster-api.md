@@ -478,9 +478,15 @@ Content-Type: application/json
 
 예시 VM은 UEFI 부팅이므로 `can_snapshot`이 `false`다. 커널 직접 부팅 등 스냅샷 조건을 충족하면 `true`가 될 수 있다.
 
+### GET /v1/vms/{vm}/delete-plan
+
+삭제 권한으로 VM의 `vm_id`, 스냅샷 ID 목록 `snapshots`, 해당 VM과 목록의 버전 `snapshot_version`을 조회한다. 조회 중이거나 실패하면 스냅샷을 함께 삭제할 수 없다.
+
 ### DELETE /v1/vms/{vm}
 
-종료된 VM의 클러스터 기록과 디스크·네트워크 할당을 삭제한다. VM을 먼저 중지해 `stopped` 또는 `failed` 상태가 된 뒤 요청한다. 실행 중이거나 노드에 연결할 수 없으면 삭제를 거부한다. 서비스 그룹 소속 VM과 고정 IP 포워딩이 남은 VM도 먼저 해당 자원을 정리해야 한다. 삭제가 끝나면 `204`를 반환한다. RAW·RBD 디스크, ISO, 스냅샷 파일은 보존하며 스토리지·스냅샷 API에서 별도로 관리한다.
+종료된 VM의 클러스터 기록과 디스크·네트워크 할당을 삭제한다. VM을 먼저 중지해 `stopped` 또는 `failed` 상태가 된 뒤 요청한다. 실행 중이거나 노드에 연결할 수 없으면 삭제를 거부한다. 서비스 그룹 소속 VM과 고정 IP 포워딩이 남은 VM도 먼저 해당 자원을 정리해야 한다. 일반 VM 삭제가 끝나면 `204`를 반환한다. 기본적으로 디스크, ISO, 스냅샷을 보존한다. 자동 생성된 전용 파일 전송 폴더와 그 내용은 삭제된다.
+
+관리형 루트 볼륨 삭제는 `delete_root_volume=true`, 스냅샷 전체 삭제는 `delete_snapshots=true&snapshot_version=<확인한 버전>`을 지정한다. 스냅샷 동시 삭제 시 버전이 없거나 일치하지 않으면 `409 snapshot_set_changed`로 거절한다. 목록을 다시 조회하고 사용자 확인을 거친다. 컨테이너 생성 작업이 관리하는 VM은 `202` 이후 정리 작업에서 자동 생성 자원을 처리한다. 작업의 `retained`에는 보존한 자원과 사유가 담긴다.
 
 ```http
 DELETE /v1/vms/vm-0123456789abcdef0123456789abcdef HTTP/1.1

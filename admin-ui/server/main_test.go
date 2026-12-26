@@ -434,6 +434,21 @@ func TestVMDeleteProxy(t *testing.T) {
 	if allowedRemu("DELETE", []string{"vms", "../token"}) {
 		t.Fatal("unsafe VM path accepted")
 	}
+	if !allowedRemu("GET", []string{"vms", "vm-0123456789abcdef0123456789abcdef", "delete-plan"}) {
+		t.Fatal("VM delete plan unavailable")
+	}
+	path += "?delete_snapshots=true"
+	if got := call(adminCookie, csrf); got != 400 {
+		t.Fatalf("unconfirmed snapshot deletion: %d", got)
+	}
+	path += "&snapshot_version=" + hashToken("confirmed")
+	if got := call(adminCookie, csrf); got != 200 {
+		t.Fatalf("confirmed snapshot deletion: %d", got)
+	}
+	path += "&snapshot_version=" + hashToken("duplicate")
+	if got := call(adminCookie, csrf); got != 400 || *calls != 2 {
+		t.Fatalf("duplicate version: %d, upstream calls=%d", got, *calls)
+	}
 }
 
 func TestServiceGroupScaleProxy(t *testing.T) {

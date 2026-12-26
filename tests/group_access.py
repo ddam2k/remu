@@ -441,6 +441,9 @@ def main():
                         time.sleep(0.5)
                     else:
                         raise RuntimeError("cascade test VM did not start")
+                    plan_path = f"vms/{vm_id}/delete-plan"
+                    assert call("GET", plan_path, actor="alice")["snapshots"] == []
+                    call("GET", plan_path, actor="bob", status=(403, 404))
                     snapshot = call("POST", f"vms/{vm_id}/snapshots", {"type": "full"}, actor="alice", status=202)
                     snap_id = snapshot["id"]
                     for _ in range(120):
@@ -449,6 +452,8 @@ def main():
                         time.sleep(0.5)
                     else:
                         raise RuntimeError("cascade test snapshot did not finish")
+                    plan = call("GET", plan_path, actor="alice")
+                    assert plan["snapshots"] == [snap_id]
                     incremental = call("POST", f"vms/{vm_id}/snapshots", {"type": "incremental"}, actor="alice", status=202)["id"]
                     for _ in range(120):
                         if call("GET", "snapshots/" + incremental, actor="alice")["state"] == "complete":
@@ -464,7 +469,12 @@ def main():
                         time.sleep(0.5)
                     else:
                         raise RuntimeError("cascade test VM did not stop")
-                    call("DELETE", "vms/" + vm_id + "?delete_root_volume=true&delete_snapshots=true", actor="alice", status=204)
+                    delete_path = f"vms/{vm_id}?delete_root_volume=true&delete_snapshots=true"
+                    call("DELETE", delete_path, actor="alice", status=409)
+                    call("DELETE", delete_path + "&snapshot_version=" + plan["snapshot_version"], actor="alice", status=409)
+                    fresh = call("GET", plan_path, actor="alice")
+                    assert fresh["snapshots"] == sorted([snap_id, incremental])
+                    call("DELETE", delete_path + "&snapshot_version=" + fresh["snapshot_version"], actor="alice", status=204)
                     call("GET", "snapshots/" + snap_id, actor="alice", status=404)
                     call("GET", "snapshots/" + incremental, actor="alice", status=404)
                     call("DELETE", "resources/artifacts/" + kernel["id"], actor="alice", status=204)

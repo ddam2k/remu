@@ -3260,6 +3260,7 @@ fn action_for(kind: &str, parts: &[&str], method: &Method, nested: bool) -> Acti
             ("start" | "pause" | "resume" | "reboot", &Method::POST) => Action::Control,
             ("stop", &Method::POST) => Action::Stop,
             ("console" | "screen" | "input" | "transfer", _) => Action::Use,
+            ("delete-plan", &Method::GET) => Action::Delete,
             ("snapshots", &Method::GET) if parts.last() == Some(&"restore-check") => Action::Manage,
             ("snapshots", &Method::GET) => Action::View,
             _ => Action::Manage,
@@ -3327,7 +3328,7 @@ async fn guard(
             let options = Query::<VmDelete>::try_from_uri(request.uri())
                 .map_err(|_| bad("invalid VM delete options"))?
                 .0;
-            return container_jobs::enqueue_delete(controller, job, options.delete_snapshots).await;
+            return container_jobs::enqueue_delete(controller, job, options).await;
         }
         if job.is_active() {
             return Err(conflict("container VM creation or cleanup in progress"));
@@ -3351,6 +3352,7 @@ async fn guard(
         if context.actor.viewer
             && (request.method() != Method::GET
                 || path.ends_with("/restore-check")
+                || path.ends_with("/delete-plan")
                 || path.ends_with("/qcow2")
                 || path.ends_with("/container-env")
                 || path.ends_with("/autostart")
@@ -3916,6 +3918,9 @@ async fn guard(
             }
             detail["delete_root_volume"] = json!(options.delete_root_volume);
             detail["delete_snapshots"] = json!(options.delete_snapshots);
+            if detail["approved"] != true {
+                detail["snapshot_version"] = json!(options.snapshot_version);
+            }
         }
         let changed=tx.execute("UPDATE remu_access_resource SET pending=true,deleting=true WHERE cluster=$1 AND kind=$2 AND resource_key=$3 AND (NOT pending OR deleting)", &[&controller.0.name,&item.kind,&item.key]).await.map_err(internal)?;
         if changed == 0 {

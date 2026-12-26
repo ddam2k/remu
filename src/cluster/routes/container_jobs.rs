@@ -227,6 +227,8 @@ pub(super) struct Job {
     retained: Vec<String>,
     delete_snapshots: bool,
     #[serde(default)]
+    snapshot_version: Option<String>,
+    #[serde(default)]
     deleted_by: Option<String>,
     #[serde(default)]
     cleaned: Vec<String>,
@@ -318,6 +320,7 @@ pub(super) async fn submit(
         resources: Resources::default(),
         retained: vec![],
         delete_snapshots: false,
+        snapshot_version: None,
         deleted_by: None,
         cleaned: Vec::new(),
     };
@@ -409,7 +412,7 @@ pub(super) async fn for_vm(controller: &Controller, vm: &str) -> Http<Option<Job
 pub(super) async fn enqueue_delete(
     controller: &Controller,
     mut job: Job,
-    delete_snapshots: bool,
+    options: VmDelete,
 ) -> Http<Response> {
     if job.state == "deleting" {
         return Ok((StatusCode::ACCEPTED, Json(job.summary())).into_response());
@@ -435,10 +438,16 @@ pub(super) async fn enqueue_delete(
             return Err(conflict("stop VM before deleting"));
         }
     }
+    if options.delete_snapshots {
+        let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
+        let guest = lookup(guests(&nodes, &tracked), vm)?;
+        options.verify_snapshots(vm, &deletion_snapshots(controller, &guest).await?)?;
+    }
     job.state = "deleting".into();
     job.phase = "cleanup".into();
     job.error = None;
-    job.delete_snapshots = delete_snapshots;
+    job.delete_snapshots = options.delete_snapshots;
+    job.snapshot_version = options.snapshot_version;
     job.deleted_by = access::current().map(|ctx| ctx.actor.id);
     save(controller, &job).await?;
     Ok((StatusCode::ACCEPTED, Json(job.summary())).into_response())
@@ -813,12 +822,13 @@ async fn cleanup(controller: &Controller, job: &mut Job) -> Http<()> {
                 }
                 return Err(conflict("stop VM before deleting"));
             }
-            remove(
-                controller,
-                job,
-                &format!("{path}?delete_snapshots={}", job.delete_snapshots),
-            )
-            .await?;
+            let target = if job.delete_snapshots {
+                let version = job.snapshot_version.as_deref().ok_or_else(|| conflict("snapshot_set_changed"))?;
+                format!("{path}?delete_snapshots=true&snapshot_version={version}")
+            } else {
+                path
+            };
+            remove(controller, job, &target).await?;
         }
     }
     let node = job.spec.fields().0.to_owned();
