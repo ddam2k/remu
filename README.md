@@ -4,7 +4,7 @@
 
 Vue 3·Go 관리 UI의 실행 방법은 [관리 UI README](admin-ui/README.md), 기능 목록과 설계는 [관리 UI 설계](docs/admin-ui-design.md)에 있습니다. 중지된 VM의 CephFS 백업과 복원은 [VM 아카이브](docs/vm-archive.md)를 참고하세요.
 
-다음 개발 단계의 우선순위와 기능별 작업은 [고도화 작업목록](docs/upgrade-backlog.md)에 정리되어 있습니다. [서비스 그룹 고도화 설계](docs/service-group-enhancement.md)와 [클러스터 고가용성 설계](docs/cluster-ha-enhancement.md)에는 단계별 구현 및 검증 기준을 기술합니다.
+다음 개발 단계의 우선순위와 기능별 작업은 [고도화 작업목록](docs/upgrade-backlog.md)에 정리되어 있습니다. [기능 및 관리 UI 개선 검토](docs/feature-ui-review.md)에서는 VM 생성·복원·삭제와 장애 대응 과정에서 발견한 문제와 개선 기준을 다룹니다. [서비스 그룹 고도화 설계](docs/service-group-enhancement.md)와 [클러스터 고가용성 설계](docs/cluster-ha-enhancement.md)에는 단계별 구현 및 검증 기준을 기술합니다.
 
 [RAW·RBD 디스크 핫플러그 설계](docs/disk-hotplug-enhancement.md) 및 [code-server 개발 디스크 설계](docs/development-disk-design.md)에서는 실행 중인 VM에 연결할 스토리지와 브라우저 기반 개발 환경의 관리 방안을 다룹니다.
 
