@@ -394,6 +394,8 @@ func TestSnapshotAllowlist(t *testing.T) {
 		{"DELETE", []string{"snapshots", "../token"}, false},
 		{"POST", []string{"vms", "vm-0123456789abcdef0123456789abcdef", "snapshots", id, "restore"}, true},
 		{"GET", []string{"vms", "vm-0123456789abcdef0123456789abcdef", "snapshots", id, "restore"}, false},
+		{"GET", []string{"vms", "vm-0123456789abcdef0123456789abcdef", "snapshots", id, "restore-check"}, true},
+		{"POST", []string{"vms", "vm-0123456789abcdef0123456789abcdef", "snapshots", id, "restore-check"}, false},
 		{"POST", []string{"vms", "vm-0123456789abcdef0123456789abcdef", "snapshots", "../token", "restore"}, false},
 	} {
 		if got := allowedRemu(tc.method, tc.parts); got != tc.want {

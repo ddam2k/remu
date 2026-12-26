@@ -3260,6 +3260,7 @@ fn action_for(kind: &str, parts: &[&str], method: &Method, nested: bool) -> Acti
             ("start" | "pause" | "resume" | "reboot", &Method::POST) => Action::Control,
             ("stop", &Method::POST) => Action::Stop,
             ("console" | "screen" | "input" | "transfer", _) => Action::Use,
+            ("snapshots", &Method::GET) if parts.last() == Some(&"restore-check") => Action::Manage,
             ("snapshots", &Method::GET) => Action::View,
             _ => Action::Manage,
         };
@@ -3349,6 +3350,7 @@ async fn guard(
     if !context.enabled {
         if context.actor.viewer
             && (request.method() != Method::GET
+                || path.ends_with("/restore-check")
                 || path.ends_with("/qcow2")
                 || path.ends_with("/container-env")
                 || path.ends_with("/autostart")

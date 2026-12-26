@@ -312,11 +312,17 @@ def main():
                     call("PATCH", f"resources/vm/{vm_id}/visibility", {"visibility":"group"}, actor="alice", status=204)
                     call("PUT", f"resources/vm/{vm_id}/shares/{b}", {"permission":"view"}, actor="alice", status=204)
                     safe = call("GET", f"vms/{vm_id}/snapshots/{snap_id}", actor="bob")
+                    check_path = f"vms/{vm_id}/snapshots/{snap_id}/restore-check"
+                    call("GET", check_path, actor="bob", status=(403, 404))
+                    check = call("GET", check_path, actor="alice")
+                    assert check["needs_stop"] and check["disk_bytes"] == 1 << 30
+                    assert call("GET", f"vms/{vm_id}", actor="alice")["state"] == "running"
                     assert safe == call("GET", f"snapshots/{snap_id}", actor="bob")
                     call("GET",f"snapshots/{snap_id}/template-demand",actor="bob",group=b,status=403)
                     call("PUT",f"resources/vm/{vm_id}/shares/{b}",{"permission":"use"},actor="alice",status=204)
                     demand=call("GET",f"snapshots/{snap_id}/template-demand",actor="bob",group=b)
-                    assert demand == {"cpus":1,"memory_mib":256,"disk_bytes":1<<30}, demand
+                    assert demand == {"cpus":1,"memory_mib":256,"disk_bytes":1<<30,
+                                      "cuda_memory_clone_available":False}, demand
                     assert safe["stored_bytes"] > 0 and safe["type"]=="full" and "error" not in safe and "node" not in safe
                     assert call("GET", f"vms/{vm_id}/snapshots", actor="bob")[0]["id"] == snap_id
                     call("POST", f"vms/{vm_id}/snapshots/{snap_id}/restore", {}, actor="bob", status=403)
@@ -350,6 +356,7 @@ def main():
                 transfer(private_bundle, a, "alice")
                 print("PASS private resource group administrator stop with restricted response and retry")
                 if args.kernel:
+                    assert not call("GET", check_path, actor="alice")["needs_stop"]
                     restored = call("POST", f"vms/{vm_id}/snapshots/{snap_id}/restore", {}, actor="alice", status=202)
                     assert restored["id"] == vm_id
                     for _ in range(180):

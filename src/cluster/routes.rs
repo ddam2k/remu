@@ -282,6 +282,10 @@ pub(super) fn router(controller: Controller) -> Router {
         )
         .route("/v1/vms/{vm}/snapshots/{id}", get(proxy_snapshot))
         .route(
+            "/v1/vms/{vm}/snapshots/{id}/restore-check",
+            get(vm_restore_check),
+        )
+        .route(
             "/v1/vms/{vm}/snapshots/{id}/restore",
             axum::routing::post(vm_restore),
         )
@@ -3407,28 +3411,68 @@ async fn vm_restart(
     State(controller): State<Controller>,
     headers: HeaderMap,
     Path(vm): Path<String>,
-) -> Http<(StatusCode, Json<Guest>)> {
-    restart_vm(controller, headers, vm, None).await
+) -> Http<Response> {
+    restart_vm(controller, headers, vm, Restart::Cold).await
+}
+
+async fn vm_restore_check(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path((vm, snapshot)): Path<(String, String)>,
+) -> Http<Response> {
+    restart_vm(controller, headers, vm, Restart::Check(snapshot)).await
 }
 
 async fn vm_restore(
     State(controller): State<Controller>,
     headers: HeaderMap,
     Path((vm, snapshot)): Path<(String, String)>,
-) -> Http<(StatusCode, Json<Guest>)> {
-    if !api::valid_snapshot_id(&snapshot) {
-        return Err(bad("invalid snapshot ID"));
+) -> Http<Response> {
+    restart_vm(controller, headers, vm, Restart::Restore(snapshot)).await
+}
+
+enum Restart {
+    Cold,
+    Check(String),
+    Restore(String),
+}
+
+fn check_restart_state(state: api::State, checking: bool) -> Http<()> {
+    if state.finished() || (checking && matches!(state, api::State::Running | api::State::Paused)) {
+        return Ok(());
     }
-    restart_vm(controller, headers, vm, Some(snapshot)).await
+    Err(conflict("stop the VM before starting it again"))
+}
+
+#[test]
+fn restore_check_accepts_live_guests_but_restore_requires_stopped() {
+    use api::State::*;
+    for state in [Running, Paused, Stopped, Failed, Starting, Stopping, Pausing, Resuming] {
+        assert_eq!(check_restart_state(state, false).is_ok(), state.finished());
+        assert_eq!(
+            check_restart_state(state, true).is_ok(),
+            matches!(state, Running | Paused | Stopped | Failed)
+        );
+    }
 }
 
 async fn restart_vm(
     controller: Controller,
     headers: HeaderMap,
     vm: String,
-    restore: Option<String>,
-) -> Http<(StatusCode, Json<Guest>)> {
+    mode: Restart,
+) -> Http<Response> {
     auth(&controller, &headers)?;
+    let checking = matches!(mode, Restart::Check(_));
+    let restore = match mode {
+        Restart::Cold => None,
+        Restart::Check(id) | Restart::Restore(id) => {
+            if !api::valid_snapshot_id(&id) {
+                return Err(bad("invalid snapshot ID"));
+            }
+            Some(id)
+        }
+    };
     let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
     let guest = lookup(guests(&nodes, &tracked), &vm)?;
     let _operation = access::lock_vm_operation(&controller, &guest.id).await?;
@@ -3442,8 +3486,9 @@ async fn restart_vm(
     } else {
         None
     };
-    if !guest.state.finished() {
-        return Err(conflict("stop the VM before starting it again"));
+    check_restart_state(guest.state, checking)?;
+    if let Some(id) = &restore {
+        reject_automatic_snapshot(&controller, id).await?;
     }
     let node = nodes
         .into_iter()
@@ -3464,8 +3509,9 @@ async fn restart_vm(
         return Err(conflict("VM start has not yet been observed"));
     }
     let old: Guest = serde_json::from_value(row.get(1)).map_err(internal)?;
-    if !old.state.finished() {
-        return Err(conflict("VM is still active"));
+    check_restart_state(old.state, checking)?;
+    if checking && guest.state != old.state {
+        return Err(conflict("VM state changed, refresh before checking restore"));
     }
     if slot
         .as_ref()
@@ -3486,6 +3532,10 @@ async fn restart_vm(
     let mut request: Request = serde_json::from_value(stored_request.clone()).map_err(internal)?;
     if let Some(id) = &restore {
         access::require_vm_manage(slot.as_ref().unwrap(), &controller.0.name, &guest.id).await?;
+        access::require_vm_control(slot.as_ref().unwrap(), &controller.0.name, &guest.id).await?;
+        if !guest.state.finished() {
+            access::require_vm_stop(slot.as_ref().unwrap(), &controller.0.name, &guest.id).await?;
+        }
         if let Some(item) =
             access::resource(slot.as_ref().unwrap(), &controller.0.name, "snapshot", id)
                 .await
@@ -3571,6 +3621,14 @@ async fn restart_vm(
         }
         request.cluster_leases =
             serde_json::from_value(info["leases"].clone()).map_err(internal)?;
+        // A check shares the restore validations but never reserves or starts a VM.
+        if checking {
+            return Ok(Json(json!({
+                "vm_id": guest.id, "id": id, "node": node.endpoint.name,
+                "state": guest.state, "needs_stop": !guest.state.finished(),
+                "disk_bytes": demand.bytes,
+            })).into_response());
+        }
     }
     let instance = node
         .sample
@@ -3601,7 +3659,7 @@ async fn restart_vm(
         }
         Reservation::AccessDenied(error) => return Err(error),
     };
-    Ok((StatusCode::ACCEPTED, Json(restarted)))
+    Ok((StatusCode::ACCEPTED, Json(restarted)).into_response())
 }
 
 #[derive(serde::Deserialize)]

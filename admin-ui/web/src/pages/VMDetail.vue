@@ -1,7 +1,7 @@
 <script setup>
 import EditorDialog from '../components/EditorDialog.vue'
 import { inject, computed,nextTick,onBeforeUnmount,onMounted,onUnmounted,ref,watch } from 'vue'
-import { routerViewLocationKey,useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, routerViewLocationKey, useRouter } from 'vue-router'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
@@ -10,6 +10,7 @@ import VMSettings from '../components/VMSettings.vue'
 import VMNetwork from '../components/VMNetwork.vue'
 import OperationCenter from '../components/OperationCenter.vue'
 import { canVMAction, vmStateLabel, vmActionLabels } from '../vmOperations'
+import { restoreSnapshot as runRestore } from '../restoreSnapshot'
 import VMContainerEnv from '../components/VMContainerEnv.vue'
 import VMAutostart from '../components/VMAutostart.vue'
 import VMFileTransfer from '../components/VMFileTransfer.vue'
@@ -104,7 +105,7 @@ async function load(){
         restoreTarget.value=''
       }else if(stopped.value){
         notice.value=''
-        restoreError.value=vm.value.error||'스냅샷 복원 중 VM이 중지되었습니다.'
+        restoreError.value='복원 후 시작 실패 · 현재 상태 '+vmStateLabel(vm.value)+' · '+(vm.value.error||'VM과 백업 상태를 확인하세요.')
         restoreTarget.value=''
       }
     }
@@ -473,29 +474,28 @@ async function makeSnapshot(type) {
 }
 async function checkSnapshot(){if(!snapshotId.value)return;try{snapshot.value=await remu('vms/'+encodeURIComponent(id)+'/snapshots/'+encodeURIComponent(snapshotId.value));error.value=''}catch(e){error.value=e.message}}
 async function loadSnapshots(fresh=false){try{snapshots.value=(await remu('snapshots',{inventory:!fresh})).filter(item=>item.vm_id===(vm.value?.id||id));error.value=''}catch(e){error.value=e.message}}
+const restoreController = new AbortController()
+let restoring = false
+function leaveDuringRestore() {
+  return !restoring || window.confirm('복원 절차를 중단하고 이동할까요? 이미 중지를 요청한 VM은 중지 상태로 남을 수 있습니다.')
+}
+onBeforeRouteLeave(leaveDuringRestore)
+onBeforeRouteUpdate((to, from) => to.path === from.path || leaveDuringRestore())
+onBeforeUnmount(() => restoreController.abort())
 async function restoreSnapshot(item){
-  const needsStop=!stopped.value
-  const message=`${item.id} 시점으로 이 VM을 복원할까요? 스냅샷 이후에 변경된 디스크 내용과 실행 상태가 사라집니다.${needsStop?' 현재 VM을 중지한 후 복원합니다.':''}`
-  if(!confirm(message))return
+  if (busy.value || restoreTarget.value) return
+  restoring = true
   busy.value=true;error.value='';notice.value='';restoreError.value=''
-  const path='vms/'+encodeURIComponent(id)
   try{
-    if(needsStop){
-      notice.value='복원을 위해 VM을 중지하고 있습니다.'
-      await remu(path+'/stop',{method:'POST',body:{}})
-      const deadline=Date.now()+60000
-      while(Date.now()<deadline){
-        vm.value=await remu(path)
-        if(stopped.value)break
-        await new Promise(resolve=>setTimeout(resolve,1000))
-      }
-      if(!stopped.value)throw new Error('VM 중지가 완료되지 않았습니다. VM 상태를 확인한 후 다시 시도해 주세요.')
-    }
-    await remu(path+'/snapshots/'+encodeURIComponent(item.id)+'/restore',{method:'POST',body:{}})
+    const accepted = await runRestore({
+      vm: vm.value, item, request: remu, confirm: message => window.confirm(message),
+      progress: message => { notice.value = message }, signal: restoreController.signal,
+    })
+    if (!accepted) { notice.value=''; return }
     restoreTarget.value=item.id
     notice.value='스냅샷 복원이 시작되었습니다. VM 상태가 실행 중으로 바뀔 때까지 기다려 주세요.'
     await load()
-  }catch(e){notice.value='';restoreError.value=e.message}finally{busy.value=false}
+  }catch(e){notice.value='';restoreError.value=e.message}finally{busy.value=false;restoring=false}
 }
 async function removeSnapshot(item){if(!confirm(item.id+' 스냅샷을 삭제할까요?'))return;busy.value=true;actionError.value='';try{await remu('snapshots/'+encodeURIComponent(item.id),{method:'DELETE'});if(snapshotId.value===item.id){snapshotId.value='';snapshot.value=null}notice.value='스냅샷을 삭제했습니다.';await loadSnapshots(true)}catch(e){actionError.value=e.message}finally{busy.value=false}}
 async function loadIso(){try{isoImages.value=await remu('storage/iso',{inventory:true})}catch(e){error.value=e.message}}

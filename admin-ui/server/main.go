@@ -939,8 +939,8 @@ func allowedRemu(method string, p []string) bool {
 		if len(p) == 4 && p[2] == "console" && p[3] == "size" {
 			return method == "GET" || method == "PUT"
 		}
-		if len(p) == 5 && p[2] == "snapshots" && validName(p[3]) && p[4] == "restore" {
-			return method == "POST"
+		if len(p) == 5 && p[2] == "snapshots" && validName(p[3]) {
+			return (p[4] == "restore" && method == "POST") || (p[4] == "restore-check" && method == "GET")
 		}
 		return len(p) == 4 && p[2] == "snapshots" && validName(p[3]) && method == "GET"
 	case "nodes":
@@ -1000,7 +1000,8 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	streamDownload := (qcow2 || transferFile) && r.Method == "GET"
 	streamUpload := (qcow2 && r.Method == "POST") || (transferFile && r.Method == "PUT")
 	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && (parts[2] == "container-env" || parts[2] == "autostart" || parts[2] == "processes")
-	if (r.Method != "GET" || qcow2 || vmEnvironment || transfer) && s.User.Role == "viewer" && r.Header.Get("X-Remu-Group-Mode") != "true" && !s.APIToken {
+	restoreCheck := len(parts) == 5 && parts[0] == "vms" && parts[4] == "restore-check"
+	if (r.Method != "GET" || qcow2 || vmEnvironment || transfer || restoreCheck) && s.User.Role == "viewer" && r.Header.Get("X-Remu-Group-Mode") != "true" && !s.APIToken {
 		groups := a.sessionGroups(r.Context(), s)
 		if groups == nil || !groups.Enabled {
 			fail(w, 403, "operator required")
