@@ -169,6 +169,80 @@ pub(super) async fn agent(
     ))
 }
 
+#[derive(Deserialize, Serialize)]
+struct Process {
+    pid: u32,
+    name: String,
+    state: char,
+    cpu_percent: Option<f64>,
+    rss_bytes: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct ProcessReport {
+    memory: crate::virtio::MemoryUsage,
+    total: usize,
+    processes: Vec<Process>,
+}
+
+fn valid_memory(sample: crate::virtio::MemoryUsage) -> bool {
+    sample.total_bytes > 0 && sample.used_bytes <= sample.total_bytes
+}
+
+pub(super) async fn processes(
+    AxState(app): AxState<App>,
+    headers: HeaderMap,
+    UrlPath(vm): UrlPath<String>,
+) -> Http<Json<ProcessReport>> {
+    verify_instance(&app, &headers)?;
+    let entry = app.guest(&headers, &vm)?;
+    let cid = ready(&entry)?;
+    let reply = command(cid, serde_json::json!({"type":"processes"})).await?;
+    let report: ProcessReport = serde_json::from_value(reply)
+        .map_err(|_| conflict("invalid guest process report"))?;
+    if !valid_memory(report.memory)
+        || report.processes.len() > 4096
+        || report.total < report.processes.len()
+        || report.processes.iter().any(|p| {
+            p.name.len() > 64 || p.cpu_percent.is_some_and(|cpu| cpu < 0.0 || !cpu.is_finite())
+        })
+    {
+        return Err(conflict("invalid guest process report"));
+    }
+    if ready(&entry)? != cid {
+        return Err(conflict("VM restarted during process collection"));
+    }
+    Ok(Json(report))
+}
+
+// ARM64 has no balloon statistics device. On x86, prefer fresh balloon
+// samples and use the agent only when the guest driver has not reported.
+pub(super) async fn sample_memory(entry: std::sync::Weak<Entry>) {
+    let mut timer = tokio::time::interval(Duration::from_secs(3));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        let Some(entry) = entry.upgrade() else { return };
+        let cid = {
+            let state = entry.state.lock().unwrap();
+            if state.info.state.finished() { return }
+            if state.info.state != State::Running
+                || (cfg!(target_arch = "x86_64") && state.memory.is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(5)))
+            {
+                continue;
+            }
+            let Some(cid) = state.agent_cid else { continue };
+            cid
+        };
+        let Ok(reply) = command(cid, serde_json::json!({"type":"memory"})).await else { continue };
+        let Ok(sample) = serde_json::from_value(reply) else { continue };
+        let mut state = entry.state.lock().unwrap();
+        if state.info.state == State::Running && state.agent_cid == Some(cid) && valid_memory(sample) {
+            state.memory = Some((sample, Instant::now()));
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DevelopmentStart {

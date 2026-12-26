@@ -62,7 +62,7 @@ pub fn validate(b: &Boot) -> Result<()> {
                 && b.autostart.is_none() && b.container_env.is_none()
                 && b.gpu_devices.is_empty() && b.shared_folder.is_empty()
                 && !b.file_transfer && !b.graphics && !b.serial_log
-                && !b.free_page_reporting && !b.memory_stats && !b.debug_firmware,
+                && !b.free_page_reporting && (!b.memory_stats || b.guest_agent) && !b.debug_firmware,
             "ARM64 supports Linux direct boot or UEFI RAW disk boot, virtio-net and serial console"
         );
         ensure!(!b.dxg_proxy || (b.dxg_vram_max_mib == 0 && b.dxg_vram_fixed_mib == 0),

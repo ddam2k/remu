@@ -14,6 +14,7 @@ import VMContainerEnv from '../components/VMContainerEnv.vue'
 import VMAutostart from '../components/VMAutostart.vue'
 import VMFileTransfer from '../components/VMFileTransfer.vue'
 import VMHotplug from '../components/VMHotplug.vue'
+import VMProcesses from '../components/VMProcesses.vue'
 import VMDeleteDialog from '../components/VMDeleteDialog.vue'
 import VMArchiveDialog from '../components/VMArchiveDialog.vue'
 import VMUsage from '../components/VMUsage.vue'
@@ -32,7 +33,7 @@ const actionError=ref(''),pendingAction=ref(null)
 const canUse=computed(()=>!groupAccess.enabled||canResource(vm.value,'use_resource'))
 const canManage=computed(()=>!groupAccess.enabled||canResource(vm.value,'manage'))
 const detailTabs=computed(()=>[
-  ['overview','개요'],...(canUse.value?[['console','콘솔']]:[]),
+  ['overview','개요'], ...(canManage.value && (groupAccess.enabled || auth.user?.role !== 'viewer') ? [['processes','프로세스']] : []), ...(canUse.value?[['console','콘솔']]:[]),
   ...(canManage.value?[['hardware','하드웨어']]:[]),['network','네트워크'],['snapshots','백업'],
   ...((!groupAccess.enabled&&auth.user?.role!=='viewer'||groupAccess.enabled&&canResource(vm.value,'use_resource'))?[['files','파일 관리']]:[]),
   ...(canManage.value?[['settings','설정']]:[]),['history','작업 이력']
@@ -539,7 +540,8 @@ onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(docum
       <button class="button" :aria-pressed="tab==='console'" @click="tab='console'">시리얼 콘솔</button>
       <button v-if="vm.serial_log" class="button" :aria-pressed="tab==='serialLog'" @click="tab='serialLog'">시리얼 로그</button>
     </div>
-    <div v-if="tab==='overview'" class="grid-two"><section class="panel padded"><div class="eyebrow">COMPUTE</div><h2>자원 상태</h2><div class="kv"><div v-for="[key,value] in [['상태',vm.state],['vCPU',vm.cpus],['CPU 사용률',vm.state==='running'&&!vm.unreachable?percent(vm.cpu_percent):'—'],['할당 메모리',vm.memory_mib==null?'—':vm.memory_mib+' MiB'],['게스트 메모리 사용 / 전체',vm.state==='running'&&!vm.unreachable?guestMemory(vm):'—'],['게스트 메모리 사용률',vm.state==='running'&&!vm.unreachable?percent(vm.memory_percent):'—'],['호스트 상주 RAM',vm.state==='running'&&!vm.unreachable?bytes(vm.host_memory_resident_bytes):'—'],['RAW 디스크 할당 / 용량',vm.unreachable?'—':rawDisk(vm)],['디스크 가상 용량',bytes(vm.disk_bytes)] ]" :key="key" class="kv-row"><span>{{key}}</span><strong>{{value}}</strong></div></div><p class="muted">CPU는 할당된 vCPU 전체 대비 사용률입니다. 게스트 메모리는 VirtIO 통계를 켠 경우에만 표시됩니다. 호스트 상주 RAM에는 파일 캐시가 포함됩니다. RAW 디스크 할당량은 호스트 파일 블록 사용량이며 게스트 파일시스템 사용량과 다릅니다. RBD 할당량은 표시하지 않습니다.</p></section><section class="panel padded"><div class="eyebrow">NETWORK</div><h2>네트워크</h2><div class="kv"><div v-for="l in (vm.lans?.length?vm.lans:vm.lan?[vm.lan]:[])" :key="l.name" class="kv-row"><span>{{l.name||l.lan||'LAN'}}</span><strong>{{l.address||'—'}}</strong></div><div class="kv-row"><span>RX</span><strong>{{vm.network_stats?.rx_bytes??0}} bytes</strong></div><div class="kv-row"><span>TX</span><strong>{{vm.network_stats?.tx_bytes??0}} bytes</strong></div></div><p v-if="vm.error" class="error-banner">{{vm.error}}</p></section></div>
+    <div v-if="tab==='overview'" class="grid-two"><section class="panel padded"><div class="eyebrow">COMPUTE</div><h2>자원 상태</h2><div class="kv"><div v-for="[key,value] in [['상태',vm.state],['vCPU',vm.cpus],['CPU 사용률',vm.state==='running'&&!vm.unreachable?percent(vm.cpu_percent):'—'],['할당 메모리',vm.memory_mib==null?'—':vm.memory_mib+' MiB'],['게스트 메모리 사용 / 전체',vm.state==='running'&&!vm.unreachable?guestMemory(vm):'—'],['게스트 메모리 사용률',vm.state==='running'&&!vm.unreachable?percent(vm.memory_percent):'—'],['호스트 상주 RAM',vm.state==='running'&&!vm.unreachable?bytes(vm.host_memory_resident_bytes):'—'],['RAW 디스크 할당 / 용량',vm.unreachable?'—':rawDisk(vm)],['디스크 가상 용량',bytes(vm.disk_bytes)] ]" :key="key" class="kv-row"><span>{{key}}</span><strong>{{value}}</strong></div></div><p class="muted">CPU는 할당된 vCPU 전체 대비 사용률입니다. 게스트 메모리는 계측을 켜고 VirtIO 드라이버나 Guest Agent가 통계를 보낼 때 표시됩니다. 호스트 상주 RAM에는 파일 캐시가 포함됩니다. RAW 디스크 할당량은 호스트 파일 블록 사용량이며 게스트 파일시스템 사용량과 다릅니다. RBD 할당량은 표시하지 않습니다.</p></section><section class="panel padded"><div class="eyebrow">NETWORK</div><h2>네트워크</h2><div class="kv"><div v-for="l in (vm.lans?.length?vm.lans:vm.lan?[vm.lan]:[])" :key="l.name" class="kv-row"><span>{{l.name||l.lan||'LAN'}}</span><strong>{{l.address||'—'}}</strong></div><div class="kv-row"><span>RX</span><strong>{{vm.network_stats?.rx_bytes??0}} bytes</strong></div><div class="kv-row"><span>TX</span><strong>{{vm.network_stats?.tx_bytes??0}} bytes</strong></div></div><p v-if="vm.error" class="error-banner">{{vm.error}}</p></section></div>
+    <VMProcesses v-else-if="tab==='processes'" :vm="vm" />
     <VMFileTransfer v-else-if="tab==='files'" :vm="vm" />
     <div v-else-if="tab==='network'">
       <VMNetwork :vm="vm"/>

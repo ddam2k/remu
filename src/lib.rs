@@ -11,6 +11,7 @@ pub mod boot;
 pub mod cephfs;
 pub mod cephfs_virtio;
 pub mod cluster;
+mod cpu_usage;
 pub mod disk;
 mod dxg;
 mod file_transfer;

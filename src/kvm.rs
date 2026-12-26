@@ -18,10 +18,8 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
 };
 
-const CPU_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const KVM_RUN: libc::c_ulong = 0xae80;
 const INTERRUPT: libc::c_int = libc::SIGURG;
 const CPUID_LIMIT: usize = 256;
@@ -280,12 +278,7 @@ impl Vm {
                     .name(format!("remu-vcpu-{index}"))
                     .spawn_scoped(scope, move || {
                         if let Some(clock) = clock {
-                            let mut id = 0;
-                            if unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut id) }
-                                == 0
-                            {
-                                clock.store(id, Ordering::Release);
-                            }
+                            crate::cpu_usage::register(clock);
                         }
                         let result = catch_unwind(AssertUnwindSafe(|| {
                             run_cpu(cpu, vm, board, active, kick, map_size, worker)
@@ -323,7 +316,7 @@ impl Vm {
                     if let Err(error) = machine.poll_gpu_interrupts(vm) {
                         break Err(error);
                     }
-                    match tick(&mut machine, vm, cpu_sample(&clocks, &mut previous)) {
+                    match tick(&mut machine, vm, crate::cpu_usage::sample(&clocks, &mut previous)) {
                         Ok(true) => break Ok(None),
                         Ok(false) => {}
                         Err(error) => break Err(error),
@@ -436,31 +429,6 @@ impl Vm {
         }
         Ok(())
     }
-}
-
-fn cpu_sample(clocks: &[AtomicI32], previous: &mut Option<(Instant, u64)>) -> Option<f64> {
-    if clocks.is_empty() {
-        return None;
-    }
-    let now = Instant::now();
-    if previous.is_some_and(|(at, _)| now.duration_since(at) < CPU_SAMPLE_INTERVAL) {
-        return None;
-    }
-    let mut cpu_ns = 0;
-    for clock in clocks {
-        let clock = clock.load(Ordering::Acquire);
-        let mut time = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        if clock == 0 || unsafe { libc::clock_gettime(clock, &mut time) } != 0 {
-            return None;
-        }
-        cpu_ns += time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64;
-    }
-    let (at, before) = previous.replace((now, cpu_ns))?;
-    let capacity = now.duration_since(at).as_secs_f64() * 1e9 * clocks.len() as f64;
-    Some((100.0 * cpu_ns.saturating_sub(before) as f64 / capacity).min(100.0))
 }
 
 pub fn ram(config: &Boot, rom: &[u8], backing: Option<&File>) -> Result<Memory> {

@@ -21,7 +21,7 @@ use std::{
     path::Path,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         mpsc,
     },
     thread,
@@ -727,10 +727,15 @@ pub(super) fn work(
                 .filter_map(|device| device.network.as_ref().map(net::Network::monitor))
                 .collect();
             state.agent_cid = vsock.as_ref().map(crate::vsock::Device::cid);
+            state.cpu = None;
+            state.memory = None;
             state.info.can_snapshot = tracking;
             state.info.state = State::Running;
             entry.changed.notify_all();
         }
+        let clocks: Vec<_> = cpus.iter().map(|_| AtomicI32::new(0)).collect();
+        let mut previous_cpu = None;
+        let mut next_host_sample = Instant::now();
         let restart = thread::scope(|scope| -> Result<bool> {
             let (events, reports) = mpsc::channel();
             let mut commands = Vec::with_capacity(cpus.len());
@@ -740,9 +745,11 @@ pub(super) fn work(
                 let (send, receive) = mpsc::channel();
                 commands.push(send);
                 let events = events.clone();
+                let clock = &clocks[index];
                 thread::Builder::new()
                     .name(format!("remu-arm64-vcpu-{index}"))
                     .spawn_scoped(scope, move || {
+                        crate::cpu_usage::register(clock);
                         if let Err(error) = run_cpu(cpu, index, &events, receive) {
                             let _ = events.send((index, Err(error)));
                         }
@@ -772,6 +779,7 @@ pub(super) fn work(
                     }
                     if state.info.state == State::Resuming {
                         state.info.state = State::Running;
+                        previous_cpu = None;
                         entry.changed.notify_all();
                     }
                     let job = if quiescent {
@@ -787,6 +795,15 @@ pub(super) fn work(
                         drop(state);
                         thread::park_timeout(Duration::from_millis(10));
                         continue;
+                    }
+                    if state.info.state == State::Running {
+                        if let Some(percent) = crate::cpu_usage::sample(&clocks, &mut previous_cpu) {
+                            state.cpu = Some(super::ResourceSample { percent, at: Instant::now() });
+                        }
+                        if Instant::now() >= next_host_sample {
+                            state.info.host_memory_resident_bytes = ram.resident_bytes().ok();
+                            next_host_sample = Instant::now() + Duration::from_secs(10);
+                        }
                     }
                     while state
                         .input

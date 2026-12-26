@@ -17,6 +17,7 @@ const networks = ref([])
 const nodeGpus = ref([])
 const nodeDxg = ref(false)
 const nodeCuda = ref(false)
+const arm64 = ref(false)
 const diskUris = ref('')
 const shareGroupUsers = ref('')
 const resolution = ref('')
@@ -94,6 +95,7 @@ watch(() => [props.node, props.stopped], async ([node], _, onCleanup) => {
   nodeGpus.value = []
   nodeDxg.value = false
   nodeCuda.value = false
+  arm64.value = false
   if (!node) return
   const controller = new AbortController()
   onCleanup(() => controller.abort())
@@ -103,6 +105,7 @@ watch(() => [props.node, props.stopped], async ([node], _, onCleanup) => {
       nodeGpus.value = result.gpu_devices ?? []
       nodeDxg.value = result.dxg_proxy_available === true
       nodeCuda.value = result.gpu_proxy?.backend === 'cuda' || result.architecture === 'aarch64'
+      arm64.value = result.architecture === 'aarch64'
     }
   } catch { /* Node inventory may be unavailable. Existing assignments remain editable. */ }
 }, {immediate: true})
@@ -165,7 +168,7 @@ onMounted(async () => {
             <label>메모리 (MiB)<input v-model.number="form.hardware.memory_mib" type="number" min="256" max="65536" required></label>
           </div>
           <div class="checks">
-            <label><input v-model="form.hardware.memory_stats" type="checkbox"> 게스트 메모리 사용량 계측</label>
+            <label><input v-model="form.hardware.memory_stats" type="checkbox" :disabled="arm64 && !form.hardware.guest_agent"> 게스트 메모리 사용량 계측</label>
             <label><input v-model="form.hardware.free_page_reporting" type="checkbox" :disabled="form.hardware.gpu_devices?.length || form.hardware.dxg_proxy"> 빈 페이지 회수</label>
             <label v-if="form.hardware.serial_log!==undefined"><input v-model="form.hardware.serial_log" type="checkbox"> 추가 시리얼 로그 포트 (ttyS1)</label>
           </div>
@@ -246,7 +249,7 @@ onMounted(async () => {
             </label>
           </div>
           <label class="inline-check"><input v-model="form.share.file_transfer" type="checkbox"> 로컬 파일 전송 장치</label>
-          <label class="inline-check"><input v-model="form.hardware.guest_agent" type="checkbox"> Guest Agent 및 디스크 핫플러그</label>
+          <label class="inline-check"><input v-model="form.hardware.guest_agent" type="checkbox" @change="arm64 && (form.hardware.memory_stats = form.hardware.guest_agent)"> Guest Agent 및 프로세스 조회{{ arm64 ? '' : ' · 디스크 핫플러그' }}</label>
           <p class="muted">다음 시작부터 파일 관리 탭에서 VM 실행 중 연결·분리할 수 있습니다. 이 장치 사용 시 VM 스냅샷이 제한됩니다.</p>
           <label v-if="response.rbd_data_disks">RBD 데이터 디스크 URI (줄마다 하나)
             <textarea v-model="diskUris" rows="2" placeholder="rbd:remu-vm/data-1"></textarea>

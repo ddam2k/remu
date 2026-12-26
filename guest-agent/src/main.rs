@@ -3,6 +3,7 @@ compile_error!("remu-guest-agent requires Linux");
 
 mod development;
 mod disk;
+mod processes;
 mod vsock;
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use std::io::{self, Read, Write};
 
 const PORT: u32 = 4050;
 const MAX_MESSAGE: usize = 16 * 1024;
+const MAX_PROCESS_REPORT: usize = 1024 * 1024;
 const PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Debug, Deserialize)]
@@ -24,6 +26,8 @@ struct Request {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     Hello,
+    Memory,
+    Processes,
     Inspect {
         slot: u8,
     },
@@ -70,9 +74,9 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
 }
 
-fn handle(request: Request) -> Response {
+fn handle(request: Request, sampler: &mut processes::Sampler) -> Response {
     let result = if valid_id(&request.id) {
-        execute(request.command)
+        execute(request.command, sampler)
     } else {
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -111,15 +115,17 @@ fn check_boot_id(expected: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn execute(command: Command) -> io::Result<Value> {
+fn execute(command: Command, sampler: &mut processes::Sampler) -> io::Result<Value> {
     match command {
         Command::Hello => Ok(json!({
             "protocol": PROTOCOL_VERSION,
             "version": env!("CARGO_PKG_VERSION"),
             "architecture": std::env::consts::ARCH,
             "boot_id": boot_id()?,
-            "capabilities": ["inspect", "rescan", "remove", "development"]
+            "capabilities": ["inspect", "rescan", "remove", "development", "memory", "processes"]
         })),
+        Command::Memory => Ok(json!(processes::memory()?)),
+        Command::Processes => Ok(json!(sampler.collect()?)),
         Command::Inspect { slot } => Ok(json!(disk::inspect(slot)?)),
         Command::Rescan {
             slot,
@@ -160,7 +166,7 @@ fn execute(command: Command) -> io::Result<Value> {
     }
 }
 
-fn serve_connection(stream: &mut (impl Read + Write)) -> io::Result<()> {
+fn serve_connection(stream: &mut (impl Read + Write), sampler: &mut processes::Sampler) -> io::Result<()> {
     // Each connection is a single bounded request/response exchange.
     let mut length = [0; 4];
     stream.read_exact(&mut length)?;
@@ -173,8 +179,14 @@ fn serve_connection(stream: &mut (impl Read + Write)) -> io::Result<()> {
     }
     let mut payload = vec![0; length];
     stream.read_exact(&mut payload)?;
+    let mut limit = MAX_MESSAGE;
     let response = match serde_json::from_slice::<Request>(&payload) {
-        Ok(request) => handle(request),
+        Ok(request) => {
+            if matches!(request.command, Command::Processes) {
+                limit = MAX_PROCESS_REPORT;
+            }
+            handle(request, sampler)
+        }
         Err(error) => Response {
             id: String::new(),
             ok: false,
@@ -183,7 +195,7 @@ fn serve_connection(stream: &mut (impl Read + Write)) -> io::Result<()> {
         },
     };
     let bytes = serde_json::to_vec(&response)?;
-    if bytes.len() > MAX_MESSAGE {
+    if bytes.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "response too large",
@@ -209,11 +221,12 @@ fn run() -> io::Result<()> {
                 ));
             }
             let listener = vsock::Listener::bind(PORT)?;
+            let mut sampler = processes::Sampler::default();
             eprintln!("remu-guest-agent listening on vsock port {PORT}");
             loop {
                 match listener.accept_host() {
                     Ok(mut connection) => {
-                        if let Err(error) = serve_connection(&mut connection) {
+                        if let Err(error) = serve_connection(&mut connection, &mut sampler) {
                             eprintln!("guest agent request: {error}");
                         }
                     }
@@ -272,7 +285,7 @@ mod tests {
             input: io::Cursor::new(framed),
             output: Vec::new(),
         };
-        serve_connection(&mut stream).unwrap();
+        serve_connection(&mut stream, &mut processes::Sampler::default()).unwrap();
         assert_eq!(
             u32::from_be_bytes(stream.output[..4].try_into().unwrap()) as usize,
             stream.output.len() - 4
@@ -328,7 +341,7 @@ mod tests {
                 input: io::Cursor::new(input),
                 output: Vec::new(),
             };
-            assert!(serve_connection(&mut stream).is_err());
+            assert!(serve_connection(&mut stream, &mut processes::Sampler::default()).is_err());
             assert!(stream.output.is_empty());
         }
     }

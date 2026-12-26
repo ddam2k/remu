@@ -460,7 +460,10 @@ const payload=computed(()=>{
   if(sourceNode.value&&!creatingDisk.value&&!usingOverlay.value)request.source_node=sourceNode.value
   request.boot={architecture:architecture.value,disk:bootDisk.value,data_disks:arm64.value||usingOverlay.value?[]:dataDisks.value.split('\n').map(s=>s.trim()).filter(Boolean),shared_folder:!arm64.value&&shared.value?shareExport.value:'',disk_controller:arm64.value?'virtio-blk':diskController.value,create_disk_gib:creatingDisk.value?Number(createDisk.value):0,cdrom:arm64.value?'':cdrom.value,seed:arm64.value?'':seed.value,order:arm64.value?'disk':order.value,firmware:arm64.value?'uefi':firmware.value,bios:'',kernel:kernel.value,initrd:initrd.value,append:append.value,fast_boot:!arm64.value&&fastBoot.value&&!usingOverlay.value,memory_mib:Number(memory.value),cpus:Number(cpus.value),nic:arm64.value?'virtio-net':nic.value,no_network:noNetwork.value,free_page_reporting:!arm64.value&&freePages.value,memory_stats:!arm64.value&&memoryStats.value,debug_firmware:!arm64.value&&debugFirmware.value,graphics:!arm64.value&&graphics.value,...(!arm64.value&&serialLog.value?{serial_log:true}:{}),vram_mib:Number(vram.value),max_width:Number(maxResolution.value.split('x')[0]),max_height:Number(maxResolution.value.split('x')[1])}
   if (!arm64.value&&fileTransfer.value) request.boot.file_transfer=true
-  if (guestAgent.value) request.boot.guest_agent=true
+  if (guestAgent.value) {
+    request.boot.guest_agent=true
+    if (arm64.value) request.boot.memory_stats=true
+  }
   if (!arm64.value&&gpuDevices.value.length) request.boot.gpu_devices = gpuDevices.value
   if (dxgProxy.value) {
     request.boot.dxg_proxy = true
@@ -720,7 +723,7 @@ async function submit(){
                 <label>직접 부팅 커널<input v-model="kernel" list="boot-artifacts" placeholder="선택 사항"></label><label>initrd<input v-model="initrd" list="boot-artifacts" placeholder="선택 사항"></label>
                 <label class="wide">커널 인수<input v-model="append" placeholder="직접 커널 부팅에서만 사용"></label>
               </div>
-              <div class="checks"><template v-if="!arm64"><label><input v-model="serialLog" type="checkbox"> 추가 시리얼 로그 (ttyS1)</label><label v-if="!usingOverlay"><input v-model="fastBoot" type="checkbox"> 빠른 부팅</label><label><input v-model="freePages" type="checkbox" :disabled="gpuDevices.length || dxgProxy"> 빈 페이지 회수</label><label><input v-model="memoryStats" type="checkbox"> 메모리 통계</label><label><input v-model="debugFirmware" type="checkbox"> 펌웨어 디버그</label><label><input v-model="fileTransfer" type="checkbox"> 로컬 파일 전송 장치 (스냅샷 제한)</label></template><label><input v-model="guestAgent" type="checkbox"> Guest Agent{{arm64?'':' 및 디스크 핫플러그'}} (스냅샷 제한)</label></div>
+              <div class="checks"><template v-if="!arm64"><label><input v-model="serialLog" type="checkbox"> 추가 시리얼 로그 (ttyS1)</label><label v-if="!usingOverlay"><input v-model="fastBoot" type="checkbox"> 빠른 부팅</label><label><input v-model="freePages" type="checkbox" :disabled="gpuDevices.length || dxgProxy"> 빈 페이지 회수</label><label><input v-model="memoryStats" type="checkbox"> 메모리 통계</label><label><input v-model="debugFirmware" type="checkbox"> 펌웨어 디버그</label><label><input v-model="fileTransfer" type="checkbox"> 로컬 파일 전송 장치 (스냅샷 제한)</label></template><label><input v-model="guestAgent" type="checkbox"> Guest Agent · 프로세스 조회{{arm64?' 및 메모리 계측':' 및 디스크 핫플러그'}} (스냅샷 제한)</label></div>
             </details>
           </template>
         </section>

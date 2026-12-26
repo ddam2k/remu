@@ -228,6 +228,8 @@ impl Entry {
         };
         state.info.error = error.unwrap_or_default();
         state.info.can_snapshot = false;
+        state.cpu = None;
+        state.memory = None;
         state.info.host_memory_resident_bytes = None;
         state.info.cow_ram_private_bytes = None;
         state.info.cow_ram_pss_bytes = None;
@@ -421,6 +423,7 @@ fn vm_routes() -> Router<App> {
         .route("/v1/vms/{vm}/stop", post(stop))
         .route("/v1/vms/{vm}/reboot", post(reboot))
         .route("/v1/vms/{vm}/agent", get(hotplug::agent))
+        .route("/v1/vms/{vm}/processes", get(hotplug::processes))
         .route("/v1/vms/{vm}/hotplug", get(hotplug::list).post(hotplug::attach))
         .route("/v1/vms/{vm}/hotplug/{slot}", axum::routing::delete(hotplug::detach))
         .route("/v1/vms/{vm}/development", get(hotplug::development_status).post(hotplug::development_start).delete(hotplug::development_stop))
@@ -887,6 +890,7 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
     let inner = app.0.clone();
     let worker = entry.clone();
     let runtime = Handle::current();
+    let poll_memory = guest.memory_stats_enabled && config.is_some_and(|boot| boot.guest_agent);
     if let Err(error) = std::thread::Builder::new()
         .name("remu-vm".into())
         .spawn(move || {
@@ -908,6 +912,9 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
     {
         guests.remove(&id);
         return Err(internal(error));
+    }
+    if poll_memory {
+        tokio::spawn(hotplug::sample_memory(Arc::downgrade(&entry)));
     }
     Ok((guest, entry))
 }

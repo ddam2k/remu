@@ -3352,6 +3352,7 @@ async fn guard(
                 || path.ends_with("/qcow2")
                 || path.ends_with("/container-env")
                 || path.ends_with("/autostart")
+                || (parts.first() == Some(&"vms") && parts.get(2) == Some(&"processes"))
                 || parts.get(2) == Some(&"transfer"))
         {
             return Err(forbidden("operator required"));

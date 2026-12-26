@@ -157,7 +157,7 @@ onUnmounted(()=>clearInterval(timer))
         </div></td>
       </tr>
     </tbody></table></div>
-    <p class="muted vm-metrics-note">CPU는 할당된 vCPU 대비 사용률입니다. 게스트 메모리는 VirtIO 통계 사용 시 표시됩니다. RAW 할당량은 호스트 파일의 사용량이며 RBD 실제 할당량은 제공되지 않습니다.</p>
+    <p class="muted vm-metrics-note">CPU는 할당된 vCPU 대비 사용률입니다. 게스트 메모리는 VirtIO 드라이버 또는 Guest Agent의 통계를 사용합니다. RAW 할당량은 호스트 파일의 사용량이며 RBD 실제 할당량은 제공되지 않습니다.</p>
   </section>
   <ContainerVMCreate ref="containerDialog" @submitted="load" />
   <VMArchiveDialog ref="archiveDialog" />

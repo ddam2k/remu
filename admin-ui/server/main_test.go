@@ -141,6 +141,12 @@ func TestAccessControlAndProxy(t *testing.T) {
 	if got := call("GET", "/api/remu/cluster/status", "", viewerCookie, ""); got.Code != 200 {
 		t.Fatalf("viewer read: %d", got.Code)
 	}
+	if got := call("GET", "/api/remu/vms/vm-test/processes", "", viewerCookie, ""); got.Code != 403 {
+		t.Fatalf("viewer process access: %d", got.Code)
+	}
+	if !allowedRemu("GET", []string{"vms", "vm-test", "processes"}) || allowedRemu("POST", []string{"vms", "vm-test", "processes"}) {
+		t.Fatal("process endpoint must be read-only")
+	}
 	if got := call("POST", "/api/remu/vms", `{"name":"x"}`, viewerCookie, viewerCSRF); got.Code != 403 {
 		t.Fatalf("viewer write: %d", got.Code)
 	}

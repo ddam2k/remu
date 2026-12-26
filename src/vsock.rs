@@ -599,8 +599,13 @@ fn exchange(
     let mut length = [0; 4];
     stream.read_exact(&mut length)?;
     let length = u32::from_be_bytes(length) as usize;
+    let limit = if command["type"] == "processes" {
+        1024 * 1024
+    } else {
+        MAX_MESSAGE
+    };
     ensure!(
-        length > 0 && length <= MAX_MESSAGE,
+        length > 0 && length <= limit,
         "invalid agent response length"
     );
     let mut response = vec![0; length];

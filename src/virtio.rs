@@ -17,7 +17,7 @@ const STAT_SIZE: usize = 10;
 const STAT_MEMTOTAL: u16 = 5;
 const STAT_MEMAVAILABLE: u16 = 6;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MemoryUsage {
     pub used_bytes: u64,
     pub total_bytes: u64,

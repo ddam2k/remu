@@ -9,7 +9,7 @@ const hasMetrics = computed(() => props.vm.state === 'running' && !props.vm.unre
 <template>
   <div class="vm-usage" aria-label="VM 자원 사용률">
     <span title="할당된 vCPU 전체 대비 실제 사용률">CPU <strong>{{ hasMetrics ? percent(vm.cpu_percent) : '—' }}</strong></span>
-    <span title="VirtIO 통계로 측정한 게스트 메모리 사용률">메모리 <strong>{{ hasMetrics ? percent(vm.memory_percent) : '—' }}</strong></span>
+    <span title="게스트에서 사용 중인 메모리 비율">메모리 <strong>{{ hasMetrics ? percent(vm.memory_percent) : '—' }}</strong></span>
   </div>
 </template>
 
