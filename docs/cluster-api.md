@@ -95,11 +95,13 @@ CLI에서는 `remu vm autostart VM`으로 조회하고, 위 JSON 형식의 파�
 
 시리얼 콘솔 `ttyS0`는 별도의 BusyBox 루트 셸을 열고 부팅 실패 메시지를 표시한다. 기본 커널 인수 `quiet`는 일반 커널 부팅 메시지를 줄인다. 이미지에 셸이 없어도 이미지의 루트 파일시스템에서 명령을 실행할 수 있다. 콘솔 입력과 Ctrl+C는 시리얼 셸의 포그라운드 작업에 전달되고, 이미지의 실행 프로그램은 표준 입력으로 EOF를 받는다. 셸에서 `exit`하면 새 프롬프트가 열린다. 워크로드 출력은 `amd64`에서 읽기 전용 `ttyS1`, `arm64`에서 기본 시리얼 콘솔로 전달된다. 기존 Docker 이미지 VM에도 새 노드 데몬에서 콜드 부팅할 때 적용된다.
 
-노드 서비스는 OCI 레지스트리에서 매니페스트와 SHA-256으로 검증한 이미지 레이어를 직접 내려받는다. `remud`에 내장된 적용기가 격리된 설치 VM에서 OCI 레이어의 추가·교체·삭제를 처리한다. 레지스트리는 HTTPS로 접속하며 루프백 주소에는 HTTP를 사용한다. 사설 레지스트리의 자격 증명은 `remud` 서비스 계정의 `$DOCKER_CONFIG/config.json` 또는 `~/.docker/config.json`에서 읽는다. 자격 증명 도우미를 설정했다면 서비스의 `PATH`에서 해당 실행 파일을 찾을 수 있어야 한다.
+노드 서비스는 OCI 레지스트리에서 매니페스트와 레이어를 직접 내려받고 SHA-256을 확인한다. 레지스트리에는 HTTPS로 접속하며 루프백 주소에는 HTTP를 사용한다. 사설 레지스트리는 서비스 계정의 `$DOCKER_CONFIG/config.json` 또는 `~/.docker/config.json`에서 `auths`에 저장한 `auth`, `username`과 `password`, 또는 `identitytoken`을 읽는다. 외부 자격 증명 도우미는 지원하지 않는다.
 
-`amd64` 가져오기 시 노드에 `container-base`가 없으면 같은 노드의 `ubuntu-24.04-uki-base` 또는 기존 이름인 `ubuntu-oci-24-04-uki-base`를 사용해 등록한다. 노드에서 `remu disk container-base /var/lib/remu/volumes`로 미리 등록할 수도 있다. 가져오기는 GNU coreutils, 대상 아키텍처의 QEMU, `sfdisk`, `sgdisk`, `mkfs.ext4`, `mtools`, GNU `objcopy`, `cpio`가 필요하다. REmu 빌드 시에는 컨테이너 실행기를 정적으로 링크할 수 있는 `cc`가 필요하다. [새 Ubuntu 노드에서 베이스 만들기](container-base-build.md)
+`remud`는 GPT와 EFI 부팅 영역을 준비하고 RAW 디스크의 ext4에 OCI 레이어를 직접 기록한다. 일반 tar, gzip, zstd와 레이어의 파일 교체·삭제를 지원한다. 가져오기에는 Docker 데몬, QEMU, mtools, 디스크 생성 명령 또는 KVM이 필요 없다. `--role combined --disable-vm`으로 시작한 노드에서도 가져올 수 있다.
 
-`arm64`는 `ubuntu-24.04-uki-base-arm64.raw`에서 `container-base-arm64.raw`를 만든다. 원본은 GPT의 첫 파티션에 `EFI/BOOT/BOOTAA64.EFI` UKI, 두 번째 파티션에 Linux 루트 영역을 둔다. UKI에는 ARM64 커널, gzip initramfs 및 정적 BusyBox가 필요하다. `remu disk container-base --architecture arm64 /var/lib/remu/volumes`로 미리 등록할 수 있다. 대상 플랫폼에 맞는 `qemu-system-x86_64` 또는 `qemu-system-aarch64`를 설치한다. 호스트와 이미지의 아키텍처가 다르면 해당 아키텍처의 GNU objcopy와 베이스 생성용 정적 C 크로스 컴파일러가 필요하다.
+`amd64`는 `container-base.raw`를 공유하는 RAW 오버레이를 만들고 `arm64`는 `container-base-arm64.raw`를 사용해 독립 RAW 디스크를 만든다. 두 베이스를 같은 노드의 `volumes` 디렉터리에 둘 수 있다. 베이스가 없으면 `amd64`는 `ubuntu-24.04-uki-base.raw` 또는 `ubuntu-oci-24-04-uki-base.raw`, `arm64`는 `ubuntu-24.04-uki-base-arm64.raw`에서 자동으로 등록한다. 원본은 GPT의 첫 파티션에 `EFI/BOOT/BOOTX64.EFI` 또는 `EFI/BOOT/BOOTAA64.EFI` UKI, 두 번째 파티션에 Linux 루트 영역을 둔다. UKI에는 대상 커널, gzip initramfs 및 정적 BusyBox가 필요하다.
+
+`remu disk container-base --architecture arm64 /var/lib/remu/volumes`로 미리 등록할 수 있다. 호스트와 다른 아키텍처의 원본 UKI에서 새 베이스를 만들 때는 REmu를 빌드할 때 `REMU_CROSS_CC`에 해당 아키텍처의 정적 C 크로스 컴파일러를 지정한다. 이미 등록한 베이스에는 실행기가 포함되어 있다. [새 Ubuntu 노드에서 베이스 만들기](container-base-build.md)
 
 변환은 공개 QCOW2 명세를 바탕으로 `remud`에 구현되어 있다. 압축 해제에는 `flate2`(`MIT OR Apache-2.0`)와 `ruzstd`(MIT)를 사용한다. `remud`를 재배포할 때는 [QCOW2 압축 라이선스 고지](qcow2-third-party-notices.txt)를 함께 제공한다.
 

@@ -1,7 +1,7 @@
 mod bls;
 mod filesystem;
 mod partition_table;
-mod uki;
+pub(crate) mod uki;
 
 use crate::{
     api::{Autostart, Boot, ContainerEnv},

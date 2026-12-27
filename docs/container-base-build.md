@@ -2,9 +2,11 @@
 
 `container-base.raw`는 REmu가 Docker 이미지를 부팅 가능한 RAW 오버레이로 가져올 때 공유하는 베이스다. Ubuntu 커널과 컨테이너 초기화 프로그램은 베이스의 UKI에 들어간다. nginx 같은 애플리케이션의 루트 파일시스템과 실행 설정은 Docker 이미지마다 생성하는 오버레이에 들어간다. 아래 절차는 기존 이미지와 클러스터가 없는 x86-64 Ubuntu 24.04 호스트에서 시작한다.
 
+이미 준비한 `container-base.raw` 또는 `container-base-arm64.raw`가 있다면 가져오기 노드의 `volumes` 디렉터리에 복사하면 된다. 아래 도구는 Ubuntu 원본을 처음 만들고 부팅을 검증하는 개발 환경에서 사용한다. `remu disk container-base`와 `remud`의 Docker 이미지 가져오기는 REmu에서 직접 처리한다.
+
 ## 1. 호스트 준비
 
-Ubuntu의 `main`과 `universe` 패키지 저장소, Docker Hub에 접근할 수 있어야 한다. REmu 소스 빌드에는 Rust 1.88 이상과 Go 1.24 이상이 필요하다. 빌드와 테스트는 저장소 루트에서 실행한다.
+Ubuntu의 `main`과 `universe` 패키지 저장소, Docker Hub에 접근할 수 있어야 한다. REmu 소스 빌드에는 Rust와 정적 링크를 지원하는 C 컴파일러가 필요하다. 빌드와 테스트는 저장소 루트에서 실행한다.
 
 ```bash
 sudo apt-get update
@@ -13,7 +15,6 @@ sudo apt-get install -y build-essential cmake pkg-config git curl jq python3 \
   libseccomp-dev libcap-ng-dev libcephfs2 librados2 librbd1
 
 rustc --version
-go version
 docker info
 test "$(uname -m)" = x86_64
 test -r /dev/kvm && test -w /dev/kvm

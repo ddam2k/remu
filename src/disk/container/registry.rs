@@ -4,7 +4,7 @@ use crate::{
     disk::MAX_DISK,
 };
 use anyhow::{Context, Result, ensure};
-use docker_credential::DockerCredential;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::TryStreamExt;
 use oci_client::{
     Client, Reference,
@@ -12,25 +12,30 @@ use oci_client::{
     manifest::{
         IMAGE_CONFIG_MEDIA_TYPE, IMAGE_DOCKER_CONFIG_MEDIA_TYPE,
         IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE, IMAGE_DOCKER_LAYER_TAR_MEDIA_TYPE,
-        IMAGE_LAYER_GZIP_MEDIA_TYPE, IMAGE_LAYER_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
-        OCI_IMAGE_MEDIA_TYPE, OciDescriptor, OciImageManifest, OciManifest,
+        IMAGE_LAYER_GZIP_MEDIA_TYPE, IMAGE_LAYER_MEDIA_TYPE, OciDescriptor, OciImageManifest,
+        OciManifest,
     },
     secrets::RegistryAuth,
 };
-use serde_json::json;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs::File,
     net::{IpAddr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::io::AsyncWriteExt;
 
 const MAX_METADATA: u64 = 4 << 20;
 const MAX_BLOBS: u64 = MAX_DISK + (128 << 20);
-const OCI_ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
+pub(super) const OCI_ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
+
+pub(super) struct Layer {
+    pub path: PathBuf,
+    pub media_type: &'static str,
+}
 
 async fn read_image(
     work: &Path,
@@ -50,7 +55,7 @@ async fn read_image(
         read_timeout: Some(Duration::from_secs(45)),
         ..Default::default()
     })?;
-    let auth = registry_auth(&reference);
+    let auth = registry_auth(&reference)?;
     let manifest = pull_image_manifest(&client, &reference, &auth, architecture).await?;
     ensure!(
         manifest.artifact_type.is_none() && manifest.layers.len() <= 1024,
@@ -64,11 +69,8 @@ async fn read_image(
         "unsupported OCI image config media type"
     );
 
-    let layout = work.join("oci");
-    let blobs = layout.join("blobs/sha256");
-    fs::create_dir_all(&blobs)?;
-    fetch_blob(&client, &reference, &blobs, &manifest.config, MAX_METADATA).await?;
-    let config_path = blobs.join(sha256_name(&manifest.config.digest)?);
+    fetch_blob(&client, &reference, work, &manifest.config, MAX_METADATA).await?;
+    let config_path = work.join(sha256_name(&manifest.config.digest)?);
     let image: Image =
         serde_json::from_reader(File::open(config_path)?).context("parse OCI image config")?;
     ensure!(
@@ -92,83 +94,95 @@ pub(crate) async fn inspect(
 pub(super) async fn pull(
     work: &Path,
     request: CreateDockerRaw,
-) -> Result<(Vec<u8>, crate::api::Autostart, u64)> {
+) -> Result<(Vec<u8>, crate::api::Autostart, Vec<Layer>)> {
     let (client, reference, _auth, manifest, image) =
         read_image(work, &request.image, request.architecture).await?;
-    let layout = work.join("oci");
-    let blobs = layout.join("blobs/sha256");
     let (config, startup) = image.config.encode(request.env)?;
 
-    let mut config_blob = manifest.config;
-    config_blob.media_type = IMAGE_CONFIG_MEDIA_TYPE.to_owned();
-    config_blob.urls = None;
-    let mut cached_layers: BTreeMap<String, OciDescriptor> = BTreeMap::new();
-    let mut remaining = MAX_BLOBS - config_blob.size as u64;
+    let mut cached_layers = BTreeMap::new();
+    let mut remaining = MAX_BLOBS - manifest.config.size as u64;
     let mut layers = Vec::with_capacity(manifest.layers.len());
     for layer in manifest.layers {
         let digest = layer.digest.clone();
         let media_type = layer_media_type(&layer.media_type)?;
-        if let Some(local) = cached_layers.get(&digest) {
+        if let Some(previous) = cached_layers.get(&digest) {
             ensure!(
-                local.media_type == media_type && local.size == layer.size,
+                *previous == (media_type, layer.size),
                 "inconsistent OCI layer descriptors"
             );
-            layers.push(local.clone());
-            continue;
+        } else {
+            remaining -= fetch_blob(&client, &reference, work, &layer, remaining).await?;
+            cached_layers.insert(digest.clone(), (media_type, layer.size));
         }
-        let size = fetch_blob(&client, &reference, &blobs, &layer, remaining).await?;
-        let mut local = layer;
-        local.media_type = media_type.to_owned();
-        local.urls = None;
-        remaining -= size;
-        cached_layers.insert(digest, local.clone());
-        layers.push(local);
+        layers.push(Layer {
+            path: work.join(sha256_name(&digest)?),
+            media_type,
+        });
     }
-    let manifest = serde_json::to_vec(&json!({
-        "schemaVersion": 2,
-        "mediaType": OCI_IMAGE_MEDIA_TYPE,
-        "config": config_blob,
-        "layers": layers,
-    }))?;
-    let digest = hex_digest(&Sha256::digest(&manifest));
-    fs::write(blobs.join(&digest), &manifest)?;
-    fs::write(
-        layout.join("oci-layout"),
-        b"{\"imageLayoutVersion\":\"1.0.0\"}",
-    )?;
-    fs::write(
-        layout.join("index.json"),
-        serde_json::to_vec(&json!({
-            "schemaVersion": 2,
-            "mediaType": OCI_IMAGE_INDEX_MEDIA_TYPE,
-            "manifests": [{
-                "mediaType": OCI_IMAGE_MEDIA_TYPE,
-                "digest": format!("sha256:{digest}"),
-                "size": manifest.len(),
-                "annotations": {"org.opencontainers.image.ref.name": "image"},
-            }],
-        }))?,
-    )?;
-    Ok((
-        config,
-        startup,
-        MAX_BLOBS - remaining + manifest.len() as u64,
-    ))
+    Ok((config, startup, layers))
 }
 
-fn registry_auth(reference: &Reference) -> RegistryAuth {
-    let registry = if reference.registry() == "docker.io" {
-        "https://index.docker.io/v1/"
-    } else {
-        reference.registry()
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Credentials {
+    auth: String,
+    username: String,
+    password: String,
+    identitytoken: String,
+}
+
+fn registry_auth(reference: &Reference) -> Result<RegistryAuth> {
+    let directory = std::env::var_os("DOCKER_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".docker")));
+    let Some(directory) = directory else {
+        return Ok(RegistryAuth::Anonymous);
     };
-    match docker_credential::get_credential(registry) {
-        Ok(DockerCredential::UsernamePassword(user, password)) => {
-            RegistryAuth::Basic(user, password)
+    let config = match File::open(directory.join("config.json")) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RegistryAuth::Anonymous);
         }
-        Ok(DockerCredential::IdentityToken(token)) => RegistryAuth::Bearer(token),
-        Err(_) => RegistryAuth::Anonymous,
+        Err(err) => return Err(err).context("read registry credentials"),
+    };
+    let config: serde_json::Value = serde_json::from_reader(config)?;
+    let registry = reference.registry();
+    let keys = if registry == "docker.io" {
+        vec![
+            "https://index.docker.io/v1/".to_owned(),
+            registry.to_owned(),
+            "registry-1.docker.io".into(),
+        ]
+    } else {
+        vec![
+            registry.to_owned(),
+            format!("https://{registry}"),
+            format!("https://{registry}/v1/"),
+        ]
+    };
+    for key in keys {
+        let Some(entry) = config["auths"].get(&key) else {
+            continue;
+        };
+        let credentials: Credentials = serde_json::from_value(entry.clone())?;
+        if !credentials.identitytoken.is_empty() {
+            return Ok(RegistryAuth::Bearer(credentials.identitytoken));
+        }
+        if !credentials.auth.is_empty() {
+            let value = String::from_utf8(STANDARD.decode(credentials.auth)?)?;
+            let (user, password) = value
+                .split_once(':')
+                .context("invalid registry credentials")?;
+            return Ok(RegistryAuth::Basic(user.into(), password.into()));
+        }
+        if !credentials.username.is_empty() {
+            return Ok(RegistryAuth::Basic(
+                credentials.username,
+                credentials.password,
+            ));
+        }
     }
+    Ok(RegistryAuth::Anonymous)
 }
 
 fn loopback_registry(registry: &str) -> bool {
@@ -208,7 +222,10 @@ async fn pull_image_manifest(
                         })
                     })
                     .with_context(|| {
-                        format!("OCI image index has no linux/{} image", architecture.platform())
+                        format!(
+                            "OCI image index has no linux/{} image",
+                            architecture.platform()
+                        )
                     })?;
                 sha256_name(&entry.digest)?;
                 next = reference.clone_with_digest(entry.digest);
@@ -230,10 +247,6 @@ fn sha256_name(digest: &str) -> Result<&str> {
         "invalid SHA-256 digest in OCI image"
     );
     Ok(name)
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn layer_media_type(media_type: &str) -> Result<&'static str> {
@@ -272,6 +285,7 @@ async fn fetch_blob(
         "OCI blob Content-Length differs from manifest"
     );
     let mut file = tokio::fs::File::create(local).await?;
+    let mut hash = Sha256::new();
     let mut copied = 0;
     while let Some(bytes) = incoming
         .try_next()
@@ -283,6 +297,7 @@ async fn fetch_blob(
             copied <= length,
             "OCI blob is larger than its manifest descriptor"
         );
+        hash.update(&bytes);
         file.write_all(&bytes).await?;
     }
     ensure!(
@@ -290,5 +305,14 @@ async fn fetch_blob(
         "OCI blob is smaller than its manifest descriptor"
     );
     file.flush().await?;
+    let digest: String = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    ensure!(
+        digest == sha256_name(&blob.digest)?,
+        "OCI blob digest mismatch"
+    );
     Ok(length)
 }

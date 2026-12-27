@@ -540,7 +540,7 @@ fn dxg_container_runtime(release: &str) -> Result<Vec<u8>> {
     Ok(runtime)
 }
 
-fn cpio_range(archive: &[u8], wanted: &str) -> Result<Option<Range<usize>>> {
+pub(crate) fn cpio_range(archive: &[u8], wanted: &str) -> Result<Option<Range<usize>>> {
     let mut data = archive;
     loop {
         let header = data.get(..110).context("truncated REmu OCI initramfs")?;
@@ -573,7 +573,7 @@ fn cpio_range(archive: &[u8], wanted: &str) -> Result<Option<Range<usize>>> {
     }
 }
 
-fn cpio_entry(archive: &mut Vec<u8>, name: &str, mode: u32, content: &[u8]) {
+pub(crate) fn cpio_entry(archive: &mut Vec<u8>, name: &str, mode: u32, content: &[u8]) {
     archive.extend_from_slice(b"070701");
     for field in [
         0,
