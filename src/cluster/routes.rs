@@ -4926,6 +4926,7 @@ async fn proxy(
         .await
         .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
+        controller.0.dispatch_wake.notify_one();
         return Ok((StatusCode::ACCEPTED, Json(guest)).into_response());
     }
     if method == Method::POST && matches!(path, "pause" | "resume" | "reboot") {

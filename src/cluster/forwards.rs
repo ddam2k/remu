@@ -70,6 +70,8 @@ impl Controller {
         } else {
             self.forward_timeout(config).await?
         };
+        // Read all current assignments together. Only the instance is needed
+        // from the node sample, even when a node hosts many VMs.
         let nodes = {
             let slot = self.db().await?;
             let client = slot.as_ref().unwrap();
@@ -81,29 +83,35 @@ impl Controller {
                     &[&self.0.name, &config.name],
                 )
                 .await?;
-            self.nodes(client).await?
-        };
-        for node in nodes {
-            let Some(sample) = &node.sample else { continue };
-            if !node.fresh {
-                continue;
-            }
-            let previous = {
-                let slot = self.db().await?;
-                slot.as_ref().unwrap().query_opt(
+            client
+                .query(
                     "SELECT nf.applied_generation,nf.ready,nf.targets,host(nf.bind_ip),nf.instance,
                         COALESCE(nn.ready AND nn.applied_generation=net.generation
-                            AND nn.instance=n.sample->>'instance',false)
+                            AND nn.instance=n.sample->>'instance',false),
+                        n.name,n.url,n.token,n.sample->>'instance',
+                        COALESCE(host(n.ingress_bind_ip),'0.0.0.0')
                      FROM remu_cluster_node_forward nf
                      JOIN remu_cluster_node n ON n.cluster=nf.cluster AND n.name=nf.node
                      LEFT JOIN remu_cluster_node_network nn ON nn.cluster=nf.cluster
-                         AND nn.node=nf.node AND nn.network=$4
-                     LEFT JOIN remu_cluster_network net ON net.cluster=nf.cluster AND net.name=$4
-                     WHERE nf.cluster=$1 AND nf.node=$2 AND nf.forward=$3",
-                    &[&self.0.name,&node.endpoint.name,&config.name,&lan],
-                ).await?
+                         AND nn.node=nf.node AND nn.network=$3
+                     LEFT JOIN remu_cluster_network net ON net.cluster=nf.cluster AND net.name=$3
+                     WHERE nf.cluster=$1 AND nf.forward=$2
+                       AND n.observed_at>clock_timestamp()-interval '15 seconds'
+                       AND n.sample->>'instance' IS NOT NULL ORDER BY n.name",
+                    &[&self.0.name, &config.name, &lan],
+                )
+                .await?
+        };
+        let desired_targets = serde_json::to_value(&targets)?;
+        for previous in nodes {
+            let endpoint = Endpoint {
+                name: previous.get(6),
+                url: previous.get(7),
+                token: previous.get(8),
+                underlay_ip: None,
             };
-            let Some(previous) = previous else { continue };
+            let instance: String = previous.get(9);
+            let bind_ip: Ipv4Addr = previous.get::<_, String>(10).parse()?;
             let applied: i64 = previous.get(0);
             let ready: bool = previous.get(1);
             let old_targets: Value = previous.get(2);
@@ -113,7 +121,7 @@ impl Controller {
             if deleting {
                 if applied >= generation
                     && !ready
-                    && old_instance.as_deref() == Some(&sample.instance)
+                    && old_instance.as_deref() == Some(&instance)
                 {
                     continue;
                 }
@@ -122,11 +130,11 @@ impl Controller {
                     self.record_forward_apply(
                         config,
                         generation,
-                        &node.endpoint.name,
-                        &sample.instance,
+                        &endpoint.name,
+                        &instance,
                         false,
                         &targets,
-                        node.ingress_bind_ip,
+                        bind_ip,
                         Some("target LAN is not applied on this node"),
                     )
                     .await?;
@@ -134,9 +142,9 @@ impl Controller {
                 }
                 if applied == generation
                     && ready
-                    && old_instance.as_deref() == Some(&sample.instance)
-                    && old_targets == serde_json::to_value(&targets)?
-                    && old_bind.as_deref() == Some(node.ingress_bind_ip.to_string().as_str())
+                    && old_instance.as_deref() == Some(&instance)
+                    && old_targets == desired_targets
+                    && old_bind.as_deref() == Some(bind_ip.to_string().as_str())
                 {
                     continue;
                 }
@@ -175,7 +183,7 @@ impl Controller {
                         name: config.name.clone(),
                         lan: lan.clone(),
                         generation: order,
-                        bind_ip: node.ingress_bind_ip,
+                        bind_ip,
                         external_port: config.external_port,
                         protocol: config.protocol.clone(),
                         targets: targets.clone(),
@@ -185,7 +193,7 @@ impl Controller {
             };
             let result = self
                 .node_request(
-                    node.endpoint.clone(),
+                    endpoint.clone(),
                     Method::POST,
                     path.into(),
                     Bytes::from(body),
@@ -212,11 +220,11 @@ impl Controller {
             self.record_forward_apply(
                 config,
                 generation,
-                &node.endpoint.name,
-                &sample.instance,
+                &endpoint.name,
+                &instance,
                 error.is_none() && !deleting,
                 &targets,
-                node.ingress_bind_ip,
+                bind_ip,
                 error.as_deref(),
             )
             .await?;

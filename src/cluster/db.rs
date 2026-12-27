@@ -765,28 +765,36 @@ impl Controller {
     }
 
     async fn poll_nodes(&self) -> Result<()> {
-        let (nodes, started) = {
+        // Monitoring only needs the endpoints. Deserializing the previous
+        // samples here would also decode every guest and its device inventory.
+        let nodes = {
             let slot = self.db().await?;
-            let client = slot.as_ref().unwrap();
-            let row = client
-                .query_one(
-                    "SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint",
-                    &[],
+            slot.as_ref().unwrap()
+                .query(
+                    "SELECT name,url,token,host(underlay_ip),
+                            (extract(epoch FROM statement_timestamp())*1000)::bigint
+                     FROM remu_cluster_node WHERE cluster=$1 ORDER BY name",
+                    &[&self.0.name],
                 )
-                .await?;
-            (self.nodes(client).await?, row.get::<_, i64>(0))
+                .await?
         };
         let mut tasks = tokio::task::JoinSet::new();
         for node in nodes {
             let controller = self.clone();
+            let endpoint = Endpoint {
+                name: node.get(0),
+                url: node.get(1),
+                token: node.get(2),
+                underlay_ip: node.get::<_, Option<String>>(3).map(|ip| ip.parse()).transpose()?,
+            };
+            let started = node.get::<_, i64>(4);
             tasks.spawn(async move {
-                let endpoint = node.endpoint;
                 let sample = controller.sample(endpoint.clone()).await.ok()?;
-                Some((endpoint, sample))
+                Some((endpoint, sample, started))
             });
         }
         while let Some(result) = tasks.join_next().await {
-            if let Some((endpoint, sample)) = result? {
+            if let Some((endpoint, sample, started)) = result? {
                 {
                     let mut observations = self.0.gpu_observations.lock().unwrap();
                     observations.retain(|_, observation| {
@@ -1375,21 +1383,26 @@ impl Controller {
     }
 
     pub(super) async fn dispatch(self) {
-        let mut interval = tokio::time::interval(Duration::from_millis(150));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            // Local requests wake the dispatcher on commit. Keep a bounded
+            // recovery scan for other controllers, delayed retries and crashes.
+            let delay = match self.dispatch_one().await {
+                Ok(true) => Duration::from_millis(150),
+                Ok(false) => Duration::from_secs(2),
+                Err(error) => {
+                    eprintln!("cluster VM dispatch: {error:#}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
             tokio::select! {
-                _ = interval.tick() => {}
+                _ = tokio::time::sleep(delay) => {}
                 _ = self.0.dispatch_wake.notified() => {}
-            }
-            if let Err(error) = self.dispatch_one().await {
-                eprintln!("cluster VM dispatch: {error:#}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
     }
 
-    async fn dispatch_one(&self) -> Result<()> {
+    async fn dispatch_one(&self) -> Result<bool> {
         let row = {
             let slot = self.db().await?;
             slot.as_ref().unwrap().query_opt(
@@ -1408,7 +1421,12 @@ impl Controller {
                 &[&self.0.name],
             ).await?
         };
-        let Some(row) = row else { return Ok(()) };
+        let Some(row) = row else { return Ok(false) };
+        self.dispatch_job(row).await?;
+        Ok(true)
+    }
+
+    async fn dispatch_job(&self, row: Row) -> Result<()> {
         let endpoint = Endpoint {
             name: row.get(4),
             url: row.get(5),
@@ -1782,6 +1800,7 @@ mod tests {
             client.execute("INSERT INTO remu_cluster_node_network(cluster,node,network,ready,applied_generation,instance)
                 VALUES($1,'node','app',true,1,'instance')", &[&name]).await?;
         }
+        assert!(!controller.dispatch_one().await?, "empty queue should use the idle delay");
         let request = Request {
             name: "web".into(),
             boot: Some(crate::api::Boot::default()),

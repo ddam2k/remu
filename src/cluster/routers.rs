@@ -15,21 +15,29 @@ impl Controller {
                             nr.applied_generation,nr.ready,nr.instance,
                             n.observed_at>clock_timestamp()-interval '15 seconds'
                      FROM remu_cluster_router r
-                     JOIN remu_cluster_node_router nr ON nr.cluster=r.cluster AND nr.router=r.name
-                     JOIN remu_cluster_node n ON n.cluster=nr.cluster AND n.name=nr.node
-                     WHERE r.cluster=$1 ORDER BY r.name,n.name",
+                     LEFT JOIN remu_cluster_node_router nr ON nr.cluster=r.cluster AND nr.router=r.name
+                     LEFT JOIN remu_cluster_node n ON n.cluster=nr.cluster AND n.name=nr.node
+                     WHERE r.cluster=$1 AND (r.deleting OR NOT nr.ready
+                        OR nr.applied_generation<>r.generation
+                        OR nr.instance IS DISTINCT FROM n.sample->>'instance')
+                     ORDER BY r.name,n.name",
                     &[&self.0.name],
                 )
                 .await?
         };
+        let deleting_any = rows.iter().any(|row| row.get::<_, bool>(3));
         for row in rows {
+            // A deleting router may have no remaining node assignments.
+            if !row.get::<_, Option<bool>>(11).unwrap_or(false) {
+                continue;
+            }
             let router_name: String = row.get(0);
             let config: RouterConfig = serde_json::from_value(row.get::<_, Value>(1))?;
             let generation: i64 = row.get(2);
             let deleting: bool = row.get(3);
             let node_name: String = row.get(4);
             let instance: Option<String> = row.get(7);
-            if !row.get::<_, bool>(11) || instance.is_none() {
+            if instance.is_none() {
                 continue;
             }
             let instance = instance.unwrap();
@@ -139,6 +147,9 @@ impl Controller {
                     ],
                 )
                 .await?;
+        }
+        if !deleting_any {
+            return Ok(());
         }
         let mut slot = self.db().await?;
         let tx = slot.as_mut().unwrap().transaction().await?;

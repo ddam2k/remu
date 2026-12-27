@@ -179,6 +179,7 @@ impl Controller {
             {
                 let slot = self.db().await?;
                 slot.as_ref().unwrap().execute("UPDATE remu_cluster_vm SET desired='stopped',next_attempt=clock_timestamp() WHERE cluster=$1 AND id IN (SELECT vm_id FROM remu_cluster_service_member WHERE cluster=$1 AND group_name=$2) AND guest->>'state' NOT IN ('stopped','failed')", &[&self.0.name,&name]).await?;
+                self.0.dispatch_wake.notify_one();
                 return Ok(());
             }
             let config: ServiceGroupConfig = serde_json::from_value(live.get(0))?;
@@ -216,6 +217,7 @@ impl Controller {
                         &[&self.0.name, &id],
                     )
                     .await?;
+                self.0.dispatch_wake.notify_one();
             }
         }
         let mut slot = self.db().await?;
@@ -535,6 +537,7 @@ impl Controller {
                              WHERE cluster=$1 AND id=$2",
                             &[&self.0.name,&id],
                         ).await?;
+                        self.0.dispatch_wake.notify_one();
                     }
                 }
                 continue;
@@ -1083,6 +1086,7 @@ impl Controller {
                     tx.execute("UPDATE remu_cluster_vm SET desired='stopped',next_attempt=clock_timestamp() WHERE cluster=$1 AND id=$2", &[&self.0.name,&guest.id]).await?;
                     tx.execute("UPDATE remu_cluster_service_group SET snapshot_phase='stopping' WHERE cluster=$1 AND name=$2", &[&self.0.name,&config.name]).await?;
                     tx.commit().await?;
+                    self.0.dispatch_wake.notify_one();
                     return Ok(Some(false));
                 }
             }
@@ -1125,6 +1129,7 @@ impl Controller {
             );
             tx.execute("UPDATE remu_cluster_vm SET request=$3,guest=$4,desired='running',observed=false,restart_cleanup=true,sample_after=clock_timestamp(),next_attempt=clock_timestamp(),instance=$5 WHERE cluster=$1 AND id=$2", &[&self.0.name,&starting.id,&serde_json::to_value(restored)?,&serde_json::to_value(&starting)?,&source.sample.as_ref().context("source sample unavailable")?.instance]).await?;
             tx.commit().await?;
+            self.0.dispatch_wake.notify_one();
             return Ok(Some(false));
         }
         ensure!(phase == "restoring", "unknown live snapshot phase: {phase}");
