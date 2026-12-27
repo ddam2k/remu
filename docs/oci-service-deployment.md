@@ -1,6 +1,6 @@
 # OCI 이미지 버전 관리와 서비스 그룹 배포 구현 계획
 
-OCI-01의 이미지 확정과 조회는 [클러스터 API](cluster-api.md#스토리지-관리-api)에 반영했다. OCI-02 및 SG-05의 API, 필드, CLI 명령과 기본값은 구현 계획이다.
+OCI-01의 이미지 확정과 OCI-02의 버전 준비·재사용은 [클러스터 API](cluster-api.md#스토리지-관리-api)에 반영했다. SG-05의 API, 필드, CLI 명령과 기본값은 구현 계획이다.
 
 [고도화 작업목록](upgrade-backlog.md#권장-추진-순서) · [서비스 그룹 고도화 설계](service-group-enhancement.md) · [현재 클러스터 API](cluster-api.md)
 
@@ -55,8 +55,8 @@ OCI-01의 이미지 확정과 조회는 [클러스터 API](cluster-api.md#스토
 | 제안 경로 | 동작 |
 | --- | --- |
 | `POST /v1/container-jobs` | `kind: "raw"`로 새 버전을 준비한다. `202`와 작업 ID를 반환한다. 작업 조회 응답에 `image_version_id`, 단계, digest와 실패 사유를 추가한다. |
-| `GET /v1/container-images` | 접근 가능한 버전을 조회한다. 저장소·플랫폼·그룹·상태별로 필터링하고 현재 사용 중인 서비스와 롤백용 보존 여부를 표시한다. |
-| `GET /v1/container-images/{id}` | 부팅 원본의 검증 상태, 플랫폼, 생성 작업, 참조 수와 복구 가능 여부를 반환한다. |
+| `GET /v1/container-images` | 접근 가능한 준비 완료 버전과 VM·작업 참조 수를 조회한다. 서비스 리비전 참조는 SG-05에서 연결한다. |
+| `GET /v1/container-images/{id}` | 준비 완료 상태, 플랫폼, 원본 SHA-256, 저장 노드 및 참조 수를 반환한다. |
 | `POST /v1/container-jobs` | `kind: "vm"`에서 기존 `image` 또는 `image_version_id` 중 하나를 사용한다. 버전 ID를 선택하면 새 VM의 쓰기 영역을 만들고 보존한 원본에서 부팅한다. |
 | `DELETE /v1/container-images/{id}` | 참조가 없는 버전을 정리한다. 사용 중이면 `409`와 삭제를 막는 참조를 반환한다. |
 

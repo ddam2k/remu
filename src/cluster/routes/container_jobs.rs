@@ -25,7 +25,10 @@ pub(super) enum Spec {
     Vm {
         node: String,
         name: String,
-        image: api::CreateDockerRaw,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<api::CreateDockerRaw>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_version_id: Option<String>,
         cpus: u8,
         memory_mib: u32,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -73,12 +76,16 @@ fn is_zero_vram(value: &u32) -> bool {
 }
 
 impl Spec {
-    fn fields(&self) -> (&str, &str, &api::CreateDockerRaw) {
+    fn fields(&self) -> (&str, &str, Option<&api::CreateDockerRaw>) {
         match self {
-            Self::Raw { node, name, image }
-            | Self::Vm {
-                node, name, image, ..
-            } => (node, name, image),
+            Self::Raw { node, name, image } => (node, name, Some(image)),
+            Self::Vm { node, name, image, .. } => (node, name, image.as_ref()),
+        }
+    }
+    fn version_id(&self) -> Option<&str> {
+        match self {
+            Self::Vm { image_version_id, .. } => image_version_id.as_deref(),
+            Self::Raw { .. } => None,
         }
     }
     fn kind(&self) -> &str {
@@ -88,7 +95,7 @@ impl Spec {
             "vm"
         }
     }
-    fn validate(&self) -> Http<()> {
+    fn validate(&self, architecture: api::DockerArchitecture) -> Http<()> {
         let (node, name, image) = self.fields();
         let name_valid = if self.kind() == "raw" {
             super::valid_name(name) && !crate::disk::container::is_base(name)
@@ -98,7 +105,9 @@ impl Spec {
                 && name.len() <= 100
                 && !name.chars().any(char::is_control)
         };
-        if !super::valid_name(node) || !name_valid || !image.valid() || image.version.is_some() {
+        if !super::valid_name(node) || !name_valid
+            || image.is_some() == self.version_id().is_some()
+            || image.is_some_and(|image| !image.valid() || image.version.is_some()) {
             return Err(bad("invalid name, node, image, disk size or environment"));
         }
         if let Self::Vm {
@@ -117,7 +126,7 @@ impl Spec {
             ..
         } = self
         {
-            if image.architecture == api::DockerArchitecture::Arm64 {
+            if architecture == api::DockerArchitecture::Arm64 {
                 if *cpus > 8 {
                     return Err(bad("ARM64 container VMs require at most 8 vCPUs"));
                 }
@@ -199,11 +208,11 @@ mod tests {
             "image": {"image": "nginx:alpine", "size_bytes": 2u64 << 30}
         });
         let existing: Spec = serde_json::from_value(job.clone()).unwrap();
-        assert_eq!(existing.fields().2.architecture, api::DockerArchitecture::Amd64);
+        assert_eq!(existing.fields().2.unwrap().architecture, api::DockerArchitecture::Amd64);
         assert_eq!(serde_json::to_value(&existing).unwrap()["image"].get("architecture"), None);
         job["image"]["architecture"] = json!("arm64");
         let arm: Spec = serde_json::from_value(job.clone()).unwrap();
-        assert_eq!(arm.fields().2.architecture.guest(), api::Architecture::Aarch64);
+        assert_eq!(arm.fields().2.unwrap().architecture.guest(), api::Architecture::Aarch64);
         assert_eq!(serde_json::to_value(&arm).unwrap()["image"]["architecture"], "arm64");
         job["image"]["architecture"] = json!("s390x");
         assert!(serde_json::from_value::<Spec>(job).is_err());
@@ -217,26 +226,26 @@ mod tests {
             "cpus": 2, "memory_mib": 2048
         });
         let original: Spec = serde_json::from_value(request.clone()).unwrap();
-        assert!(original.validate().is_ok());
+        assert!(original.validate(api::DockerArchitecture::Amd64).is_ok());
         assert!(serde_json::to_value(&original).unwrap().get("dxg_proxy").is_none());
 
         request["dxg_vram_max_mib"] = json!(1024);
         request["dxg_vram_fixed_mib"] = json!(512);
-        assert!(serde_json::from_value::<Spec>(request.clone()).unwrap().validate().is_err());
+        assert!(serde_json::from_value::<Spec>(request.clone()).unwrap().validate(api::DockerArchitecture::Amd64).is_err());
         request["dxg_proxy"] = json!(true);
         let spec: Spec = serde_json::from_value(request.clone()).unwrap();
-        assert!(spec.validate().is_ok());
+        assert!(spec.validate(api::DockerArchitecture::Amd64).is_ok());
         let persisted = serde_json::to_value(&spec).unwrap();
         assert_eq!(persisted["dxg_proxy"], true);
         assert_eq!(persisted["dxg_vram_max_mib"], 1024);
         assert_eq!(persisted["dxg_vram_fixed_mib"], 512);
 
         request["dxg_vram_fixed_mib"] = json!(2048);
-        assert!(serde_json::from_value::<Spec>(request.clone()).unwrap().validate().is_err());
+        assert!(serde_json::from_value::<Spec>(request.clone()).unwrap().validate(api::DockerArchitecture::Amd64).is_err());
         request["dxg_vram_max_mib"] = json!(0);
-        assert!(serde_json::from_value::<Spec>(request.clone()).unwrap().validate().is_ok());
+        assert!(serde_json::from_value::<Spec>(request.clone()).unwrap().validate(api::DockerArchitecture::Amd64).is_ok());
         request["gpu_devices"] = json!(["0000:01:00.0"]);
-        assert!(serde_json::from_value::<Spec>(request).unwrap().validate().is_err());
+        assert!(serde_json::from_value::<Spec>(request).unwrap().validate(api::DockerArchitecture::Amd64).is_err());
     }
 }
 
@@ -330,11 +339,19 @@ pub(super) async fn submit(
     Json(spec): Json<Spec>,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
-    spec.validate()?;
     let ctx = access::current().ok_or_else(|| bad("missing access context"))?;
     access::validate_container_job(&controller, &ctx, spec.fields().0).await?;
+    let version = if let Some(id) = spec.version_id() {
+        Some(image_versions::for_use(&controller, &ctx, id).await?.version)
+    } else {
+        None
+    };
+    let architecture = version.as_ref().map(|v| v.resolved_image.architecture)
+        .or_else(|| spec.fields().2.map(|image| image.architecture))
+        .ok_or_else(|| bad("image or image_version_id required"))?;
+    spec.validate(architecture)?;
     if spec.kind() == "vm" {
-        container_node(&controller, spec.fields().0, spec.fields().2.architecture).await?;
+        container_node(&controller, spec.fields().0, architecture).await?;
     } else {
         raw_node(&controller, spec.fields().0).await?;
     }
@@ -356,7 +373,7 @@ pub(super) async fn submit(
         group: ctx.group,
         visibility: ctx.visibility,
         spec,
-        version: None,
+        version,
         state: "queued".into(),
         phase: "queued".into(),
         error: None,
@@ -368,9 +385,19 @@ pub(super) async fn submit(
         cleaned: Vec::new(),
     };
     {
-        let slot = controller.db().await.map_err(internal)?;
-        slot.as_ref().unwrap().execute("INSERT INTO remu_cluster_container_job(cluster,id,actor,state,data) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+        let mut slot = controller.db().await.map_err(internal)?;
+        let tx = slot.as_mut().unwrap().transaction().await.map_err(internal)?;
+        if let Some(version_id) = job.spec.version_id() {
+            let ready = tx.query_opt("SELECT 1 FROM remu_cluster_image_version
+                WHERE cluster=$1 AND image_version_id=$2 AND state='ready' FOR UPDATE",
+                &[&controller.0.name, &version_id]).await.map_err(internal)?;
+            if ready.is_none() {
+                return Err(conflict("image version is no longer available"));
+            }
+        }
+        tx.execute("INSERT INTO remu_cluster_container_job(cluster,id,actor,state,data) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
             &[&controller.0.name,&id,&job.actor,&job.state,&serde_json::to_value(&job).map_err(internal)?]).await.map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
     }
     let stored = load(&controller, &id).await?;
     if stored.actor != job.actor
@@ -465,6 +492,7 @@ async fn inspect_image(
 
 async fn pin_image(controller: &Controller, job: &mut Job) -> Http<()> {
     let (node, _, image) = job.spec.fields();
+    let image = image.ok_or_else(|| bad("image required"))?;
     let reply = inspect_image(controller, node, &api::DockerImageReference {
         image: image.image.clone(),
         architecture: image.architecture,
@@ -508,7 +536,9 @@ pub(super) async fn record_import(
     name: &str,
     reply: &NodeReply,
 ) -> Http<()> {
-    let version: api::ImageVersion = serde_json::from_slice(&reply.body)
+    let raw: Value = serde_json::from_slice(&reply.body).map_err(internal)?;
+    let path = raw["path"].as_str().ok_or_else(|| unavailable("node returned no RAW path"))?;
+    let version: api::ImageVersion = serde_json::from_value(raw.clone())
         .map_err(|_| conflict("node did not return OCI image provenance"))?;
     if import_version().is_some_and(|expected| expected != version) {
         return Err(conflict("imported disk does not match the pinned image"));
@@ -517,16 +547,17 @@ pub(super) async fn record_import(
     let slot = controller.db().await.map_err(internal)?;
     let changed = slot.as_ref().unwrap().execute(
         "INSERT INTO remu_cluster_image_version
-         (cluster,image_version_id,owner_id,group_id,node,resolved_image,raw_key,state)
-         VALUES($1,$2,$3,$4,$5,$6,$7,'imported')
-         ON CONFLICT (cluster,image_version_id) DO UPDATE SET raw_key=EXCLUDED.raw_key,state='imported'
+         (cluster,image_version_id,owner_id,group_id,node,resolved_image,raw_key,state,raw_path)
+         VALUES($1,$2,$3,$4,$5,$6,$7,'imported',$8)
+         ON CONFLICT (cluster,image_version_id) DO UPDATE SET raw_key=EXCLUDED.raw_key,state='imported',raw_path=EXCLUDED.raw_path
          WHERE remu_cluster_image_version.node=EXCLUDED.node
            AND remu_cluster_image_version.owner_id=EXCLUDED.owner_id
            AND remu_cluster_image_version.group_id IS NOT DISTINCT FROM EXCLUDED.group_id
            AND remu_cluster_image_version.resolved_image=EXCLUDED.resolved_image
            AND (remu_cluster_image_version.raw_key IS NULL OR remu_cluster_image_version.raw_key=EXCLUDED.raw_key)",
         &[&controller.0.name, &version.image_version_id, &context.actor.id,
-          &context.group, &node, &json!(version.resolved_image), &name],
+          &context.group, &node, &json!(version.resolved_image), &name,
+          &path],
     ).await.map_err(internal)?;
     if changed != 1 {
         return Err(conflict("image version is already associated with a different disk"));
@@ -696,10 +727,13 @@ async fn create_named(
 async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
     let spec = job.spec.clone();
     let (node, name, image) = spec.fields();
+    let architecture = job.version.as_ref().map(|version| version.resolved_image.architecture)
+        .or_else(|| image.map(|image| image.architecture))
+        .ok_or_else(|| bad("missing image architecture"))?;
     if spec.kind() == "vm" && job.resources.vm.is_none() {
-        container_node(controller, node, image.architecture).await?;
+        container_node(controller, node, architecture).await?;
     }
-    if job.resources.raw.is_none() {
+    if job.resources.raw.is_none() && let Some(image) = image {
         if let Spec::Vm { gpu_devices, dxg_proxy, .. } = &spec && (!gpu_devices.is_empty() || *dxg_proxy) {
             let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
             let status = nodes.iter().find(|candidate| candidate.endpoint.name == node)
@@ -753,7 +787,7 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
         save(controller, job).await?;
     }
     let Spec::Vm {
-        image,
+        image_version_id,
         cpus,
         memory_mib,
         gpu_devices,
@@ -767,16 +801,26 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
         ports,
         volume,
         ..
-    } = spec
-    else {
+    } = spec else {
+        if let (Some(version), Some(raw)) = (&job.version, &job.resources.raw) {
+            let version = version.clone();
+            let raw = raw.clone();
+            phase(controller, job, "verify").await?;
+            image_versions::prepare(controller, node, &version, &raw).await?;
+        }
         return Ok(());
     };
+    let (disk, source_node) = if let Some(id) = image_version_id {
+        let source = image_versions::source(controller, &id).await?;
+        (source.raw_path, source.node)
+    } else {
+        let path = job.resources.raw.as_ref().and_then(|raw| raw["path"].as_str())
+            .ok_or_else(|| unavailable("RAW path missing"))?;
+        (path.to_owned(), String::new())
+    };
     let mut boot = api::Boot {
-        architecture: image.architecture.guest(),
-        disk: job.resources.raw.as_ref().unwrap()["path"]
-            .as_str()
-            .ok_or_else(|| unavailable("RAW path missing"))?
-            .into(),
+        architecture: architecture.guest(),
+        disk,
         cpus,
         memory_mib,
         gpu_devices,
@@ -790,8 +834,8 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
         disk_controller: "virtio-blk".into(),
         nic: "virtio-net".into(),
         no_network: lan.is_empty(),
-        serial_log: image.architecture == api::DockerArchitecture::Amd64,
-        memory_stats: image.architecture == api::DockerArchitecture::Amd64,
+        serial_log: architecture == api::DockerArchitecture::Amd64,
+        memory_stats: architecture == api::DockerArchitecture::Amd64,
         ..Default::default()
     };
     match volume {
@@ -834,6 +878,7 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
             name: job.spec.fields().1.into(),
             vm_type: api::VmType::Container,
             image_version: job.version.clone(),
+            source_node,
             boot: Some(boot),
             network: if lan.is_empty() {
                 String::new()
@@ -964,12 +1009,16 @@ async fn cleanup(controller: &Controller, job: &mut Job) -> Http<()> {
                 }
                 return Err(conflict("stop VM before deleting"));
             }
-            let target = if job.delete_snapshots {
+            let mut target = if job.delete_snapshots {
                 let version = job.snapshot_version.as_deref().ok_or_else(|| conflict("snapshot_set_changed"))?;
                 format!("{path}?delete_snapshots=true&snapshot_version={version}")
             } else {
                 path
             };
+            if job.spec.version_id().is_some() {
+                let separator = if target.contains('?') { '&' } else { '?' };
+                target.push_str(&format!("{separator}delete_root_volume=true"));
+            }
             remove(controller, job, &target).await?;
         }
     }
@@ -1089,7 +1138,7 @@ async fn run(controller: &Controller, id: &str) -> Http<()> {
                 } else {
                     "delete_failed"
                 }
-            } else if job.spec.kind() == "vm" {
+            } else if job.spec.kind() == "vm" || job.resources.raw.is_some() {
                 "rollback"
             } else {
                 "failed"

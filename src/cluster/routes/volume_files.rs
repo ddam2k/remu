@@ -27,6 +27,16 @@ pub(super) async fn raw(
     if hotplug::reserved(&controller, &volume).await? {
         return Err(conflict("RAW image is reserved for hotplug"));
     }
+    if head.method != Method::GET {
+        let slot = controller.read_db().await.map_err(internal)?;
+        if slot.client().query_opt(
+            "SELECT 1 FROM remu_cluster_image_version WHERE cluster=$1 AND node=$2 AND raw_key=$3
+             AND state IN ('verifying','ready','deleting')",
+            &[&controller.0.name,&node,&name],
+        ).await.map_err(internal)?.is_some() {
+            return Err(conflict("prepared image versions are immutable"));
+        }
+    }
     let target = raw_node(&controller, &node).await?;
     let resource = head.uri.path().rsplit('/').next().unwrap();
     let mut path = format!("/v1/node/storage/raw/{name}/{resource}");

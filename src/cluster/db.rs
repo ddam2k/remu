@@ -485,6 +485,11 @@ impl Controller {
             tx.batch_execute(include_str!("image_versions.sql")).await?;
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(35)", &[]).await?;
         }
+        if version < 36 {
+            tx.batch_execute("ALTER TABLE remu_cluster_image_version ADD COLUMN raw_path text;
+                ALTER TABLE remu_cluster_image_version ADD COLUMN artifact jsonb;").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(36)", &[]).await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],

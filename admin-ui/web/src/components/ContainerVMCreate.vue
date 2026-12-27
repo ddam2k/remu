@@ -14,6 +14,9 @@ const dialog = ref(null), group = ref(''), visibility = ref('private')
 const nodes = ref([]), networks = ref([]), shares = ref([]), quota = ref(null)
 const node = ref(''), name = ref(''), image = ref(''), size = ref(8)
 const architecture = ref('amd64')
+const versions = ref([]), versionId = ref('')
+const availableVersions = computed(() => versions.value.filter(item => item.resolved_image.architecture === architecture.value))
+const selectedVersion = computed(() => availableVersions.value.find(item => item.image_version_id === versionId.value))
 const arm64 = computed(() => architecture.value === 'arm64')
 const targets = computed(() => nodes.value.filter(item => nodeArchitecture(item) === dockerArchitectures[architecture.value]))
 const cpus = ref(2), memory = ref(1024), lan = ref(''), fileTransfer = ref(true)
@@ -43,23 +46,27 @@ const ports = ref([]), volume = ref('none'), exportName = ref(''), mountPath = r
 const error = ref(''), busy = ref(false), inspecting = ref(false), loading = ref(false)
 const headers = () => ownershipHeaders(group.value, visibility.value)
 const gib = 2 ** 30
-const demand = computed(() => ({cpus:cpus.value, memory_mib:memory.value, vms:1, disk_bytes:(Number(size.value)+(volume.value==='new'?Number(volumeGiB.value):0))*gib}))
+const demand = computed(() => ({cpus:cpus.value, memory_mib:memory.value, vms:1,
+  disk_bytes:(selectedVersion.value?.size_bytes ?? Number(size.value)*gib) + (volume.value==='new'?Number(volumeGiB.value)*gib:0)}))
 const available = item => !groupAccess.enabled || item.group_use === true
 let generation = 0
 async function loadChoices() {
   const current = ++generation
   loading.value = true; error.value = ''
   nodes.value = []; networks.value = []; shares.value = []; quota.value = null
+  versions.value = []; versionId.value = ''
   if (groupAccess.enabled && !group.value) { loading.value = false; return }
   try {
-    const [n, l, s, q] = await Promise.all([
+    const [n, l, s, q, images] = await Promise.all([
       remu('nodes', {headers: headers()}), remu('networks', {headers: headers()}),
       remu('storage/cephfs', {headers: headers()}).catch(() => []),
-      group.value ? request('/groups/'+encodeURIComponent(group.value)+'/quota') : null
+      group.value ? request('/groups/'+encodeURIComponent(group.value)+'/quota') : null,
+      remu('container-images', {headers: headers()}).catch(() => [])
     ])
     if (current !== generation) return
     nodes.value = n.filter(item => item.state==='ready' && item.container_vms===true && !item.network_only && !item.vm_disabled && item.placement_allowed!==false)
     networks.value = l.filter(available); shares.value = s.filter(available); quota.value = q
+    versions.value = images.filter(item => !groupAccess.enabled || item.group_id === group.value)
     if (!networks.value.some(item=>item.name===lan.value)) lan.value = networks.value.find(item=>item.name==='default')?.name || networks.value[0]?.name || ''
     if (!shares.value.some(item=>item.export===exportName.value)) exportName.value = shares.value[0]?.export || ''
   } catch(e) { if (current===generation) error.value=e.message }
@@ -70,7 +77,8 @@ function clearImageSettings() {
   loadedImage.value=''; resolvedImage.value=null
   overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value=defaultStartup()
 }
-watch([image,node,architecture], clearImageSettings)
+watch([image,node,architecture,versionId], clearImageSettings)
+watch(architecture, () => { versionId.value = '' })
 async function open() {
   architecture.value='amd64'
   name.value=''; image.value=''; size.value=8; fileTransfer.value=true; cpus.value=2; memory.value=1024; group.value=groupAccess.selected || groupAccess.groups[0]?.id || ''; visibility.value='private'
@@ -107,7 +115,9 @@ async function submit() {
     if(overrideEnv.value && (vars.some(row=>!row.name||row.name.includes('=')) || new Set(vars.map(row=>row.name)).size!==vars.length)) throw new Error('환경변수 이름을 입력하고 중복을 제거하세요.')
     const env=Object.fromEntries(vars.map(row=>[row.name,row.value]))
     const reference=resolvedImage.value?.reference || image.value
-    const body={kind:'vm',name:name.value,node:node.value,image:{image:reference,architecture:architecture.value,size_bytes:Number(size.value)*gib},cpus:cpus.value,memory_mib:memory.value,file_transfer:fileTransfer.value,lan:lan.value,ports:ports.value}
+    const body={kind:'vm',name:name.value,node:node.value,cpus:cpus.value,memory_mib:memory.value,file_transfer:fileTransfer.value,lan:lan.value,ports:ports.value}
+    if (selectedVersion.value) body.image_version_id = selectedVersion.value.image_version_id
+    else body.image = {image:reference,architecture:architecture.value,size_bytes:Number(size.value)*gib}
     if (gpuDevices.value.length) body.gpu_devices = gpuDevices.value
     if (dxgProxy.value) {
       if (!nodeDxg.value) throw new Error('선택한 노드에서 GPU 프록시를 사용할 수 없습니다.')
@@ -119,11 +129,11 @@ async function submit() {
       }
     }
     if(overrideEnv.value) {
-      if(!arm64.value && loadedImage.value===image.value) body.env=env
+      if(selectedVersion.value || (!arm64.value && loadedImage.value===image.value)) body.env=env
       else body.image.env=env
     }
     if(overrideStartup.value) body.autostart=startup.value
-    else if (!arm64.value && startup.value.restart_on_failure) {
+    else if (!selectedVersion.value && !arm64.value && startup.value.restart_on_failure) {
       const { autostart, resolved_image } = await imageSettings(reference, body.node, body.image.architecture)
       if (resolved_image) body.image.image=resolved_image.reference
       body.autostart = { ...autostart, restart_on_failure: true }
@@ -154,14 +164,25 @@ defineExpose({open})
             <option v-for="(_, arch) in dockerArchitectures" :key="arch" :value="arch">{{ arch }}</option>
           </select></label>
           <label>배치 노드<select v-model="node" required><option value="">선택</option><option v-for="n in targets" :key="n.name" :value="n.name">{{n.name}} · {{architectureLabel(nodeArchitecture(n))}}</option></select></label>
-          <label>컨테이너 이미지<input v-model.trim="image" required maxlength="512" placeholder="nginx:alpine"></label>
-          <label>RAW 디스크 (GiB)<input v-model.number="size" type="number" min="1" max="128" required></label>
+          <label v-if="availableVersions.length">이미지 버전
+            <select v-model="versionId">
+              <option value="">레지스트리에서 가져오기</option>
+              <option v-for="v in availableVersions" :key="v.image_version_id" :value="v.image_version_id">
+                {{v.resolved_image.requested}} · {{v.resolved_image.manifest_digest.slice(7,19)}} · {{v.node}}
+              </option>
+            </select>
+          </label>
+          <template v-if="!selectedVersion">
+            <label>컨테이너 이미지<input v-model.trim="image" required maxlength="512" placeholder="nginx:alpine"></label>
+            <label>RAW 디스크 (GiB)<input v-model.number="size" type="number" min="1" max="128" required></label>
+          </template>
         </div>
         <p v-if="!loading && !targets.length" class="muted">{{architecture}} 컨테이너 VM을 실행할 수 있는 노드가 없습니다.</p>
-        <button type="button" class="button" :disabled="!image||!node" @click="inspect">{{inspecting?'이미지 설정 불러오는 중…':arm64?'이미지의 환경변수 불러오기':'이미지의 환경변수 및 실행 명령 불러오기'}}</button>
+        <button v-if="!selectedVersion" type="button" class="button" :disabled="!image||!node" @click="inspect">{{inspecting?'이미지 설정 불러오는 중…':arm64?'이미지의 환경변수 불러오기':'이미지의 환경변수 및 실행 명령 불러오기'}}</button>
+        <p v-else class="mono" style="overflow-wrap:anywhere">{{selectedVersion.resolved_image.reference}}</p>
         <p v-if="loadedImage" class="muted">{{loadedImage}} 설정을 불러왔습니다.</p>
         <p v-if="resolvedImage" class="mono" style="overflow-wrap:anywhere">{{resolvedImage.reference}}</p>
-        <section>
+        <section v-if="!selectedVersion || !arm64">
           <h3>환경변수</h3>
           <label class="inline-check"><input v-model="overrideEnv" type="checkbox"> 환경변수 설정</label>
           <ContainerEnvironment v-if="overrideEnv" v-model="envRows" />
@@ -172,7 +193,7 @@ defineExpose({open})
           <AutostartFields v-if="overrideStartup" v-model="startup" />
           <template v-else>
             <p class="muted">이미지의 ENTRYPOINT 및 CMD를 사용합니다.</p>
-            <label v-if="!arm64" class="inline-check">
+            <label v-if="!arm64 && !selectedVersion" class="inline-check">
               <input v-model="startup.restart_on_failure" type="checkbox"> 비정상 종료 시 5초 뒤 다시 실행
             </label>
             <p v-if="!startup.restart_on_failure" class="muted">프로그램이 종료되면 VM도 종료됩니다.</p>

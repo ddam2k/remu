@@ -244,7 +244,8 @@ def test(args, directory):
         if args.ceph:
             test_cephfs(rig, call, job_done, image)
             return
-        check_pinned_image(call, job_done, rig, start_server)
+        if not args.reuse_only:
+            check_pinned_image(call, job_done, rig, start_server)
         key = uuid.uuid4().hex
         body = {"kind": "raw", "node": "alpine", "name": "background-raw", "image": image}
         start = time.monotonic()
@@ -254,9 +255,36 @@ def test(args, directory):
         expect(repeated["id"] == raw["id"], "idempotency failed")
         rig.stop_server()
         start_server()
-        job_done(raw["id"])
-        call("GET", "storage/raw/alpine/background-raw")
-        call("DELETE", "storage/raw/alpine/background-raw", status=204)
+        prepared = job_done(raw["id"])
+        version_id = prepared["image_version_id"]
+        image_url = "container-images/" + version_id
+        version = call("GET", image_url)
+        expect(version["state"] == "ready" and len(version["artifact_sha256"]) == 64,
+               "boot artifact not prepared")
+        expect(any(v["image_version_id"] == version_id for v in call("GET", "container-images")),
+               "prepared image is missing from the list")
+        call("PUT", "storage/raw/alpine/background-raw", {"size_gib": 8}, status=409)
+        source = {"kind": "vm", "node": "alpine", "name": "reused-version",
+                  "cpus": 1, "memory_mib": 512, "image_version_id": version_id,
+                  "autostart": {"enabled": True, "container": True, "entrypoint": ["/bin/sh"],
+                                "command": ["-c", "echo VERSION_REUSE_OK; sleep 120"]}}
+        call("POST", "container-jobs", {**source, "image": image}, status=400)
+        reuse = call("POST", "container-jobs", source, status=202)
+        completed = job_done(reuse["id"])
+        vm = completed["vm_id"]
+        wait(lambda: "VERSION_REUSE_OK" in rig.call(f"/{vm}/console?port=1", raw=True)[0],
+             "previous image failed to start", 90)
+        call("DELETE", image_url, status=409)
+        call("POST", f"vms/{vm}/stop", {}, status=202)
+        rig.state_is(vm, "stopped")
+        call("DELETE", f"vms/{vm}", status=202)
+        job_done(reuse["id"], "deleted")
+        expect(call("GET", image_url)["vm_count"] == 0, "VM reference not released")
+        call("DELETE", image_url, status=204)
+        call("GET", image_url, status=404)
+        print("PASS image preparation, VM reuse, reference protection and cleanup", flush=True)
+        if args.reuse_only:
+            return
         print("PASS background RAW import, idempotency and controller restart", flush=True)
 
         lan = ""
@@ -328,6 +356,7 @@ if __name__ == "__main__":
     parser.add_argument("--container-base", type=Path, required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--underlay-ip")
+    parser.add_argument("--reuse-only", action="store_true", help="run only the image reuse and cleanup checks")
     parser.add_argument("--ceph", action="store_true", help="test disposable CephFS volumes using the node's configured Ceph cluster")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="remu-container-jobs-") as directory:

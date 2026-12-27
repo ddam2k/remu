@@ -53,6 +53,8 @@ enum Command {
     #[command(subcommand)]
     ServiceGroup(ServiceGroupCommand),
     #[command(subcommand)]
+    Image(ImageCommand),
+    #[command(subcommand)]
     Cluster(ClusterCommand),
     #[command(subcommand)]
     Router(RouterCommand),
@@ -61,6 +63,25 @@ enum Command {
     #[command(subcommand)]
     Group(GroupCommand),
     OvmfLicense,
+}
+
+#[derive(Subcommand)]
+enum ImageCommand {
+    Prepare {
+        name: String,
+        image: String,
+        #[arg(long)]
+        node: String,
+        #[arg(long, default_value_t = 8)]
+        size_gib: u64,
+        #[arg(long, value_enum, default_value = "amd64")]
+        architecture: api::DockerArchitecture,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    List,
+    Show { id: String },
+    Job { id: String },
 }
 
 #[derive(Subcommand)]
@@ -626,6 +647,7 @@ fn main() -> Result<()> {
         Command::Network(command) => client()?.networks(command),
         Command::Ingress(command) => client()?.ingress(command),
         Command::ServiceGroup(command) => client()?.service_groups(command),
+        Command::Image(command) => client()?.images(command),
         Command::Cluster(ClusterCommand::Status) => {
             let client = client()?;
             let status: cluster::ClusterStatus = client.get("/v1/cluster/status")?;
@@ -806,6 +828,28 @@ impl Client {
                 .header("Authorization", format!("Bearer {}", self.token))
                 .call()?,
         )?;
+        Ok(())
+    }
+
+    fn images(&self, command: ImageCommand) -> Result<()> {
+        let result: serde_json::Value = match command {
+            ImageCommand::Prepare { name, image, node, size_gib, architecture, request_id } => {
+                ensure!((1..=128).contains(&size_gib), "size must be between 1 and 128 GiB");
+                let id = request_id.unwrap_or(api::random_id()?);
+                let response = self.agent.post(format!("{}/v1/container-jobs", self.url))
+                    .header("Authorization", format!("Bearer {}", self.token))
+                    .header("Idempotency-Key", &id)
+                    .send_json(serde_json::json!({
+                        "kind":"raw","node":node,"name":name,
+                        "image":{"image":image,"architecture":architecture,"size_bytes":size_gib << 30}
+                    }))?;
+                checked(response)?.body_mut().read_json()?
+            }
+            ImageCommand::List => self.get("/v1/container-images")?,
+            ImageCommand::Show { id } => self.get(&named_resource("/v1/container-images", &id)?)?,
+            ImageCommand::Job { id } => self.get(&named_resource("/v1/container-jobs", &id)?)?,
+        };
+        println!("{}", serde_json::to_string_pretty(&result)?);
         Ok(())
     }
 

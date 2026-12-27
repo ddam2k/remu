@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path as UrlPath, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,7 @@ pub(super) fn routes() -> Router<App> {
             post(import_snapshot_state),
         )
         .route("/v1/node/artifacts/{hash}/status", get(status))
+        .route("/v1/node/artifacts/{hash}/verify", post(verify))
         .route("/v1/node/artifacts/{hash}/ranges", get(ranges))
         .route("/v1/node/artifacts/{hash}/skip", post(skip))
         .route(
@@ -734,6 +735,33 @@ async fn status(
         return Err(missing("artifact not found"));
     }
     Ok(Json(describe(&path, &hash).map_err(internal)?))
+}
+
+async fn verify(
+    State(app): State<App>,
+    headers: HeaderMap,
+    UrlPath(hash): UrlPath<String>,
+) -> Http<StatusCode> {
+    app.auth(&headers)?;
+    let path = stored_artifact(&app, &hash)?;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut file = OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        lock(&file, libc::LOCK_SH)?;
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file() && metadata.len() <= MAX_DISK && metadata.permissions().readonly(),
+            "invalid boot artifact");
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; CHUNK];
+        loop {
+            let len = file.read(&mut buffer)?;
+            if len == 0 { break; }
+            hasher.update(&buffer[..len]);
+        }
+        ensure!(hex_digest(hasher.finalize()) == hash, "boot artifact digest mismatch");
+        Ok(())
+    }).await.map_err(internal)?.map_err(|error| conflict(&error.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn ranges(

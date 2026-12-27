@@ -814,6 +814,8 @@ func allowedRemu(method string, p []string) bool {
 		return false
 	}
 	switch p[0] {
+	case "container-images":
+		return (len(p) == 1 && method == "GET") || (len(p) == 2 && validName(p[1]) && (method == "GET" || method == "DELETE"))
 	case "container-jobs":
 		if len(p) == 1 {
 			return method == "GET" || method == "POST"

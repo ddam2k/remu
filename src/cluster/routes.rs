@@ -31,6 +31,7 @@ mod container_env;
 pub(super) mod container_jobs;
 mod ingress;
 pub(super) mod hotplug;
+pub(super) mod image_versions;
 pub(super) mod inventory_cache;
 mod raw_qcow2;
 mod raw_upload;
@@ -96,6 +97,8 @@ pub(super) fn router(controller: Controller) -> Router {
             get(container_jobs::list).post(container_jobs::submit),
         )
         .route("/v1/container-jobs/{id}", get(container_jobs::show))
+        .route("/v1/container-images", get(image_versions::list))
+        .route("/v1/container-images/{id}", get(image_versions::show).delete(image_versions::delete))
         .route(
             "/v1/container-jobs/image/{node}",
             axum::routing::post(container_jobs::image_settings),
@@ -735,6 +738,20 @@ async fn raw_item(
         if hotplug::reserved(&controller, &key).await? { return Err(conflict("RAW image is reserved for hotplug")); }
         Some(guard)
     } else { None };
+    if method == Method::DELETE && let Some(id) = headers.get("x-remu-image-version") {
+        let expected = id.to_str().map_err(|_| bad("invalid image version"))?;
+        let version = image_versions::source(&controller, expected).await?;
+        if version.node != node || version.name != name {
+            return Err(conflict("image version does not match RAW disk"));
+        }
+        let target = raw_node(&controller, &node).await?;
+        let reply = controller.node_request(target, Method::GET,
+            format!("/v1/node/storage/raw/{name}"), Bytes::new(), None).await.map_err(internal)?;
+        let raw: serde_json::Value = serde_json::from_slice(&reply.body).map_err(internal)?;
+        if raw["image_version_id"] != expected {
+            return Err(conflict("RAW disk has been replaced"));
+        }
+    }
     raw_proxy(&controller, &node, Some(&name), method, body).await
 }
 
@@ -843,6 +860,7 @@ async fn raw_proxy(
         "/v1/node/storage/raw{}",
         name.map(|name| format!("/{name}")).unwrap_or_default()
     );
+    let mut version_id = None;
     if matches!(method, Method::PUT | Method::DELETE) {
         let item = controller
             .node_request(
@@ -858,6 +876,7 @@ async fn raw_proxy(
             return Ok(storage_response(item));
         }
         let item: serde_json::Value = serde_json::from_slice(&item.body).map_err(internal)?;
+        version_id = item["image_version_id"].as_str().map(str::to_owned);
         let is_overlay = item["overlay_base"]
             .as_str()
             .is_some_and(|base| !base.is_empty());
@@ -887,11 +906,15 @@ async fn raw_proxy(
             }
         }
     }
-    controller
-        .node_request(endpoint, method, path, body, None)
-        .await
-        .map(storage_response)
-        .map_err(internal)
+    if let Some(id) = &version_id {
+        image_versions::guard_raw(controller, id, &method).await?;
+    }
+    let deleting = method == Method::DELETE;
+    let reply = controller.node_request(endpoint, method, path, body, None).await.map_err(internal)?;
+    if deleting && let Some(id) = version_id {
+        image_versions::finish_delete(controller, &id, reply.status.is_success()).await?;
+    }
+    Ok(storage_response(reply))
 }
 
 async fn raw_node(controller: &Controller, node: &str) -> Http<Endpoint> {
@@ -4277,6 +4300,12 @@ async fn vm_start(
         }
     }
     let allowed_nodes = access::validate_vm_request(&controller, &mut request, target).await?;
+    if request.image_version.is_some() && !original.source_node.is_empty() {
+        // Validate the registered RAW before using its immutable boot artifact.
+        let source = image_versions::boot_source(&controller, &original).await?;
+        request.source_node = original.source_node.clone();
+        request.boot.as_mut().unwrap().disk = source.path;
+    }
     let managed_target =
         access::prepare_inline_volume(&controller, &mut request, target, allowed_nodes.as_ref())
             .await?;
@@ -4354,7 +4383,7 @@ async fn vm_start(
                     continue;
                 }
             };
-            if !template && source_node.vm_disabled()
+            if !template && (source_node.vm_disabled() || request.image_version.is_some())
                 && let Err(error) = controller.prepare_arm64_runtime(source, &node.endpoint, &mut copied).await
             {
                 last_error = Some(format!("ARM64 runtime to {}: {error:#}", node.endpoint.name));

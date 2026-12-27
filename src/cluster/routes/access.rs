@@ -3353,6 +3353,7 @@ async fn guard(
                 | &"access-audit"
                 | &"operations"
                 | &"container-jobs"
+                | &"container-images"
         )
     ) || path == "storage/iso/uploads"
     {

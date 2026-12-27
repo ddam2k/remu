@@ -68,6 +68,19 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`이다. CephFS 생성
 
 새 Docker RAW는 게시할 때 Linux 파일시스템의 `user.remu.image` 확장 속성에 출처를 기록한다. 볼륨 디렉터리는 사용자 확장 속성을 지원해야 한다. 이 정보는 가져온 이미지의 출처이며 부팅 후 디스크에 기록된 내용의 해시는 별도로 계산한다.
 
+#### 이미지 버전 준비 및 재사용
+
+`POST /v1/container-jobs`의 `kind: "raw"` 작업은 디스크 전체를 읽기 전용 부팅 원본으로 저장하고 노드에서 부팅 설정을 확인한다. `GET /v1/container-jobs/{id}`가 `complete`이면 `image_version_id`로 재배포할 수 있다. `GET /v1/container-images`와 `GET /v1/container-images/{id}`는 준비된 버전의 이미지 정보, 원본 SHA-256, 용량, 노드와 참조 수를 반환한다.
+
+기존 버전으로 VM을 생성할 때는 `kind: "vm"`에서 `image` 대신 `image_version_id`를 지정한다. 부팅 원본을 검증한 뒤 VM 전용 디스크를 만든다. 이미지에 저장된 기본 실행 설정을 사용하고, 허용되는 경우 `env`와 `autostart`로 재정의한다. 레지스트리가 중단돼도 보존된 버전으로 새 VM을 시작할 수 있다. `DELETE /v1/container-images/{id}`는 참조 중인 VM이나 작업이 있으면 `409`를 반환한다. 삭제가 완료되면 버전과 원본 RAW를 정리한다. 내용 해시로 관리하는 노드의 아티팩트 캐시는 공유한다.
+
+```sh
+remu image prepare web-v2 registry.example.com/team/web:v2 --node node-a --size-gib 4
+remu image job JOB_ID
+remu image list
+remu image show IMAGE_VERSION_ID
+```
+
 `POST /v1/storage/autostart/{node}`에 `{"disk":"/path/to/disk.raw"}`를 보내면 사용 중이지 않은 Docker RAW의 기본 자동 실행 설정을 반환한다. 새로 가져오는 이미지의 `ENTRYPOINT`와 `CMD`는 별도 배열로 보관한다. 이전 이미지의 실행 파일과 인수는 합쳐진 형태로 `command`에 반환한다. 일반 디스크는 비활성화된 기본 설정을 반환한다.
 
 일반 Linux VM과 컨테이너 VM에서 `enabled`와 `restart_on_failure`를 모두 `true`로 설정하면 프로그램이 0이 아닌 종료 코드를 반환하거나 시그널로 종료될 때 같은 VM에서 5초 뒤 다시 실행한다. 정상 종료하면 재실행을 멈추고 VM은 계속 실행된다. 자동 실행을 켜고 `restart_on_failure`를 끄면 프로그램이 끝날 때 게스트가 VM 종료를 요청한다. 재실행의 기본값은 `false`다. 이미지의 기본 명령을 사용하는 컨테이너 VM에도 기본값이 적용된다.
