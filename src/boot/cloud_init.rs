@@ -394,6 +394,7 @@ mod tests {
         let config = config();
         let startup = Autostart {
             enabled: true,
+            restart_on_failure: true,
             command: vec!["/bin/sh".into(), "quoted ' argument".into()],
             ..Default::default()
         };
@@ -412,9 +413,23 @@ mod tests {
         );
         let script = startup.linux_script();
         assert!(script.starts_with("#!/bin/sh\nset -- '/bin/sh' 'quoted '\"'\"' argument'\n"));
+        assert!(script.contains("run sleep 5"));
         assert!(
             data.windows(script.len())
                 .any(|bytes| bytes == script.as_bytes())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_autostart_runs_once() -> Result<()> {
+        let startup: Autostart = serde_json::from_value(json!({
+            "enabled": true, "command": ["/bin/sh", "quoted ' argument"]
+        }))?;
+        assert!(!startup.restart_on_failure);
+        assert_eq!(
+            startup.linux_script(),
+            "#!/bin/sh\nexec '/bin/sh' 'quoted '\"'\"' argument'\n"
         );
         Ok(())
     }

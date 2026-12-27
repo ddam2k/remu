@@ -209,6 +209,8 @@ impl ContainerEnv {
 #[serde(default, deny_unknown_fields)]
 pub struct Autostart {
     pub enabled: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restart_on_failure: bool,
     pub container: bool,
     pub entrypoint: Vec<String>,
     pub command: Vec<String>,
@@ -222,6 +224,9 @@ impl Autostart {
             .map(|arg| format!("'{}'", arg.replace('\'', "'\"'\"'")))
             .collect::<Vec<_>>()
             .join(" ");
+        if !self.restart_on_failure {
+            return format!("#!/bin/sh\nexec {command}\n");
+        }
         format!(
             "#!/bin/sh\nset -- {command}\n{}",
             include_str!("boot/autostart.sh")

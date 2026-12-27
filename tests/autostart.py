@@ -25,8 +25,8 @@ def restart_probe(phase):
     )
 
 
-def check_clean_exit(read_log, marker):
-    time.sleep(6)  # Allow a full restart interval after the successful run.
+def check_single_launch(read_log, marker):
+    time.sleep(6)  # Allow a full restart interval after the program exits.
     expect(read_log().count(marker) == 1, f"unexpected repeat of {marker}")
 
 
@@ -38,7 +38,10 @@ def startup(phase):
         'printf "REMU_AUTOSTART %s %s previous=%s\\n" "$ID" "$1" "$previous" > /dev/ttyS0; '
         'sync'
     )
-    return {"enabled": True, "container": False, "entrypoint": [],
+    if phase == "first":
+        script += '; exit 7'
+    return {"enabled": True, "restart_on_failure": phase == "changed",
+            "container": False, "entrypoint": [],
             "command": ["/bin/sh", "-ec", script, "remu-autostart", phase]}
 
 
@@ -87,10 +90,10 @@ def test_images(args, directory):
         for name, vm in vms.items():
             try:
                 rig.text(vm, rf"REMU_AUTOSTART {name} first previous=\r*\n", args.timeout)
+                check_single_launch(lambda: rig.console(vm), f"REMU_AUTOSTART {name} first")
                 save_log(rig, vm, directory / f"{name}-first.log")
-                time.sleep(2)
                 rig.stop(vm)
-                print(f"{name}: first autostart passed", flush=True)
+                print(f"{name}: exit 7 without restart passed", flush=True)
                 settings_path = directory / f"{name}-startup.json"
                 settings_path.write_text(json.dumps(startup("changed")))
                 rig.cli("vm", "autostart", vm, "--config", settings_path,
@@ -100,7 +103,7 @@ def test_images(args, directory):
                 rig.call(f"/{vm}/start", {}, status=202)
                 rig.state_is(vm, "running")
                 rig.text(vm, rf"REMU_AUTOSTART {name} changed previous=first\r*\n", args.timeout)
-                check_clean_exit(lambda: rig.console(vm), f"REMU_AUTOSTART {name} changed")
+                check_single_launch(lambda: rig.console(vm), f"REMU_AUTOSTART {name} changed")
                 save_log(rig, vm, directory / f"{name}-changed.log")
                 rig.stop(vm)
                 print(f"{name}: recovered from exit 7 and SIGKILL, then stopped", flush=True)
@@ -123,9 +126,15 @@ def test_images(args, directory):
 
 def oci_startup(phase):
     script = restart_probe(phase) + f'. /etc/os-release; printf "REMU_OCI_AUTOSTART %s %s\\n" "$ID" {phase}'
-    return {"enabled": True, "container": True,
-            "entrypoint": ["/bin/sh", "-ec" if phase == "first" else "-c"],
-            "command": [script]}
+    config = {"enabled": True, "container": True,
+              "entrypoint": ["/bin/sh", "-ec" if phase == "first" else "-c"],
+              "command": [script]}
+    if phase == "changed":
+        config["restart_on_failure"] = True
+    elif phase == "once":
+        config["restart_on_failure"] = False
+        config["command"][0] += '; exit 7'
+    return config
 
 
 def test_oci_images(args, directory):
@@ -174,10 +183,17 @@ def test_oci_images(args, directory):
                 rig.call(f"/{vm}/start", {}, status=202)
                 rig.state_is(vm, "running")
                 marker(vm, name, "changed")
-                check_clean_exit(lambda: log(vm), f"REMU_OCI_AUTOSTART {name} changed")
+                check_single_launch(lambda: log(vm), f"REMU_OCI_AUTOSTART {name} changed")
                 (directory / f"{name}-changed.log").write_text(log(vm))
                 rig.stop(vm)
                 print(f"OCI {name}: recovered from exit 7 and SIGKILL, then stopped", flush=True)
+                rig.call(f"/{vm}/autostart", oci_startup("once"), method="PUT")
+                rig.call(f"/{vm}/start", {}, status=202)
+                rig.state_is(vm, "running")
+                marker(vm, name, "once")
+                check_single_launch(lambda: log(vm), f"REMU_OCI_AUTOSTART {name} once")
+                rig.stop(vm)
+                print(f"OCI {name}: exit 7 without restart passed", flush=True)
             except Exception as error:
                 failures.append(f"OCI {name}: {error}")
                 if name in vms:

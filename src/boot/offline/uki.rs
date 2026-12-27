@@ -1,5 +1,5 @@
 use super::{MAX_INITRD, MAX_KERNEL, Partition};
-use crate::disk::container;
+use crate::{api::Autostart, disk::container};
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use object::{Architecture, LittleEndian, Object, ObjectSection, pe, read::pe::PeFile64};
@@ -100,7 +100,7 @@ impl Image {
         mount_path: &str,
         group_users: &[String],
         container_env: Option<&[u8]>,
-        container_autostart: Option<&[u8]>,
+        container_autostart: Option<&Autostart>,
     ) -> Result<bool> {
         self.runtime_initrd_with_transfer(
             mount_path,
@@ -117,7 +117,7 @@ impl Image {
         mount_path: &str,
         group_users: &[String],
         container_env: Option<&[u8]>,
-        container_autostart: Option<&[u8]>,
+        container_autostart: Option<&Autostart>,
         transfer: bool,
         dxg: bool,
     ) -> Result<bool> {
@@ -190,7 +190,15 @@ impl Image {
             cpio_entry(&mut extra, "remu-container-env", 0o100600, env);
         }
         if let Some(startup) = container_autostart {
-            cpio_entry(&mut extra, "remu-container-autostart", 0o100600, startup);
+            cpio_entry(
+                &mut extra,
+                "remu-container-autostart",
+                0o100600,
+                &startup.encode()?,
+            );
+            if startup.enabled && startup.restart_on_failure {
+                cpio_entry(&mut extra, "remu-container-restart", 0o100600, &[]);
+            }
         }
         if mount_share {
             cpio_entry(
@@ -696,7 +704,24 @@ mod tests {
 
     #[test]
     fn legacy_container_gets_current_start_script() -> Result<()> {
-        for (mount_path, needs_console) in [("", true), ("/srv/share", true), ("", false)] {
+        let startup = Autostart {
+            enabled: true,
+            container: true,
+            restart_on_failure: true,
+            command: vec!["/bin/app".into()],
+            ..Default::default()
+        };
+        let disabled = Autostart {
+            enabled: false,
+            ..startup.clone()
+        };
+        for (mount_path, needs_console, startup) in [
+            ("", true, None),
+            ("/srv/share", true, None),
+            ("", false, None),
+            ("", false, Some(&startup)),
+            ("", false, Some(&disabled)),
+        ] {
             let mut image = Image {
                 data: Vec::new(),
                 kernel: 0..0,
@@ -714,7 +739,7 @@ mod tests {
                 args: "console=ttyS0 rdinit=/init".into(),
                 needs_quiet: false,
             };
-            assert!(image.runtime_initrd(mount_path, &[], None, None)?);
+            assert!(image.runtime_initrd(mount_path, &[], None, startup)?);
             assert_eq!(image.args, "console=ttyS0 rdinit=/remu-direct-init");
             let archive = decompress(&image.legacy_init)?;
             let inittab = cpio_range(&archive, "etc/inittab")?;
@@ -724,6 +749,10 @@ mod tests {
             );
             let start = cpio_range(&archive, "bin/remu-start")?.unwrap();
             assert_eq!(&archive[start], container::START);
+            assert_eq!(
+                cpio_range(&archive, "remu-container-restart")?.is_some(),
+                startup.is_some_and(|s| s.enabled && s.restart_on_failure)
+            );
             let init = cpio_range(&archive, DIRECT_INIT)?.unwrap();
             let script = std::str::from_utf8(&archive[init])?;
             let prepare = script.find(container::PREPARE_CONSOLE);
@@ -738,7 +767,7 @@ mod tests {
             let workload = cpio_range(&archive, "bin/remu-workload")?;
             assert_eq!(
                 workload.map(|range| &archive[range]),
-                (!mount_path.is_empty()).then_some(container::WORKLOAD)
+                (!mount_path.is_empty() || startup.is_some()).then_some(container::WORKLOAD)
             );
         }
         Ok(())

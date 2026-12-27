@@ -32,7 +32,8 @@ watch(node, () => { gpuDevices.value = []; dxgProxy.value = false })
 watch(dxgProxy, enabled => {
   if (!enabled) { dxgVramMaxMib.value = 0; dxgVramFixedMib.value = 0 }
 })
-const envRows = ref([]), startup = ref({ enabled: true, container: true, entrypoint: [], command: [] })
+const defaultStartup = () => ({ enabled: true, restart_on_failure: false, container: true, entrypoint: [], command: [] })
+const envRows = ref([]), startup = ref(defaultStartup())
 const loadedImage = ref(''), overrideEnv = ref(false), overrideStartup = ref(false)
 const ports = ref([]), volume = ref('none'), exportName = ref(''), mountPath = ref('/data'), volumeGiB = ref(1)
 const error = ref(''), busy = ref(false), inspecting = ref(false), loading = ref(false)
@@ -61,25 +62,30 @@ async function loadChoices() {
   finally { if(current===generation) loading.value=false }
 }
 watch(group, () => { if (dialog.value?.open) loadChoices() })
-watch([image,node,architecture], () => { loadedImage.value=''; overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value={enabled:true,container:true,entrypoint:[],command:[]} })
+watch([image,node,architecture], () => { loadedImage.value=''; overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value=defaultStartup() })
 async function open() {
   architecture.value='amd64'
   name.value=''; image.value=''; size.value=8; fileTransfer.value=true; cpus.value=2; memory.value=1024; group.value=groupAccess.selected || groupAccess.groups[0]?.id || ''; visibility.value='private'
   node.value=''; lan.value=''; ports.value=[]; volume.value='none'; mountPath.value='/data'; volumeGiB.value=1
   gpuDevices.value=[]
   dxgProxy.value=false; dxgVramMaxMib.value=0; dxgVramFixedMib.value=0
-  loadedImage.value=''; overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value={enabled:true,container:true,entrypoint:[],command:[]}
+  loadedImage.value=''; overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value=defaultStartup()
   dialog.value.showModal()
   await loadChoices()
+}
+function imageSettings(reference, selectedNode, selectedArch) {
+  return remu('container-jobs/image/'+encodeURIComponent(selectedNode), {
+    method: 'POST', headers: headers(), body: { image: reference, architecture: selectedArch },
+  })
 }
 async function inspect() {
   const reference=image.value, selectedNode=node.value, selectedArch=architecture.value
   inspecting.value=true; error.value=''
   try {
-    const config=await remu('container-jobs/image/'+encodeURIComponent(selectedNode), {method:'POST',headers:headers(),body:{image:reference,architecture:selectedArch}})
+    const config=await imageSettings(reference, selectedNode, selectedArch)
     if(image.value!==reference || node.value!==selectedNode || architecture.value!==selectedArch) return
     envRows.value=Object.entries(config.env).map(([name,value])=>({key:Symbol(),name,value}))
-    startup.value=config.autostart; loadedImage.value=reference
+    startup.value={...config.autostart, restart_on_failure: startup.value.restart_on_failure}; loadedImage.value=reference
     overrideEnv.value=true; overrideStartup.value=!arm64.value
   } catch(e) { error.value=e.message }
   finally { inspecting.value=false }
@@ -105,6 +111,10 @@ async function submit() {
       else body.image.env=env
     }
     if(overrideStartup.value) body.autostart=startup.value
+    else if (!arm64.value && startup.value.restart_on_failure) {
+      const { autostart } = await imageSettings(image.value, node.value, architecture.value)
+      body.autostart = { ...autostart, restart_on_failure: true }
+    }
     if(volume.value==='existing') body.volume={type:'existing',export:exportName.value,mount_path:mountPath.value}
     if(volume.value==='new') body.volume={type:'new',quota_bytes:Number(volumeGiB.value)*gib,mount_path:mountPath.value}
     await submitContainerJob(body,headers())
@@ -146,7 +156,12 @@ defineExpose({open})
           <h3>자동 실행</h3>
           <label v-if="!arm64" class="inline-check"><input v-model="overrideStartup" type="checkbox"> 이미지의 실행 명령 변경</label>
           <AutostartFields v-if="overrideStartup" v-model="startup" />
-          <p v-else class="muted">이미지의 ENTRYPOINT 및 CMD를 사용합니다. 프로그램이 비정상 종료되면 5초 뒤 다시 실행합니다.</p>
+          <template v-else>
+            <p class="muted">이미지의 ENTRYPOINT 및 CMD를 사용합니다.</p>
+            <label v-if="!arm64" class="inline-check">
+              <input v-model="startup.restart_on_failure" type="checkbox"> 비정상 종료 시 5초 뒤 다시 실행
+            </label>
+          </template>
         </section>
         <section>
           <h3>컴퓨팅</h3>

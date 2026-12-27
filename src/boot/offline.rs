@@ -649,11 +649,7 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
             startup.container == docker_root,
             "autostart type does not match the boot disk"
         );
-        if startup.container {
-            Some(startup.encode()?)
-        } else {
-            None
-        }
+        startup.container.then_some(startup)
     } else {
         None
     };
@@ -683,7 +679,7 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
             &config.shared_mount_path,
             &config.shared_group_users,
             container_env.as_deref(),
-            container_autostart.as_deref(),
+            container_autostart,
             config.file_transfer,
             container_dxg,
         )?;

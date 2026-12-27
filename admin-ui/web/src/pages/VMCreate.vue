@@ -107,7 +107,7 @@ const overlaySizeGiB=ref('')
 const cloudInitEnabled = ref(false), cloudPassword = ref(''), cloudKey = ref(0), sshPasswordAuth = ref(false)
 const sshKeys = ref([]), loadingKeys = ref(false), sshKeysError = ref('')
 const dockerEnv = ref(null), dockerEnvRows = ref(null), dockerEnvError = ref('')
-const defaultStartup = () => ({ enabled: false, container: false, entrypoint: [], command: [] })
+const defaultStartup = () => ({ enabled: false, restart_on_failure: false, container: false, entrypoint: [], command: [] })
 const startup = ref(defaultStartup()), startupError = ref(''), startupLoading = ref(false)
 
 watch(architecture, () => {

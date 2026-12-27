@@ -63,6 +63,7 @@ async function save() {
     <p v-else-if="!startup && !error" class="muted">{{ unreachable ? 'VM 노드에 연결할 수 없습니다.' : 'VM을 중지하면 디스크의 기본 실행 설정을 확인하고 변경할 수 있습니다.' }}</p>
     <template v-if="startup">
       <p>{{ startup.enabled ? '사용' : '사용 안 함' }}</p>
+      <p v-if="startup.enabled">비정상 종료 시 재실행 {{ startup.restart_on_failure ? '사용' : '사용 안 함' }}</p>
       <p v-if="!stopped" class="muted">VM을 중지한 후 설정을 변경하세요.</p>
     </template>
   </section>

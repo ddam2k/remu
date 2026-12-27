@@ -10,6 +10,7 @@ while :; do
     printf 'REMu container process exited with status %s\n' "$status"
     /bin/busybox sync
     [ "$status" -eq 0 ] && exit 0
+    [ -f /remu-container-restart ] || exit "$status"
     echo 'REMu container restarting in 5 seconds'
     /bin/busybox sleep 5 || exit 0
 done

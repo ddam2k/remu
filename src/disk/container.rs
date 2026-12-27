@@ -160,6 +160,7 @@ impl ImageConfig {
             container: true,
             entrypoint: self.entrypoint.unwrap_or_default(),
             command: self.cmd.unwrap_or_default(),
+            ..Default::default()
         };
         let argv = startup.entrypoint.iter().chain(&startup.command);
         ensure!(
@@ -243,8 +244,8 @@ pub(crate) fn read_config(data: &[u8]) -> Result<(ContainerEnv, crate::api::Auto
         crate::api::Autostart {
             enabled: true,
             container: true,
-            entrypoint: vec![],
             command,
+            ..Default::default()
         },
     ))
 }
