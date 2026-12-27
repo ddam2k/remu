@@ -125,7 +125,7 @@ Jetson에서 EDK II 펌웨어를 통해 ARM64 Alpine Linux의 EFI 부팅, EFI �
 | 다중 vCPU | PSCI 보조 CPU 시작, 병렬 KVM 실행, 전체 CPU 일시정지·재개 실기기 검증 완료 |
 | x86-64 Linux/Windows VM, 기존 OVMF/SeaBIOS | ARM64 KVM의 CPU 아키텍처와 호환되지 않음 |
 | ARM64 UEFI | EDK II, RAW virtio-blk EFI 시스템 파티션 및 EFI 변수 저장 실기기 검증 완료 |
-| OCI 이미지 기반 VM | OCI `linux/arm64` 선택 및 ARM64 게스트 프로그램 빌드 필요 |
+| OCI 이미지 기반 VM | `arm64` 선택 시 ARM64 UKI와 독립 RAW 디스크 사용. [Docker 가져오기](cluster-api.md) 참고 |
 | qcow2/RBD, CephFS, 파일 전송, 그래픽, 핫플러그 | 기존 스토리지/네트워크 로직과 ARM 장치 통합 필요 |
 | Guest agent | VirtIO-MMIO vsock 호스트/게스트 hello와 재부팅 후 재연결 실기기 검증 완료 |
 | 메모리 스냅샷 | ARM64 Linux 직접 부팅, RAW virtio-blk 및 virtio-net LAN의 전체·증분 스냅샷 및 복구 실기기 검증 완료 |

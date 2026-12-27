@@ -233,7 +233,7 @@ pub(super) async fn resources(
         architecture: crate::api::Architecture::native(),
         network_only: false,
         vm_disabled: false,
-        container_vms: cfg!(target_arch = "x86_64"),
+        container_vms: true,
         total,
         memory_available_mib: memory_mib("MemAvailable:").map_err(internal)?,
         disk_free_bytes,

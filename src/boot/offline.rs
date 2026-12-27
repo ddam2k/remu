@@ -77,6 +77,27 @@ impl Ext4Read for Partition {
     }
 }
 
+/// A storage node can hold EFI disks for a different CPU than its own.
+pub(crate) fn efi_architectures(file: File, len: u64) -> Vec<crate::api::Architecture> {
+    let disk = Arc::new(DiskImage::Raw(file));
+    let Ok(regions) = partition_table::read(&disk, len) else {
+        return Vec::new();
+    };
+    for region in regions.into_iter().filter(|region| region.esp) {
+        let partition = Partition {
+            disk: disk.clone(),
+            offset: region.offset,
+            len: region.len,
+        };
+        if let Ok(architectures) = uki::boot_architectures(partition)
+            && !architectures.is_empty()
+        {
+            return architectures;
+        }
+    }
+    Vec::new()
+}
+
 #[derive(Deserialize)]
 struct PartitionTable {
     sectorsize: u64,

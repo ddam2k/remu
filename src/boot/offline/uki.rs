@@ -288,6 +288,24 @@ impl Image {
     }
 }
 
+pub(super) fn boot_architectures(partition: Partition) -> Result<Vec<crate::api::Architecture>> {
+    use crate::api::Architecture::{Aarch64, X86_64};
+    let reader = FatReader {
+        partition,
+        position: 0,
+        budget: 1 << 20,
+    };
+    let fs = fatfs::FileSystem::new(reader, fatfs::FsOptions::new())?;
+    let root = fs.root_dir();
+    let mut architectures = Vec::new();
+    for (name, architecture) in [(FALLBACK, X86_64), ("EFI/BOOT/BOOTAA64.EFI", Aarch64)] {
+        if root.open_file(name).is_ok() {
+            architectures.push(architecture);
+        }
+    }
+    Ok(architectures)
+}
+
 pub(super) fn load(partition: Partition) -> Result<Option<Image>> {
     let budget = partition.len.min(MAX_UKI).saturating_add(8 << 20);
     let reader = FatReader {

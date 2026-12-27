@@ -452,11 +452,17 @@ pub(crate) fn create_from_raw(
     )
 }
 
+pub(crate) enum PopulatedFormat {
+    Overlay,
+    Raw,
+}
+
 pub(crate) fn create_populated(
     volumes: &Path,
     path: &Path,
     name: &str,
     size: u64,
+    format: PopulatedFormat,
     populate: impl FnOnce(&File, &Path) -> Result<()>,
 ) -> Result<()> {
     inspect(volumes, path, name, Some(size))?;
@@ -467,16 +473,6 @@ pub(crate) fn create_populated(
     let stage = tempfile::Builder::new()
         .prefix(".importing-raw-")
         .tempdir_in(volumes)?;
-    let overlay = stage.path().join("image.raw");
-    create(
-        stage.path(),
-        &overlay,
-        &original,
-        name,
-        Some(size),
-        None,
-        false,
-    )?;
     let image_path = stage.path().join("image");
     let image = create_file(&image_path)?;
     populate(&base, &image_path)?;
@@ -484,13 +480,24 @@ pub(crate) fn create_populated(
         image.metadata()?.len() == size,
         "invalid populated disk size"
     );
-    let mut disk = open_existing(stage.path(), &overlay, true, |_| Ok(()))?;
-    seed(&mut disk, &base, &image)?;
-    disk.flush()?;
-    drop(disk);
-    File::open(&overlay)?.sync_all()?;
+    let output = match format {
+        PopulatedFormat::Raw => {
+            image.sync_all()?;
+            image_path
+        }
+        PopulatedFormat::Overlay => {
+            let overlay = stage.path().join("image.raw");
+            create(stage.path(), &overlay, &original, name, Some(size), None, false)?;
+            let mut disk = open_existing(stage.path(), &overlay, true, |_| Ok(()))?;
+            seed(&mut disk, &base, &image)?;
+            disk.flush()?;
+            drop(disk);
+            File::open(&overlay)?.sync_all()?;
+            overlay
+        }
+    };
     // A concurrent creator may have claimed the destination while we built it.
-    rename_noreplace(&overlay, path)?;
+    rename_noreplace(&output, path)?;
     File::open(volumes)?.sync_all()?;
     Ok(())
 }
@@ -954,14 +961,14 @@ mod tests {
         let size = (3 * BLOCK) as u64;
 
         assert!(
-            create_populated(volumes, &path, "base", size, |_, _| {
+            create_populated(volumes, &path, "base", size, PopulatedFormat::Overlay, |_, _| {
                 anyhow::bail!("installer failed")
             })
             .is_err()
         );
         assert!(!path.exists());
 
-        create_populated(volumes, &path, "base", size, |_, image| {
+        create_populated(volumes, &path, "base", size, PopulatedFormat::Overlay, |_, image| {
             let image = OpenOptions::new().write(true).open(image)?;
             image.set_len(size)?;
             image.write_all_at(&[0x55; BLOCK], 0)?;

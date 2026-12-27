@@ -804,7 +804,7 @@ async fn raw_docker_create(
     Json(body): Json<api::CreateDockerRaw>,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
-    if !valid_name(&name) || name == crate::disk::container::BASE || !body.valid() {
+    if !valid_name(&name) || crate::disk::container::is_base(&name) || !body.valid() {
         return Err(bad(
             "invalid Docker image reference, disk size, name or environment",
         ));

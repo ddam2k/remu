@@ -1,5 +1,5 @@
 <script setup>
-import { architectureLabel, nodeArchitecture } from '../architecture'
+import { architectureLabel, dockerArchitectures, nodeArchitecture } from '../architecture'
 import { computed, ref, watch } from 'vue'
 import { groupAccess, ownershipHeaders, remu, request } from '../api'
 import { submitContainerJob } from '../containerJobs'
@@ -12,11 +12,22 @@ const emit = defineEmits(['submitted'])
 const dialog = ref(null), group = ref(''), visibility = ref('private')
 const nodes = ref([]), networks = ref([]), shares = ref([]), quota = ref(null)
 const node = ref(''), name = ref(''), image = ref(''), size = ref(8)
+const architecture = ref('amd64')
+const arm64 = computed(() => architecture.value === 'arm64')
+const targets = computed(() => nodes.value.filter(item => nodeArchitecture(item) === dockerArchitectures[architecture.value]))
 const cpus = ref(2), memory = ref(1024), lan = ref(''), fileTransfer = ref(true)
 const gpuDevices = ref([])
 const dxgProxy = ref(false), dxgVramMaxMib = ref(0), dxgVramFixedMib = ref(0)
 const nodeGpus = computed(() => nodes.value.find(item => item.name === node.value)?.gpu_devices ?? [])
 const nodeDxg = computed(() => nodes.value.find(item => item.name === node.value)?.dxg_proxy_available === true)
+watch(targets, list => {
+  if (!list.some(item => item.name === node.value)) node.value = list[0]?.name || ''
+})
+watch(architecture, () => {
+  fileTransfer.value = !arm64.value
+  volume.value = 'none'
+  if (arm64.value) cpus.value = Math.min(cpus.value, 8)
+})
 watch(node, () => { gpuDevices.value = []; dxgProxy.value = false })
 watch(dxgProxy, enabled => {
   if (!enabled) { dxgVramMaxMib.value = 0; dxgVramFixedMib.value = 0 }
@@ -44,15 +55,15 @@ async function loadChoices() {
     if (current !== generation) return
     nodes.value = n.filter(item => item.state==='ready' && item.container_vms===true && !item.network_only && !item.vm_disabled && item.placement_allowed!==false)
     networks.value = l.filter(available); shares.value = s.filter(available); quota.value = q
-    if (!nodes.value.some(item=>item.name===node.value)) node.value = nodes.value[0]?.name || ''
     if (!networks.value.some(item=>item.name===lan.value)) lan.value = networks.value.find(item=>item.name==='default')?.name || networks.value[0]?.name || ''
     if (!shares.value.some(item=>item.export===exportName.value)) exportName.value = shares.value[0]?.export || ''
   } catch(e) { if (current===generation) error.value=e.message }
   finally { if(current===generation) loading.value=false }
 }
 watch(group, () => { if (dialog.value?.open) loadChoices() })
-watch([image,node], () => { loadedImage.value=''; overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value={enabled:true,container:true,entrypoint:[],command:[]} })
+watch([image,node,architecture], () => { loadedImage.value=''; overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value={enabled:true,container:true,entrypoint:[],command:[]} })
 async function open() {
+  architecture.value='amd64'
   name.value=''; image.value=''; size.value=8; fileTransfer.value=true; cpus.value=2; memory.value=1024; group.value=groupAccess.selected || groupAccess.groups[0]?.id || ''; visibility.value='private'
   node.value=''; lan.value=''; ports.value=[]; volume.value='none'; mountPath.value='/data'; volumeGiB.value=1
   gpuDevices.value=[]
@@ -62,14 +73,14 @@ async function open() {
   await loadChoices()
 }
 async function inspect() {
-  const reference=image.value, selectedNode=node.value
+  const reference=image.value, selectedNode=node.value, selectedArch=architecture.value
   inspecting.value=true; error.value=''
   try {
-    const config=await remu('container-jobs/image/'+encodeURIComponent(selectedNode), {method:'POST',headers:headers(),body:{image:reference}})
-    if(image.value!==reference || node.value!==selectedNode) return
+    const config=await remu('container-jobs/image/'+encodeURIComponent(selectedNode), {method:'POST',headers:headers(),body:{image:reference,architecture:selectedArch}})
+    if(image.value!==reference || node.value!==selectedNode || architecture.value!==selectedArch) return
     envRows.value=Object.entries(config.env).map(([name,value])=>({key:Symbol(),name,value}))
     startup.value=config.autostart; loadedImage.value=reference
-    overrideEnv.value=true; overrideStartup.value=true
+    overrideEnv.value=true; overrideStartup.value=!arm64.value
   } catch(e) { error.value=e.message }
   finally { inspecting.value=false }
 }
@@ -80,7 +91,7 @@ async function submit() {
     const vars=envRows.value
     if(overrideEnv.value && (vars.some(row=>!row.name||row.name.includes('=')) || new Set(vars.map(row=>row.name)).size!==vars.length)) throw new Error('환경변수 이름을 입력하고 중복을 제거하세요.')
     const env=Object.fromEntries(vars.map(row=>[row.name,row.value]))
-    const body={kind:'vm',name:name.value,node:node.value,image:{image:image.value,size_bytes:Number(size.value)*gib},cpus:cpus.value,memory_mib:memory.value,file_transfer:fileTransfer.value,lan:lan.value,ports:ports.value}
+    const body={kind:'vm',name:name.value,node:node.value,image:{image:image.value,architecture:architecture.value,size_bytes:Number(size.value)*gib},cpus:cpus.value,memory_mib:memory.value,file_transfer:fileTransfer.value,lan:lan.value,ports:ports.value}
     if (gpuDevices.value.length) body.gpu_devices = gpuDevices.value
     if (dxgProxy.value) {
       if (!nodeDxg.value) throw new Error('선택한 노드에서 GPU-P를 사용할 수 없습니다.')
@@ -90,7 +101,7 @@ async function submit() {
       body.dxg_vram_fixed_mib = dxgVramFixedMib.value
     }
     if(overrideEnv.value) {
-      if(loadedImage.value===image.value) body.env=env
+      if(!arm64.value && loadedImage.value===image.value) body.env=env
       else body.image.env=env
     }
     if(overrideStartup.value) body.autostart=startup.value
@@ -116,11 +127,15 @@ defineExpose({open})
         </div>
         <div class="field-grid">
           <label>VM 이름<input v-model.trim="name" required maxlength="100" placeholder="my-nginx"></label>
-          <label>배치 노드<select v-model="node" required><option value="">선택</option><option v-for="n in nodes" :key="n.name" :value="n.name">{{n.name}} · {{architectureLabel(nodeArchitecture(n))}}</option></select></label>
+          <label>이미지 아키텍처<select v-model="architecture">
+            <option v-for="(_, arch) in dockerArchitectures" :key="arch" :value="arch">{{ arch }}</option>
+          </select></label>
+          <label>배치 노드<select v-model="node" required><option value="">선택</option><option v-for="n in targets" :key="n.name" :value="n.name">{{n.name}} · {{architectureLabel(nodeArchitecture(n))}}</option></select></label>
           <label>컨테이너 이미지<input v-model.trim="image" required maxlength="512" placeholder="nginx:alpine"></label>
           <label>RAW 디스크 (GiB)<input v-model.number="size" type="number" min="1" max="128" required></label>
         </div>
-        <button type="button" class="button" :disabled="!image||!node" @click="inspect">{{inspecting?'이미지 설정 불러오는 중…':'이미지의 환경변수 및 실행 명령 불러오기'}}</button>
+        <p v-if="!loading && !targets.length" class="muted">{{architecture}} 컨테이너 VM을 실행할 수 있는 노드가 없습니다.</p>
+        <button type="button" class="button" :disabled="!image||!node" @click="inspect">{{inspecting?'이미지 설정 불러오는 중…':arm64?'이미지의 환경변수 불러오기':'이미지의 환경변수 및 실행 명령 불러오기'}}</button>
         <p v-if="loadedImage" class="muted">{{loadedImage}} 설정을 불러왔습니다.</p>
         <section>
           <h3>환경변수</h3>
@@ -129,15 +144,15 @@ defineExpose({open})
         </section>
         <section>
           <h3>자동 실행</h3>
-          <label class="inline-check"><input v-model="overrideStartup" type="checkbox"> 이미지의 실행 명령 변경</label>
+          <label v-if="!arm64" class="inline-check"><input v-model="overrideStartup" type="checkbox"> 이미지의 실행 명령 변경</label>
           <AutostartFields v-if="overrideStartup" v-model="startup" />
           <p v-else class="muted">이미지의 ENTRYPOINT 및 CMD를 사용합니다.</p>
         </section>
         <section>
           <h3>컴퓨팅</h3>
-          <div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" max="16" required></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536" required></label></div>
-          <label class="inline-check"><input v-model="fileTransfer" type="checkbox"> 로컬 파일 전송 장치 (스냅샷 제한)</label>
-          <GpuFields v-model="gpuDevices" v-model:dxg-proxy="dxgProxy" v-model:dxg-vram-max-mib="dxgVramMaxMib"
+          <div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" :max="arm64 ? 8 : 16" required></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536" required></label></div>
+          <label v-if="!arm64" class="inline-check"><input v-model="fileTransfer" type="checkbox"> 로컬 파일 전송 장치 (스냅샷 제한)</label>
+          <GpuFields v-if="!arm64" v-model="gpuDevices" v-model:dxg-proxy="dxgProxy" v-model:dxg-vram-max-mib="dxgVramMaxMib"
             v-model:dxg-vram-fixed-mib="dxgVramFixedMib" :dxg-available="nodeDxg" :devices="nodeGpus" :node="node" />
         </section>
         <section>
@@ -151,7 +166,7 @@ defineExpose({open})
           </div>
           <button type="button" class="button" :disabled="!lan||ports.length>=32" @click="addPort">+ 포트 포워딩 추가</button>
         </section>
-        <section>
+        <section v-if="!arm64">
           <h3>볼륨 (CephFS)</h3>
           <label>볼륨<select v-model="volume"><option value="none">사용 안 함</option><option value="existing">기존 공유 폴더 연결</option><option value="new">새 공유 폴더 생성</option></select></label>
           <div v-if="volume!=='none'" class="field-grid">

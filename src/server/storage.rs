@@ -173,7 +173,7 @@ async fn docker_config(
     }
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        disk::container::inspect_image(&body.image),
+        disk::container::inspect_image(&body),
     )
     .await
     .map_err(|_| conflict("Docker image metadata request timed out"))?
@@ -331,11 +331,7 @@ fn describe(path: &FsPath, name: String) -> Http<RawImage> {
             kind: "disk",
             format: "RAW overlay",
             path: path.to_string_lossy().into_owned(),
-            supported_architectures: if cfg!(target_arch = "x86_64") {
-                vec![crate::api::Architecture::X86_64]
-            } else {
-                Vec::new()
-            },
+            supported_architectures: vec![crate::api::Architecture::X86_64],
             size_bytes: overlay.size,
             allocated_bytes: overlay.allocated,
             overlay_base: overlay.base,
@@ -349,12 +345,21 @@ fn describe(path: &FsPath, name: String) -> Http<RawImage> {
     {
         return Err(conflict("invalid managed RAW image"));
     }
+    let mut supported_architectures = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map(|file| crate::boot::offline::efi_architectures(file, meta.len()))
+        .unwrap_or_default();
+    if supported_architectures.is_empty() {
+        supported_architectures.push(crate::api::Architecture::native());
+    }
     Ok(RawImage {
         name,
         kind: "disk",
         format: "RAW",
         path: path.to_string_lossy().into_owned(),
-        supported_architectures: vec![crate::api::Architecture::native()],
+        supported_architectures,
         size_bytes: meta.len(),
         allocated_bytes: meta.blocks().saturating_mul(512),
         overlay_base: String::new(),
@@ -495,7 +500,7 @@ async fn create_docker(
     Json(body): Json<CreateDockerRaw>,
 ) -> Http<(StatusCode, Json<RawImage>)> {
     app.auth(&headers)?;
-    if !body.valid() || name == disk::container::BASE {
+    if !body.valid() || disk::container::is_base(&name) {
         return Err(bad(
             "invalid Docker image reference, disk size, name or environment",
         ));

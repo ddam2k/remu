@@ -59,10 +59,40 @@ pub(crate) enum NodeOverlaySource {
     Snapshot { id: String, sha256: String },
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum DockerArchitecture {
+    #[default]
+    Amd64,
+    Arm64,
+}
+
+impl DockerArchitecture {
+    pub(crate) fn platform(self) -> &'static str {
+        match self {
+            Self::Amd64 => "amd64",
+            Self::Arm64 => "arm64",
+        }
+    }
+
+    pub(crate) fn guest(self) -> Architecture {
+        match self {
+            Self::Amd64 => Architecture::X86_64,
+            Self::Arm64 => Architecture::Aarch64,
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::Amd64
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateDockerRaw {
     pub image: String,
+    #[serde(default, skip_serializing_if = "DockerArchitecture::is_default")]
+    pub architecture: DockerArchitecture,
     pub size_bytes: u64,
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
@@ -92,6 +122,8 @@ impl CreateDockerRaw {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DockerImageReference {
     pub image: String,
+    #[serde(default, skip_serializing_if = "DockerArchitecture::is_default")]
+    pub architecture: DockerArchitecture,
 }
 
 #[derive(Deserialize, Serialize)]

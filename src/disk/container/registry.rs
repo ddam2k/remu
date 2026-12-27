@@ -1,5 +1,8 @@
 use super::Image;
-use crate::{api::CreateDockerRaw, disk::MAX_DISK};
+use crate::{
+    api::{CreateDockerRaw, DockerArchitecture, DockerImageReference},
+    disk::MAX_DISK,
+};
 use anyhow::{Context, Result, ensure};
 use docker_credential::DockerCredential;
 use futures_util::TryStreamExt;
@@ -32,6 +35,7 @@ const OCI_ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
 async fn read_image(
     work: &Path,
     image: &str,
+    architecture: DockerArchitecture,
 ) -> Result<(Client, Reference, RegistryAuth, OciImageManifest, Image)> {
     let reference: Reference = image.parse().context("parse Docker image reference")?;
     let registry = reference.resolve_registry();
@@ -47,7 +51,7 @@ async fn read_image(
         ..Default::default()
     })?;
     let auth = registry_auth(&reference);
-    let manifest = pull_image_manifest(&client, &reference, &auth).await?;
+    let manifest = pull_image_manifest(&client, &reference, &auth, architecture).await?;
     ensure!(
         manifest.artifact_type.is_none() && manifest.layers.len() <= 1024,
         "invalid OCI image manifest"
@@ -68,15 +72,18 @@ async fn read_image(
     let image: Image =
         serde_json::from_reader(File::open(config_path)?).context("parse OCI image config")?;
     ensure!(
-        image.os == "linux" && image.architecture == "amd64",
-        "Docker image must target linux/amd64"
+        image.os == "linux" && image.architecture == architecture.platform(),
+        "Docker image must target linux/{}",
+        architecture.platform()
     );
     Ok((client, reference, auth, manifest, image))
 }
 
-pub(crate) async fn inspect(image: &str) -> Result<crate::api::DockerImageSettings> {
+pub(crate) async fn inspect(
+    request: &DockerImageReference,
+) -> Result<crate::api::DockerImageSettings> {
     let work = tempfile::tempdir()?;
-    let (_, _, _, _, image) = read_image(work.path(), image).await?;
+    let (_, _, _, _, image) = read_image(work.path(), &request.image, request.architecture).await?;
     let (config, autostart) = image.config.encode(BTreeMap::new())?;
     let (env, _) = super::read_config(&config)?;
     Ok(crate::api::DockerImageSettings { env, autostart })
@@ -86,7 +93,8 @@ pub(super) async fn pull(
     work: &Path,
     request: CreateDockerRaw,
 ) -> Result<(Vec<u8>, crate::api::Autostart, u64)> {
-    let (client, reference, _auth, manifest, image) = read_image(work, &request.image).await?;
+    let (client, reference, _auth, manifest, image) =
+        read_image(work, &request.image, request.architecture).await?;
     let layout = work.join("oci");
     let blobs = layout.join("blobs/sha256");
     let (config, startup) = image.config.encode(request.env)?;
@@ -178,6 +186,7 @@ async fn pull_image_manifest(
     client: &Client,
     reference: &Reference,
     auth: &RegistryAuth,
+    architecture: DockerArchitecture,
 ) -> Result<OciImageManifest> {
     let mut next = reference.clone();
     for _ in 0..4 {
@@ -194,10 +203,13 @@ async fn pull_image_manifest(
                     .into_iter()
                     .find(|entry| {
                         entry.platform.as_ref().is_some_and(|platform| {
-                            platform.os == "linux".into() && platform.architecture == "amd64".into()
+                            platform.os == "linux".into()
+                                && platform.architecture == architecture.platform().into()
                         })
                     })
-                    .context("OCI image index has no linux/amd64 image")?;
+                    .with_context(|| {
+                        format!("OCI image index has no linux/{} image", architecture.platform())
+                    })?;
                 sha256_name(&entry.digest)?;
                 next = reference.clone_with_digest(entry.digest);
             }

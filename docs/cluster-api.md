@@ -47,17 +47,20 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`이다. CephFS 생성
 
 `POST /v1/storage/raw/{node}/{name}/overlay`는 대상 노드의 관리형 RAW 오버레이를 생성하고 `201`과 RAW 메타데이터를 반환한다. 같은 노드의 RAW를 원본으로 쓰려면 `{"source":{"type":"raw","name":"base"}}`를 보낸다. 완료된 스냅샷을 원본으로 쓰려면 `{"source":{"type":"snapshot","id":"snap-0123456789abcdef0123456789abcdef","node":"node-a"}}`를 보낸다. 스냅샷 디스크가 대상 노드에 없으면 먼저 전송한다. `size_bytes`를 생략하면 원본과 같은 용량을 사용한다. 지정 시 원본 용량부터 128 GiB까지 512바이트 배수로 입력한다. 스냅샷 아티팩트와 볼륨은 같은 파일시스템에 있어야 한다.
 
-`POST /v1/storage/raw/{node}/{name}/docker`는 레지스트리의 `linux/amd64` Docker 이미지를 `container-base` 기반 부팅용 RAW 오버레이로 가져온다. 성공하면 `201`과 RAW 메타데이터를 반환한다. `size_bytes`는 베이스 용량 이상, 최대 128 GiB의 512바이트 배수다. `env`는 선택 사항이며 같은 이름의 이미지 환경변수를 덮어쓴다.
+`POST /v1/storage/raw/{node}/{name}/docker`는 Docker 이미지를 부팅용 RAW 디스크로 가져온다. `architecture`는 `amd64`(기본값) 또는 `arm64`다. 레지스트리에서 해당 Linux 플랫폼의 매니페스트를 선택하고 이미지 설정의 아키텍처를 검증한다. `amd64`는 `container-base` 기반 오버레이로, `arm64`는 독립 RAW 파일로 게시한다. 성공하면 `201`과 RAW 메타데이터를 반환한다. `size_bytes`는 베이스 용량 이상, 최대 128 GiB의 512바이트 배수다. `env`는 선택 사항이며 같은 이름의 이미지 환경변수를 덮어쓴다.
 
 ```json
 {
   "image": "nginx:alpine",
+  "architecture": "amd64",
   "size_bytes": 8589934592,
   "env": { "APP_ENV": "production" }
 }
 ```
 
-관리 UI에서는 **디스크 및 공유 스토리지 → RAW → Docker 이미지 가져오기**를 사용한다. 반환된 `path`를 대상 노드 VM의 `boot.disk`에 지정하고 UEFI와 `virtio-blk`로 부팅한다. 이미지의 `ENTRYPOINT` 뒤에 `CMD`가 이어지고, `ENTRYPOINT`가 비어 있으면 `CMD`를 실행한다. 이미지의 `WORKDIR`, `USER`, `ENV` 설정이 적용된다. 컨테이너 프로세스는 부팅마다 한 번 실행되며 출력과 종료 상태는 VM 시리얼 콘솔에 기록된다. 루트 파일시스템은 오버레이에 쓰고, 환경변수 설정도 디스크에 저장된다.
+관리 UI에서는 **디스크 및 공유 스토리지 → RAW → Docker 이미지 가져오기**를 사용한다. 반환된 `path`를 대상 노드 VM의 `boot.disk`에 지정하고 UEFI와 `virtio-blk`로 부팅한다. 이미지의 `ENTRYPOINT` 뒤에 `CMD`가 이어지고, `ENTRYPOINT`가 비어 있으면 `CMD`를 실행한다. 이미지의 `WORKDIR`, `USER`, `ENV` 설정이 적용된다. 컨테이너 프로세스는 부팅마다 한 번 실행되며 출력과 종료 상태는 VM 시리얼 콘솔에 기록된다. 루트 파일시스템과 환경변수 설정은 생성한 디스크에 저장된다.
+
+`POST /v1/container-jobs/image/{node}`에는 `image`와 선택적 `architecture`를 보낸다. `POST /v1/container-jobs`의 RAW 및 VM 작업에는 `image.architecture`를 지정한다. VM 작업은 이미지와 같은 아키텍처의 VM 실행 가능 노드를 선택한다. ARM64 VM은 최대 8 vCPU, UEFI, virtio-blk, 기본 이미지 실행 명령을 사용한다. 환경변수는 `image.env`로 지정한다. ARM64에서는 CephFS 연결, 파일 전송, GPU와 VM별 실행 명령 변경이 제한된다.
 
 `POST /v1/storage/autostart/{node}`에 `{"disk":"/path/to/disk.raw"}`를 보내면 사용 중이지 않은 Docker RAW의 기본 자동 실행 설정을 반환한다. 새로 가져오는 이미지의 `ENTRYPOINT`와 `CMD`는 별도 배열로 보관한다. 이전 이미지의 실행 파일과 인수는 합쳐진 형태로 `command`에 반환한다. 일반 디스크는 비활성화된 기본 설정을 반환한다.
 
@@ -90,11 +93,13 @@ sh /sys/firmware/qemu_fw_cfg/by_name/opt/remu/autostart-install.sh/raw
 
 CLI에서는 `remu vm autostart VM`으로 조회하고, 위 JSON 형식의 파일을 `remu vm autostart VM --config startup.json`으로 저장하거나 `remu vm start --autostart startup.json ...`으로 생성 시 지정한다.
 
-시리얼 콘솔 `ttyS0`는 별도의 BusyBox 루트 셸을 열고 부팅 실패 메시지를 표시한다. 기본 커널 인수 `quiet`는 일반 커널 부팅 메시지를 줄인다. 이미지에 셸이 없어도 이미지의 루트 파일시스템에서 명령을 실행할 수 있다. 콘솔 입력과 Ctrl+C는 시리얼 셸의 포그라운드 작업에 전달되고, 이미지의 실행 프로그램은 표준 입력으로 EOF를 받는다. 셸에서 `exit`하면 새 프롬프트가 열린다. 워크로드 출력은 읽기 전용 `ttyS1`에서 확인할 수 있다. 기존 Docker 이미지 VM에도 새 노드 데몬에서 콜드 부팅할 때 적용된다.
+시리얼 콘솔 `ttyS0`는 별도의 BusyBox 루트 셸을 열고 부팅 실패 메시지를 표시한다. 기본 커널 인수 `quiet`는 일반 커널 부팅 메시지를 줄인다. 이미지에 셸이 없어도 이미지의 루트 파일시스템에서 명령을 실행할 수 있다. 콘솔 입력과 Ctrl+C는 시리얼 셸의 포그라운드 작업에 전달되고, 이미지의 실행 프로그램은 표준 입력으로 EOF를 받는다. 셸에서 `exit`하면 새 프롬프트가 열린다. 워크로드 출력은 `amd64`에서 읽기 전용 `ttyS1`, `arm64`에서 기본 시리얼 콘솔로 전달된다. 기존 Docker 이미지 VM에도 새 노드 데몬에서 콜드 부팅할 때 적용된다.
 
 노드 서비스는 OCI 레지스트리에서 매니페스트와 SHA-256으로 검증한 이미지 레이어를 직접 내려받는다. `remud`에 내장된 적용기가 격리된 설치 VM에서 OCI 레이어의 추가·교체·삭제를 처리한다. 레지스트리는 HTTPS로 접속하며 루프백 주소에는 HTTP를 사용한다. 사설 레지스트리의 자격 증명은 `remud` 서비스 계정의 `$DOCKER_CONFIG/config.json` 또는 `~/.docker/config.json`에서 읽는다. 자격 증명 도우미를 설정했다면 서비스의 `PATH`에서 해당 실행 파일을 찾을 수 있어야 한다.
 
-노드에 `container-base`가 없으면 같은 노드의 `ubuntu-24.04-uki-base` 또는 기존 이름인 `ubuntu-oci-24-04-uki-base`를 사용해 등록한다. 노드에서 `remu disk container-base /var/lib/remu/volumes`로 미리 등록할 수도 있다. 가져오기는 GNU coreutils, `qemu-system-x86_64`, `sfdisk`, `sgdisk`, `mkfs.ext4`, `mtools`, GNU `objcopy`, `cpio`가 필요하다. REmu 빌드 시에는 컨테이너 실행기를 정적으로 링크할 수 있는 `cc`가 필요하다. [새 Ubuntu 노드에서 베이스 만들기](container-base-build.md)
+`amd64` 가져오기 시 노드에 `container-base`가 없으면 같은 노드의 `ubuntu-24.04-uki-base` 또는 기존 이름인 `ubuntu-oci-24-04-uki-base`를 사용해 등록한다. 노드에서 `remu disk container-base /var/lib/remu/volumes`로 미리 등록할 수도 있다. 가져오기는 GNU coreutils, 대상 아키텍처의 QEMU, `sfdisk`, `sgdisk`, `mkfs.ext4`, `mtools`, GNU `objcopy`, `cpio`가 필요하다. REmu 빌드 시에는 컨테이너 실행기를 정적으로 링크할 수 있는 `cc`가 필요하다. [새 Ubuntu 노드에서 베이스 만들기](container-base-build.md)
+
+`arm64`는 `ubuntu-24.04-uki-base-arm64.raw`에서 `container-base-arm64.raw`를 만든다. 원본은 GPT의 첫 파티션에 `EFI/BOOT/BOOTAA64.EFI` UKI, 두 번째 파티션에 Linux 루트 영역을 둔다. UKI에는 ARM64 커널, gzip initramfs 및 정적 BusyBox가 필요하다. `remu disk container-base --architecture arm64 /var/lib/remu/volumes`로 미리 등록할 수 있다. 대상 플랫폼에 맞는 `qemu-system-x86_64` 또는 `qemu-system-aarch64`를 설치한다. 호스트와 이미지의 아키텍처가 다르면 해당 아키텍처의 GNU objcopy와 베이스 생성용 정적 C 크로스 컴파일러가 필요하다.
 
 변환은 공개 QCOW2 명세를 바탕으로 `remud`에 구현되어 있다. 압축 해제에는 `flate2`(`MIT OR Apache-2.0`)와 `ruzstd`(MIT)를 사용한다. `remud`를 재배포할 때는 [QCOW2 압축 라이선스 고지](qcow2-third-party-notices.txt)를 함께 제공한다.
 

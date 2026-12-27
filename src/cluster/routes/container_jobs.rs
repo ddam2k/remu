@@ -85,7 +85,7 @@ impl Spec {
     fn validate(&self) -> Http<()> {
         let (node, name, image) = self.fields();
         let name_valid = if self.kind() == "raw" {
-            super::valid_name(name) && name != crate::disk::container::BASE
+            super::valid_name(name) && !crate::disk::container::is_base(name)
         } else {
             !name.is_empty()
                 && name.trim() == name
@@ -105,11 +105,23 @@ impl Spec {
             lan,
             env,
             autostart,
+            file_transfer,
             ports,
             volume,
             ..
         } = self
         {
+            if image.architecture == api::DockerArchitecture::Arm64 {
+                if *cpus > 8 {
+                    return Err(bad("ARM64 container VMs require at most 8 vCPUs"));
+                }
+                if *file_transfer || !gpu_devices.is_empty() || *dxg_proxy || volume.is_some() {
+                    return Err(bad("ARM64 container VMs do not support file transfer, GPUs or CephFS"));
+                }
+                if env.is_some() || autostart.is_some() {
+                    return Err(bad("ARM64 container VMs use the image command and image.env"));
+                }
+            }
             crate::boot::validate_gpu_config(
                 gpu_devices, *dxg_proxy, *dxg_vram_max_mib, *dxg_vram_fixed_mib, false,
             ).map_err(|error| bad(error.to_string()))?;
@@ -173,6 +185,23 @@ impl Spec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_platform_defaults_to_amd64_and_survives_job_reload() {
+        let mut job = json!({
+            "kind": "raw", "node": "node-d", "name": "demo",
+            "image": {"image": "nginx:alpine", "size_bytes": 2u64 << 30}
+        });
+        let existing: Spec = serde_json::from_value(job.clone()).unwrap();
+        assert_eq!(existing.fields().2.architecture, api::DockerArchitecture::Amd64);
+        assert_eq!(serde_json::to_value(&existing).unwrap()["image"].get("architecture"), None);
+        job["image"]["architecture"] = json!("arm64");
+        let arm: Spec = serde_json::from_value(job.clone()).unwrap();
+        assert_eq!(arm.fields().2.architecture.guest(), api::Architecture::Aarch64);
+        assert_eq!(serde_json::to_value(&arm).unwrap()["image"]["architecture"], "arm64");
+        job["image"]["architecture"] = json!("s390x");
+        assert!(serde_json::from_value::<Spec>(job).is_err());
+    }
 
     #[test]
     fn container_job_vram_policy_round_trips_and_validates() {
@@ -292,7 +321,7 @@ pub(super) async fn submit(
     let ctx = access::current().ok_or_else(|| bad("missing access context"))?;
     access::validate_container_job(&controller, &ctx, spec.fields().0).await?;
     if spec.kind() == "vm" {
-        container_node(&controller, spec.fields().0).await?;
+        container_node(&controller, spec.fields().0, spec.fields().2.architecture).await?;
     } else {
         raw_node(&controller, spec.fields().0).await?;
     }
@@ -369,16 +398,26 @@ pub(super) async fn show(
     }
     Ok(Json(job.summary()))
 }
-async fn container_node(controller: &Controller, node: &str) -> Http<Endpoint> {
-    let endpoint = raw_node(controller, node).await?;
+async fn container_node(
+    controller: &Controller,
+    node: &str,
+    arch: api::DockerArchitecture,
+) -> Http<()> {
     let (nodes, _) = controller.inventory().await.map_err(internal)?;
-    if !nodes
+    let target = nodes
         .iter()
-        .any(|n| n.endpoint.name == node && n.ready_for_vms() && n.container_vms())
-    {
+        .find(|n| n.endpoint.name == node)
+        .ok_or_else(|| missing("node not found"))?;
+    if !target.fresh {
+        return Err(unavailable("container node is unreachable"));
+    }
+    if !target.ready_for_vms() || !target.container_vms() {
         return Err(conflict("node does not support container VM creation"));
     }
-    Ok(endpoint)
+    if !target.sample.as_ref().is_some_and(|sample| sample.architecture == arch.guest()) {
+        return Err(conflict("Docker architecture does not match the target VM node"));
+    }
+    Ok(())
 }
 
 pub(super) async fn image_settings(
@@ -568,6 +607,9 @@ async fn create_named(
 async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
     let spec = job.spec.clone();
     let (node, name, image) = spec.fields();
+    if spec.kind() == "vm" && job.resources.vm.is_none() {
+        container_node(controller, node, image.architecture).await?;
+    }
     if job.resources.raw.is_none() {
         if let Spec::Vm { gpu_devices, dxg_proxy, .. } = &spec && (!gpu_devices.is_empty() || *dxg_proxy) {
             let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
@@ -614,6 +656,7 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
         save(controller, job).await?;
     }
     let Spec::Vm {
+        image,
         cpus,
         memory_mib,
         gpu_devices,
@@ -632,6 +675,7 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
         return Ok(());
     };
     let mut boot = api::Boot {
+        architecture: image.architecture.guest(),
         disk: job.resources.raw.as_ref().unwrap()["path"]
             .as_str()
             .ok_or_else(|| unavailable("RAW path missing"))?
@@ -649,8 +693,8 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
         disk_controller: "virtio-blk".into(),
         nic: "virtio-net".into(),
         no_network: lan.is_empty(),
-        serial_log: true,
-        memory_stats: true,
+        serial_log: image.architecture == api::DockerArchitecture::Amd64,
+        memory_stats: image.architecture == api::DockerArchitecture::Amd64,
         ..Default::default()
     };
     match volume {

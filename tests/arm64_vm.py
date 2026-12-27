@@ -55,7 +55,8 @@ def main():
         raise AssertionError(("timed out: " + description, api(vm), console()[-8192:]))
 
     resources = api("/v1/node/resources")
-    assert not resources["network_only"] and not resources["container_vms"], resources
+    assert not resources["network_only"] and not resources["vm_disabled"], resources
+    assert resources["container_vms"], resources
     assert resources["total"]["cpus"] > 0
     headers["x-remu-node-instance"] = resources["instance"]
     headers["x-remu-vm-id"] = "vm-" + uuid.uuid4().hex

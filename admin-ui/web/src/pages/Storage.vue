@@ -4,7 +4,7 @@ import { inject, computed, nextTick, onMounted, onUnmounted, ref, watch } from '
 import { remu, request, cachedRemu, groupAccess, canCreate, canResource, resourceLabel, matchesOwnership } from '../api'
 import { isoUpload, isoUploadBusy, uploadIso } from '../isoUpload'
 import { qcow2Import, qcow2ImportBusy, startQCOW2Import, qcow2ImportBytes } from '../qcow2Import'
-import { architectureLabel, nodeArchitecture, supportsArchitecture, volumeArchitectureLabel } from '../architecture'
+import { architectureLabel, dockerArchitectures, nodeArchitecture, supportsArchitecture, volumeArchitectureLabel } from '../architecture'
 import { containerJobs, submitContainerJob } from '../containerJobs'
 import StorageVMs from '../components/StorageVMs.vue'
 import VolumeFiles from '../components/VolumeFiles.vue'
@@ -92,7 +92,8 @@ async function loadCreationNodes(){
     createQuota.value=quota
     createRbd.value=images.filter(item=>!groupAccess.enabled||item.group_use===true)
     if(!createRbd.value.some(item=>item.name===rbdCloneFrom.value))rbdCloneFrom.value=''
-    createNodes.value=list.filter(n=>n.placement_allowed!==false&&n.state==='ready'&&!n.network_only&&(!['overlay','docker'].includes(creation.value)||n.vm_disabled||nodeArchitecture(n)==='x86_64'))
+    createNodes.value=list.filter(n=>n.placement_allowed!==false&&n.state==='ready'&&!n.network_only&&
+      (creation.value!=='overlay'||n.vm_disabled||nodeArchitecture(n)==='x86_64'))
     if(!createNodes.value.some(n=>n.name===createNode.value))createNode.value=createNodes.value.some(n=>n.name===node.value)?node.value:createNodes.value[0]?.name||''
     await loadCreationRaw()
   }catch(e){createError.value=e.message}
@@ -113,7 +114,7 @@ watch(createGroup,()=>{if(creation.value)loadCreationNodes()})
 watch(createNode,()=>{if(creation.value)loadCreationRaw()})
 const defaultSharePermissions = { uid: 1000, gid: 1000, mode: '2770' }
 const sharePermissions = ref({ ...defaultSharePermissions })
-const dockerImage = ref(''), dockerEnv = ref('')
+const dockerImage = ref(''), dockerEnv = ref(''), dockerArchitecture = ref('amd64')
 const overlayType = ref('raw'), rawBase = ref(''), snapshotChoice = ref('')
 const snapshots = ref([]), snapshotsLoading = ref(false), snapshotsError = ref('')
 const qcow2Supported = ref(null), qcow2CheckError = ref('')
@@ -124,8 +125,16 @@ const bytesPerGiB = 2 ** 30
 const maxSizeGiB = 128
 const gib = bytes => bytes == null ? '—' : (bytes / bytesPerGiB).toFixed(1) + ' GiB'
 const rawBases = computed(() => (creation.value?createRaw.value:raw.value).filter(item => isRawDisk(item) && !item.overlay_base && supportsArchitecture(item,'raw','x86_64',creation.value?createNodes.value.find(n=>n.name===createNode.value):selectedStorageNode.value)))
-const containerBase = computed(() => ['container-base', 'ubuntu-24.04-uki-base', 'ubuntu-oci-24-04-uki-base']
-  .map(name => rawBases.value.find(item => (item.display_name||item.name) === name)).find(Boolean))
+const containerBaseNames = computed(() => dockerArchitecture.value === 'arm64'
+  ? ['container-base-arm64', 'ubuntu-24.04-uki-base-arm64']
+  : ['container-base', 'ubuntu-24.04-uki-base', 'ubuntu-oci-24-04-uki-base'])
+const containerBase = computed(() => containerBaseNames.value
+  .map(name => createRaw.value.find(item => (item.display_name||item.name) === name)).find(Boolean))
+watch(containerBase, base => {
+  if (creation.value === 'docker' && base) {
+    createSize.value = Math.max(Number(createSize.value), Math.ceil(base.size_bytes / bytesPerGiB))
+  }
+})
 const selectedRawBase = computed(() => rawBases.value.find(item => item.name === rawBase.value))
 const selectedRbdBase = computed(() => createRbd.value.find(item => item.name === rbdCloneFrom.value))
 watch(selectedRbdBase, item => { if (item) createSize.value = Math.ceil(item.size_bytes / bytesPerGiB) })
@@ -270,7 +279,7 @@ async function openCreate(kind) {
   createName.value = ''; createFile.value = null; createError.value = ''
   rbdCloneFrom.value = ''
   sharePermissions.value = { ...defaultSharePermissions }
-  dockerImage.value = ''; dockerEnv.value = ''
+  dockerImage.value = ''; dockerEnv.value = ''; dockerArchitecture.value = 'amd64'
   createSize.value = kind === 'overlay' ? '' : kind === 'docker' ? Math.max(8, Math.ceil((containerBase.value?.size_bytes || 0) / bytesPerGiB)) : 8
   overlayType.value = kind === 'overlay' && !rawBases.value.length ? 'snapshot' : 'raw'
   rawBase.value = ''; snapshotChoice.value = ''; snapshots.value = []
@@ -346,7 +355,7 @@ async function submitCreate() {
       const separator = line.indexOf('=')
       return [line.slice(0, separator), line.slice(separator + 1)]
     }))
-    const body = { image: dockerImage.value, size_bytes: Number(createSize.value) * bytesPerGiB, env }
+    const body = { image: dockerImage.value, architecture: dockerArchitecture.value, size_bytes: Number(createSize.value) * bytesPerGiB, env }
     await change(() => submitContainerJob({kind:'raw', node:createNode.value, name, image:body}, createHeaders()), `${name} Docker RAW 가져오기 시작`, true)
     return
   }
@@ -537,7 +546,12 @@ function removeIso(item) {
         <input v-model.number="createSize" type="number" :min="selectedRbdBase ? Math.ceil(selectedRbdBase.size_bytes / bytesPerGiB) : 1" :max="maxSizeGiB" :disabled="busy" required>
       </label>
       <template v-if="creation === 'docker'">
-        <p class="muted">베이스 RAW · <code>container-base</code><template v-if="containerBase && containerBase.name !== 'container-base'"> · 첫 가져오기에서 등록</template></p>
+        <label>이미지 아키텍처
+          <select v-model="dockerArchitecture" :disabled="busy">
+            <option v-for="(_, arch) in dockerArchitectures" :key="arch" :value="arch">{{ arch }}</option>
+          </select>
+        </label>
+        <p class="muted">베이스 RAW · <code>{{ containerBaseNames[0] }}</code><template v-if="containerBase && containerBase.name !== containerBaseNames[0]"> · 첫 가져오기에서 등록</template></p>
         <label>Docker 이미지 주소
           <input v-model.trim="dockerImage" placeholder="nginx:alpine" maxlength="512" :disabled="busy" required>
         </label>

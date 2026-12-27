@@ -1,5 +1,5 @@
 use super::{MAX_DISK, overlay, sparse_copy, sparse_copy_range};
-use crate::api::{ContainerEnv, CreateDockerRaw};
+use crate::api::{Architecture, ContainerEnv, CreateDockerRaw, DockerArchitecture};
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use object::{LittleEndian, Object, ObjectSection, read::pe::PeFile64};
@@ -21,6 +21,7 @@ mod registry;
 pub(crate) use registry::inspect as inspect_image;
 
 pub const BASE: &str = "container-base";
+const ARM64_BASE: &str = "container-base-arm64";
 pub(crate) const ROOT_LABEL: &str = "remu-container";
 pub(crate) const CONSOLE: &[u8] = include_bytes!("container/console.sh");
 pub(crate) const INITTAB: &[u8] = include_bytes!("container/inittab");
@@ -30,12 +31,47 @@ pub(crate) const PREPARE_CONSOLE: &str =
     "/bin/remu-console prepare || echo REMU_CONTAINER_CONSOLE_PREPARE_FAILED\n";
 const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
-const UKI: &str = "::/EFI/BOOT/BOOTX64.EFI";
 const INIT: &[u8] = include_bytes!("container/init.sh");
-const OCI_UNPACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/remu-oci-unpack"));
 pub(crate) const MAX_CONFIG: usize = 64 << 10;
 pub(crate) const CONFIG_PATH: &str = "/.remu-container/config";
 pub(crate) const AUTOSTART_PATH: &str = "/.remu-container/autostart.json";
+
+impl DockerArchitecture {
+    fn base(self) -> &'static str {
+        match self {
+            Self::Amd64 => BASE,
+            Self::Arm64 => ARM64_BASE,
+        }
+    }
+
+    fn uki(self) -> &'static str {
+        match self {
+            Self::Amd64 => "::/EFI/BOOT/BOOTX64.EFI",
+            Self::Arm64 => "::/EFI/BOOT/BOOTAA64.EFI",
+        }
+    }
+
+    fn objcopy(self) -> &'static str {
+        if self.guest() == Architecture::native() {
+            return "objcopy";
+        }
+        match self {
+            Self::Amd64 => "x86_64-linux-gnu-objcopy",
+            Self::Arm64 => "aarch64-linux-gnu-objcopy",
+        }
+    }
+
+    fn installer(self) -> &'static [u8] {
+        match self {
+            Self::Amd64 => include_bytes!(concat!(env!("OUT_DIR"), "/remu-oci-unpack-amd64")),
+            Self::Arm64 => include_bytes!(concat!(env!("OUT_DIR"), "/remu-oci-unpack-arm64")),
+        }
+    }
+}
+
+pub(crate) fn is_base(name: &str) -> bool {
+    matches!(name, BASE | ARM64_BASE)
+}
 
 pub(crate) fn default_quiet(args: &mut String) -> bool {
     if args
@@ -129,18 +165,35 @@ fn layout(build: &Build, disk: &Path) -> Result<Layout> {
     Ok(table)
 }
 
-fn extract_uki(build: &Build, disk: &Path, esp: &Partition, dir: &Path) -> Result<()> {
+fn extract_uki(
+    build: &Build,
+    disk: &Path,
+    esp: &Partition,
+    dir: &Path,
+    arch: DockerArchitecture,
+) -> Result<()> {
     run(
         build.command("mcopy")?.current_dir(dir).args([
             "-i",
             &format!("{}@@{}", disk.display(), esp.start * 512),
-            UKI,
+            arch.uki(),
             "original.efi",
         ]),
         "read container base UKI with mtools",
     )?;
+    let data = fs::read(dir.join("original.efi"))?;
+    let image = PeFile64::parse(data.as_slice())?;
+    let expected = match arch {
+        DockerArchitecture::Amd64 => object::Architecture::X86_64,
+        DockerArchitecture::Arm64 => object::Architecture::Aarch64,
+    };
+    ensure!(
+        image.architecture() == expected,
+        "container UKI must target {}",
+        arch.platform()
+    );
     run(
-        build.command("objcopy")?.current_dir(dir).args([
+        build.command(arch.objcopy())?.current_dir(dir).args([
             "--dump-section",
             ".linux=kernel",
             "--dump-section",
@@ -210,12 +263,19 @@ fn initramfs_tree(dir: &Path, directories: &[&str]) -> Result<()> {
 
 /// Register the reusable container UKI base in a node's managed RAW directory.
 pub fn register_base(volumes: &Path) -> Result<PathBuf> {
-    let directory = volumes.canonicalize()?;
-    ensure_base(&Build::new(), &directory)
+    register_base_for_architecture(volumes, DockerArchitecture::Amd64)
 }
 
-fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
-    let base = volumes.join(format!("{BASE}.raw"));
+pub fn register_base_for_architecture(
+    volumes: &Path,
+    architecture: DockerArchitecture,
+) -> Result<PathBuf> {
+    let directory = volumes.canonicalize()?;
+    ensure_base(&Build::new(), &directory, architecture)
+}
+
+fn ensure_base(build: &Build, volumes: &Path, arch: DockerArchitecture) -> Result<PathBuf> {
+    let base = volumes.join(format!("{}.raw", arch.base()));
     match fs::symlink_metadata(&base) {
         Ok(meta) => {
             ensure!(meta.is_file(), "container-base must be a managed RAW file");
@@ -224,12 +284,15 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let mut source = volumes.join("ubuntu-24.04-uki-base.raw");
-    if !source.exists() {
+    let mut source = volumes.join(match arch {
+        DockerArchitecture::Amd64 => "ubuntu-24.04-uki-base.raw",
+        DockerArchitecture::Arm64 => "ubuntu-24.04-uki-base-arm64.raw",
+    });
+    if arch == DockerArchitecture::Amd64 && !source.exists() {
         source = volumes.join("ubuntu-oci-24-04-uki-base.raw");
     }
     let template = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&source)
-        .context("register ubuntu-24.04-uki-base on this node first (ubuntu-oci-24-04-uki-base is also accepted)")?;
+        .with_context(|| format!("register {} on this node first", source.display()))?;
     ensure!(
         template.metadata()?.is_file(),
         "Ubuntu UKI base must be a managed RAW file"
@@ -244,7 +307,7 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
     let staged = tempfile::NamedTempFile::new_in(volumes)?;
     sparse_copy(&template, staged.as_file())?;
     let table = layout(build, staged.path())?;
-    extract_uki(build, staged.path(), &table.partitions[0], dir)?;
+    extract_uki(build, staged.path(), &table.partitions[0], dir, arch)?;
     let runtime = dir.join("runtime");
     let directories = ["bin", "etc", "dev", "proc", "sys", "guest"];
     initramfs_tree(&runtime, &directories)?;
@@ -264,7 +327,20 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
     add(&runtime, "bin/remu-start", START, 0o755)?;
     add(&runtime, "bin/remu-console", CONSOLE, 0o755)?;
     add(&runtime, "etc/inittab", INITTAB, 0o644)?;
-    add(&runtime, "bin/remu-workload", WORKLOAD, 0o755)?;
+    if arch.guest() == Architecture::native() {
+        add(&runtime, "bin/remu-workload", WORKLOAD, 0o755)?;
+    } else {
+        let compiler = match arch {
+            DockerArchitecture::Amd64 => "x86_64-linux-gnu-gcc",
+            DockerArchitecture::Arm64 => "aarch64-linux-gnu-gcc",
+        };
+        fs::write(dir.join("workload.c"), include_bytes!("container/workload.c"))?;
+        run(
+            build.command(compiler)?.current_dir(dir)
+                .args(["-static", "-Os", "-s", "workload.c", "-o", "runtime/bin/remu-workload"]),
+            "compile the container workload for the selected guest architecture",
+        )?;
+    }
     let mut files = directories.to_vec();
     files.extend([
         "init",
@@ -281,7 +357,7 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
         files.push("remu-virtiofs.ko");
     }
     pack(build, &runtime, &files, &dir.join("container.gz"))?;
-    replace_uki_runtime(build, dir)?;
+    replace_uki_runtime(build, dir, arch)?;
     run(
         build.command("mcopy")?.current_dir(dir).args([
             "-o",
@@ -292,7 +368,7 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
                 table.partitions[0].start * 512
             ),
             "container.efi",
-            UKI,
+            arch.uki(),
         ]),
         "install container UKI in EFI partition",
     )?;
@@ -307,7 +383,7 @@ fn ensure_base(build: &Build, volumes: &Path) -> Result<PathBuf> {
     Ok(base)
 }
 
-fn replace_uki_runtime(build: &Build, dir: &Path) -> Result<()> {
+fn replace_uki_runtime(build: &Build, dir: &Path, arch: DockerArchitecture) -> Result<()> {
     let original = fs::read(dir.join("original.efi"))?;
     let image = PeFile64::parse(original.as_slice())?;
     let cmdline = image
@@ -342,7 +418,7 @@ fn replace_uki_runtime(build: &Build, dir: &Path) -> Result<()> {
     let cmdline_address = end.div_ceil(alignment) * alignment;
     let initrd_address = (cmdline_address + cmdline_size).div_ceil(alignment) * alignment;
     run(
-        build.command("objcopy")?.current_dir(dir).args([
+        build.command(arch.objcopy())?.current_dir(dir).args([
             "--remove-section",
             ".initrd",
             "--remove-section",
@@ -353,7 +429,7 @@ fn replace_uki_runtime(build: &Build, dir: &Path) -> Result<()> {
         "remove the Ubuntu initramfs and command line from the container UKI",
     )?;
     run(
-        build.command("objcopy")?.current_dir(dir).args([
+        build.command(arch.objcopy())?.current_dir(dir).args([
             "--add-section",
             ".cmdline=cmdline",
             "--set-section-flags",
@@ -532,20 +608,27 @@ fn docker_autostart_preserves_image_command_and_argument_boundaries() -> Result<
 
 pub(crate) fn import(volumes: &Path, destination: &Path, request: CreateDockerRaw) -> Result<()> {
     let build = Build::new();
+    let arch = request.architecture;
     ensure!(!destination.exists(), "RAW image name already exists");
-    ensure_base(&build, &volumes.canonicalize()?)?;
+    ensure_base(&build, &volumes.canonicalize()?, arch)?;
+    // The ARM64 backend requires a plain RAW boot disk.
+    let format = match arch {
+        DockerArchitecture::Amd64 => overlay::PopulatedFormat::Overlay,
+        DockerArchitecture::Arm64 => overlay::PopulatedFormat::Raw,
+    };
     overlay::create_populated(
         volumes,
         destination,
-        BASE,
+        arch.base(),
         request.size_bytes,
+        format,
         |base, path| {
             let base_path = format!("/proc/{}/fd/{}", std::process::id(), base.as_raw_fd());
             let table = layout(&build, Path::new(&base_path))?;
             copy_container_layout(base, path, &table.partitions[1])?;
             let disk = path.canonicalize()?;
             let work = disk.parent().unwrap();
-            extract_uki(&build, &disk, &table.partitions[0], work)?;
+            extract_uki(&build, &disk, &table.partitions[0], work, arch)?;
             ensure!(
                 unpack(&build, work, &["init", "./init"])?
                     .windows(b"REMU_CONTAINER_BOOT_FAILED".len())
@@ -560,7 +643,7 @@ pub(crate) fn import(volumes: &Path, destination: &Path, request: CreateDockerRa
                 ))
                 .context("OCI registry download timed out")??;
             prepare_image_source(&build, work, image_size)?;
-            install(&build, work, &config, &serde_json::to_vec(&startup)?)
+            install(&build, work, &config, &serde_json::to_vec(&startup)?, arch)
         },
     )
 }
@@ -645,7 +728,13 @@ fn prepare_image_source(build: &Build, work: &Path, image_size: u64) -> Result<(
     Ok(())
 }
 
-fn install(build: &Build, work: &Path, config: &[u8], startup: &[u8]) -> Result<()> {
+fn install(
+    build: &Build,
+    work: &Path,
+    config: &[u8],
+    startup: &[u8],
+    arch: DockerArchitecture,
+) -> Result<()> {
     let seed = work.join("installer");
     let dirs = ["bin", "dev", "proc", "source", "target"];
     initramfs_tree(&seed, &dirs)?;
@@ -656,7 +745,7 @@ fn install(build: &Build, work: &Path, config: &[u8], startup: &[u8]) -> Result<
         0o755,
     )?;
     add(&seed, "init", include_bytes!("container/install.sh"), 0o755)?;
-    add(&seed, "bin/remu-oci-unpack", OCI_UNPACK, 0o755)?;
+    add(&seed, "bin/remu-oci-unpack", arch.installer(), 0o755)?;
     add(&seed, "container-config", config, 0o600)?;
     add(&seed, "container-autostart", startup, 0o600)?;
     let files: Vec<_> = dirs
@@ -671,13 +760,28 @@ fn install(build: &Build, work: &Path, config: &[u8], startup: &[u8]) -> Result<
         .collect();
     pack(build, &seed, &files, &work.join("installer.gz"))?;
     // Expand image-controlled paths and metadata inside an isolated guest.
+    let mut installer = match arch {
+        DockerArchitecture::Amd64 => {
+            let mut command = build.command("qemu-system-x86_64")?;
+            command.args([
+                "-machine", "accel=kvm:tcg",
+                "-append", "console=ttyS0 quiet panic=1",
+            ]);
+            command
+        }
+        DockerArchitecture::Arm64 => {
+            let mut command = build.command("qemu-system-aarch64")?;
+            command.args([
+                "-machine", "virt,accel=tcg", "-cpu", "cortex-a57",
+                "-append", "console=ttyAMA0 quiet panic=1",
+            ]);
+            command
+        }
+    };
     let output = run(
-        build
-            .command("qemu-system-x86_64")?
+        installer
             .current_dir(work)
             .args([
-                "-machine",
-                "accel=kvm:tcg",
                 "-m",
                 "384",
                 "-nodefaults",
@@ -695,8 +799,6 @@ fn install(build: &Build, work: &Path, config: &[u8], startup: &[u8]) -> Result<
                 "kernel",
                 "-initrd",
                 "installer.gz",
-                "-append",
-                "console=ttyS0 quiet panic=1",
                 "-drive",
                 "if=virtio,format=raw,file=image,discard=unmap,detect-zeroes=unmap",
                 "-drive",

@@ -1,4 +1,5 @@
 export const architectures = ['x86_64', 'aarch64']
+export const dockerArchitectures = { amd64: 'x86_64', arm64: 'aarch64' }
 
 export function architectureLabel(architecture) {
   return architecture === 'aarch64' ? 'ARM64 (aarch64)' : architecture === 'x86_64' ? 'x86-64' : '확인되지 않음'

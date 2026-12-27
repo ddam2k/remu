@@ -306,8 +306,12 @@ enum DiskCommand {
         size: u16,
         path: String,
     },
-    /// Register container-base from the Ubuntu UKI base on this node.
-    ContainerBase { volumes: PathBuf },
+    /// Register the container base from the Ubuntu UKI base on this node.
+    ContainerBase {
+        #[arg(long, value_enum, default_value = "amd64")]
+        architecture: api::DockerArchitecture,
+        volumes: PathBuf,
+    },
 }
 #[derive(Subcommand)]
 enum VmCommand {
@@ -577,12 +581,13 @@ fn main() -> Result<()> {
             println!("{}", path.display());
             Ok(())
         }
-        Command::Disk(DiskCommand::ContainerBase { volumes }) => {
+        Command::Disk(DiskCommand::ContainerBase { volumes, architecture }) => {
             ensure!(
                 !options.user_api && options.group.is_none(),
                 "container base registration is a host operation"
             );
-            println!("{}", disk::container::register_base(&volumes)?.display());
+            let base = disk::container::register_base_for_architecture(&volumes, architecture)?;
+            println!("{}", base.display());
             Ok(())
         }
         Command::Disk(DiskCommand::Clone { source, size, path }) => {

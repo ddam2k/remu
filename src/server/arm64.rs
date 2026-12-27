@@ -43,12 +43,20 @@ pub(super) fn available() -> Result<()> {
 
 pub(super) fn validate_request(request: &Request) -> Result<()> {
     ensure!(
-        request.vm_type == VmType::Vm
-            && !request.template_disk
+        !request.template_disk
             && !request.snapshot_memory_clone
             && !request.service_snapshot_clone,
-        "ARM64 backend does not support container VMs or snapshot clones"
+        "ARM64 backend does not support snapshot clones"
     );
+    if request.vm_type == VmType::Container {
+        ensure!(
+            request.boot.as_ref().is_some_and(|boot| {
+                boot.firmware == "uefi" && boot.kernel.is_empty()
+                    && !boot.disk.is_empty() && boot.create_disk_gib == 0
+            }),
+            "ARM64 container VMs require an existing UEFI RAW disk"
+        );
+    }
     ensure!(
         request.snapshot_id.is_empty()
             || request.boot.as_ref().is_some_and(crate::boot::can_snapshot),
