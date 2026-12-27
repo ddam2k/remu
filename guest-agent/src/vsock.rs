@@ -42,6 +42,9 @@ impl Listener {
             revents: 0,
         };
         let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Ok(false);
+        }
         let millis = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
         let ready = unsafe { libc::poll(&mut listener, 1, millis) };
         if ready < 0 {

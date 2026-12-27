@@ -11,12 +11,12 @@ use std::{
 const MAX_PROCESSES: usize = 4096;
 const USER_INTERVAL: Duration = Duration::from_secs(3);
 const KERNEL_INTERVAL: Duration = Duration::from_secs(15);
-// Keep sampling only while process reports are being requested.
+// User-space sampling is only needed while process reports are being requested.
 const ACTIVE_WINDOW: Duration = Duration::from_secs(5);
 // Linux task flags in /proc/<pid>/stat field 9.
 const PF_KTHREAD: u64 = 0x0020_0000;
-// The VMM and the process tab can request memory during the same polling cycle.
-const MEMORY_REUSE_WINDOW: Duration = Duration::from_secs(1);
+// Both request types share one /proc/meminfo read per VMM polling interval.
+const MEMORY_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Serialize)]
 pub(crate) struct Memory {
@@ -79,6 +79,7 @@ pub(crate) struct Sampler {
     user_at: Option<Instant>,
     kernel_at: Option<Instant>,
     last_request: Option<Instant>,
+    last_memory_request: Option<Instant>,
     memory_sample: Option<(Instant, Memory)>,
     stat_buffer: Vec<u8>,
 }
@@ -121,8 +122,14 @@ fn stat(pid: u32, data: &[u8], page_size: u64, inode: u64, at: Instant) -> Optio
 
 impl Sampler {
     pub(crate) fn memory(&mut self) -> io::Result<Memory> {
+        let memory = self.sample_memory()?;
+        self.last_memory_request = Some(Instant::now());
+        Ok(memory)
+    }
+
+    fn sample_memory(&mut self) -> io::Result<Memory> {
         if let Some((at, memory)) = self.memory_sample
-            && at.elapsed() < MEMORY_REUSE_WINDOW
+            && at.elapsed() < MEMORY_INTERVAL
         {
             return Ok(memory);
         }
@@ -132,10 +139,16 @@ impl Sampler {
     }
 
     pub(crate) fn collect(&mut self) -> io::Result<Report<'_>> {
-        let memory = self.memory()?;
+        // When the VMM is polling, the process report must use the value
+        // already returned to it, even just before the next memory request.
+        let memory = match (self.last_memory_request, self.memory_sample) {
+            (Some(at), Some((_, memory))) if at.elapsed() < ACTIVE_WINDOW => memory,
+            _ => self.sample_memory()?,
+        };
         let now = Instant::now();
-        self.refresh(now)?;
         self.last_request = Some(now);
+        // Only the timer refreshes kernel statistics after the initial sample.
+        self.refresh(now, self.kernel_at.is_none())?;
         let mut processes: Vec<_> = self.samples.values().map(|s| &s.process).collect();
         processes.sort_unstable_by(|a, b| {
             b.cpu_percent
@@ -153,28 +166,40 @@ impl Sampler {
         })
     }
 
-    pub(crate) fn next_refresh(&self) -> Option<Instant> {
-        let until = self.last_request? + ACTIVE_WINDOW;
-        let next = (self.user_at? + USER_INTERVAL).min(self.kernel_at? + KERNEL_INTERVAL);
-        (next <= until && Instant::now() <= until).then_some(next)
+    pub(crate) fn next_refresh(&self) -> Instant {
+        let kernel = self
+            .kernel_at
+            .map_or_else(Instant::now, |at| at + KERNEL_INTERVAL);
+        match (self.last_request, self.user_at) {
+            (Some(request), Some(at)) if at + USER_INTERVAL <= request + ACTIVE_WINDOW => {
+                kernel.min(at + USER_INTERVAL)
+            }
+            _ => kernel,
+        }
     }
 
-    pub(crate) fn refresh_due(&mut self) -> io::Result<()> {
-        let result = self.refresh(Instant::now());
+    pub(crate) fn refresh_due(&mut self, now: Instant) -> io::Result<()> {
+        let kernel_due = self
+            .kernel_at
+            .is_none_or(|at| now.duration_since(at) >= KERNEL_INTERVAL);
+        let result = self.refresh(now, kernel_due);
         if result.is_err() {
-            // Retry on the next request instead of spinning on an overdue timer.
+            // Avoid spinning on an overdue timer if procfs is unavailable.
+            if kernel_due {
+                self.kernel_at = Some(now);
+            }
             self.last_request = None;
         }
         result
     }
 
-    fn refresh(&mut self, now: Instant) -> io::Result<()> {
+    fn refresh(&mut self, now: Instant, kernel_due: bool) -> io::Result<()> {
         let users_due = self
-            .user_at
-            .is_none_or(|at| now.duration_since(at) >= USER_INTERVAL);
-        let kernel_due = self
-            .kernel_at
-            .is_none_or(|at| now.duration_since(at) >= KERNEL_INTERVAL);
+            .last_request
+            .is_some_and(|at| now.duration_since(at) <= ACTIVE_WINDOW)
+            && self
+                .user_at
+                .is_none_or(|at| now.duration_since(at) >= USER_INTERVAL);
         if !users_due && !kernel_due {
             return Ok(());
         }
@@ -215,6 +240,9 @@ impl Sampler {
             else {
                 continue;
             };
+            if (sample.kernel && !kernel_due) || (!sample.kernel && !users_due) {
+                continue;
+            }
             if let Some(old) = previous
                 && old.started == sample.started
                 && old.kernel == sample.kernel
@@ -266,40 +294,89 @@ mod tests {
         let (at, _) = sampler.memory_sample.unwrap();
         sampler.collect().unwrap();
         assert_eq!(sampler.memory_sample.unwrap().0, at);
-        sampler.memory_sample.as_mut().unwrap().0 = at - MEMORY_REUSE_WINDOW;
+        sampler.memory_sample.as_mut().unwrap().0 = at - Duration::from_secs(2);
+        sampler.collect().unwrap();
+        assert_eq!(
+            sampler.memory_sample.unwrap().0,
+            at - Duration::from_secs(2)
+        );
+        sampler.memory_sample.as_mut().unwrap().0 = at - MEMORY_INTERVAL;
         sampler.memory().unwrap();
         assert!(sampler.memory_sample.unwrap().0 >= at);
     }
 
     #[test]
-    fn timer_stops_without_recent_process_requests() {
+    fn process_reports_follow_vmm_memory_until_polling_stops() {
         let mut sampler = Sampler::default();
+        let memory = sampler.memory().unwrap();
+        let expired = Instant::now() - MEMORY_INTERVAL;
+        sampler.memory_sample = Some((expired, memory));
+        let report = sampler.collect().unwrap();
+        assert_eq!(report.memory.used_bytes, memory.used_bytes);
+        assert_eq!(sampler.memory_sample.unwrap().0, expired);
+        sampler.last_memory_request = Some(Instant::now() - ACTIVE_WINDOW);
+        sampler.collect().unwrap();
+        assert!(sampler.memory_sample.unwrap().0 > expired);
+    }
+
+    #[test]
+    fn process_request_only_returns_the_last_kernel_sample() {
+        let mut sampler = Sampler::default();
+        let start = Instant::now() - KERNEL_INTERVAL;
+        sampler.last_request = Some(start);
+        sampler.refresh_due(start).unwrap();
+        // Use a live PID so the test works in a container without kernel threads.
+        let pid = std::process::id();
+        let cached = sampler.samples.get_mut(&pid).unwrap();
+        cached.kernel = true;
+        cached.process.cpu_percent = Some(12.5);
+        let report = sampler.collect().unwrap();
+        assert!(
+            report
+                .processes
+                .iter()
+                .any(|p| p.pid == pid && p.cpu_percent == Some(12.5))
+        );
+        assert_eq!(sampler.kernel_at, Some(start));
+        sampler.refresh_due(Instant::now() + USER_INTERVAL).unwrap();
+        assert!(!sampler.samples[&pid].kernel);
+    }
+
+    #[test]
+    fn only_kernel_timer_continues_without_recent_process_requests() {
+        let mut sampler = Sampler::default();
+        let start = Instant::now();
+        sampler.refresh_due(start).unwrap();
         sampler.memory().unwrap();
-        assert!(sampler.next_refresh().is_none());
+        assert_eq!(sampler.next_refresh(), start + KERNEL_INTERVAL);
+        assert!(sampler.user_at.is_none());
         sampler.collect().unwrap();
         let first = sampler.user_at.unwrap();
-        assert_eq!(sampler.next_refresh(), Some(first + USER_INTERVAL));
-        sampler.refresh(first + USER_INTERVAL).unwrap();
-        assert!(sampler.next_refresh().is_none());
-        sampler.last_request = Some(first + USER_INTERVAL);
-        assert_eq!(sampler.next_refresh(), Some(first + 2 * USER_INTERVAL));
+        assert_eq!(sampler.next_refresh(), first + USER_INTERVAL);
+        sampler.refresh_due(first + USER_INTERVAL).unwrap();
+        assert_eq!(sampler.next_refresh(), start + KERNEL_INTERVAL);
+        sampler.refresh_due(start + KERNEL_INTERVAL).unwrap();
+        assert_eq!(sampler.user_at, Some(first + USER_INTERVAL));
+        assert_eq!(sampler.next_refresh(), start + 2 * KERNEL_INTERVAL);
     }
 
     #[test]
     fn refreshes_users_every_three_seconds_and_kernel_every_fifteen() {
         let mut sampler = Sampler::default();
         let start = Instant::now();
-        sampler.refresh(start).unwrap();
+        sampler.last_request = Some(start);
+        sampler.refresh_due(start).unwrap();
         let first = sampler.collect().unwrap();
         assert!(first.processes.iter().all(|p| p.cpu_percent.is_none()));
         assert!(first.memory.used_bytes <= first.memory.total_bytes);
         let pid = std::process::id();
         assert!(!sampler.samples[&pid].kernel);
-        sampler.refresh(start + Duration::from_secs(2)).unwrap();
+        sampler.refresh_due(start + Duration::from_secs(2)).unwrap();
         assert_eq!(sampler.samples[&pid].at, start);
         for seconds in [3, 6, 9, 12, 15] {
             let now = start + Duration::from_secs(seconds);
-            sampler.refresh(now).unwrap();
+            sampler.last_request = Some(now);
+            sampler.refresh_due(now).unwrap();
             assert_eq!(sampler.samples[&pid].at, now);
             assert!(sampler.samples[&pid].process.cpu_percent.is_some());
             assert_eq!(

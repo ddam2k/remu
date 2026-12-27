@@ -236,18 +236,16 @@ fn run() -> io::Result<()> {
             let mut sampler = processes::Sampler::default();
             eprintln!("remu-guest-agent listening on vsock port {PORT}");
             loop {
-                if let Some(deadline) = sampler.next_refresh() {
-                    match listener.wait_until(deadline) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            if let Err(error) = sampler.refresh_due() {
-                                eprintln!("guest agent process refresh: {error}");
-                            }
-                            continue;
+                match listener.wait_until(sampler.next_refresh()) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Err(error) = sampler.refresh_due(std::time::Instant::now()) {
+                            eprintln!("guest agent process refresh: {error}");
                         }
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(error) => return Err(error),
+                        continue;
                     }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
                 }
                 match listener.accept_host() {
                     Ok(mut connection) => {
@@ -304,13 +302,17 @@ mod tests {
     }
 
     fn exchange(message: &[u8]) -> Value {
+        exchange_with(message, &mut processes::Sampler::default())
+    }
+
+    fn exchange_with(message: &[u8], sampler: &mut processes::Sampler) -> Value {
         let mut framed = (message.len() as u32).to_be_bytes().to_vec();
         framed.extend(message);
         let mut stream = Stream {
             input: io::Cursor::new(framed),
             output: Vec::new(),
         };
-        serve_connection(&mut stream, &mut processes::Sampler::default()).unwrap();
+        serve_connection(&mut stream, sampler).unwrap();
         assert_eq!(
             u32::from_be_bytes(stream.output[..4].try_into().unwrap()) as usize,
             stream.output.len() - 4
@@ -320,18 +322,21 @@ mod tests {
 
     #[test]
     fn metrics_responses_keep_the_wire_format() {
-        let memory = exchange(br#"{"id":"mem","command":{"type":"memory"}}"#);
+        let mut sampler = processes::Sampler::default();
+        let memory = exchange_with(br#"{"id":"mem","command":{"type":"memory"}}"#, &mut sampler);
         assert_eq!(memory["id"], "mem");
         assert_eq!(memory["ok"], true);
         assert!(memory["result"]["total_bytes"].as_u64().unwrap() > 0);
         assert!(memory["result"]["used_bytes"].is_u64());
 
-        let report = exchange(br#"{"id":"ps","command":{"type":"processes"}}"#);
+        let report = exchange_with(
+            br#"{"id":"ps","command":{"type":"processes"}}"#,
+            &mut sampler,
+        );
         assert_eq!(report["id"], "ps");
         assert_eq!(report["ok"], true);
         let result = &report["result"];
-        assert!(result["memory"]["total_bytes"].is_u64());
-        assert!(result["memory"]["used_bytes"].is_u64());
+        assert_eq!(result["memory"], memory["result"]);
         assert!(result["total"].as_u64().unwrap() > 0);
         let process = &result["processes"][0];
         assert!(process["pid"].is_u64());
