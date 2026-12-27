@@ -233,7 +233,8 @@ fn serve(listener: vsock::Listener) -> io::Result<()> {
     let mut sampler = processes::Sampler::default();
     let mut metrics: Option<(std::fs::File, Instant)> = None;
     loop {
-        let mut deadline = sampler.next_refresh();
+        let refresh_at = sampler.next_refresh();
+        let mut deadline = refresh_at;
         if let Some((_, expires)) = &metrics {
             deadline = deadline.min(*expires);
         }
@@ -244,7 +245,7 @@ fn serve(listener: vsock::Listener) -> io::Result<()> {
                 if metrics.as_ref().is_some_and(|(_, expires)| now >= *expires) {
                     metrics = None;
                 }
-                if now >= sampler.next_refresh()
+                if now >= refresh_at
                     && let Err(error) = sampler.refresh_due(now)
                 {
                     eprintln!("guest agent process refresh: {error}");
