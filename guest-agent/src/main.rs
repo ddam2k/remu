@@ -57,11 +57,19 @@ enum Command {
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+enum ResponseBody {
+    Memory(processes::Memory),
+    Processes(processes::Report),
+    Json(Value),
+}
+
+#[derive(Serialize)]
 struct Response {
     id: String,
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<Value>,
+    result: Option<ResponseBody>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -115,8 +123,10 @@ fn check_boot_id(expected: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn execute(command: Command, sampler: &mut processes::Sampler) -> io::Result<Value> {
-    match command {
+fn execute(command: Command, sampler: &mut processes::Sampler) -> io::Result<ResponseBody> {
+    let result = match command {
+        Command::Memory => return sampler.memory().map(ResponseBody::Memory),
+        Command::Processes => return sampler.collect().map(ResponseBody::Processes),
         Command::Hello => Ok(json!({
             "protocol": PROTOCOL_VERSION,
             "version": env!("CARGO_PKG_VERSION"),
@@ -124,8 +134,6 @@ fn execute(command: Command, sampler: &mut processes::Sampler) -> io::Result<Val
             "boot_id": boot_id()?,
             "capabilities": ["inspect", "rescan", "remove", "development", "memory", "processes"]
         })),
-        Command::Memory => Ok(json!(processes::memory()?)),
-        Command::Processes => Ok(json!(sampler.collect()?)),
         Command::Inspect { slot } => Ok(json!(disk::inspect(slot)?)),
         Command::Rescan {
             slot,
@@ -163,10 +171,14 @@ fn execute(command: Command, sampler: &mut processes::Sampler) -> io::Result<Val
             check_boot_id(&boot_id)?;
             development::stop(slot, &serial)
         }
-    }
+    }?;
+    Ok(ResponseBody::Json(result))
 }
 
-fn serve_connection(stream: &mut (impl Read + Write), sampler: &mut processes::Sampler) -> io::Result<()> {
+fn serve_connection(
+    stream: &mut (impl Read + Write),
+    sampler: &mut processes::Sampler,
+) -> io::Result<()> {
     // Each connection is a single bounded request/response exchange.
     let mut length = [0; 4];
     stream.read_exact(&mut length)?;
@@ -291,6 +303,29 @@ mod tests {
             stream.output.len() - 4
         );
         serde_json::from_slice(&stream.output[4..]).unwrap()
+    }
+
+    #[test]
+    fn metrics_responses_keep_the_wire_format() {
+        let memory = exchange(br#"{"id":"mem","command":{"type":"memory"}}"#);
+        assert_eq!(memory["id"], "mem");
+        assert_eq!(memory["ok"], true);
+        assert!(memory["result"]["total_bytes"].as_u64().unwrap() > 0);
+        assert!(memory["result"]["used_bytes"].is_u64());
+
+        let report = exchange(br#"{"id":"ps","command":{"type":"processes"}}"#);
+        assert_eq!(report["id"], "ps");
+        assert_eq!(report["ok"], true);
+        let result = &report["result"];
+        assert!(result["memory"]["total_bytes"].is_u64());
+        assert!(result["memory"]["used_bytes"].is_u64());
+        assert!(result["total"].as_u64().unwrap() > 0);
+        let process = &result["processes"][0];
+        assert!(process["pid"].is_u64());
+        assert!(process["name"].is_string());
+        assert!(process["state"].is_string());
+        assert!(process["cpu_percent"].is_null());
+        assert!(process["rss_bytes"].is_u64());
     }
 
     #[test]

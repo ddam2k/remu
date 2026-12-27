@@ -1,16 +1,23 @@
 use serde::Serialize;
-use std::{collections::HashMap, fs, io, time::Instant};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Read},
+    time::{Duration, Instant},
+};
 
 // Leave room for JSON escaping of the Linux task name in the bounded reply.
 const MAX_PROCESSES: usize = 4096;
+// The VMM and the process tab can request memory during the same polling cycle.
+const MEMORY_REUSE_WINDOW: Duration = Duration::from_secs(1);
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 pub(crate) struct Memory {
     total_bytes: u64,
     used_bytes: u64,
 }
 
-pub(crate) fn memory() -> io::Result<Memory> {
+fn read_memory() -> io::Result<Memory> {
     let contents = fs::read_to_string("/proc/meminfo")?;
     let bytes = |name: &str| {
         contents
@@ -53,6 +60,8 @@ pub(crate) struct Report {
 #[derive(Default)]
 pub(crate) struct Sampler {
     previous: Option<(Instant, HashMap<(u32, u64), u64>)>,
+    memory_sample: Option<(Instant, Memory)>,
+    stat_buffer: Vec<u8>,
 }
 
 fn stat(pid: u32, data: &[u8], page_size: u64) -> Option<(Process, u64, u64)> {
@@ -84,8 +93,19 @@ fn stat(pid: u32, data: &[u8], page_size: u64) -> Option<(Process, u64, u64)> {
 }
 
 impl Sampler {
+    pub(crate) fn memory(&mut self) -> io::Result<Memory> {
+        if let Some((at, memory)) = self.memory_sample
+            && at.elapsed() < MEMORY_REUSE_WINDOW
+        {
+            return Ok(memory);
+        }
+        let memory = read_memory()?;
+        self.memory_sample = Some((Instant::now(), memory));
+        Ok(memory)
+    }
+
     pub(crate) fn collect(&mut self) -> io::Result<Report> {
-        let memory = memory()?;
+        let memory = self.memory()?;
         let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if ticks <= 0 || page_size <= 0 {
@@ -103,10 +123,15 @@ impl Sampler {
                 continue;
             };
             // A process may exit while the directory is being enumerated.
-            let Ok(data) = fs::read(entry.path().join("stat")) else {
+            let Ok(mut file) = fs::File::open(entry.path().join("stat")) else {
                 continue;
             };
-            let Some((mut process, started, time)) = stat(pid, &data, page_size as u64) else {
+            self.stat_buffer.clear();
+            if file.read_to_end(&mut self.stat_buffer).is_err() {
+                continue;
+            }
+            let Some((mut process, started, time)) = stat(pid, &self.stat_buffer, page_size as u64)
+            else {
                 continue;
             };
             let key = (pid, started);
@@ -154,6 +179,18 @@ mod tests {
         assert_eq!(started, 19);
         assert_eq!(process.rss_bytes, 21 * 4096);
         assert!(stat(42, b"42 (vanished)", 4096).is_none());
+    }
+
+    #[test]
+    fn shares_recent_memory_and_refreshes_expired_samples() {
+        let mut sampler = Sampler::default();
+        sampler.memory().unwrap();
+        let (at, _) = sampler.memory_sample.unwrap();
+        sampler.collect().unwrap();
+        assert_eq!(sampler.memory_sample.unwrap().0, at);
+        sampler.memory_sample.as_mut().unwrap().0 = at - MEMORY_REUSE_WINDOW;
+        sampler.memory().unwrap();
+        assert!(sampler.memory_sample.unwrap().0 >= at);
     }
 
     #[test]

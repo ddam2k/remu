@@ -21,17 +21,21 @@ bash scripts/build-guest-agent.sh aarch64
 
 Agent는 현재 게스트 포트 4050에서 AF_VSOCK SOCK_STREAM을 수신하며, 호스트 CID 2의 연결만 받아들인다. 게스트 IP, TCP 포트, SSH 및 셸 실행기를 사용하지 않는다. 호스트의 로컬 remud 및 관리 소프트웨어가 신뢰되는 구성에서 사용하는 채널이다.
 
-각 연결에 요청/응답 한 개를 주고받는다. 양쪽 메시지는 4바이트 네트워크 바이트 순서의 길이와 UTF-8 JSON 본문으로 이루어진다. 본문 최대 크기는 16 KiB, 소켓 입출력 대기는 5초다. 요청 ID는 응답에 동일하게 포함된다.
+각 연결에 요청/응답 한 개를 주고받는다. 양쪽 메시지는 4바이트 네트워크 바이트 순서의 길이와 UTF-8 JSON 본문으로 이루어진다. 본문 최대 크기는 16 KiB이며 프로세스 목록 응답은 최대 1 MiB다. 소켓 입출력 대기는 5초다. 요청 ID는 응답에 동일하게 포함된다.
 
 | 명령 | 요청 정보 | 기능 |
 | --- | --- | --- |
 | hello | 없음 | 프로토콜 버전, 바이너리 버전, 아키텍처, 게스트 boot ID 및 기능 조회 |
+| memory | 없음 | 게스트 전체 메모리와 사용량 조회 |
+| processes | 없음 | 메모리 사용량과 프로세스별 CPU·RSS 조회 |
 | inspect | slot | 데이터 디스크 PCI 슬롯의 장치, serial, dev 번호 조회 |
 | rescan | slot, serial, boot_id | 지정 슬롯의 올바른 VirtIO 장치 인식 확인 |
 | remove | slot, serial, boot_id | 사용 중인 마운트·swap·block holder 확인, 배타적 장치 확인, flush 후 게스트 PCI 제거 |
 | development_start | slot, serial, boot_id, user, port | ext4 개발 디스크 확인·마운트 및 일반 사용자 code-server 실행 |
 | development_status | 없음 | 개발 세션 및 HTTP 준비 상태 조회 |
 | development_stop | slot, serial, boot_id | 개발 프로세스 종료 및 정상 언마운트 |
+
+메모리 조회와 프로세스 조회는 1초 미만의 메모리 측정값을 공유한다. 프로세스 목록과 CPU 사용률은 요청마다 새로 계산한다. VMM과 관리 화면의 조회 주기는 각각 3초다.
 
 요청 예시:
 
