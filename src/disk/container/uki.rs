@@ -80,10 +80,11 @@ pub(super) fn arm64_runtime(data: &[u8]) -> Result<Option<Runtime>> {
     };
     let command = std::str::from_utf8(section(".cmdline")?)?.trim_end_matches('\0');
     ensure!(!command.contains('\0') && command.len() <= 4096, "invalid UKI command line");
-    // The direct boot board supplies its own ttyS0 console instead of ttyAMA0.
+    // Direct boot supplies ttyS0 instead of ttyAMA0. Keep early kernel messages
+    // visible on older ARM KVM hosts, including random pool initialization.
     let args = command
         .split_whitespace()
-        .filter(|argument| !argument.starts_with("console="))
+        .filter(|argument| !argument.starts_with("console=") && *argument != "quiet")
         .collect::<Vec<_>>()
         .join(" ");
     Ok(Some(Runtime {
