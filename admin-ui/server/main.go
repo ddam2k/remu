@@ -994,7 +994,11 @@ func allowedRemu(method string, p []string) bool {
 		}
 		if len(p)==3 {
 			return (p[2]=="scale" && method=="PUT") || (p[2]=="revisions" && method=="GET") ||
-				((p[2]=="rollouts" || p[2]=="rollback") && method=="POST")
+				((p[2]=="rollouts" || p[2]=="rollback" || p[2]=="deployments") && method=="POST")
+		}
+		if p[2] == "deployments" {
+			return method == "GET" && validName(p[3]) &&
+				(len(p) == 4 || (len(p) == 6 && p[4] == "logs" && validName(p[5])))
 		}
 		return p[2]=="rollouts" && validName(p[3]) && ((len(p)==4 && method=="GET") ||
 			(len(p)==5 && p[4]=="retry" && method=="POST"))

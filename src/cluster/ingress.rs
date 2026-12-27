@@ -413,6 +413,20 @@ impl Drop for TrafficGuard {
 }
 
 impl Controller {
+    // A stopped controller cannot acknowledge later backend changes. Retire its
+    // records only after it has stopped accepting connections and publishing.
+    pub(super) async fn close_ingress(&self) -> Result<()> {
+        self.0.ingress.listeners.lock().await.running.clear();
+        let slot = self.db().await?;
+        slot.as_ref().unwrap().execute(
+            "WITH removed AS (
+                DELETE FROM remu_cluster_ingress_targets WHERE cluster=$1 AND controller=$2
+             ) DELETE FROM remu_cluster_ingress_load WHERE cluster=$1 AND controller=$2",
+            &[&self.0.name, &self.0.ingress.instance],
+        ).await?;
+        Ok(())
+    }
+
     pub(super) async fn reconcile_ingress_loop(self) {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

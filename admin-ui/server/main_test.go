@@ -495,6 +495,24 @@ func TestServiceGroupScaleProxy(t *testing.T) {
 	}
 }
 
+func TestDeploymentRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		method, path string
+		allowed bool
+	}{
+		{"POST", "service-groups/web/deployments", true},
+		{"GET", "service-groups/web/deployments/abc", true},
+		{"GET", "service-groups/web/deployments/abc/logs/vm-123", true},
+		{"POST", "service-groups/web/deployments/abc/logs/vm-123", false},
+		{"GET", "service-groups/web/deployments/abc/logs/..", false},
+		{"GET", "service-groups/web/deployments/abc/console/vm-123", false},
+	} {
+		if allowedRemu(tc.method, strings.Split(tc.path, "/")) != tc.allowed {
+			t.Errorf("%s %s expected allowed=%t", tc.method, tc.path, tc.allowed)
+		}
+	}
+}
+
 func TestHotplugDevelopmentProxy(t *testing.T) {
 	a, calls := testApp(t)
 	admin, csrf := loginTest(t, a, "admin", "admin-password-123")

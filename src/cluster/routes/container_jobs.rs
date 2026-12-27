@@ -22,6 +22,18 @@ pub(super) enum Spec {
         name: String,
         image: api::CreateDockerRaw,
     },
+    Deployment {
+        node: String,
+        name: String,
+        image: api::CreateDockerRaw,
+        expected_generation: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        readiness: Option<GroupReadiness>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        autostart: Option<api::Autostart>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container_env: Option<api::ContainerEnv>,
+    },
     Vm {
         node: String,
         name: String,
@@ -78,37 +90,57 @@ fn is_zero_vram(value: &u32) -> bool {
 impl Spec {
     fn fields(&self) -> (&str, &str, Option<&api::CreateDockerRaw>) {
         match self {
-            Self::Raw { node, name, image } => (node, name, Some(image)),
+            Self::Raw { node, name, image } | Self::Deployment { node, name, image, .. } => {
+                (node, name, Some(image))
+            }
             Self::Vm { node, name, image, .. } => (node, name, image.as_ref()),
         }
     }
     fn version_id(&self) -> Option<&str> {
         match self {
             Self::Vm { image_version_id, .. } => image_version_id.as_deref(),
-            Self::Raw { .. } => None,
+            Self::Raw { .. } | Self::Deployment { .. } => None,
         }
     }
     fn kind(&self) -> &str {
-        if matches!(self, Self::Raw { .. }) {
-            "raw"
-        } else {
-            "vm"
+        match self {
+            Self::Raw { .. } => "raw",
+            Self::Vm { .. } => "vm",
+            Self::Deployment { .. } => "deployment",
         }
     }
     fn validate(&self, architecture: api::DockerArchitecture) -> Http<()> {
         let (node, name, image) = self.fields();
-        let name_valid = if self.kind() == "raw" {
-            super::valid_name(name) && !crate::disk::container::is_base(name)
-        } else {
-            !name.is_empty()
+        let name_valid = match self {
+            Self::Raw { .. } => super::valid_name(name) && !crate::disk::container::is_base(name),
+            Self::Deployment { .. } => super::valid_name(name),
+            Self::Vm { .. } => !name.is_empty()
                 && name.trim() == name
                 && name.len() <= 100
-                && !name.chars().any(char::is_control)
+                && !name.chars().any(char::is_control),
         };
         if !super::valid_name(node) || !name_valid
             || image.is_some() == self.version_id().is_some()
             || image.is_some_and(|image| !image.valid() || image.version.is_some()) {
             return Err(bad("invalid name, node, image, disk size or environment"));
+        }
+        if let Self::Deployment { readiness, autostart, container_env, .. } = self {
+            if architecture != api::DockerArchitecture::Amd64
+                || readiness.as_ref().is_some_and(|probe| {
+                    probe.kind != "http_get" || probe.port == 0 || !api::valid_health_path(&probe.path)
+                })
+            {
+                return Err(bad("deployments require amd64 and HTTP readiness"));
+            }
+            if let Some(autostart) = autostart {
+                autostart.validate().map_err(|e| bad(e.to_string()))?;
+                if !autostart.container {
+                    return Err(bad("container autostart required"));
+                }
+            }
+            if let Some(env) = container_env {
+                env.validate().map_err(|e| bad(e.to_string()))?;
+            }
         }
         if let Self::Vm {
             cpus,
@@ -252,6 +284,8 @@ mod tests {
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Resources {
     raw: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rollout_id: Option<String>,
     volume: Option<Value>,
     vm: Option<Value>,
     forwards: Vec<Value>,
@@ -298,6 +332,11 @@ impl Job {
             value["image_version_id"] = json!(version.image_version_id);
             value["resolved_image"] = json!(version.resolved_image);
         }
+        if self.spec.kind() == "deployment" {
+            value["deployment_id"] = json!(self.id);
+            value["rollout_id"] = json!(self.resources.rollout_id);
+            value["group_id"] = json!(self.group);
+        }
         value
     }
     fn visible(&self, ctx: &access::Context) -> bool {
@@ -312,6 +351,17 @@ impl Job {
     fn generated(&self, suffix: &str) -> String {
         format!("ct-{}-{suffix}", self.id)
     }
+    fn accepted(&self, requested: &Job) -> Http<Response> {
+        if self.actor != requested.actor
+            || self.group != requested.group
+            || self.visibility != requested.visibility
+            || serde_json::to_value(&self.spec).map_err(internal)?
+                != serde_json::to_value(&requested.spec).map_err(internal)?
+        {
+            return Err(conflict("job idempotency key already used"));
+        }
+        Ok((StatusCode::ACCEPTED, Json(self.summary())).into_response())
+    }
 }
 async fn save(controller: &Controller, job: &Job) -> Http<()> {
     let slot = controller.db().await.map_err(internal)?;
@@ -319,7 +369,7 @@ async fn save(controller: &Controller, job: &Job) -> Http<()> {
         &[&controller.0.name,&job.id,&job.state,&serde_json::to_value(job).map_err(internal)?]).await.map_err(internal)?;
     Ok(())
 }
-async fn load(controller: &Controller, id: &str) -> Http<Job> {
+async fn find_job(controller: &Controller, id: &str) -> Http<Option<Job>> {
     let slot = controller.db().await.map_err(internal)?;
     let row = slot
         .as_ref()
@@ -329,9 +379,11 @@ async fn load(controller: &Controller, id: &str) -> Http<Job> {
             &[&controller.0.name, &id],
         )
         .await
-        .map_err(internal)?
-        .ok_or_else(|| missing("container job not found"))?;
-    serde_json::from_value(row.get(0)).map_err(internal)
+        .map_err(internal)?;
+    row.map(|row| serde_json::from_value(row.get(0)).map_err(internal)).transpose()
+}
+async fn load(controller: &Controller, id: &str) -> Http<Job> {
+    find_job(controller, id).await?.ok_or_else(|| missing("container job not found"))
 }
 pub(super) async fn submit(
     State(controller): State<Controller>,
@@ -341,6 +393,15 @@ pub(super) async fn submit(
     auth(&controller, &headers)?;
     let ctx = access::current().ok_or_else(|| bad("missing access context"))?;
     access::validate_container_job(&controller, &ctx, spec.fields().0).await?;
+    if let Spec::Deployment { name, .. } = &spec {
+        if !headers.contains_key("idempotency-key") {
+            return Err(bad("deployment requires Idempotency-Key"));
+        }
+        let group = access::check_resource(&controller, "service_group", name, "manage").await?;
+        if let Some(group) = group && ctx.group.as_deref() != Some(group.group.as_str()) {
+            return Err(conflict("select the service owner group"));
+        }
+    }
     let version = if let Some(id) = spec.version_id() {
         Some(image_versions::for_use(&controller, &ctx, id).await?.version)
     } else {
@@ -350,11 +411,6 @@ pub(super) async fn submit(
         .or_else(|| spec.fields().2.map(|image| image.architecture))
         .ok_or_else(|| bad("image or image_version_id required"))?;
     spec.validate(architecture)?;
-    if spec.kind() == "vm" {
-        container_node(&controller, spec.fields().0, architecture).await?;
-    } else {
-        raw_node(&controller, spec.fields().0).await?;
-    }
     let id = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
@@ -384,6 +440,30 @@ pub(super) async fn submit(
         deleted_by: None,
         cleaned: Vec::new(),
     };
+    if let Spec::Deployment { name, expected_generation, .. } = &job.spec {
+        // A replay can arrive after the policy generation advanced or the
+        // original image node went offline. Only new requests need preflight.
+        if let Some(stored) = find_job(&controller, &id).await? {
+            return stored.accepted(&job);
+        }
+        let slot = controller.read_db().await.map_err(internal)?;
+        let row = slot.client().query_opt(
+            "SELECT active_revision,policy_generation FROM remu_cluster_service_group
+             WHERE cluster=$1 AND name=$2 AND NOT deleting",
+            &[&controller.0.name, &name],
+        ).await.map_err(internal)?.ok_or_else(|| missing("service group not found"))?;
+        if row.get::<_, Option<i64>>(0).is_none() {
+            return Err(conflict("group has no verified image revision"));
+        }
+        if row.get::<_, i64>(1) != *expected_generation {
+            return Err(conflict("service_policy_changed"));
+        }
+    }
+    if job.spec.kind() == "vm" {
+        container_node(&controller, job.spec.fields().0, architecture).await?;
+    } else {
+        raw_node(&controller, job.spec.fields().0).await?;
+    }
     {
         let mut slot = controller.db().await.map_err(internal)?;
         let tx = slot.as_mut().unwrap().transaction().await.map_err(internal)?;
@@ -399,16 +479,7 @@ pub(super) async fn submit(
             &[&controller.0.name,&id,&job.actor,&job.state,&serde_json::to_value(&job).map_err(internal)?]).await.map_err(internal)?;
         tx.commit().await.map_err(internal)?;
     }
-    let stored = load(&controller, &id).await?;
-    if stored.actor != job.actor
-        || stored.group != job.group
-        || stored.visibility != job.visibility
-        || serde_json::to_value(&stored.spec).map_err(internal)?
-            != serde_json::to_value(&job.spec).map_err(internal)?
-    {
-        return Err(conflict("job idempotency key already used"));
-    }
-    Ok((StatusCode::ACCEPTED, Json(stored.summary())).into_response())
+    load(&controller, &id).await?.accepted(&job)
 }
 pub(super) async fn list(
     State(controller): State<Controller>,
@@ -439,6 +510,89 @@ pub(super) async fn show(
     }
     Ok(Json(job.summary()))
 }
+pub(super) async fn deploy(
+    state: State<Controller>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(mut body): Json<Value>,
+) -> Http<Response> {
+    if !body.is_object() || body.get("kind").is_some() || body.get("name").is_some() {
+        return Err(bad("expected deployment settings for the named service group"));
+    }
+    body["kind"] = json!("deployment");
+    body["name"] = json!(name);
+    let spec = serde_json::from_value(body).map_err(|e| bad(e.to_string()))?;
+    submit(state, headers, Json(spec)).await
+}
+
+async fn deployment_job(controller: &Controller, group: &str, id: &str) -> Http<Job> {
+    access::check_resource(controller, "service_group", group, "view").await?;
+    let job = load(controller, id).await?;
+    if job.spec.kind() != "deployment" || job.spec.fields().1 != group
+        || !access::current().is_some_and(|ctx| job.visible(&ctx))
+    {
+        return Err(missing("deployment not found"));
+    }
+    Ok(job)
+}
+
+pub(super) async fn deployment(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path((group, id)): Path<(String, String)>,
+) -> Http<Json<Value>> {
+    auth(&controller, &headers)?;
+    let job = deployment_job(&controller, &group, &id).await?;
+    let mut status = job.summary();
+    status["members"] = json!([]);
+    if let Some(rollout_id) = &job.resources.rollout_id {
+        let Json(rollout) = rollouts::show(
+            State(controller.clone()), headers.clone(), Path((group.clone(), rollout_id.clone())),
+        ).await?;
+        let Json(service) = service_group_show(State(controller), headers, Path(group)).await?;
+        let target = rollout["target_revision"].as_i64();
+        let members: Vec<_> = service.members.into_iter()
+            .filter(|member| member.revision == target)
+            .collect();
+        status["members"] = json!(members);
+        if job.state == "running" {
+            status["phase"] = rollout["phase"].clone();
+            if !rollout["error"].is_null() {
+                status["error"] = rollout["error"].clone();
+            }
+        }
+        status["rollout"] = rollout;
+    }
+    Ok(Json(status))
+}
+
+pub(super) async fn deployment_log(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path((group, id, vm)): Path<(String, String, String)>,
+    Query(query): Query<api::ConsoleRead>,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    let job = deployment_job(&controller, &group, &id).await?;
+    let rollout = job.resources.rollout_id.ok_or_else(|| missing("no deployed replicas yet"))?;
+    let member = {
+        let slot = controller.read_db().await.map_err(internal)?;
+        slot.client().query_opt(
+            "SELECT 1 FROM remu_cluster_service_member m
+             JOIN remu_cluster_service_rollout r ON r.cluster=m.cluster AND r.group_name=m.group_name
+             WHERE m.cluster=$1 AND m.group_name=$2 AND r.rollout_id=$3
+               AND m.vm_id=$4 AND m.revision=r.target_revision",
+            &[&controller.0.name, &group, &rollout, &vm],
+        ).await.map_err(internal)?
+    };
+    if member.is_none() {
+        return Err(missing("replica not found for this deployment"));
+    }
+    access::check_resource(&controller, "vm", &vm, "use").await?;
+    proxy(&controller, &vm, Method::GET, &format!("console?offset={}&port=1", query.offset),
+        Bytes::new(), true).await
+}
+
 async fn container_node(
     controller: &Controller,
     node: &str,
@@ -663,7 +817,9 @@ async fn call(
                 .header(access::GROUP_HEADER, group)
                 .header(access::VISIBILITY_HEADER, &job.visibility);
         }
-        if !key.is_empty() {
+        if key == "rollout" {
+            req = req.header("idempotency-key", &job.id);
+        } else if !key.is_empty() {
             req = req.header("idempotency-key", format!("{}-{key}", job.id));
         }
         req = req.header("x-remu-target-node", job.spec.fields().0);
@@ -750,7 +906,7 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
                 }
             }
         }
-        let name = if spec.kind() == "vm" {
+        let name = if spec.kind() != "raw" {
             job.generated("root")
         } else {
             name.into()
@@ -802,11 +958,31 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
         volume,
         ..
     } = spec else {
-        if let (Some(version), Some(raw)) = (&job.version, &job.resources.raw) {
+        if job.phase != "rollout" && let (Some(version), Some(raw)) = (&job.version, &job.resources.raw) {
             let version = version.clone();
             let raw = raw.clone();
             phase(controller, job, "verify").await?;
             image_versions::prepare(controller, node, &version, &raw).await?;
+        }
+        if let Spec::Deployment { name, expected_generation, readiness, autostart, container_env, .. } = spec {
+            let mut request = json!({
+                "expected_generation":expected_generation,
+                "image_version_id":job.version.as_ref().ok_or_else(|| internal("missing prepared image"))?.image_version_id
+            });
+            if let Some(probe) = readiness {
+                request["readiness"] = json!(probe);
+            }
+            if let Some(command) = autostart {
+                request["autostart"] = json!(command);
+            }
+            if let Some(env) = container_env {
+                request["container_env"] = json!(env);
+            }
+            phase(controller, job, "rollout").await?;
+            let result = call(controller, job, false, Method::POST,
+                &format!("/v1/service-groups/{name}/rollouts"), request, "rollout").await?;
+            job.resources.rollout_id = Some(result["rollout_id"].as_str()
+                .ok_or_else(|| unavailable("rollout ID missing"))?.to_owned());
         }
         return Ok(());
     };
@@ -1103,12 +1279,28 @@ async fn run(controller: &Controller, id: &str) -> Http<()> {
         save(controller, &job).await?;
     }
     let cleaning = job.is_cleaning();
-    let result = if cleaning {
+    let tracking = job.resources.rollout_id.is_some();
+    let result = if let Some(rollout) = &job.resources.rollout_id {
+        let name = job.spec.fields().1;
+        let state = call(controller, &job, false, Method::GET,
+            &format!("/v1/service-groups/{name}/rollouts/{rollout}"), Value::Null, "").await;
+        match state {
+            Ok(state) if state["phase"] == "complete" => Ok(()),
+            Ok(state) if state["phase"] == "superseded" => Err(conflict("deployment was rolled back")),
+            Ok(state) => {
+                job.error = state["error"].as_str().map(str::to_owned);
+                return save(controller, &job).await;
+            }
+            Err(e) => Err(e),
+        }
+    } else if cleaning {
         cleanup(controller, &mut job).await
     } else {
         create(controller, &mut job).await
     };
     match result {
+        // Persist the handoff before polling the rollout on the next pass.
+        Ok(()) if !tracking && job.resources.rollout_id.is_some() => {}
         Ok(()) => {
             job.state = match job.state.as_str() {
                 "deleting" => "deleted",
@@ -1138,6 +1330,8 @@ async fn run(controller: &Controller, id: &str) -> Http<()> {
                 } else {
                     "delete_failed"
                 }
+            } else if job.resources.rollout_id.is_some() {
+                "failed"
             } else if job.spec.kind() == "vm" || job.resources.raw.is_some() {
                 "rollback"
             } else {

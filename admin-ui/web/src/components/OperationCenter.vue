@@ -42,7 +42,8 @@ const records=computed(()=>{
   for(const item of containerJobs.value.filter(sameGroup)) {
     const details = [item.error || containerJobText(item), item.resolved_image?.reference,
       ...(item.retained || []).map(reason => '보존 · ' + reason)].filter(Boolean)
-    const link = item.vm_id ? vmLink(item.vm_id,'overview') : {path:'/storage',query:{kind:'raw',node:item.node}}
+    const link = item.kind === 'deployment' ? '/service-groups/' + encodeURIComponent(item.name)
+      : item.vm_id ? vmLink(item.vm_id,'overview') : {path:'/storage',query:{kind:'raw',node:item.node}}
     const status = !containerJobTerminal(item) ? 'pending' : ['failed','delete_failed'].includes(item.state) ? 'failed' : 'complete'
     add('container:'+item.id,'컨테이너',item,status,details.join(' / '),link,item.vm_id)
   }

@@ -695,7 +695,7 @@ pub async fn serve(
         "remud cluster listening at http://{}",
         listener.local_addr()?
     );
-    let result = axum::serve(listener, routes::router(controller))
+    let result = axum::serve(listener, routes::router(controller.clone()))
         .with_graceful_shutdown(async {
             let mut term =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -712,6 +712,9 @@ pub async fn serve(
     traffic.abort();
     notifications.abort();
     access_operations.abort();
+    let _ = ingress.await;
+    let _ = traffic.await;
+    controller.close_ingress().await?;
     result?;
     Ok(())
 }

@@ -228,6 +228,21 @@ enum ServiceGroupCommand {
         replicas: u16,
     },
     Revisions { name: String },
+    Deploy {
+        name: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        request_id: String,
+    },
+    DeploymentStatus { name: String, id: String },
+    DeploymentLog {
+        name: String,
+        id: String,
+        vm: String,
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+    },
     Rollout { name: String, image_version_id: String, #[arg(long)] request_id: Option<String> },
     RolloutStatus { name: String, id: String },
     Retry { name: String, id: String, #[arg(long)] request_id: Option<String> },
@@ -889,6 +904,30 @@ impl Client {
             ServiceGroupCommand::Revisions { name } => {
                 let revisions: serde_json::Value = self.get(&format!("{}/revisions", named_resource(PATH,&name)?))?;
                 println!("{}",serde_json::to_string_pretty(&revisions)?);
+            }
+            ServiceGroupCommand::Deploy { name, file, request_id } => {
+                let path = named_resource(PATH, &name)?;
+                let body: serde_json::Value = serde_json::from_slice(&fs::read(file)?)?;
+                let response = self.agent.post(format!("{}{path}/deployments", self.url))
+                    .header("Authorization", format!("Bearer {}", self.token))
+                    .header("Idempotency-Key", &request_id)
+                    .send_json(body)?;
+                let result: serde_json::Value = checked(response)?.body_mut().read_json()?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+            ServiceGroupCommand::DeploymentStatus { name, id } => {
+                let path = format!("{}/deployments", named_resource(PATH, &name)?);
+                let result: serde_json::Value = self.get(&named_resource(&path, &id)?)?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+            ServiceGroupCommand::DeploymentLog { name, id, vm, offset } => {
+                let path = format!("{}/deployments", named_resource(PATH, &name)?);
+                let deployment = named_resource(&path, &id)?;
+                let log = named_resource(&format!("{deployment}/logs"), &vm)?;
+                let response = self.agent.get(format!("{}{log}?offset={offset}", self.url))
+                    .header("Authorization", format!("Bearer {}", self.token))
+                    .call()?;
+                io::copy(&mut checked(response)?.body_mut().as_reader(), &mut io::stdout())?;
             }
             ServiceGroupCommand::RolloutStatus { name, id } => {
                 let path = format!("{}/rollouts", named_resource(PATH,&name)?);

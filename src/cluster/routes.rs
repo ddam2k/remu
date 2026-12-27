@@ -160,6 +160,9 @@ pub(super) fn router(controller: Controller) -> Router {
         .route("/v1/service-groups/{group}/rollouts/{id}", get(rollouts::show))
         .route("/v1/service-groups/{group}/rollouts/{id}/retry", axum::routing::post(rollouts::retry))
         .route("/v1/service-groups/{group}/rollback", axum::routing::post(rollouts::rollback))
+        .route("/v1/service-groups/{group}/deployments", axum::routing::post(container_jobs::deploy))
+        .route("/v1/service-groups/{group}/deployments/{id}", get(container_jobs::deployment))
+        .route("/v1/service-groups/{group}/deployments/{id}/logs/{vm}", get(container_jobs::deployment_log))
         .route(
             "/v1/storage/raw/{node}",
             get(raw_collection).post(raw_collection),

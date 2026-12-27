@@ -961,6 +961,35 @@ remu service-group rollback web 1
 
 OCI 서비스는 같은 그룹의 실행 대수가 적은 노드부터 배치한다. 배치 가능한 다른 노드가 있으면 부팅 원본의 사본도 전송한다. 원본 노드의 관측이 15초 넘게 끊기면 해당 복제본을 수신 대상에서 제외하고, 남은 노드에서 원본 크기와 SHA-256을 확인한 뒤 새 ID와 IP를 할당한다. 이전 VM의 예약은 실제 종료 확인까지 유지한다. 따라서 장애 시에도 새 복제본을 위한 추가 쿼터와 노드 자원이 필요하다.
 
+### CI에서 이미지 준비와 서비스 배포를 한 번에 요청하기
+
+이미지 버전으로 만든 기존 서비스 그룹의 `policy_generation`을 조회한 뒤 `POST /v1/service-groups/{name}/deployments`에 아래 JSON을 보낸다. `Idempotency-Key`에는 CI 실행마다 32자리 16진수 키를 지정한다. 그룹 권한을 사용하는 경우 서비스 소유 그룹을 선택하고 이미지 준비 노드에 대한 생성 권한과 서비스 관리 권한을 확보한다.
+
+```json
+{
+  "node": "node-a",
+  "expected_generation": 7,
+  "image": {
+    "image": "registry.example.com/team/web:v2",
+    "size_bytes": 4294967296,
+    "env": {"APP_ENV": "production"}
+  },
+  "readiness": {"type": "http_get", "port": 8080, "path": "/health"}
+}
+```
+
+요청에 `readiness`, `autostart`, `container_env`를 포함하면 새 리비전의 설정을 바꿀 수 있다. 생략한 항목은 현재 설정을 사용한다. 서버는 `202`와 `deployment_id`를 반환하고 이미지 digest 확정, RAW 가져오기, 부팅 원본 검증, 순차 교체를 차례로 실행한다. 같은 사용자가 같은 키와 본문을 다시 보내면 기존 배포를 반환한다. 같은 키를 다른 본문에 사용하면 `409`를 반환한다. 컨트롤러 재시작 후에는 저장된 이미지 버전과 순차 배포 ID를 사용해 이어간다.
+
+- `GET /v1/service-groups/{name}/deployments/{id}`에서 `state`, `phase`, `error`, `image_version_id`를 확인한다. 순차 교체가 시작되면 `rollout_id`, `rollout`의 단계 이력과 대상 리비전의 현재 `members`를 함께 반환한다.
+- `state`가 `complete`이면 배포가 끝났다. `failed`이면 `error`에서 실패 원인을 확인한다. `phase`가 `paused`이면 해당 `rollout_id`의 재시도 또는 롤백 API를 사용한다.
+- `GET /v1/service-groups/{name}/deployments/{id}/logs/{vm_id}?offset=0`은 현재 대상 복제본의 두 번째 직렬 포트 로그를 반환한다. VM 사용 권한이 필요하다. 다음 조회에는 응답의 `X-Remu-Console-Offset` 값을 사용한다. 로그 보존 범위는 VM의 콘솔 버퍼와 같다.
+
+```sh
+remu service-group deploy web --file deployment.json --request-id 0123456789abcdef0123456789abcdef
+remu service-group deployment-status web DEPLOYMENT_ID
+remu service-group deployment-log web DEPLOYMENT_ID VM_ID
+```
+
 ### 기존 VM 연결
 
 `POST /v1/service-groups`에서 `vm_ids`로 기존 VM을 1~128대까지 지정한다. 각 VM의 기본 LAN은 그룹의 오버레이 LAN과 같아야 한다. 이미 다른 그룹이 생성하고 관리하는 리플리카는 선택할 수 없다. 실행 중이고 헬스체크를 통과한 VM만 인그레스와 TCP 포워딩의 전달 대상이 된다.

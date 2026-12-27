@@ -165,7 +165,12 @@ async function logout() { try { await request('/auth/logout', { method: 'POST' }
             <section v-for="job in displayedContainerJobs" :key="job.id" class="panel storage-transfer" aria-label="컨테이너 작업 상태">
               <div class="storage-transfer-status"><strong>{{job.name}} · {{containerJobText(job)}}</strong><small>{{job.node}}</small><small v-if="job.error" :class="containerJobTerminal(job)?'error-banner':'muted'">{{job.error}}</small><small v-for="item in job.retained" :key="item">보존: {{item}}</small></div>
               <div v-if="!containerJobTerminal(job)" class="storage-transfer-progress"><progress></progress></div>
-              <div class="actions storage-transfer-actions"><RouterLink v-if="job.state==='complete'&&job.vm_id" class="button small" :to="'/vms/'+job.vm_id">VM 보기</RouterLink><RouterLink v-if="job.kind==='raw'&&job.state==='complete'" class="button small" :to="{path:'/storage',query:{node:job.node,kind:'raw',resource:job.raw_name}}">RAW 스토리지</RouterLink><button v-if="containerJobTerminal(job)" class="button small" @click="dismissContainerJob(job)">닫기</button></div>
+              <div class="actions storage-transfer-actions">
+                <RouterLink v-if="job.kind==='deployment'" class="button small" :to="'/service-groups/'+encodeURIComponent(job.name)">서비스 그룹</RouterLink>
+                <RouterLink v-if="job.state==='complete'&&job.vm_id" class="button small" :to="'/vms/'+job.vm_id">VM 보기</RouterLink>
+                <RouterLink v-if="job.kind==='raw'&&job.state==='complete'" class="button small" :to="{path:'/storage',query:{node:job.node,kind:'raw',resource:job.raw_name}}">RAW 스토리지</RouterLink>
+                <button v-if="containerJobTerminal(job)" class="button small" @click="dismissContainerJob(job)">닫기</button>
+              </div>
             </section>
             <section v-if="isoUpload" class="panel storage-transfer" aria-label="ISO 업로드 상태">
               <div class="storage-transfer-status">

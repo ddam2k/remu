@@ -91,8 +91,32 @@ def run(args, directory):
             except OSError as error:
                 traffic.append(str(error))
 
+    node = None
+
+    def start_controller():
+        rig.process = subprocess.Popen([
+            args.bin / "remud", "--role", "controller", "--cluster", rig.cluster,
+            "--listen", rig.address.removeprefix("http://"), "--snapshots", rig.state / "controller",
+            "--token-file", rig.token,
+        ], cwd=rig.directory)
+        wait(lambda: rig.token.exists() and peer_available("127.0.0.1", int(rig.address.rsplit(":", 1)[1])),
+             "controller failed to start", 15)
+
     try:
-        rig.start_server()
+        if args.ci_only:
+            node_port = port()
+            node_token = rig.state / "node-api.token"
+            node = subprocess.Popen([
+                args.bin / "remud", "--role", "node", "--listen", f"127.0.0.1:{node_port}",
+                "--snapshots", rig.state, "--token-file", node_token,
+            ], cwd=rig.directory)
+            wait(lambda: node_token.exists() and peer_available("127.0.0.1", node_port),
+                 "node failed to start", 15)
+            start_controller()
+            call("POST", "nodes", {"name": "alpine", "url": f"http://127.0.0.1:{node_port}",
+                "underlay_ip": args.underlay_ip, "token": node_token.read_text().strip()}, 201)
+        else:
+            rig.start_server()
         if args.failover:
             peer = os.environ["REMU_TEST_PEER_IP"]
             class NodeProxy(socketserver.BaseRequestHandler):
@@ -113,9 +137,10 @@ def run(args, directory):
                 "underlay_ip":peer, "token":Path("/node-token").read_text().strip()},201)
             wait(lambda: all(n["network_ready"] and n["state"] == "ready" for n in call("GET","nodes")),
                  "peer network not ready", 60)
-        wait(lambda: call("GET", "nodes")[0]["network_ready"], "network not ready", 45)
+        wait(lambda: all(n["network_ready"] and n["state"] == "ready" for n in call("GET", "nodes")),
+             "network not ready", 45)
         first = prepare("one")
-        second = None if args.health_only or args.failover else prepare("two")
+        second = None if args.health_only or args.failover or args.ci_only else prepare("two")
         server = """#!/bin/sh
 if [ -f /tmp/hang ]; then sleep 5; exit 0; fi
 while IFS= read -r line; do
@@ -123,7 +148,7 @@ while IFS= read -r line; do
 done
 printf 'HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\n%s' "$VERSION"
 """
-        command = "printf %s " + shlex.quote(server) + " >/tmp/http; chmod +x /tmp/http; exec busybox nc -lk -p 8080 -e /tmp/http"
+        command = 'echo "VERSION=$VERSION"; printf %s ' + shlex.quote(server) + " >/tmp/http; chmod +x /tmp/http; exec busybox nc -lk -p 8080 -e /tmp/http"
         startup = {"enabled": True, "container": True, "entrypoint": ["/bin/sh", "-ec"],
                    "command": [command]}
         config = {"name": "web", "lan": "default", "guest_port": 8080, "cpus": 1,
@@ -150,6 +175,68 @@ printf 'HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\n%s' "$VERSION"
         thread = threading.Thread(target=measure, daemon=True)
         thread.start()
         print("PASS initial image service and reference protection", flush=True)
+        if args.ci_only:
+            endpoint = group + "/deployments"
+            key = uuid.uuid4().hex
+            body = {"node": "alpine", "expected_generation": status()["policy_generation"],
+                    "image": {"image": args.image, "size_bytes": 2 << 30, "env": {"VERSION": "two"}}}
+            call("POST", endpoint, body, 400)
+            call("POST", "service-groups/other/deployments", body, 404, uuid.uuid4().hex)
+            call("POST", endpoint, {**body, "expected_generation": -1}, 409, uuid.uuid4().hex)
+            settings = rig.directory / "deployment.json"
+            settings.write_text(json.dumps(body))
+            accepted = json.loads(rig.cli("service-group", "deploy", "web", "--file", settings,
+                                         "--request-id", key, capture_output=True).stdout)
+            expect(accepted["deployment_id"] == key, accepted)
+            expect(call("POST", endpoint, body, 202, key)["deployment_id"] == key, "duplicate deployment")
+            call("POST", endpoint, {**body, "expected_generation": 0}, 409, key)
+            path = endpoint + "/" + key
+            call("GET", "service-groups/other/deployments/" + key, status=404)
+            old_vm = status()["members"][0]["vm_id"]
+            call("GET", path + "/logs/" + old_vm, status=404)
+
+            def progress():
+                current = call("GET", path)
+                expect(current["state"] != "failed" and current["phase"] != "paused", current)
+                return current
+
+            wait(lambda: progress()["rollout_id"], "deployment did not reach rollout", 180)
+            before = progress()
+            expect(before["state"] == "running", before)
+            rig.stop_server()
+            start_controller()
+            expect(call("POST", endpoint, body, 202, key)["deployment_id"] == key, "deployment lost")
+            wait(lambda: progress()["state"] == "complete", "deployment did not resume", 180)
+            current = json.loads(rig.cli("service-group", "deployment-status", "web", key,
+                                         capture_output=True).stdout)
+            expect(current["rollout_id"] == before["rollout_id"] and
+                   current["image_version_id"] == before["image_version_id"], current)
+            expect(len(current["members"]) == 2 and all(m["ready"] for m in current["members"]), current)
+            expect(len(call("GET", group + "/revisions")) == 2, "duplicate revision")
+            expect(call("POST", endpoint, body, 202, key)["state"] == "complete", "completed deployment replay")
+            for member in current["members"]:
+                log = "/" + member["vm_id"]
+                text, offset = rig.call(log, resource="/v1/" + path + "/logs", raw=True)
+                expect("VERSION=two" in text, text[-500:])
+                output = rig.cli("service-group", "deployment-log", "web", key, member["vm_id"],
+                                 capture_output=True).stdout
+                expect(b"VERSION=two" in output, "CLI did not return the replica log")
+                tail, _ = rig.call(log + f"?offset={offset}", resource="/v1/" + path + "/logs", raw=True)
+                expect("VERSION=two" not in tail, "log offset ignored")
+            stop_traffic.set()
+            thread.join(6)
+            failures = sum(item not in ("one", "two") for item in traffic)
+            print(f"PASS deployment replay, controller restart and replica logs, {failures}/{len(traffic)} failed requests", flush=True)
+            failure_key = uuid.uuid4().hex
+            invalid = {**body, "expected_generation": status()["policy_generation"],
+                       "image": {**body["image"], "size_bytes": 512}}
+            call("POST", endpoint, invalid, 202, failure_key)
+            failure = endpoint + "/" + failure_key
+            wait(lambda: call("GET", failure)["state"] == "failed", "invalid deployment did not fail", 30)
+            expect(call("GET", failure)["error"], "deployment failure reason missing")
+            expect(len(call("GET", group + "/revisions")) == 2, "failed deployment created a revision")
+            print("PASS deployment error reporting", flush=True)
+            return
         if args.failover:
             members = status()["members"]
             expect({m["node"] for m in members} == {"alpine","peer"}, members)
@@ -226,11 +313,14 @@ printf 'HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\n%s' "$VERSION"
     finally:
         stop_traffic.set()
         rig.stop_server()
+        if node is not None:
+            node.terminate()
+            node.wait(30)
 
 
-def peer_available(peer):
+def peer_available(peer, service_port=18081):
     try:
-        with socket.create_connection((peer, 18081), timeout=1):
+        with socket.create_connection((peer, service_port), timeout=1):
             return True
     except OSError:
         return False
@@ -241,7 +331,9 @@ if __name__ == "__main__":
     parser.add_argument("--bin", type=Path, required=True)
     parser.add_argument("--container-base", type=Path, required=True)
     parser.add_argument("--image", default="alpine:3.21")
-    parser.add_argument("--health-only", action="store_true")
-    parser.add_argument("--failover", action="store_true", help="use an isolated peer and stop it on the STOP PEER signal")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--health-only", action="store_true")
+    mode.add_argument("--ci-only", action="store_true", help="restart a separate controller during a deployment")
+    mode.add_argument("--failover", action="store_true", help="use an isolated peer and stop it on the STOP PEER signal")
     with tempfile.TemporaryDirectory(prefix="remu-rollouts-") as directory:
         run(parser.parse_args(), directory)

@@ -3266,7 +3266,7 @@ fn resource_route(parts: &[&str]) -> Option<(&'static str, Option<String>, bool)
 
 fn action_for(kind: &str, parts: &[&str], method: &Method, nested: bool) -> Action {
     if kind == "service_group" && nested && method == Method::GET
-        && matches!(parts.get(2), Some(&"rollouts" | &"revisions")) {
+        && matches!(parts.get(2), Some(&"rollouts" | &"revisions" | &"deployments")) {
         return Action::View;
     }
     if kind == "vm" && nested {
@@ -3856,7 +3856,9 @@ async fn guard(
     {
         return Err(conflict("resource operation pending"));
     }
-    if kind=="service_group" && nested && matches!(parts.get(2),Some(&"rollouts" | &"revisions" | &"rollback")) {
+    if kind == "service_group" && nested
+        && matches!(parts.get(2), Some(&"rollouts" | &"revisions" | &"rollback" | &"deployments"))
+    {
         return Ok(next.run(request).await);
     }
     let _deletion = if method == Method::DELETE && !nested {

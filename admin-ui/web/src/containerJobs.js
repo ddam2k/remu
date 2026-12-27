@@ -50,6 +50,11 @@ export async function submitContainerJob(body, headers) {
   return job
 }
 export function containerJobText(job) {
+  if (job.kind === 'deployment') {
+    if (job.state === 'complete') return '서비스 배포 완료'
+    if (job.state === 'failed') return '서비스 배포 실패'
+    if (job.phase === 'rollout') return '서비스 복제본 교체 중'
+  }
   if (job.state === 'complete') return job.kind === 'raw' ? 'Docker RAW 가져오기 완료' : '컨테이너 VM 생성 완료'
   if (job.state === 'failed') return '생성 실패'
   if (job.state === 'deleted') return 'VM 및 미사용 리소스 삭제 완료'
