@@ -618,7 +618,7 @@ impl Controller {
         }
         let source = nodes
             .iter()
-            .find(|node| node.endpoint.name == config.source_node && node.ready_for_vms())
+            .find(|node| node.endpoint.name == config.source_node && node.ready_for_storage())
             .context("service group source node is unavailable")?;
         let allowed_nodes = {
             let slot = self.db().await?;

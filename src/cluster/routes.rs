@@ -973,9 +973,9 @@ async fn cephfs_proxy(
     let (nodes, _) = controller.inventory().await.map_err(internal)?;
     let mut candidates: Vec<_> = nodes
         .into_iter()
-        .filter(StoredNode::ready_for_vms)
+        .filter(StoredNode::ready_for_storage)
         .collect();
-    candidates.sort_by_key(|node| !node.container_vms());
+    candidates.sort_by_key(|node| (!node.vm_disabled(), !node.container_vms()));
     let mut ready = candidates.into_iter();
     let node = ready.next().ok_or_else(|| unavailable("no ready node"))?;
     let path = format!(
@@ -1107,7 +1107,9 @@ async fn iso_proxy(
     if method == Method::DELETE && tail.is_empty() {
         let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
         let selected = local
-            .or_else(|| nodes.iter().find(|entry| entry.fresh).map(|node| &node.endpoint))
+            .or_else(|| {
+                nodes.iter().find(|entry| entry.ready_for_storage()).map(|node| &node.endpoint)
+            })
             .ok_or_else(|| unavailable("ISO storage unavailable"))?;
         let item = controller
             .node_request(
@@ -4291,7 +4293,7 @@ async fn vm_start(
     if !request.source_node.is_empty() {
         let source = nodes
             .iter()
-            .find(|node| node.endpoint.name == request.source_node && node.ready_for_vms())
+            .find(|node| node.endpoint.name == request.source_node && node.ready_for_storage())
             .ok_or_else(|| conflict("boot source node is unavailable"))?
             .endpoint
             .clone();

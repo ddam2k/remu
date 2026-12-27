@@ -92,7 +92,7 @@ async function loadCreationNodes(){
     createQuota.value=quota
     createRbd.value=images.filter(item=>!groupAccess.enabled||item.group_use===true)
     if(!createRbd.value.some(item=>item.name===rbdCloneFrom.value))rbdCloneFrom.value=''
-    createNodes.value=list.filter(n=>n.placement_allowed!==false&&n.state==='ready'&&!n.network_only&&(!['overlay','docker'].includes(creation.value)||nodeArchitecture(n)==='x86_64'))
+    createNodes.value=list.filter(n=>n.placement_allowed!==false&&n.state==='ready'&&!n.network_only&&(!['overlay','docker'].includes(creation.value)||n.vm_disabled||nodeArchitecture(n)==='x86_64'))
     if(!createNodes.value.some(n=>n.name===createNode.value))createNode.value=createNodes.value.some(n=>n.name===node.value)?node.value:createNodes.value[0]?.name||''
     await loadCreationRaw()
   }catch(e){createError.value=e.message}
@@ -173,9 +173,9 @@ async function load(fresh = false) {
     remu('cluster/status', {inventory}).then(value=>{if(round===inventoryRound)status.value=value}),
     remu('nodes').then(value=>{
       if(round!==inventoryRound)return
-      nodes.value=value
+      nodes.value=value.filter(item=>!item.network_only)
       nodesReady.value=true
-      if (!value.some(item=>item.name===node.value)) node.value=value[0]?.name||''
+      if (!nodes.value.some(item=>item.name===node.value)) node.value=nodes.value[0]?.name||''
       if (!node.value) listReady.value.raw=true
     }).catch(e=>{if(round===inventoryRound){nodesReady.value=true;if(!node.value)listReady.value.raw=true}throw e}),
     loadStorageList('rbd', rbd, inventory),
@@ -414,7 +414,7 @@ function removeIso(item) {
     <div class="panel-head storage-panel-head">
       <div><div class="eyebrow">HOST STORAGE</div><h2>RAW 디스크 및 부팅 파일</h2></div>
       <div class="actions">
-        <label class="storage-node">노드<select v-model="node" :disabled="busy" @change="router.replace({query:{...route.query,node}})"><option v-for="n in nodes" :key="n.name" :value="n.name">{{ n.name }} · {{ architectureLabel(nodeArchitecture(n)) }} · {{ n.state }}</option></select></label>
+        <label class="storage-node">노드<select v-model="node" :disabled="busy" @change="router.replace({query:{...route.query,node}})"><option v-for="n in nodes" :key="n.name" :value="n.name">{{ n.name }} · {{ architectureLabel(nodeArchitecture(n)) }} · {{ n.state }}{{ n.vm_disabled ? ' · VM 실행 꺼짐' : '' }}</option></select></label>
         <template v-if="canEdit">
           <button class="button" type="button" :disabled="busy || !node" @click="openCreate('upload')">파일 업로드</button>
           <button v-if="qcow2Supported" class="button" type="button" :disabled="busy || !node || qcow2ImportBusy" @click="openCreate('qcow2')">QCOW2 가져오기</button>
@@ -424,6 +424,7 @@ function removeIso(item) {
         </template>
       </div>
     </div>
+    <p v-if="selectedStorageNode?.vm_disabled" class="storage-description">스토리지 여유 {{ gib(selectedStorageNode.storage_free_bytes) }} · 다른 노드의 VM에서 이 노드의 부팅 파일을 사용할 수 있습니다.</p>
     <p class="storage-description">RAW 디스크, 커널, initrd를 한 번에 업로드할 수 있습니다. 볼륨 안의 파일을 관리하려면 VM을 중지하거나 디스크를 분리하세요.</p>
     <p v-if="canEdit && node && !qcow2Supported" class="storage-description" role="status">
       <template v-if="qcow2CheckError">QCOW2 지원 여부를 확인할 수 없습니다. {{ qcow2CheckError }}</template>
@@ -444,7 +445,7 @@ function removeIso(item) {
               <template v-if="isRawDisk(item)">
               <button v-if="canResource(item,'manage')" class="button small"
                 :disabled="busy || volumeBusy(attachedVMs('raw', item.path))" @click="browse('raw', item)">파일 관리</button>
-              <RouterLink v-if="canResource(item,'use_resource')&&supportsArchitecture(item,'raw',nodeArchitecture(selectedStorageNode),selectedStorageNode)" class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node,rawOverlay:item.overlay_base?'1':undefined})">VM 부트로 사용</RouterLink>
+              <RouterLink v-if="canResource(item,'use_resource')&&(selectedStorageNode?.vm_disabled ? item.supported_architectures?.length : supportsArchitecture(item,'raw',nodeArchitecture(selectedStorageNode),selectedStorageNode))" class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node,rawArchitecture:item.supported_architectures?.[0],rawOverlay:item.overlay_base?'1':undefined})">VM 부트로 사용</RouterLink>
               <a v-if="qcow2Supported&&canResource(item,'manage')" class="button small" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
                 target="_blank" rel="noopener" title="VM에서 사용 중이지 않은 RAW 디스크를 다운로드합니다.">QCOW2 내보내기</a>
               <button v-if="canResource(item,'manage')" class="button small" :disabled="busy || Boolean(item.overlay_base && minimumResizeSize(item) > maxSizeGiB)" @click="beginResize('raw',item)">확장</button>

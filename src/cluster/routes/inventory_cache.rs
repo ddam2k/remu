@@ -120,7 +120,7 @@ async fn refresh(controller: &Controller, resource: &str) -> Http<()> {
             let requests =
                 nodes
                     .into_iter()
-                    .filter(StoredNode::ready_for_vms)
+                    .filter(StoredNode::ready_for_storage)
                     .map(|node| async move {
                         let name = &node.endpoint.name;
                         let reply = controller

@@ -128,8 +128,16 @@ impl StoredNode {
             .is_some_and(|sample| sample.container_vms)
     }
 
-    pub fn ready_for_vms(&self) -> bool {
+    pub fn vm_disabled(&self) -> bool {
+        self.network_only() || self.sample.as_ref().is_some_and(|sample| sample.vm_disabled)
+    }
+
+    pub fn ready_for_storage(&self) -> bool {
         self.fresh && !self.network_only()
+    }
+
+    pub fn ready_for_vms(&self) -> bool {
+        self.fresh && !self.vm_disabled()
     }
 
     fn from_row(row: Row, gpu_observation: Option<&GpuObservation>) -> Result<Self> {
@@ -216,7 +224,9 @@ impl StoredNode {
             ingress_bind_ip: self.ingress_bind_ip,
             network_ready: self.network_ready,
             network_only: self.network_only(),
-            container_vms: self.container_vms(),
+            vm_disabled: self.vm_disabled(),
+            storage_free_bytes: self.sample.as_ref().map_or(0, |sample| sample.disk_free_bytes),
+            container_vms: self.container_vms() && !self.vm_disabled(),
             state: if self.fresh {
                 "ready"
             } else if self.seen.is_some() {
@@ -1706,6 +1716,7 @@ mod tests {
                 instance: "instance".into(),
                 container_vms: true,
                 network_only: false,
+                vm_disabled: false,
                 total: Resources {
                     cpus: 8,
                     memory_mib: 16384,
@@ -1777,6 +1788,7 @@ mod tests {
                 instance: "instance".into(),
                 container_vms: true,
                 network_only: false,
+                vm_disabled: false,
                 total: Resources {
                     cpus: 4,
                     memory_mib: 4096,

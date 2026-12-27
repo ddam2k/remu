@@ -566,7 +566,7 @@ mod tests {
         let app = App(Arc::new(Inner {
             instance: "test".into(),
             token: "test".into(),
-            network_only: false,
+            mode: crate::server::NodeMode::Hosting,
             store: Store::new(state.path().to_owned()),
             iso_root: None,
             guests: Mutex::default(),

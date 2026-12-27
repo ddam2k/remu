@@ -25,7 +25,9 @@ def address():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--remud", default="target/debug/remud")
-    parser.add_argument("--controller-only", action="store_true")
+    roles = parser.add_mutually_exclusive_group()
+    roles.add_argument("--controller-only", action="store_true")
+    roles.add_argument("--disable-vm", action="store_true", help="exercise combined storage without KVM")
     parser.add_argument("--kernel", type=pathlib.Path, help="Linux bzImage for VM snapshot checks")
     parser.add_argument("--iso-root", type=pathlib.Path, help="shared disposable CephFS ISO mount")
     parser.add_argument("--psql", help="psql executable for simulating an interrupted durable response")
@@ -46,6 +48,8 @@ def main():
                    "--node-listen", node_listen, "--node-name", "group-node",
                    "--cluster", cluster,
                    "--token-file", str(token), "--ingress-bind", "127.0.0.1"] + (["--iso-root", str(args.iso_root)] if args.iso_root else [])
+        if args.disable_vm:
+            command.append("--disable-vm")
         daemon = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
         def call(method, path, body=None, actor=None, group=None, view=None, visibility=None, status=200, key=None):
@@ -219,6 +223,19 @@ def main():
                 call("PUT", f"groups/{a}/quota", {**limits, "disk_bytes": 4 << 30}, actor="admin")
                 request = {"name": "vm", "boot": {"disk": str(root / "guest.raw"), "create_disk_gib": 1,
                            "firmware": "uefi", "memory_mib": 256, "cpus": 1, "no_network": True}}
+                if args.disable_vm:
+                    node = call("GET", "nodes/group-node", actor="alice")
+                    assert node["vm_disabled"] and not node["network_only"] and not node["container_vms"]
+                    assert node["storage_free_bytes"] > 0 and not any(node["available"].values())
+                    call("POST", "vms", request, actor="alice", group=a, status=409)
+                    call("POST", "container-jobs", {
+                        "kind": "vm", "name": "container", "node": "group-node",
+                        "image": {"image": "ubuntu:24.04", "size_bytes": 1 << 30},
+                        "cpus": 1, "memory_mib": 512,
+                    }, actor="alice", group=a, status=409)
+                    assert not call("GET", "vms", actor="alice")
+                    print("PASS combined storage without local VM placement")
+                    return
                 if args.kernel:
                     kernel = call("POST", "resources/artifacts", {"name": "test-kernel", "node": "group-node",
                                   "path": str(args.kernel.resolve()), "size_bytes": args.kernel.stat().st_size,

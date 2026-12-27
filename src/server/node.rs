@@ -149,15 +149,22 @@ pub(super) async fn resources(
     headers: HeaderMap,
 ) -> Http<Json<NodeSample>> {
     app.auth(&headers)?;
-    if app.0.network_only {
+    if app.0.mode != super::NodeMode::Hosting {
+        let network_only = app.0.mode == super::NodeMode::NetworkOnly;
+        let (disk_bytes, disk_free_bytes) = if network_only {
+            (0, 0)
+        } else {
+            disk_space(&app.0.store.root).map_err(internal)?
+        };
         return Ok(Json(NodeSample {
             instance: app.0.instance.clone(),
             architecture: crate::api::Architecture::native(),
-            network_only: true,
+            network_only,
+            vm_disabled: true,
             container_vms: false,
-            total: Resources::default(),
+            total: Resources { disk_bytes, ..Resources::default() },
             memory_available_mib: 0,
-            disk_free_bytes: 0,
+            disk_free_bytes,
             guests: Vec::new(),
             dxg_proxy_available: false,
             gpu_proxy: None,
@@ -165,7 +172,7 @@ pub(super) async fn resources(
                 .into_iter()
                 .map(|mut device| {
                     device.available = false;
-                    device.reason = "VM hosting is disabled on this networkonly node".into();
+                    device.reason = "VM hosting is disabled on this node".into();
                     device
                 })
                 .collect(),
@@ -225,6 +232,7 @@ pub(super) async fn resources(
         instance: app.0.instance.clone(),
         architecture: crate::api::Architecture::native(),
         network_only: false,
+        vm_disabled: false,
         container_vms: cfg!(target_arch = "x86_64"),
         total,
         memory_available_mib: memory_mib("MemAvailable:").map_err(internal)?,

@@ -71,10 +71,18 @@ const BOOT_CONSOLE_QUIET: Duration = Duration::from_millis(750);
 
 #[derive(Clone)]
 struct App(Arc<Inner>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeMode {
+    Hosting,
+    Storage,
+    NetworkOnly,
+}
+
 struct Inner {
     instance: String,
     token: String,
-    network_only: bool,
+    mode: NodeMode,
     store: Store,
     iso_root: Option<PathBuf>,
     guests: Mutex<HashMap<String, Arc<Entry>>>,
@@ -300,7 +308,16 @@ pub async fn serve(
     kvm::open()?;
     #[cfg(target_arch = "aarch64")]
     arm64::available()?;
-    serve_node(listen, root, token, iso_root, false).await
+    serve_node(listen, root, token, iso_root, NodeMode::Hosting).await
+}
+
+pub async fn serve_without_vms(
+    listen: SocketAddr,
+    root: PathBuf,
+    token: Option<PathBuf>,
+    iso_root: Option<PathBuf>,
+) -> Result<()> {
+    serve_node(listen, root, token, iso_root, NodeMode::Storage).await
 }
 
 pub async fn serve_network_only(
@@ -317,7 +334,7 @@ pub async fn serve_network_only_with_iso(
     token: Option<PathBuf>,
     iso_root: Option<PathBuf>,
 ) -> Result<()> {
-    serve_node(listen, root, token, iso_root, true).await
+    serve_node(listen, root, token, iso_root, NodeMode::NetworkOnly).await
 }
 
 async fn serve_node(
@@ -325,7 +342,7 @@ async fn serve_node(
     root: PathBuf,
     token: Option<PathBuf>,
     iso_root: Option<PathBuf>,
-    network_only: bool,
+    mode: NodeMode,
 ) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()
@@ -343,7 +360,7 @@ async fn serve_node(
     let app = App(Arc::new(Inner {
         instance: api::random_id()?,
         token,
-        network_only,
+        mode,
         store: Store::new(root),
         iso_root,
         guests: Mutex::new(HashMap::new()),
@@ -364,12 +381,21 @@ async fn serve_node(
         .route("/v1/node/networks/remove", post(overlay::remove))
         .route("/v1/node/network-forwards/apply", post(forwards::apply))
         .route("/v1/node/network-forwards/delete", post(forwards::delete));
-    let router = if !network_only || app.0.iso_root.is_some() {
+    let router = if mode != NodeMode::NetworkOnly || app.0.iso_root.is_some() {
         router.merge(iso::routes())
     } else {
         router
     };
-    let router = if network_only {
+    let router = if mode != NodeMode::NetworkOnly {
+        router
+            .merge(artifacts::routes())
+            .merge(storage::routes())
+            .merge(snapshot_admin::routes())
+            .route("/v1/node/boot-profile", post(node::boot_profile))
+    } else {
+        router
+    };
+    let router = if mode != NodeMode::Hosting {
         router
             .route("/v1/vms", get(list).post(vm_disabled))
             .route("/v1/node/inspect", post(vm_disabled))
@@ -416,11 +442,7 @@ async fn serve_node(
 
 fn vm_routes() -> Router<App> {
     Router::new()
-        .merge(artifacts::routes())
-        .merge(storage::routes())
-        .merge(snapshot_admin::routes())
         .route("/v1/node/inspect", post(node::inspect))
-        .route("/v1/node/boot-profile", post(node::boot_profile))
         .route("/v1/node/vms/{vm}/tcp-probe", post(node::tcp_probe))
         .route("/v1/node/vms/{vm}/tcp/{port}", get(ingress::tunnel))
         .route("/v1/vms", get(list).post(create))
@@ -466,7 +488,7 @@ fn vm_routes() -> Router<App> {
 
 async fn vm_disabled(AxState(app): AxState<App>, headers: HeaderMap) -> Http<()> {
     app.auth(&headers)?;
-    Err(conflict("VM hosting is disabled on this networkonly node"))
+    Err(conflict("VM hosting is disabled on this node"))
 }
 
 pub fn token_at(path: &Path) -> Result<String> {
@@ -757,8 +779,8 @@ fn validate_host_boot(boot: &api::Boot) -> Result<()> {
 }
 
 fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>)> {
-    if app.0.network_only {
-        return Err(conflict("VM hosting is disabled on this networkonly node"));
+    if app.0.mode != NodeMode::Hosting {
+        return Err(conflict("VM hosting is disabled on this node"));
     }
     let id = id.to_owned();
     let config = request.boot.as_ref();

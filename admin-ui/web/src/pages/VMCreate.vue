@@ -50,8 +50,8 @@ const snapshotMemoryClone = ref(false)
 const cloneCount = ref(1)
 const ownerGroup = ref(groupAccess.selected), visibility = ref('private')
 const groupQuota=ref(null)
-const targetNodes=computed(()=>nodes.value.filter(node=>node.placement_allowed!==false&&node.state==='ready'&&!node.network_only&&nodeArchitecture(node)===architecture.value))
-const sourceNodes=computed(()=>nodes.value.filter(node=>nodeArchitecture(node)===architecture.value))
+const targetNodes=computed(()=>nodes.value.filter(node=>node.placement_allowed!==false&&node.state==='ready'&&!node.network_only&&!node.vm_disabled&&nodeArchitecture(node)===architecture.value))
+const sourceNodes=computed(()=>nodes.value.filter(node=>!node.network_only&&(node.vm_disabled||nodeArchitecture(node)===architecture.value)))
 const rawSourceNode=computed(()=>nodes.value.find(node=>node.name===(sourceNode.value||targetNode.value)))
 const compatibleRawChoices=computed(()=>rawChoices.value.filter(image=>isRawDisk(image)&&supportsArchitecture(image,'raw',architecture.value,rawSourceNode.value)))
 const compatibleRbd=computed(()=>rbdImages.value.filter(image=>supportsArchitecture(image,'rbd',architecture.value)))
@@ -400,10 +400,12 @@ onMounted(async()=>{try{
   await loadChoices()
   if(route.query.rawPath||route.query.kernel||route.query.initrd){
     const node=nodes.value.find(item=>item.name===route.query.rawNode)
-    architecture.value=nodeArchitecture(node)||'x86_64'
-    disk.value=String(route.query.rawPath||'');targetNode.value=String(route.query.rawNode||'')
+    architecture.value=architectures.includes(route.query.rawArchitecture) ? route.query.rawArchitecture : nodeArchitecture(node)||'x86_64'
+    await nextTick()
+    disk.value=String(route.query.rawPath||'')
+    if(node?.vm_disabled) sourceNode.value=node.name
+    else targetNode.value=String(route.query.rawNode||'')
     if(route.query.kernel||route.query.initrd){
-      await nextTick()
       kernel.value=String(route.query.kernel||'')
       initrd.value=String(route.query.initrd||'')
     }

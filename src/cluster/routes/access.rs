@@ -4569,6 +4569,8 @@ fn redact_node(value: &mut Value) {
                     | "status"
                     | "network_ready"
                     | "network_only"
+                    | "vm_disabled"
+                    | "storage_free_bytes"
                     | "container_vms"
                     | "gpu_devices"
                     | "dxg_proxy_available"

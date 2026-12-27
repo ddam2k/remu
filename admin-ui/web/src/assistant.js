@@ -92,7 +92,7 @@ async function creation(cmd) {
   if (!rbd) {
     if (!cmd.node) throw new Error('생성할 노드 이름을 입력하세요. 예를 들어 노드 host1에 RAW 디스크 data 20GB 생성')
     const node = findOne(await read('nodes'), cmd.node)
-    if (node.state !== 'ready' || node.placement_allowed === false || node.network_only) {
+    if (node.state !== 'ready' || node.placement_allowed === false || node.network_only || (vm && node.vm_disabled)) {
       throw new Error('자원을 배치할 수 있는 준비된 노드를 선택하세요.')
     }
     rows.push(['노드', node.name])

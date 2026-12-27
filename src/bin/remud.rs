@@ -38,6 +38,9 @@ struct Options {
     token_file: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "combined")]
     role: Role,
+    /// Retain controller, storage and networking services without hosting local VMs.
+    #[arg(long, conflicts_with = "networkonly")]
+    disable_vm: bool,
     #[arg(
         long,
         conflicts_with = "role",
@@ -78,6 +81,10 @@ async fn main() -> Result<()> {
     } else {
         options.role
     };
+    ensure!(
+        !options.disable_vm || matches!(role, Role::Combined),
+        "--disable-vm requires --role combined"
+    );
     let listen = options.listen.unwrap_or_else(|| {
         match role {
             Role::Node | Role::Networkonly => "0.0.0.0:8080",
@@ -159,6 +166,14 @@ async fn main() -> Result<()> {
     let node = async {
         if network_only {
             server::serve_network_only_with_iso(
+                node_listen,
+                options.snapshots,
+                Some(node_token),
+                options.iso_root,
+            )
+            .await
+        } else if options.disable_vm {
+            server::serve_without_vms(
                 node_listen,
                 options.snapshots,
                 Some(node_token),

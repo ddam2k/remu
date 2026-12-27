@@ -304,6 +304,8 @@ Content-Type: application/json
 
 클러스터의 모든 노드 상태를 이름순으로 조회한다.
 
+`vm_disabled`가 `true`인 노드는 VM 배치 대상에서 제외된다. `network_only`가 `false`이면 RAW와 부팅 파일 등 스토리지 API를 사용할 수 있다. `available`은 VM 배치 용량이고 `storage_free_bytes`는 노드 상태 디렉터리가 있는 파일시스템의 여유 공간이다.
+
 ```http
 GET /v1/nodes HTTP/1.1
 Host: 127.0.0.1:8080

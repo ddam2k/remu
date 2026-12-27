@@ -42,7 +42,7 @@ async function loadChoices() {
       group.value ? request('/groups/'+encodeURIComponent(group.value)+'/quota') : null
     ])
     if (current !== generation) return
-    nodes.value = n.filter(item => item.state==='ready' && item.container_vms===true && !item.network_only && item.placement_allowed!==false)
+    nodes.value = n.filter(item => item.state==='ready' && item.container_vms===true && !item.network_only && !item.vm_disabled && item.placement_allowed!==false)
     networks.value = l.filter(available); shares.value = s.filter(available); quota.value = q
     if (!nodes.value.some(item=>item.name===node.value)) node.value = nodes.value[0]?.name || ''
     if (!networks.value.some(item=>item.name===lan.value)) lan.value = networks.value.find(item=>item.name==='default')?.name || networks.value[0]?.name || ''

@@ -106,6 +106,10 @@ remud --role combined-networkonly --cluster lab --node-name relay \
 
 `combined-networkonly` 컨트롤러가 ISO 업로드를 직접 처리하려면 VM 노드와 같은 CephFS ISO 볼륨을 같은 경로에 마운트하고 `--iso-root /var/lib/remu/iso` 또는 `REMU_ISO_ROOT=/var/lib/remu/iso`를 설정합니다. 서비스 계정에 해당 디렉터리의 읽기·쓰기 권한이 필요합니다. 이 설정을 생략하면 컨트롤러는 ISO 요청을 VM 노드에 전달합니다.
 
+`remud --role combined --disable-vm`은 KVM 없이 컨트롤러, 네트워크 및 스토리지 API를 실행합니다. RAW, QCOW2, 부팅 파일, 이미지 가져오기, 공유 폴더와 스냅샷 관리를 지원합니다. 다른 노드의 VM을 관리하거나 이 노드의 부팅 파일을 다른 노드로 복사할 수 있습니다. 공유 ISO를 직접 처리하려면 위와 같이 CephFS와 `--iso-root`를 설정합니다.
+
+이 노드의 `vm_disabled`는 `true`, `network_only`는 `false`입니다. VM 배치 가능량은 0이며 실제 스토리지 여유 공간은 노드 상태의 `storage_free_bytes`에 표시됩니다. 기존 노드를 전환할 때는 노드 이름, URL, 토큰, 상태 디렉터리를 유지합니다.
+
 노드 등록 시 사설 `--underlay-ip`를 지정하면 기본망의 Linux 브리지와 VXLAN 장치, 피어별 전달 항목을 자동으로 설정합니다. 노드에는 `CAP_NET_ADMIN`, `ip`, `bridge`가 필요하며, 물리망에서는 피어 사이 UDP 4789가 통과해야 합니다. `remu network show default`에서 적용 세대와 오류를 확인할 수 있습니다. 적용에 실패하면 컨트롤러가 다시 시도합니다. underlay IP를 생략한 노드는 네트워크 없는 VM만 배치할 수 있습니다.
 
 새 클러스터의 기본 LAN MTU는 `--default-network-mtu`로 지정할 수 있습니다. 기본값은 1450이며 VXLAN MTU는 두 노드 underlay 인터페이스의 MTU에서 각각 50바이트를 뺀 값 이하여야 합니다. 클러스터 DHCP는 이 MTU를 옵션 26으로 전달합니다. 일부 게스트의 DHCP 스크립트는 옵션을 무시하므로 게스트에서 MTU가 실제 적용됐는지도 확인해야 합니다. `br_netfilter`와 호스트의 `FORWARD DROP` 정책을 함께 쓰면 브리지의 IPv4 패킷이 차단될 수 있습니다. 이 경우 [remu 인터페이스 전용 방화벽 규칙](docs/two-node-deployment.md)을 적용합니다.

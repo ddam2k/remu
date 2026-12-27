@@ -374,7 +374,7 @@ async fn container_node(controller: &Controller, node: &str) -> Http<Endpoint> {
     let (nodes, _) = controller.inventory().await.map_err(internal)?;
     if !nodes
         .iter()
-        .any(|n| n.endpoint.name == node && n.container_vms())
+        .any(|n| n.endpoint.name == node && n.ready_for_vms() && n.container_vms())
     {
         return Err(conflict("node does not support container VM creation"));
     }
@@ -395,7 +395,7 @@ pub(super) async fn image_settings(
     }
     controller
         .node_request(
-            container_node(&controller, &node).await?,
+            raw_node(&controller, &node).await?,
             Method::POST,
             "/v1/node/storage/docker-config".into(),
             Bytes::from(serde_json::to_vec(&body).map_err(internal)?),

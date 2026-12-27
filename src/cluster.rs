@@ -70,6 +70,8 @@ pub(crate) struct NodeSample {
     pub container_vms: bool,
     #[serde(default)]
     pub network_only: bool,
+    #[serde(default)]
+    pub vm_disabled: bool,
     pub total: Resources,
     pub memory_available_mib: u64,
     pub disk_free_bytes: u64,
@@ -281,6 +283,10 @@ pub struct NodeStatus {
     pub network_ready: bool,
     #[serde(default)]
     pub network_only: bool,
+    #[serde(default)]
+    pub vm_disabled: bool,
+    #[serde(default)]
+    pub storage_free_bytes: u64,
     pub state: String,
     pub total: Resources,
     pub allocated: Resources,
