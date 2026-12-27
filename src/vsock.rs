@@ -547,7 +547,7 @@ pub(crate) fn pci_config() -> Vec<u8> {
     config
 }
 
-pub(crate) fn request(cid: u32, command: serde_json::Value) -> Result<serde_json::Value> {
+fn connect(cid: u32) -> Result<File> {
     ensure!(cid >= 3 && cid != u32::MAX, "invalid guest CID");
     let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -586,18 +586,75 @@ pub(crate) fn request(cid: u32, command: serde_json::Value) -> Result<serde_json
     {
         return Err(io::Error::last_os_error()).context("connect guest agent");
     }
-    let mut stream = File::from(fd);
-    exchange(&mut stream, &crate::api::random_id()?, command)
+    Ok(File::from(fd))
+}
+
+pub(crate) fn request(cid: u32, command: serde_json::Value) -> Result<serde_json::Value> {
+    let mut stream = connect(cid)?;
+    let (value, _) = exchange(&mut stream, &crate::api::random_id()?, &command)?;
+    Ok(value)
+}
+
+/// Only read-only statistics may be replayed after a guest closes a connection.
+pub(crate) enum Metric {
+    Memory,
+    Processes,
+}
+
+#[derive(Default)]
+pub(crate) struct Metrics {
+    stream: Option<(u32, File)>,
+}
+
+impl Metrics {
+    pub(crate) fn request(&mut self, cid: u32, metric: Metric) -> Result<serde_json::Value> {
+        self.request_with(cid, metric, connect)
+    }
+
+    fn request_with(
+        &mut self,
+        cid: u32,
+        metric: Metric,
+        open: impl FnOnce(u32) -> Result<File>,
+    ) -> Result<serde_json::Value> {
+        let kind = match metric {
+            Metric::Memory => "memory",
+            Metric::Processes => "processes",
+        };
+        let command = serde_json::json!({"type":kind});
+        let id = crate::api::random_id()?;
+        let reused = if let Some((previous_cid, mut stream)) = self.stream.take()
+            && previous_cid == cid
+            && let Ok((result, keep_alive)) = exchange(&mut stream, &id, &command)
+        {
+            Some((stream, result, keep_alive))
+        } else {
+            None
+        };
+        let (stream, result, keep_alive) = if let Some(reused) = reused {
+            reused
+        } else {
+            let mut stream = open(cid)?;
+            let (result, keep_alive) = exchange(&mut stream, &id, &command)?;
+            (stream, result, keep_alive)
+        };
+        if keep_alive {
+            self.stream = Some((cid, stream));
+        }
+        Ok(result)
+    }
 }
 
 fn exchange(
     stream: &mut (impl Read + Write),
     id: &str,
-    command: serde_json::Value,
-) -> Result<serde_json::Value> {
-    let body = serde_json::to_vec(&serde_json::json!({"id":id,"command":command}))?;
-    ensure!(body.len() <= MAX_MESSAGE, "guest agent request too large");
-    stream.write_all(&(body.len() as u32).to_be_bytes())?;
+    command: &serde_json::Value,
+) -> Result<(serde_json::Value, bool)> {
+    let mut body = vec![0; 4];
+    serde_json::to_writer(&mut body, &serde_json::json!({"id":id,"command":command}))?;
+    let size = body.len() - 4;
+    ensure!(size <= MAX_MESSAGE, "guest agent request too large");
+    body[..4].copy_from_slice(&(size as u32).to_be_bytes());
     stream.write_all(&body)?;
     let mut length = [0; 4];
     stream.read_exact(&mut length)?;
@@ -613,10 +670,11 @@ fn exchange(
     );
     let mut response = vec![0; length];
     stream.read_exact(&mut response)?;
-    let response: serde_json::Value = serde_json::from_slice(&response)?;
+    let mut response: serde_json::Value = serde_json::from_slice(&response)?;
     ensure!(response["id"] == id, "guest agent response ID mismatch");
     ensure!(response["ok"] == true, "guest agent: {}", response["error"]);
-    Ok(response["result"].clone())
+    let keep_alive = response["keep_alive"] == true;
+    Ok((response["result"].take(), keep_alive))
 }
 
 #[cfg(test)]
@@ -629,6 +687,56 @@ mod tests {
         assert_eq!(config[0x34], 0x40);
         assert_eq!(config[0x75], 0);
         assert_eq!(ioctl_number(1, 0x60, 8), 0x4008af60);
+    }
+
+    #[test]
+    fn metrics_reuse_and_reconnect_with_legacy_fallback() -> Result<()> {
+        use std::os::unix::net::UnixStream;
+        fn peer(replies: &'static [bool]) -> Result<File> {
+            let (client, mut server) = UnixStream::pair()?;
+            std::thread::spawn(move || {
+                for &keep in replies {
+                    let mut length = [0; 4];
+                    server.read_exact(&mut length).unwrap();
+                    let mut body = vec![0; u32::from_be_bytes(length) as usize];
+                    server.read_exact(&mut body).unwrap();
+                    let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let mut reply = serde_json::json!({
+                        "id":req["id"],"ok":true,"result":req["command"]["type"]
+                    });
+                    if keep {
+                        reply["keep_alive"] = true.into();
+                    }
+                    let data = serde_json::to_vec(&reply).unwrap();
+                    server
+                        .write_all(&(data.len() as u32).to_be_bytes())
+                        .unwrap();
+                    server.write_all(&data).unwrap();
+                }
+            });
+            Ok(File::from(OwnedFd::from(client)))
+        }
+        let mut client = Metrics::default();
+        assert_eq!(
+            client.request_with(3, Metric::Memory, |_| peer(&[true, true]))?,
+            "memory"
+        );
+        assert_eq!(
+            client.request_with(3, Metric::Processes, |_| panic!(
+                "unexpected new connection"
+            ))?,
+            "processes"
+        );
+        // The previous peer closed its socket. A legacy agent omits keep_alive.
+        assert_eq!(
+            client.request_with(3, Metric::Memory, |_| peer(&[false]))?,
+            "memory"
+        );
+        assert!(client.stream.is_none());
+        client.request_with(3, Metric::Memory, |_| peer(&[true]))?;
+        client.request_with(4, Metric::Processes, |_| peer(&[true]))?;
+        assert_eq!(client.stream.as_ref().unwrap().0, 4);
+        Ok(())
     }
 
     #[test]
@@ -650,7 +758,14 @@ mod tests {
                 .unwrap();
             guest.write_all(&response).unwrap();
         });
-        assert!(exchange(&mut host, "request-id", serde_json::json!({"type":"hello"})).is_err());
+        assert!(
+            exchange(
+                &mut host,
+                "request-id",
+                &serde_json::json!({"type":"hello"})
+            )
+            .is_err()
+        );
         worker.join().unwrap();
         Ok(())
     }

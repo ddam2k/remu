@@ -9,6 +9,12 @@ const ANY_CID: u32 = u32::MAX;
 
 pub struct Listener(OwnedFd);
 
+pub enum Ready {
+    Listener,
+    Metrics,
+    Timer,
+}
+
 impl Listener {
     pub fn bind(port: u32) -> io::Result<Self> {
         let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
@@ -35,22 +41,35 @@ impl Listener {
         Ok(Self(fd))
     }
 
-    pub fn wait_until(&self, deadline: Instant) -> io::Result<bool> {
-        let mut listener = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
+    pub fn wait_until(&self, deadline: Instant, metrics: Option<&File>) -> io::Result<Ready> {
+        let mut sockets = [
+            libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: metrics.map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
         let timeout = deadline.saturating_duration_since(Instant::now());
         if timeout.is_zero() {
-            return Ok(false);
+            return Ok(Ready::Timer);
         }
         let millis = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
-        let ready = unsafe { libc::poll(&mut listener, 1, millis) };
+        let ready = unsafe { libc::poll(sockets.as_mut_ptr(), sockets.len() as _, millis) };
         if ready < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(ready > 0)
+        if sockets[0].revents != 0 {
+            return Ok(Ready::Listener);
+        }
+        if sockets[1].revents != 0 {
+            return Ok(Ready::Metrics);
+        }
+        Ok(Ready::Timer)
     }
 
     pub fn accept_host(&self) -> io::Result<File> {

@@ -100,6 +100,7 @@ struct Inner {
 }
 struct Entry {
     state: Mutex<EntryState>,
+    metrics: Mutex<crate::vsock::Metrics>,
     serial_ids: [String; 2],
     serial_changed: [watch::Sender<()>; 2],
     screen_watchers: AtomicUsize,
@@ -264,6 +265,9 @@ impl Entry {
         state.routed.clear();
         self.changed.notify_all();
         drop(state);
+        if let Ok(mut metrics) = self.metrics.try_lock() {
+            *metrics = Default::default();
+        }
         for changed in &self.serial_changed {
             changed.send_replace(());
         }
@@ -870,6 +874,7 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
         error: String::new(),
     };
     let entry = Arc::new(Entry {
+        metrics: Mutex::default(),
         serial_ids: [
             api::random_id().map_err(internal)?,
             api::random_id().map_err(internal)?,

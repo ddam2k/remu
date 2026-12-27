@@ -148,6 +148,24 @@ async fn command(cid: u32, request: serde_json::Value) -> Http<serde_json::Value
         .map_err(|error| conflict(&format!("{error:#}")))
 }
 
+async fn metrics(entry: &Arc<Entry>, cid: u32, kind: crate::vsock::Metric) -> Http<serde_json::Value> {
+    let entry = entry.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut client = entry.metrics.lock().unwrap();
+        if ready(&entry)? != cid {
+            return Err(conflict("VM restarted before metrics collection"));
+        }
+        let result = client.request(cid, kind).map_err(|error| conflict(&format!("{error:#}")))?;
+        if ready(&entry).ok() != Some(cid) {
+            *client = Default::default();
+            return Err(conflict("VM stopped or restarted during metrics collection"));
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(internal)?
+}
+
 async fn boot_id(cid: u32) -> Http<String> {
     let hello = command(cid, serde_json::json!({"type":"hello"})).await?;
     if hello["protocol"] != 1 {
@@ -198,7 +216,7 @@ pub(super) async fn processes(
     verify_instance(&app, &headers)?;
     let entry = app.guest(&headers, &vm)?;
     let cid = ready(&entry)?;
-    let reply = command(cid, serde_json::json!({"type":"processes"})).await?;
+    let reply = metrics(&entry, cid, crate::vsock::Metric::Processes).await?;
     let report: ProcessReport = serde_json::from_value(reply)
         .map_err(|_| conflict("invalid guest process report"))?;
     if !valid_memory(report.memory)
@@ -235,7 +253,7 @@ pub(super) async fn sample_memory(entry: std::sync::Weak<Entry>) {
             let Some(cid) = state.agent_cid else { continue };
             cid
         };
-        let Ok(reply) = command(cid, serde_json::json!({"type":"memory"})).await else { continue };
+        let Ok(reply) = metrics(&entry, cid, crate::vsock::Metric::Memory).await else { continue };
         let Ok(sample) = serde_json::from_value(reply) else { continue };
         let mut state = entry.state.lock().unwrap();
         if state.info.state == State::Running && state.agent_cid == Some(cid) && valid_memory(sample) {

@@ -9,11 +9,13 @@ mod vsock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
 
 const PORT: u32 = 4050;
 const MAX_MESSAGE: usize = 16 * 1024;
 const MAX_PROCESS_REPORT: usize = 1024 * 1024;
 const PROTOCOL_VERSION: u32 = 1;
+const METRICS_IDLE_LIMIT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +70,8 @@ enum ResponseBody<'a> {
 struct Response<'a> {
     id: String,
     ok: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    keep_alive: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<ResponseBody<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,6 +87,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn handle(request: Request, sampler: &mut processes::Sampler) -> Response<'_> {
+    let keep_alive = matches!(request.command, Command::Memory | Command::Processes);
     let result = if valid_id(&request.id) {
         execute(request.command, sampler)
     } else {
@@ -95,12 +100,14 @@ fn handle(request: Request, sampler: &mut processes::Sampler) -> Response<'_> {
         Ok(result) => Response {
             id: request.id,
             ok: true,
+            keep_alive,
             result: Some(result),
             error: None,
         },
         Err(error) => Response {
             id: request.id,
             ok: false,
+            keep_alive: false,
             result: None,
             error: Some(error.to_string()),
         },
@@ -178,8 +185,8 @@ fn execute(command: Command, sampler: &mut processes::Sampler) -> io::Result<Res
 fn serve_connection(
     stream: &mut (impl Read + Write),
     sampler: &mut processes::Sampler,
-) -> io::Result<()> {
-    // Each connection is a single bounded request/response exchange.
+) -> io::Result<bool> {
+    // Read one frame per wakeup so a persistent client cannot block controls.
     let mut length = [0; 4];
     stream.read_exact(&mut length)?;
     let length = u32::from_be_bytes(length) as usize;
@@ -202,20 +209,71 @@ fn serve_connection(
         Err(error) => Response {
             id: String::new(),
             ok: false,
+            keep_alive: false,
             result: None,
             error: Some(error.to_string()),
         },
     };
-    let bytes = serde_json::to_vec(&response)?;
-    if bytes.len() > limit {
+    let mut bytes = vec![0; 4];
+    serde_json::to_writer(&mut bytes, &response)?;
+    let length = bytes.len() - 4;
+    if length > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "response too large",
         ));
     }
-    stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    bytes[..4].copy_from_slice(&(length as u32).to_be_bytes());
     stream.write_all(&bytes)?;
-    stream.flush()
+    stream.flush()?;
+    Ok(response.keep_alive)
+}
+
+fn serve(listener: vsock::Listener) -> io::Result<()> {
+    let mut sampler = processes::Sampler::default();
+    let mut metrics: Option<(std::fs::File, Instant)> = None;
+    loop {
+        let mut deadline = sampler.next_refresh();
+        if let Some((_, expires)) = &metrics {
+            deadline = deadline.min(*expires);
+        }
+        let ready = listener.wait_until(deadline, metrics.as_ref().map(|(file, _)| file));
+        let mut connection = match ready {
+            Ok(vsock::Ready::Timer) => {
+                let now = Instant::now();
+                if metrics.as_ref().is_some_and(|(_, expires)| now >= *expires) {
+                    metrics = None;
+                }
+                if now >= sampler.next_refresh()
+                    && let Err(error) = sampler.refresh_due(now)
+                {
+                    eprintln!("guest agent process refresh: {error}");
+                }
+                continue;
+            }
+            Ok(vsock::Ready::Metrics) => metrics.take().unwrap().0,
+            Ok(vsock::Ready::Listener) => match listener.accept_host() {
+                Ok(file) => file,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        match serve_connection(&mut connection, &mut sampler) {
+            Ok(true) => metrics = Some((connection, Instant::now() + METRICS_IDLE_LIMIT)),
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) => eprintln!("guest agent request: {error}"),
+        }
+    }
 }
 
 fn run() -> io::Result<()> {
@@ -233,35 +291,8 @@ fn run() -> io::Result<()> {
                 ));
             }
             let listener = vsock::Listener::bind(PORT)?;
-            let mut sampler = processes::Sampler::default();
             eprintln!("remu-guest-agent listening on vsock port {PORT}");
-            loop {
-                match listener.wait_until(sampler.next_refresh()) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        if let Err(error) = sampler.refresh_due(std::time::Instant::now()) {
-                            eprintln!("guest agent process refresh: {error}");
-                        }
-                        continue;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                }
-                match listener.accept_host() {
-                    Ok(mut connection) => {
-                        if let Err(error) = serve_connection(&mut connection, &mut sampler) {
-                            eprintln!("guest agent request: {error}");
-                        }
-                    }
-                    Err(error)
-                        if error.kind() == io::ErrorKind::Interrupted
-                            || error.kind() == io::ErrorKind::PermissionDenied =>
-                    {
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+            serve(listener)
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -318,6 +349,32 @@ mod tests {
             stream.output.len() - 4
         );
         serde_json::from_slice(&stream.output[4..]).unwrap()
+    }
+
+    #[test]
+    fn statistics_keep_the_connection_open_but_control_requests_do_not() {
+        let mut input = Vec::new();
+        for kind in ["memory", "processes", "hello"] {
+            let frame = serde_json::to_vec(&json!({"id":kind,"command":{"type":kind}})).unwrap();
+            input.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+            input.extend_from_slice(&frame);
+        }
+        let mut stream = Stream {
+            input: io::Cursor::new(input),
+            output: Vec::new(),
+        };
+        let mut sampler = processes::Sampler::default();
+        for kind in ["memory", "processes", "hello"] {
+            let keep_alive = serve_connection(&mut stream, &mut sampler).unwrap();
+            let length = u32::from_be_bytes(stream.output[..4].try_into().unwrap()) as usize;
+            assert_eq!(stream.output.len(), length + 4);
+            let reply: Value = serde_json::from_slice(&stream.output[4..]).unwrap();
+            assert_eq!(reply["id"], kind);
+            assert_eq!(reply["ok"], true);
+            assert_eq!(keep_alive, kind != "hello");
+            assert_eq!(reply["keep_alive"] == true, keep_alive);
+            stream.output.clear();
+        }
     }
 
     #[test]
