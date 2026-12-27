@@ -8,6 +8,7 @@ const props = defineProps({
   dxgAvailable: Boolean,
   dxgProxy: Boolean,
   cudaProxy: Boolean,
+  cudaDevices: { type: Array, default: () => [] },
   dxgVramMaxMib: { type: Number, default: 0 },
   dxgVramFixedMib: { type: Number, default: 0 },
 })
@@ -29,10 +30,10 @@ function toggle(device, checked) {
 
 <template>
   <div>
-    <h3>물리 GPU 할당</h3>
+    <h3>{{dxgAvailable || dxgProxy ? 'GPU 할당' : '물리 GPU 할당'}}</h3>
     <p v-if="!node" class="muted">배치 노드를 먼저 선택하세요.</p>
-    <p v-else-if="!choices.length" class="muted">이 노드에서 감지된 PCI GPU가 없습니다.</p>
-    <div v-else class="checks">
+    <p v-else-if="!choices.length && !dxgAvailable && !dxgProxy" class="muted">이 노드에서 할당할 수 있는 GPU가 없습니다.</p>
+    <div v-else-if="choices.length" class="checks">
       <label v-for="device in choices" :key="device.address">
         <input type="checkbox" :checked="modelValue.includes(device.address)" :disabled="!selectable(device)"
           @change="toggle(device, $event.target.checked)">
@@ -48,6 +49,7 @@ function toggle(device, checked) {
         <input type="checkbox" :checked="dxgProxy" :disabled="!dxgProxy && (!dxgAvailable || modelValue.length > 0)"
           @change="emit('update:dxgProxy', $event.target.checked)">
         {{cudaProxy?'CUDA GPU 프록시':'WSL GPU-P (실험적 DXG 프록시)'}}
+        <span v-if="cudaProxy && cudaDevices.length"> · {{cudaDevices.map(gpu => gpu.name).join(', ')}}</span>
       </label>
     </div>
     <p v-if="dxgProxy&&cudaProxy" class="muted">CUDA GPU 프록시를 사용하려면 게스트에 REMu GPU 드라이버와 CUDA 호환 라이브러리가 필요합니다.</p>

@@ -3,6 +3,7 @@ import { architectureLabel, dockerArchitectures, nodeArchitecture } from '../arc
 import { computed, ref, watch } from 'vue'
 import { groupAccess, ownershipHeaders, remu, request } from '../api'
 import { submitContainerJob } from '../containerJobs'
+import { cudaDevices } from '../gpu'
 import AutostartFields from './AutostartFields.vue'
 import ContainerEnvironment from './ContainerEnvironment.vue'
 import QuotaSummary from './QuotaSummary.vue'
@@ -18,8 +19,10 @@ const targets = computed(() => nodes.value.filter(item => nodeArchitecture(item)
 const cpus = ref(2), memory = ref(1024), lan = ref(''), fileTransfer = ref(true)
 const gpuDevices = ref([])
 const dxgProxy = ref(false), dxgVramMaxMib = ref(0), dxgVramFixedMib = ref(0)
-const nodeGpus = computed(() => nodes.value.find(item => item.name === node.value)?.gpu_devices ?? [])
-const nodeDxg = computed(() => nodes.value.find(item => item.name === node.value)?.dxg_proxy_available === true)
+const selectedNode = computed(() => targets.value.find(item => item.name === node.value))
+const nodeGpus = computed(() => selectedNode.value?.gpu_devices?.filter(device => device.available) ?? [])
+const nodeDxg = computed(() => selectedNode.value?.dxg_proxy_available === true)
+const nodeCuda = computed(() => selectedNode.value?.gpu_proxy?.backend === 'cuda')
 watch(targets, list => {
   if (!list.some(item => item.name === node.value)) node.value = list[0]?.name || ''
 })
@@ -28,7 +31,7 @@ watch(architecture, () => {
   volume.value = 'none'
   if (arm64.value) cpus.value = Math.min(cpus.value, 8)
 })
-watch(node, () => { gpuDevices.value = []; dxgProxy.value = false })
+watch([node, architecture], () => { gpuDevices.value = []; dxgProxy.value = false })
 watch(dxgProxy, enabled => {
   if (!enabled) { dxgVramMaxMib.value = 0; dxgVramFixedMib.value = 0 }
 })
@@ -100,11 +103,13 @@ async function submit() {
     const body={kind:'vm',name:name.value,node:node.value,image:{image:image.value,architecture:architecture.value,size_bytes:Number(size.value)*gib},cpus:cpus.value,memory_mib:memory.value,file_transfer:fileTransfer.value,lan:lan.value,ports:ports.value}
     if (gpuDevices.value.length) body.gpu_devices = gpuDevices.value
     if (dxgProxy.value) {
-      if (!nodeDxg.value) throw new Error('선택한 노드에서 GPU-P를 사용할 수 없습니다.')
-      if (dxgVramMaxMib.value && dxgVramFixedMib.value > dxgVramMaxMib.value) throw new Error('고정 GPU VRAM은 최대 GPU VRAM을 초과할 수 없습니다.')
+      if (!nodeDxg.value) throw new Error('선택한 노드에서 GPU 프록시를 사용할 수 없습니다.')
       body.dxg_proxy = true
-      body.dxg_vram_max_mib = dxgVramMaxMib.value
-      body.dxg_vram_fixed_mib = dxgVramFixedMib.value
+      if (!nodeCuda.value) {
+        if (dxgVramMaxMib.value && dxgVramFixedMib.value > dxgVramMaxMib.value) throw new Error('고정 GPU VRAM은 최대 GPU VRAM을 초과할 수 없습니다.')
+        if (dxgVramMaxMib.value) body.dxg_vram_max_mib = dxgVramMaxMib.value
+        if (dxgVramFixedMib.value) body.dxg_vram_fixed_mib = dxgVramFixedMib.value
+      }
     }
     if(overrideEnv.value) {
       if(!arm64.value && loadedImage.value===image.value) body.env=env
@@ -169,7 +174,8 @@ defineExpose({open})
           <div class="field-grid"><label>vCPU<input v-model.number="cpus" type="number" min="1" :max="arm64 ? 8 : 16" required></label><label>메모리 (MiB)<input v-model.number="memory" type="number" min="256" max="65536" required></label></div>
           <label v-if="!arm64" class="inline-check"><input v-model="fileTransfer" type="checkbox"> 로컬 파일 전송 장치 (스냅샷 제한)</label>
           <GpuFields v-if="!arm64" v-model="gpuDevices" v-model:dxg-proxy="dxgProxy" v-model:dxg-vram-max-mib="dxgVramMaxMib"
-            v-model:dxg-vram-fixed-mib="dxgVramFixedMib" :dxg-available="nodeDxg" :devices="nodeGpus" :node="node" />
+            v-model:dxg-vram-fixed-mib="dxgVramFixedMib" :dxg-available="nodeDxg" :cuda-proxy="nodeCuda"
+            :cuda-devices="cudaDevices(selectedNode)" :devices="nodeGpus" :node="node" />
         </section>
         <section>
           <h3>네트워크 및 포트 포워딩</h3>
