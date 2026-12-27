@@ -481,6 +481,10 @@ impl Controller {
             tx.batch_execute("ALTER TABLE remu_cluster_vm ADD COLUMN IF NOT EXISTS container_runtime text[]").await?;
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(34)", &[]).await?;
         }
+        if version < 35 {
+            tx.batch_execute(include_str!("image_versions.sql")).await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(35)", &[]).await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],
@@ -1177,6 +1181,7 @@ impl Controller {
             },
             name: request.name.clone(),
             vm_type: request.vm_type,
+            image_version: request.image_version.clone(),
             file_transfer: request.boot.as_ref().is_some_and(|boot| boot.file_transfer),
             state: State::Starting,
             can_snapshot: false,

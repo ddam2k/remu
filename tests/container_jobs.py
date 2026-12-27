@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Exercise durable container creation and cleanup on a disposable KVM cluster."""
 import argparse
+import hashlib
+import http.server
+import io
 import json
 import re
 import tempfile
 import shlex
+import tarfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -13,6 +18,116 @@ from pathlib import Path
 from unittest.mock import patch
 
 from alpine import Rig, copy, expect, port, wait
+
+
+def check_pinned_image(call, job_done, rig, start_server):
+    """Move a tag after resolution and interrupt the first digest pull."""
+    objects = {}
+    def publish(data, media_type):
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        objects[digest] = (data, media_type)
+        return {"digest": digest, "size": len(data), "mediaType": media_type}
+
+    def manifest(arch, version):
+        config = json.dumps({"os": "linux", "architecture": arch,
+                             "config": {"Cmd": ["/app"], "Env": ["VERSION=" + version]}}).encode()
+        layer = io.BytesIO()
+        with tarfile.open(fileobj=layer, mode="w") as tar:
+            data = version.encode()
+            info = tarfile.TarInfo("app")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        body = {"schemaVersion": 2,
+                "config": publish(config, "application/vnd.oci.image.config.v1+json"),
+                "layers": [publish(layer.getvalue(), "application/vnd.oci.image.layer.v1.tar")]}
+        return publish(json.dumps(body).encode(), "application/vnd.oci.image.manifest.v1+json")
+
+    first = manifest("amd64", "A")
+    second = manifest("amd64", "B")
+    arm = manifest("arm64", "ARM")
+    index = publish(json.dumps({"schemaVersion": 2, "manifests": [
+        {**first, "platform": {"os": "linux", "architecture": "amd64"}},
+        {**arm, "platform": {"os": "linux", "architecture": "arm64"}}]}).encode(),
+        "application/vnd.oci.image.index.v1+json")
+    objects["latest"] = objects[index["digest"]]
+    objects["bad"] = objects[first["digest"]]
+    digest_requested = threading.Event()
+    resume = threading.Event()
+
+    class Registry(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            key = self.path.rsplit("/", 1)[-1]
+            if key == first["digest"] and digest_requested.is_set():
+                if not resume.wait(30):
+                    self.send_error(503)
+                    return
+            if key not in objects:
+                self.send_error(404)
+                return
+            data, media_type = objects[key]
+            self.send_response(200)
+            self.send_header("Content-Type", media_type)
+            self.send_header("Content-Length", str(len(data)))
+            if key == "bad":
+                self.send_header("Docker-Content-Digest", second["digest"])
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except BrokenPipeError:
+                pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Registry) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            repo = f"127.0.0.1:{server.server_port}/team/app"
+            image = {"image": repo + ":latest", "size_bytes": 2 << 30}
+            for arch, expected in (("amd64", first), ("arm64", arm)):
+                settings = call("POST", "container-jobs/image/alpine",
+                                {"image": image["image"], "architecture": arch})
+                resolved = settings["resolved_image"]
+                expect(resolved["index_digest"] == index["digest"], "wrong index digest")
+                expect(resolved["reference"] == repo + "@" + expected["digest"], "wrong platform")
+            call("POST", "container-jobs/image/alpine", {"image": repo + ":bad"}, status=409)
+            objects[first["digest"]] = objects[second["digest"]]
+            call("POST", "container-jobs/image/alpine", {"image": image["image"]}, status=409)
+            objects[first["digest"]] = objects["bad"]
+
+            # Use a direct tag for the first request so the interrupted pull
+            # only happens after the controller has persisted the digest.
+            objects["latest"] = objects[first["digest"]]
+            digest_requested.set()
+            key = {"Idempotency-Key": uuid.uuid4().hex}
+            body = {"kind": "raw", "node": "alpine", "name": "pinned", "image": image}
+            job = call("POST", "container-jobs", body, key, 202)
+            path = "container-jobs/" + job["id"]
+            pinned = wait(lambda: (value if (value := call("GET", path)).get("image_version_id")
+                                   else None), "image version was not persisted")
+            expect(pinned["resolved_image"]["manifest_digest"] == first["digest"], "wrong pin")
+            wait(lambda: call("GET", path)["phase"] == "raw", "import was not started")
+            rig.process.kill()
+            rig.process.wait(10)
+            objects["latest"] = objects[second["digest"]]
+            resume.set()
+            start_server()
+            repeated = call("POST", "container-jobs", body, key, 202)
+            expect(repeated["image_version_id"] == pinned["image_version_id"], "changed pin")
+            call("POST", "container-jobs", {**body, "name": "other"}, key, 409)
+            done = job_done(job["id"])
+            raw = call("GET", "storage/raw/alpine/pinned")
+            for field in ("image_version_id", "resolved_image"):
+                expect(done[field] == pinned[field] == raw[field], "version mismatch on retry")
+            call("DELETE", "storage/raw/alpine/pinned", status=204)
+            direct = call("POST", "storage/raw/alpine/pinned/docker", image, status=201)
+            expect(direct["resolved_image"]["manifest_digest"] == second["digest"], "stale tag")
+            expect(direct["image_version_id"] != done["image_version_id"], "reused disk identity")
+            call("DELETE", "storage/raw/alpine/pinned", status=204)
+            print("PASS platform digests, mismatches, tag movement, retry and disk replacement", flush=True)
+        finally:
+            resume.set()
+            server.shutdown()
 
 
 def test_cephfs(rig, call, job_done, image):
@@ -129,6 +244,7 @@ def test(args, directory):
         if args.ceph:
             test_cephfs(rig, call, job_done, image)
             return
+        check_pinned_image(call, job_done, rig, start_server)
         key = uuid.uuid4().hex
         body = {"kind": "raw", "node": "alpine", "name": "background-raw", "image": image}
         start = time.monotonic()
@@ -174,6 +290,10 @@ printf 'HTTP/1.0 200 OK\r\nContent-Length: 11\r\n\r\nremu-job-ok'
             vm = complete["vm_id"]
             guest = call("GET", f"vms/{vm}", headers=headers)
             expect(guest["vm_type"] == "container" and guest["state"] == "running", "invalid VM type/state")
+            expect(guest["image_version"]["image_version_id"] == complete["image_version_id"],
+                   "VM does not reference the imported version")
+            expect(guest["image_version"]["resolved_image"] == complete["resolved_image"],
+                   "VM does not report the job digest")
             wait(lambda: re.search("REMU_JOB_ENV=yes", rig.call(f"/{vm}/console?port=1", raw=True)[0]),
                  "autostart did not receive environment", 90)
             if body["ports"]:

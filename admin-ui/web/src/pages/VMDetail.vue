@@ -538,6 +538,7 @@ onUnmounted(()=>{clearInterval(timer);stopScreen();releaseGraphicKeys();if(docum
       <button v-if="canResource(vm,'delete')" class="danger" :disabled="busy||vm.unreachable||!!pendingAction||!['stopped','failed'].includes(vm.state)" @click="deleteDialog.open(vm)">VM 삭제</button>
     </div>
     <div class="tabs" aria-label="VM 관리"><button v-for="[key,label] in detailTabs" :key="key" :class="{active:key==='console'?consoleTab:tab===key}" :aria-pressed="key==='console'?consoleTab:tab===key" :disabled="busy" @click="selectTab(key)">{{label}}</button></div>
+    <p v-if="tab==='overview' && vm.image_version" class="mono" style="overflow-wrap:anywhere">{{vm.image_version.resolved_image.reference}}</p>
     <div v-if="consoleTab" class="actions console-tabs">
       <button v-if="vm.graphics" class="button" :aria-pressed="tab==='screen'" @click="tab='screen'">화면·입력</button>
       <button class="button" :aria-pressed="tab==='console'" @click="tab='console'">시리얼 콘솔</button>

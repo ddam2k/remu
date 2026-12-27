@@ -1,5 +1,5 @@
 use super::{MAX_DISK, overlay, sparse_copy, sparse_copy_range};
-use crate::api::{ContainerEnv, CreateDockerRaw, DockerArchitecture};
+use crate::api::{ContainerEnv, CreateDockerRaw, DockerArchitecture, ImageVersion};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -288,6 +288,38 @@ fn docker_autostart_preserves_image_command_and_argument_boundaries() -> Result<
     Ok(())
 }
 
+// Publish provenance together with the disk. A different disk that reuses
+// the same name must never inherit the original image version.
+fn write_version(path: &Path, version: ImageVersion) -> Result<()> {
+    let file = File::open(path)?;
+    let data = serde_json::to_vec(&version)?;
+    if unsafe {
+        libc::fsetxattr(file.as_raw_fd(), c"user.remu.image".as_ptr(),
+            data.as_ptr().cast(), data.len(), libc::XATTR_CREATE)
+    } != 0 {
+        return Err(io::Error::last_os_error()).context("store OCI image provenance");
+    }
+    Ok(())
+}
+
+pub(crate) fn image_version(path: &Path) -> Result<Option<ImageVersion>> {
+    let file = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let mut data = [0u8; 4096];
+    let len = unsafe {
+        libc::fgetxattr(file.as_raw_fd(), c"user.remu.image".as_ptr(),
+            data.as_mut_ptr().cast(), data.len())
+    };
+    if len < 0 {
+        let error = io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+    Ok(Some(serde_json::from_slice(&data[..len as usize])?))
+}
+
 pub(crate) fn import(volumes: &Path, destination: &Path, request: CreateDockerRaw) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(540);
     let arch = request.architecture;
@@ -309,7 +341,7 @@ pub(crate) fn import(volumes: &Path, destination: &Path, request: CreateDockerRa
             let disk = OpenOptions::new().read(true).write(true).open(path)?;
             let root = image::prepare(base, &disk, request.size_bytes)?;
             let work = path.parent().context("missing staging directory")?;
-            let (config, startup, layers) = tokio::runtime::Handle::current()
+            let (config, startup, layers, version) = tokio::runtime::Handle::current()
                 .block_on(tokio::time::timeout_at(
                     deadline.into(),
                     registry::pull(work, request),
@@ -321,7 +353,9 @@ pub(crate) fn import(volumes: &Path, destination: &Path, request: CreateDockerRa
                 &config,
                 &serde_json::to_vec(&startup)?,
                 deadline,
-            )
+            )?;
+            Ok(version)
         },
+        write_version,
     )
 }

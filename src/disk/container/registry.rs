@@ -1,6 +1,6 @@
 use super::Image;
 use crate::{
-    api::{CreateDockerRaw, DockerArchitecture, DockerImageReference},
+    api::{CreateDockerRaw, DockerArchitecture, DockerImageReference, ImageVersion, ResolvedImage},
     disk::MAX_DISK,
 };
 use anyhow::{Context, Result, ensure};
@@ -41,7 +41,7 @@ async fn read_image(
     work: &Path,
     image: &str,
     architecture: DockerArchitecture,
-) -> Result<(Client, Reference, RegistryAuth, OciImageManifest, Image)> {
+) -> Result<(Client, Reference, ResolvedImage, OciImageManifest, Image)> {
     let reference: Reference = image.parse().context("parse Docker image reference")?;
     let registry = reference.resolve_registry();
     let protocol = if loopback_registry(registry) {
@@ -56,7 +56,16 @@ async fn read_image(
         ..Default::default()
     })?;
     let auth = registry_auth(&reference)?;
-    let manifest = pull_image_manifest(&client, &reference, &auth, architecture).await?;
+    let (manifest, manifest_digest, index_digest) =
+        pull_image_manifest(&client, &reference, &auth, architecture).await?;
+    let resolved = ResolvedImage {
+        requested: image.to_owned(),
+        repository: format!("{}/{}", reference.registry(), reference.repository()),
+        architecture,
+        reference: reference.clone_with_digest(manifest_digest.clone()).whole(),
+        manifest_digest,
+        index_digest,
+    };
     ensure!(
         manifest.artifact_type.is_none() && manifest.layers.len() <= 1024,
         "invalid OCI image manifest"
@@ -78,25 +87,43 @@ async fn read_image(
         "Docker image must target linux/{}",
         architecture.platform()
     );
-    Ok((client, reference, auth, manifest, image))
+    Ok((client, reference, resolved, manifest, image))
 }
 
 pub(crate) async fn inspect(
     request: &DockerImageReference,
 ) -> Result<crate::api::DockerImageSettings> {
     let work = tempfile::tempdir()?;
-    let (_, _, _, _, image) = read_image(work.path(), &request.image, request.architecture).await?;
+    let (_, _, resolved_image, _, image) =
+        read_image(work.path(), &request.image, request.architecture).await?;
     let (config, autostart) = image.config.encode(BTreeMap::new())?;
     let (env, _) = super::read_config(&config)?;
-    Ok(crate::api::DockerImageSettings { env, autostart })
+    Ok(crate::api::DockerImageSettings { env, autostart, resolved_image })
 }
 
 pub(super) async fn pull(
     work: &Path,
     request: CreateDockerRaw,
-) -> Result<(Vec<u8>, crate::api::Autostart, Vec<Layer>)> {
-    let (client, reference, _auth, manifest, image) =
+) -> Result<(Vec<u8>, crate::api::Autostart, Vec<Layer>, ImageVersion)> {
+    let (client, reference, resolved, manifest, image) =
         read_image(work, &request.image, request.architecture).await?;
+    let version = if let Some(version) = request.version {
+        let expected = &version.resolved_image;
+        ensure!(
+            request.image == expected.reference
+                && expected.reference == resolved.reference
+                && expected.manifest_digest == resolved.manifest_digest
+                && expected.architecture == resolved.architecture
+                && expected.repository == resolved.repository,
+            "OCI image differs from the pinned version"
+        );
+        version
+    } else {
+        ImageVersion {
+            image_version_id: format!("img-{}", crate::api::random_id()?),
+            resolved_image: resolved,
+        }
+    };
     let (config, startup) = image.config.encode(request.env)?;
 
     let mut cached_layers = BTreeMap::new();
@@ -119,7 +146,7 @@ pub(super) async fn pull(
             media_type,
         });
     }
-    Ok((config, startup, layers))
+    Ok((config, startup, layers, version))
 }
 
 #[derive(Deserialize, Default)]
@@ -201,17 +228,23 @@ async fn pull_image_manifest(
     reference: &Reference,
     auth: &RegistryAuth,
     architecture: DockerArchitecture,
-) -> Result<OciImageManifest> {
+) -> Result<(OciImageManifest, String, Option<String>)> {
     let mut next = reference.clone();
+    let mut index_digest = None;
     for _ in 0..4 {
-        match client
+        // oci-client verifies the response bytes against the registry header
+        // and the requested digest before decoding the manifest.
+        let (manifest, digest) = client
             .pull_manifest(&next, auth)
             .await
-            .context("read OCI registry manifest")?
-            .0
-        {
-            OciManifest::Image(image) => return Ok(image),
+            .context("read OCI registry manifest")?;
+        sha256_name(&digest)?;
+        ensure!(next.digest().is_none_or(|expected| expected == digest),
+            "OCI manifest digest mismatch");
+        match manifest {
+            OciManifest::Image(image) => return Ok((image, digest, index_digest)),
             OciManifest::ImageIndex(index) => {
+                index_digest.get_or_insert(digest);
                 let entry = index
                     .manifests
                     .into_iter()

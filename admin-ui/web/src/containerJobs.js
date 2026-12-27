@@ -56,6 +56,6 @@ export function containerJobText(job) {
   if (job.state === 'delete_failed') return '리소스 삭제 실패'
   if (job.state === 'rollback') return '생성 실패 리소스 정리 중'
   if (job.state === 'deleting') return 'VM 및 미사용 리소스 삭제 중'
-  return ({queued:'작업 대기 중', raw:'Docker 이미지 가져오기 중', volume:'볼륨 생성 중', vm:'VM 생성 중', boot:'VM 부팅 확인 중'})[job.phase] || '포트 포워딩 설정 중'
+  return ({queued:'작업 대기 중', resolve:'이미지 버전 확인 중', raw:'Docker 이미지 가져오기 중', volume:'볼륨 생성 중', vm:'VM 생성 중', boot:'VM 부팅 확인 중'})[job.phase] || '포트 포워딩 설정 중'
 }
 export const containerJobTerminal = terminal

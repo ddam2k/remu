@@ -801,17 +801,18 @@ async fn raw_docker_create(
     State(controller): State<Controller>,
     headers: HeaderMap,
     Path((node, name)): Path<(String, String)>,
-    Json(body): Json<api::CreateDockerRaw>,
+    Json(mut body): Json<api::CreateDockerRaw>,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
-    if !valid_name(&name) || crate::disk::container::is_base(&name) || !body.valid() {
+    if !valid_name(&name) || crate::disk::container::is_base(&name) || !body.valid() || body.version.is_some() {
         return Err(bad(
             "invalid Docker image reference, disk size, name or environment",
         ));
     }
     let _volume = hotplug::lock_volume(&controller, &format!("raw:{node}/{name}")).await?;
     let target = raw_node(&controller, &node).await?;
-    controller
+    body.version = container_jobs::import_version();
+    let reply = controller
         .node_request(
             target,
             Method::POST,
@@ -820,8 +821,11 @@ async fn raw_docker_create(
             None,
         )
         .await
-        .map(storage_response)
-        .map_err(internal)
+        .map_err(internal)?;
+    if reply.status.is_success() {
+        container_jobs::record_import(&controller, &node, &name, &reply).await?;
+    }
+    Ok(storage_response(reply))
 }
 
 async fn raw_proxy(
@@ -4191,7 +4195,8 @@ async fn vm_start(
     Json(mut request): Json<Request>,
 ) -> Http<(StatusCode, Json<Guest>)> {
     auth(&controller, &headers)?;
-    if request.vm_type == api::VmType::Container && !container_jobs::internal_job() {
+    if (request.vm_type == api::VmType::Container || request.image_version.is_some())
+        && !container_jobs::internal_job() {
         return Err(bad("container VM creation requires a container job"));
     }
     let template = !request.snapshot_template_id.is_empty();

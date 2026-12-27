@@ -477,7 +477,12 @@ function removeIso(item) {
         <thead><tr><th>이름</th><th>형식</th><th>지원 아키텍처</th><th>크기</th><th>호스트 할당량</th><th>경로</th><th>연결된 VM</th><th>작업</th></tr></thead>
         <tbody>
           <tr v-for="item in visibleItems(raw,'raw')" :key="item.name">
-            <td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small><small v-if="item.overlay_base">오버레이 · {{ item.snapshot_base ? '스냅샷 ' : '' }}{{ item.overlay_base }}</small></td><td>{{ rawFormat(item) }}</td><td>{{volumeArchitectureLabel(item,'raw',selectedStorageNode)}}</td><td>{{ fileSize(item.size_bytes) }}</td>
+            <td>
+              <strong>{{ item.display_name||item.name }}</strong>
+              <small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small>
+              <small v-if="item.overlay_base">오버레이 · {{ item.snapshot_base ? '스냅샷 ' : '' }}{{ item.overlay_base }}</small>
+              <small v-if="item.resolved_image" class="mono" style="overflow-wrap:anywhere">{{item.resolved_image.reference}}</small>
+            </td><td>{{ rawFormat(item) }}</td><td>{{volumeArchitectureLabel(item,'raw',selectedStorageNode)}}</td><td>{{ fileSize(item.size_bytes) }}</td>
             <td>{{ isRawDisk(item) ? fileSize(item.allocated_bytes) : '—' }}</td><td class="mono storage-path">{{ item.path }}</td>
             <td><StorageVMs v-if="isRawDisk(item)" :items="attachedVMs('raw', item.path)" /><span v-else>—</span></td>
             <td><div class="actions">

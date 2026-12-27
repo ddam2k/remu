@@ -39,7 +39,13 @@ const records=computed(()=>{
     add('vm:'+vm.id,'VM',vm,vm.state==='failed'||vm.unreachable?'failed':'pending',vm.error||(vm.unreachable?'노드 연결 끊김':vmStateLabel(vm)),vmLink(vm.id,'overview'),vm.id)
   for(const item of snapshots.value) add('snapshot:'+item.id,'스냅샷',{...item,name:item.id+(item.vm_name?' · '+item.vm_name:'')},item.state==='failed'?'failed':item.state==='saving'?'pending':'complete',item.error||item.state,{path:'/snapshots',query:{vm:item.vm_id}},item.vm_id)
   for(const item of archives.value) add('archive:'+item.id,'아카이브',item,item.error||item.state==='failed'?'failed':['complete','restored'].includes(item.state)?'complete':'pending',item.error||item.state,{path:'/archives',query:{vm:item.vm_id}},item.vm_id)
-  for(const item of containerJobs.value.filter(sameGroup)) add('container:'+item.id,'컨테이너',item,containerJobTerminal(item)?(['failed','delete_failed'].includes(item.state)?'failed':'complete'):'pending',[item.error||containerJobText(item), ...(item.retained||[]).map(reason=>'보존 · '+reason)].join(' / '),item.vm_id?vmLink(item.vm_id,'overview'):{path:'/storage',query:{kind:'raw',node:item.node}},item.vm_id)
+  for(const item of containerJobs.value.filter(sameGroup)) {
+    const details = [item.error || containerJobText(item), item.resolved_image?.reference,
+      ...(item.retained || []).map(reason => '보존 · ' + reason)].filter(Boolean)
+    const link = item.vm_id ? vmLink(item.vm_id,'overview') : {path:'/storage',query:{kind:'raw',node:item.node}}
+    const status = !containerJobTerminal(item) ? 'pending' : ['failed','delete_failed'].includes(item.state) ? 'failed' : 'complete'
+    add('container:'+item.id,'컨테이너',item,status,details.join(' / '),link,item.vm_id)
+  }
   for(const item of operations.value.filter(sameGroup)) {
     add('operation:'+item.kind+':'+item.id,'정산',item,item.last_error?'failed':'pending',item.last_error||item.operation||'정산 대기',{path:'/settings/groups'},item.kind==='vm'?item.id:undefined)
     result[result.length-1].operation=item

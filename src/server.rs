@@ -837,6 +837,7 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
         dxg_vram_max_mib: config.map_or(0, |boot| boot.dxg_vram_max_mib),
         dxg_vram_fixed_mib: config.map_or(0, |boot| boot.dxg_vram_fixed_mib),
         vm_type: request.vm_type,
+        image_version: request.image_version.clone(),
         state: State::Starting,
         can_snapshot: false,
         file_transfer: config.is_some_and(|boot| boot.file_transfer),

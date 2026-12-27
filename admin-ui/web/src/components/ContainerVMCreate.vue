@@ -38,6 +38,7 @@ watch(dxgProxy, enabled => {
 const defaultStartup = () => ({ enabled: true, restart_on_failure: false, container: true, entrypoint: [], command: [] })
 const envRows = ref([]), startup = ref(defaultStartup())
 const loadedImage = ref(''), overrideEnv = ref(false), overrideStartup = ref(false)
+const resolvedImage = ref(null)
 const ports = ref([]), volume = ref('none'), exportName = ref(''), mountPath = ref('/data'), volumeGiB = ref(1)
 const error = ref(''), busy = ref(false), inspecting = ref(false), loading = ref(false)
 const headers = () => ownershipHeaders(group.value, visibility.value)
@@ -65,14 +66,18 @@ async function loadChoices() {
   finally { if(current===generation) loading.value=false }
 }
 watch(group, () => { if (dialog.value?.open) loadChoices() })
-watch([image,node,architecture], () => { loadedImage.value=''; overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value=defaultStartup() })
+function clearImageSettings() {
+  loadedImage.value=''; resolvedImage.value=null
+  overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value=defaultStartup()
+}
+watch([image,node,architecture], clearImageSettings)
 async function open() {
   architecture.value='amd64'
   name.value=''; image.value=''; size.value=8; fileTransfer.value=true; cpus.value=2; memory.value=1024; group.value=groupAccess.selected || groupAccess.groups[0]?.id || ''; visibility.value='private'
   node.value=''; lan.value=''; ports.value=[]; volume.value='none'; mountPath.value='/data'; volumeGiB.value=1
   gpuDevices.value=[]
   dxgProxy.value=false; dxgVramMaxMib.value=0; dxgVramFixedMib.value=0
-  loadedImage.value=''; overrideEnv.value=false; overrideStartup.value=false; envRows.value=[]; startup.value=defaultStartup()
+  clearImageSettings()
   dialog.value.showModal()
   await loadChoices()
 }
@@ -87,6 +92,7 @@ async function inspect() {
   try {
     const config=await imageSettings(reference, selectedNode, selectedArch)
     if(image.value!==reference || node.value!==selectedNode || architecture.value!==selectedArch) return
+    resolvedImage.value=config.resolved_image
     envRows.value=Object.entries(config.env).map(([name,value])=>({key:Symbol(),name,value}))
     startup.value={...config.autostart, restart_on_failure: startup.value.restart_on_failure}; loadedImage.value=reference
     overrideEnv.value=true; overrideStartup.value=!arm64.value
@@ -100,7 +106,8 @@ async function submit() {
     const vars=envRows.value
     if(overrideEnv.value && (vars.some(row=>!row.name||row.name.includes('=')) || new Set(vars.map(row=>row.name)).size!==vars.length)) throw new Error('환경변수 이름을 입력하고 중복을 제거하세요.')
     const env=Object.fromEntries(vars.map(row=>[row.name,row.value]))
-    const body={kind:'vm',name:name.value,node:node.value,image:{image:image.value,architecture:architecture.value,size_bytes:Number(size.value)*gib},cpus:cpus.value,memory_mib:memory.value,file_transfer:fileTransfer.value,lan:lan.value,ports:ports.value}
+    const reference=resolvedImage.value?.reference || image.value
+    const body={kind:'vm',name:name.value,node:node.value,image:{image:reference,architecture:architecture.value,size_bytes:Number(size.value)*gib},cpus:cpus.value,memory_mib:memory.value,file_transfer:fileTransfer.value,lan:lan.value,ports:ports.value}
     if (gpuDevices.value.length) body.gpu_devices = gpuDevices.value
     if (dxgProxy.value) {
       if (!nodeDxg.value) throw new Error('선택한 노드에서 GPU 프록시를 사용할 수 없습니다.')
@@ -117,7 +124,8 @@ async function submit() {
     }
     if(overrideStartup.value) body.autostart=startup.value
     else if (!arm64.value && startup.value.restart_on_failure) {
-      const { autostart } = await imageSettings(image.value, node.value, architecture.value)
+      const { autostart, resolved_image } = await imageSettings(reference, body.node, body.image.architecture)
+      if (resolved_image) body.image.image=resolved_image.reference
       body.autostart = { ...autostart, restart_on_failure: true }
     }
     if(volume.value==='existing') body.volume={type:'existing',export:exportName.value,mount_path:mountPath.value}
@@ -152,6 +160,7 @@ defineExpose({open})
         <p v-if="!loading && !targets.length" class="muted">{{architecture}} 컨테이너 VM을 실행할 수 있는 노드가 없습니다.</p>
         <button type="button" class="button" :disabled="!image||!node" @click="inspect">{{inspecting?'이미지 설정 불러오는 중…':arm64?'이미지의 환경변수 불러오기':'이미지의 환경변수 및 실행 명령 불러오기'}}</button>
         <p v-if="loadedImage" class="muted">{{loadedImage}} 설정을 불러왔습니다.</p>
+        <p v-if="resolvedImage" class="mono" style="overflow-wrap:anywhere">{{resolvedImage.reference}}</p>
         <section>
           <h3>환경변수</h3>
           <label class="inline-check"><input v-model="overrideEnv" type="checkbox"> 환경변수 설정</label>

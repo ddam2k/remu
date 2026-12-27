@@ -91,6 +91,8 @@ impl DockerArchitecture {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateDockerRaw {
     pub image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<ImageVersion>,
     #[serde(default, skip_serializing_if = "DockerArchitecture::is_default")]
     pub architecture: DockerArchitecture,
     pub size_bytes: u64,
@@ -126,10 +128,29 @@ pub(crate) struct DockerImageReference {
     pub architecture: DockerArchitecture,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedImage {
+    pub requested: String,
+    pub repository: String,
+    pub architecture: DockerArchitecture,
+    pub manifest_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_digest: Option<String>,
+    pub reference: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ImageVersion {
+    pub image_version_id: String,
+    pub resolved_image: ResolvedImage,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct DockerImageSettings {
     pub env: ContainerEnv,
     pub autostart: Autostart,
+    pub resolved_image: ResolvedImage,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -435,6 +456,8 @@ pub struct Request {
     pub name: String,
     #[serde(skip_serializing_if = "VmType::is_vm")]
     pub vm_type: VmType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_version: Option<ImageVersion>,
     pub boot: Option<Boot>,
     pub snapshot_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -645,6 +668,8 @@ pub struct Guest {
     pub dxg_vram_fixed_mib: u32,
     #[serde(default, skip_serializing_if = "VmType::is_vm")]
     pub vm_type: VmType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_version: Option<ImageVersion>,
     pub state: State,
     #[serde(default)]
     pub can_snapshot: bool,

@@ -457,13 +457,14 @@ pub(crate) enum PopulatedFormat {
     Raw,
 }
 
-pub(crate) fn create_populated(
+pub(crate) fn create_populated<T>(
     volumes: &Path,
     path: &Path,
     name: &str,
     size: u64,
     format: PopulatedFormat,
-    populate: impl FnOnce(&File, &Path) -> Result<()>,
+    populate: impl FnOnce(&File, &Path) -> Result<T>,
+    before_publish: impl FnOnce(&Path, T) -> Result<()>,
 ) -> Result<()> {
     inspect(volumes, path, name, Some(size))?;
     ensure!(!path.exists(), "RAW image name already exists");
@@ -475,16 +476,13 @@ pub(crate) fn create_populated(
         .tempdir_in(volumes)?;
     let image_path = stage.path().join("image");
     let image = create_file(&image_path)?;
-    populate(&base, &image_path)?;
+    let metadata = populate(&base, &image_path)?;
     ensure!(
         image.metadata()?.len() == size,
         "invalid populated disk size"
     );
     let output = match format {
-        PopulatedFormat::Raw => {
-            image.sync_all()?;
-            image_path
-        }
+        PopulatedFormat::Raw => image_path,
         PopulatedFormat::Overlay => {
             let overlay = stage.path().join("image.raw");
             create(stage.path(), &overlay, &original, name, Some(size), None, false)?;
@@ -492,10 +490,11 @@ pub(crate) fn create_populated(
             seed(&mut disk, &base, &image)?;
             disk.flush()?;
             drop(disk);
-            File::open(&overlay)?.sync_all()?;
             overlay
         }
     };
+    before_publish(&output, metadata)?;
+    File::open(&output)?.sync_all()?;
     // A concurrent creator may have claimed the destination while we built it.
     rename_noreplace(&output, path)?;
     File::open(volumes)?.sync_all()?;
@@ -961,9 +960,9 @@ mod tests {
         let size = (3 * BLOCK) as u64;
 
         assert!(
-            create_populated(volumes, &path, "base", size, PopulatedFormat::Overlay, |_, _| {
+            create_populated(volumes, &path, "base", size, PopulatedFormat::Overlay, |_, _| -> Result<()> {
                 anyhow::bail!("installer failed")
-            })
+            }, |_, _| Ok(()))
             .is_err()
         );
         assert!(!path.exists());
@@ -974,7 +973,7 @@ mod tests {
             image.write_all_at(&[0x55; BLOCK], 0)?;
             image.write_all_at(&[0x77], (2 * BLOCK) as u64)?;
             Ok(())
-        })?;
+        }, |_, _| Ok(()))?;
         let disk = open_read_only(volumes, &path)?;
         let mut data = [0; 3 * BLOCK];
         disk.read(0, &mut data)?;

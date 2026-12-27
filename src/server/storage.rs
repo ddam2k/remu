@@ -27,6 +27,8 @@ pub(crate) mod archive;
 #[derive(Serialize)]
 struct RawImage {
     name: String,
+    #[serde(flatten)]
+    version: Option<crate::api::ImageVersion>,
     path: String,
     kind: &'static str,
     format: &'static str,
@@ -328,6 +330,7 @@ fn describe(path: &FsPath, name: String) -> Http<RawImage> {
         let overlay = disk::overlay::info(path).map_err(|error| conflict(&format!("{error:#}")))?;
         return Ok(RawImage {
             name,
+            version: disk::container::image_version(path).map_err(internal)?,
             kind: "disk",
             format: "RAW overlay",
             path: path.to_string_lossy().into_owned(),
@@ -356,6 +359,7 @@ fn describe(path: &FsPath, name: String) -> Http<RawImage> {
     }
     Ok(RawImage {
         name,
+        version: disk::container::image_version(path).map_err(internal)?,
         kind: "disk",
         format: "RAW",
         path: path.to_string_lossy().into_owned(),

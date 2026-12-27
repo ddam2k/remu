@@ -4397,6 +4397,7 @@ async fn create_raw_variant(
             }
         }
         reserve_resource(&tx, &controller.0.name, &item).await?;
+        idempotency::link(&tx, &controller.0.name, "raw", &item.key).await?;
         set_dependencies(&tx, &controller.0.name, "raw", &item.key, &dependencies).await?;
         operations::begin(
             &tx,

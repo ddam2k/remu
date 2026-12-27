@@ -62,6 +62,12 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`이다. CephFS 생성
 
 `POST /v1/container-jobs/image/{node}`에는 `image`와 선택적 `architecture`를 보낸다. `POST /v1/container-jobs`의 RAW 및 VM 작업에는 `image.architecture`를 지정한다. VM 작업은 이미지와 같은 아키텍처의 VM 실행 가능 노드를 선택한다. ARM64 VM은 최대 8 vCPU, UEFI, virtio-blk, 기본 이미지 실행 명령을 사용한다. 환경변수는 `image.env`로 지정한다. ARM64에서는 CephFS 연결, 파일 전송, GPU와 VM별 실행 명령 변경이 제한된다.
 
+이미지 설정 조회 결과의 `resolved_image`에는 요청 참조 `requested`, 정규화한 `repository`, `architecture`, 플랫폼 매니페스트의 `manifest_digest`, 확정된 `reference`가 들어 있다. 인덱스에서 선택한 경우 `index_digest`도 제공한다. 미리 본 이미지를 실행할 때는 `image.image`에 반환된 `reference`를 사용한다.
+
+컨테이너 작업은 최초 가져오기 전에 버전을 확정해 PostgreSQL에 저장한다. 이후 같은 작업의 재시도는 태그가 바뀌어도 확정한 digest를 사용한다. `Idempotency-Key`는 32자리 16진수이며 같은 사용자가 같은 요청을 다시 보내면 기존 작업을 반환한다. 다른 요청에 같은 키를 쓰면 `409`를 반환한다. 작업과 RAW 조회에는 `image_version_id`와 `resolved_image`가, 컨테이너 VM에는 두 필드를 담은 `image_version`이 포함된다. 이전에 생성한 디스크와 VM은 이 정보가 없을 수 있다.
+
+새 Docker RAW는 게시할 때 Linux 파일시스템의 `user.remu.image` 확장 속성에 출처를 기록한다. 볼륨 디렉터리는 사용자 확장 속성을 지원해야 한다. 이 정보는 가져온 이미지의 출처이며 부팅 후 디스크에 기록된 내용의 해시는 별도로 계산한다.
+
 `POST /v1/storage/autostart/{node}`에 `{"disk":"/path/to/disk.raw"}`를 보내면 사용 중이지 않은 Docker RAW의 기본 자동 실행 설정을 반환한다. 새로 가져오는 이미지의 `ENTRYPOINT`와 `CMD`는 별도 배열로 보관한다. 이전 이미지의 실행 파일과 인수는 합쳐진 형태로 `command`에 반환한다. 일반 디스크는 비활성화된 기본 설정을 반환한다.
 
 일반 Linux VM과 컨테이너 VM에서 `enabled`와 `restart_on_failure`를 모두 `true`로 설정하면 프로그램이 0이 아닌 종료 코드를 반환하거나 시그널로 종료될 때 같은 VM에서 5초 뒤 다시 실행한다. 정상 종료하면 재실행을 멈추고 VM은 계속 실행된다. 자동 실행을 켜고 `restart_on_failure`를 끄면 프로그램이 끝날 때 게스트가 VM 종료를 요청한다. 재실행의 기본값은 `false`다. 이미지의 기본 명령을 사용하는 컨테이너 VM에도 기본값이 적용된다.

@@ -4,6 +4,12 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 tokio::task_local! { static EXECUTION: (); }
+tokio::task_local! { static IMPORT_VERSION: api::ImageVersion; }
+
+pub(super) fn import_version() -> Option<api::ImageVersion> {
+    IMPORT_VERSION.try_with(Clone::clone).ok()
+}
+
 pub(super) fn internal_job() -> bool {
     EXECUTION.try_with(|_| ()).is_ok()
 }
@@ -92,7 +98,7 @@ impl Spec {
                 && name.len() <= 100
                 && !name.chars().any(char::is_control)
         };
-        if !super::valid_name(node) || !name_valid || !image.valid() {
+        if !super::valid_name(node) || !name_valid || !image.valid() || image.version.is_some() {
             return Err(bad("invalid name, node, image, disk size or environment"));
         }
         if let Self::Vm {
@@ -249,6 +255,8 @@ pub(super) struct Job {
     group: Option<String>,
     visibility: String,
     spec: Spec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<api::ImageVersion>,
     state: String,
     phase: String,
     error: Option<String>,
@@ -274,9 +282,14 @@ impl Job {
     }
     fn summary(&self) -> Value {
         let (node, name, _) = self.spec.fields();
-        json!({"id":self.id,"kind":self.spec.kind(),"node":node,"name":name,"state":self.state,
+        let mut value = json!({"id":self.id,"kind":self.spec.kind(),"node":node,"name":name,"state":self.state,
             "phase":self.phase,"error":self.error,"vm_id":self.resources.vm.as_ref().and_then(|v|v["id"].as_str()),
-            "raw_name":self.resources.raw.as_ref().and_then(|v|v["name"].as_str()),"retained":self.retained})
+            "raw_name":self.resources.raw.as_ref().and_then(|v|v["name"].as_str()),"retained":self.retained});
+        if let Some(version) = &self.version {
+            value["image_version_id"] = json!(version.image_version_id);
+            value["resolved_image"] = json!(version.resolved_image);
+        }
+        value
     }
     fn visible(&self, ctx: &access::Context) -> bool {
         ctx.actor.admin
@@ -343,6 +356,7 @@ pub(super) async fn submit(
         group: ctx.group,
         visibility: ctx.visibility,
         spec,
+        version: None,
         state: "queued".into(),
         phase: "queued".into(),
         error: None,
@@ -432,17 +446,92 @@ pub(super) async fn image_settings(
     if !api::CreateDockerRaw::valid_image(&body.image) {
         return Err(bad("invalid Docker image reference"));
     }
-    controller
-        .node_request(
-            raw_node(&controller, &node).await?,
-            Method::POST,
-            "/v1/node/storage/docker-config".into(),
-            Bytes::from(serde_json::to_vec(&body).map_err(internal)?),
-            None,
-        )
-        .await
-        .map(storage_response)
-        .map_err(internal)
+    Ok(storage_response(inspect_image(&controller, &node, &body).await?))
+}
+
+async fn inspect_image(
+    controller: &Controller,
+    node: &str,
+    body: &api::DockerImageReference,
+) -> Http<NodeReply> {
+    controller.node_request(
+        raw_node(controller, node).await?,
+        Method::POST,
+        "/v1/node/storage/docker-config".into(),
+        Bytes::from(serde_json::to_vec(body).map_err(internal)?),
+        None,
+    ).await.map_err(internal)
+}
+
+async fn pin_image(controller: &Controller, job: &mut Job) -> Http<()> {
+    let (node, _, image) = job.spec.fields();
+    let reply = inspect_image(controller, node, &api::DockerImageReference {
+        image: image.image.clone(),
+        architecture: image.architecture,
+    }).await?;
+    if !reply.status.is_success() {
+        let error = serde_json::from_slice::<Value>(&reply.body).ok()
+            .and_then(|v| v["error"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "image resolution failed".into());
+        return Err(Error(reply.status, error, None));
+    }
+    let settings: api::DockerImageSettings = serde_json::from_slice(&reply.body)
+        .map_err(|_| conflict("node did not return a resolved OCI manifest"))?;
+    let version = api::ImageVersion {
+        image_version_id: format!("img-{}", api::random_id().map_err(internal)?),
+        resolved_image: settings.resolved_image,
+    };
+    let mut pinned = job.clone();
+    pinned.version = Some(version.clone());
+    let mut slot = controller.db().await.map_err(internal)?;
+    let tx = slot.as_mut().unwrap().transaction().await.map_err(internal)?;
+    tx.execute(
+        "INSERT INTO remu_cluster_image_version
+         (cluster,image_version_id,job_id,owner_id,group_id,node,resolved_image,state)
+         VALUES($1,$2,$3,$4,$5,$6,$7,'resolved')",
+        &[&controller.0.name, &version.image_version_id, &job.id, &job.actor,
+          &job.group, &node, &json!(version.resolved_image)],
+    ).await.map_err(internal)?;
+    tx.execute(
+        "UPDATE remu_cluster_container_job SET data=$3,updated_at=clock_timestamp()
+         WHERE cluster=$1 AND id=$2",
+        &[&controller.0.name, &job.id, &json!(pinned)],
+    ).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    *job = pinned;
+    Ok(())
+}
+
+pub(super) async fn record_import(
+    controller: &Controller,
+    node: &str,
+    name: &str,
+    reply: &NodeReply,
+) -> Http<()> {
+    let version: api::ImageVersion = serde_json::from_slice(&reply.body)
+        .map_err(|_| conflict("node did not return OCI image provenance"))?;
+    if import_version().is_some_and(|expected| expected != version) {
+        return Err(conflict("imported disk does not match the pinned image"));
+    }
+    let context = access::current().ok_or_else(|| bad("missing access context"))?;
+    let slot = controller.db().await.map_err(internal)?;
+    let changed = slot.as_ref().unwrap().execute(
+        "INSERT INTO remu_cluster_image_version
+         (cluster,image_version_id,owner_id,group_id,node,resolved_image,raw_key,state)
+         VALUES($1,$2,$3,$4,$5,$6,$7,'imported')
+         ON CONFLICT (cluster,image_version_id) DO UPDATE SET raw_key=EXCLUDED.raw_key,state='imported'
+         WHERE remu_cluster_image_version.node=EXCLUDED.node
+           AND remu_cluster_image_version.owner_id=EXCLUDED.owner_id
+           AND remu_cluster_image_version.group_id IS NOT DISTINCT FROM EXCLUDED.group_id
+           AND remu_cluster_image_version.resolved_image=EXCLUDED.resolved_image
+           AND (remu_cluster_image_version.raw_key IS NULL OR remu_cluster_image_version.raw_key=EXCLUDED.raw_key)",
+        &[&controller.0.name, &version.image_version_id, &context.actor.id,
+          &context.group, &node, &json!(version.resolved_image), &name],
+    ).await.map_err(internal)?;
+    if changed != 1 {
+        return Err(conflict("image version is already associated with a different disk"));
+    }
+    Ok(())
 }
 pub(super) async fn for_vm(controller: &Controller, vm: &str) -> Http<Option<Job>> {
     let slot = controller.db().await.map_err(internal)?;
@@ -640,19 +729,27 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
         {
             return Err(conflict("RAW image name already exists"));
         }
+        if job.version.is_none() {
+            if job.phase == "raw" {
+                return Err(conflict("legacy import has no pinned image version"));
+            }
+            phase(controller, job, "resolve").await?;
+            pin_image(controller, job).await?;
+        }
+        let version = job.version.clone().ok_or_else(|| internal("missing image version"))?;
+        let mut pinned = image.clone();
+        pinned.image = version.resolved_image.reference.clone();
         let retry = phase(controller, job, "raw").await?;
-        job.resources.raw = Some(
-            create_named(
-                controller,
-                job,
-                retry,
-                &format!("{lookup}/docker"),
-                &lookup,
-                serde_json::to_value(image).map_err(internal)?,
-                "raw",
-            )
-            .await?,
-        );
+        let endpoint = format!("{lookup}/docker");
+        let raw = IMPORT_VERSION.scope(version.clone(), create_named(
+            controller, job, retry, &endpoint, &lookup, json!(pinned), "raw",
+        )).await?;
+        if raw["image_version_id"] != version.image_version_id
+            || raw["resolved_image"] != json!(version.resolved_image)
+        {
+            return Err(conflict("RAW image does not belong to this import"));
+        }
+        job.resources.raw = Some(raw);
         save(controller, job).await?;
     }
     let Spec::Vm {
@@ -736,6 +833,7 @@ async fn create(controller: &Controller, job: &mut Job) -> Http<()> {
         let request = api::Request {
             name: job.spec.fields().1.into(),
             vm_type: api::VmType::Container,
+            image_version: job.version.clone(),
             boot: Some(boot),
             network: if lan.is_empty() {
                 String::new()
@@ -897,6 +995,12 @@ async fn cleanup(controller: &Controller, job: &mut Job) -> Http<()> {
             save(controller, job).await?;
             continue;
         };
+        if kind == "raw" && current["image_version_id"] != item["image_version_id"] {
+            job.retained.push(format!("raw {name}: image version changed"));
+            job.cleaned.push(path);
+            save(controller, job).await?;
+            continue;
+        }
         let reference = if kind == "raw" {
             item["path"].as_str().unwrap_or_default().into()
         } else {
