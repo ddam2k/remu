@@ -43,7 +43,7 @@ const visibleItems=(items,kind)=>items.filter(item=>(route.value.query.vm||match
   [item.display_name,item.name,item.path,item.uri,item.export,item.format,item.kind].some(value=>String(value||'').toLowerCase().includes(search.value.toLowerCase())))
 const storageTabs = [['raw', 'RAW'], ['rbd', 'RBD'], ['cephfs', 'CephFS'], ['iso', 'ISO']]
 const rawUploads = ref([]), uploadingName = ref('')
-const uploadLocked = computed(() => creation.value === 'upload' && (busy.value || rawUploads.value.some(row => row.uploaded)))
+const uploadLocked = computed(() => busy.value || (creation.value === 'upload' && rawUploads.value.some(row => row.uploaded)))
 const resizing = ref(null), newSize = ref(8)
 const fileTarget = ref(null)
 const editingInitrd = ref(null)
@@ -354,10 +354,17 @@ async function submitCreate() {
         throw new Error(`${name} RAW 이미지가 이미 있습니다.`)
       }
       if (!createFile.value || (kind === 'iso' ? isoUploadBusy.value : qcow2ImportBusy.value || !createQCOW2.value || !createNode.value)) return
-      const job = kind === 'iso' ? uploadIso(createFile.value, name, selection) : startQCOW2Import(createFile.value, name, createNode.value, selection)
-      if (kind === 'iso' ? isoUploadBusy.value : qcow2ImportBusy.value) closeCreate()
-      await job
-    } catch (e) { createError.value = e.message }
+      busy.value = true
+      const onStart = () => {
+        busy.value = false
+        createDialog.value?.close()
+      }
+      if (kind === 'iso') await uploadIso(createFile.value, name, selection, onStart)
+      else await startQCOW2Import(createFile.value, name, createNode.value, selection, onStart)
+    } catch (e) {
+      busy.value = false
+      createError.value = e.message
+    }
     return
   }
   if (kind === 'overlay') {
@@ -534,7 +541,7 @@ function removeIso(item) {
       </div>
       <p v-if="localCreation" class="muted">배치 노드 {{ createNode }} · {{architectureLabel(nodeArchitecture(createNodes.find(n=>n.name===createNode)))}}</p>
       <label v-if="uploadCreation">{{ creation === 'iso' ? 'ISO 파일' : 'QCOW2 파일' }}
-        <input type="file" :accept="creation === 'iso' ? '.iso,application/x-iso9660-image' : '.qcow2,.img'" required autofocus @change="selectCreateFile">
+        <input type="file" :accept="creation === 'iso' ? '.iso,application/x-iso9660-image' : '.qcow2,.img'" :disabled="busy" required autofocus @change="selectCreateFile">
       </label>
       <template v-if="creation === 'upload'">
         <label>RAW 디스크, 커널, initrd 선택
@@ -612,7 +619,7 @@ function removeIso(item) {
       <p v-if="createError" class="error-banner" role="alert">{{ createError }}</p>
       <div class="actions end">
         <button class="button" type="button" :disabled="busy" @click="closeCreate">취소</button>
-        <button class="primary"  :disabled="busy || (groupAccess.enabled&&!createGroup) || (localCreation&&!createNode) || (creation==='qcow2'&&!createQCOW2) || (creation === 'upload' && !rawUploads.length) || (uploadCreation && !createFile) || (creation === 'overlay' && !(overlayType === 'raw' ? selectedRawBase : selectedSnapshot))">{{ busy ? (creation === 'upload' ? '업로드 중…' : '생성 중…') : createTitles[creation] }}</button>
+        <button class="primary"  :disabled="busy || (groupAccess.enabled&&!createGroup) || (localCreation&&!createNode) || (creation==='qcow2'&&!createQCOW2) || (creation === 'upload' && !rawUploads.length) || (uploadCreation && !createFile) || (creation === 'overlay' && !(overlayType === 'raw' ? selectedRawBase : selectedSnapshot))">{{ busy ? (uploadCreation ? '업로드 준비 중…' : creation === 'upload' ? '업로드 중…' : '생성 중…') : createTitles[creation] }}</button>
       </div>
     </form>
   </dialog>

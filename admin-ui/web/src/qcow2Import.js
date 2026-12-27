@@ -46,7 +46,7 @@ function uploadFile(file, job) {
   })
 }
 
-export async function startQCOW2Import(file, name, node, selection) {
+export async function startQCOW2Import(file, name, node, selection, onStart) {
   if (qcow2ImportBusy.value) return false
   if (!file || !node || !/^[A-Za-z0-9_-]{1,48}$/.test(name)) {
     throw new Error('노드와 QCOW2 파일을 선택하고 올바른 RAW 이름을 입력하세요.')
@@ -54,6 +54,7 @@ export async function startQCOW2Import(file, name, node, selection) {
   const group=groupAccess.enabled?(selection?.group || await chooseGroup()):''
   const job = reactive({ name, node, group, visibility:selection?.visibility||'private', phase: 'uploading', progress: 0, error: '' })
   current.value = job
+  onStart?.()
   try {
     await uploadFile(file, job)
     if (current.value !== job) return false

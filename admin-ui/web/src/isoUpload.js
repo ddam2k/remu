@@ -21,7 +21,7 @@ function uploadError(error) {
   return error.name === 'TimeoutError' ? 'ISO 서버가 60초 안에 응답하지 않았습니다.' : error.message
 }
 
-export async function uploadIso(file, name, selection) {
+export async function uploadIso(file, name, selection, onStart) {
   if (isoUploadBusy.value) return false
   if (!file || !/^[A-Za-z0-9_-]{1,48}$/.test(name)) throw new Error('ISO 파일과 올바른 관리 이름을 입력하세요.')
   if (file.size < 34816 || file.size > 16 * 1073741824 || file.size % 2048) {
@@ -36,6 +36,7 @@ export async function uploadIso(file, name, selection) {
   }
   const upload = reactive({ name, backendName, phase: 'uploading', progress: 0, retrying: false, error: '' })
   current.value = upload
+  onStart?.()
   const base = isoPath(backendName)
   let chunkSize = 8 << 20
   let offset = 0, retries = 0
