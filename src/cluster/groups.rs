@@ -614,10 +614,9 @@ impl Controller {
 
     pub(super) async fn place_group_member(&self, config: &ServiceGroupConfig, index: i64) -> Result<bool> {
         let (nodes, tracked) = self.inventory().await?;
-        let source = nodes
+        let original = nodes
             .iter()
-            .find(|node| node.endpoint.name == config.source_node && node.ready_for_storage())
-            .context("service group source node is unavailable")?;
+            .find(|node| node.endpoint.name == config.source_node && node.ready_for_storage());
         let ready_nodes: HashSet<String> = {
             let slot = self.db().await?;
             slot.as_ref().unwrap().query(
@@ -648,7 +647,7 @@ impl Controller {
                 node.ready_for_vms()
                     && node.sample.as_ref().is_some_and(|sample| {
                         config.boot.as_ref().map(|boot| boot.architecture)
-                            .or_else(|| source.sample.as_ref().map(|source| source.architecture))
+                            .or_else(|| original.and_then(|source| source.sample.as_ref().map(|s| s.architecture)))
                             == Some(sample.architecture)
                     })
                     && (!config.live_snapshot || node.endpoint.name == config.source_node)
@@ -658,10 +657,47 @@ impl Controller {
                         .is_none_or(|nodes| nodes.contains(&node.endpoint.name))
             })
             .collect();
+        let mut counts = HashMap::new();
+        if config.image_version_id.is_some() {
+            let slot = self.db().await?;
+            for row in slot.as_ref().unwrap().query(
+                "SELECT v.node,count(*) FROM remu_cluster_service_member m
+                 JOIN remu_cluster_vm v ON v.cluster=m.cluster AND v.id=m.vm_id
+                 WHERE m.cluster=$1 AND m.group_name=$2 AND NOT m.draining
+                   AND v.desired='running' GROUP BY v.node",
+                &[&self.0.name,&config.name],
+            ).await? {
+                counts.insert(row.get::<_,String>(0), row.get::<_,i64>(1));
+            }
+        }
         targets.sort_by_key(|node| {
             let available = node.status(&tracked).available;
-            std::cmp::Reverse((available.cpus, available.memory_mib, available.disk_bytes))
+            (counts.get(&node.endpoint.name).copied().unwrap_or(0),
+                std::cmp::Reverse((available.cpus, available.memory_mib, available.disk_bytes)))
         });
+        let source = if let Some(source) = original {
+            source
+        } else {
+            let id = config.image_version_id.as_deref().context("service group source node is unavailable")?;
+            let version = routes::image_versions::source(self,id).await.map_err(|e|anyhow::anyhow!(e.1))?;
+            let mut fallback = None;
+            for node in &targets {
+                if self.verified_replica(&node.endpoint,&version.artifact).await.is_ok() {
+                    fallback = Some(*node);
+                    break;
+                }
+            }
+            fallback.context("no verified image replica is available")?
+        };
+        if let Some(id) = &config.image_version_id
+            && let Some(peer) = targets.iter().find(|node|node.endpoint.name != source.endpoint.name) {
+            let version = routes::image_versions::source(self,id).await.map_err(|e|anyhow::anyhow!(e.1))?;
+            // Stage a second copy even for a single-replica service. A failed
+            // transfer should not prevent placement on the original host.
+            if let Err(error) = self.transfer_artifact(&source.endpoint,&peer.endpoint,version.artifact).await {
+                eprintln!("cluster image replica {}: {error:#}",peer.endpoint.name);
+            }
+        }
         let mut last_error = None;
         for target in targets {
             match self
@@ -711,6 +747,11 @@ impl Controller {
             let node: String = row.get(1);
             let state: String = row.get(2);
             let previous: bool = row.get(3);
+            if config.image_version_id.is_some() && !nodes.iter().any(|entry| entry.fresh && entry.endpoint.name==node)
+                && !row.get::<_,bool>(4) && !matches!(state.as_str(), "stopped" | "failed") {
+                self.retire_unreachable(config, &id).await?;
+                continue;
+            }
             if config.vm_ids.is_none() && matches!(state.as_str(), "stopped" | "failed") {
                 if state == "failed" || !row.get::<_,bool>(4) {
                     self.pause_failed_rollout(&config.name, &id).await?;
@@ -755,6 +796,30 @@ impl Controller {
                 && !ready && let Some(false) = probe {
                 self.record_unresponsive(config, &id).await?;
             }
+        }
+        Ok(())
+    }
+
+    async fn retire_unreachable(&self, config: &ServiceGroupConfig, id: &str) -> Result<()> {
+        let slot = self.db().await?;
+        let changed = slot.as_ref().unwrap().execute(
+            "WITH retired AS (
+                UPDATE remu_cluster_service_member m SET ready=false,draining=true,
+                    drain_started_at=clock_timestamp(),replacement_reason='node_unavailable'
+                FROM remu_cluster_vm v,remu_cluster_service_group g,remu_cluster_node n
+                WHERE m.cluster=$1 AND m.group_name=$2 AND m.vm_id=$3 AND m.managed AND NOT m.draining
+                  AND v.cluster=m.cluster AND v.id=m.vm_id AND v.desired='running'
+                  AND n.cluster=v.cluster AND n.name=v.node
+                  AND n.observed_at<clock_timestamp()-interval '15 seconds'
+                  AND g.cluster=m.cluster AND g.name=m.group_name AND g.rollout_id IS NULL
+                  AND g.config=$4 AND NOT g.deleting RETURNING m.cluster,m.vm_id
+             ) UPDATE remu_cluster_vm v SET desired='stopped',next_attempt=clock_timestamp()
+               FROM retired WHERE v.cluster=retired.cluster AND v.id=retired.vm_id",
+            &[&self.0.name,&config.name,&id,&serde_json::to_value(config)?],
+        ).await?;
+        if changed != 0 {
+            slot.as_ref().unwrap().query("SELECT pg_notify('remu_ingress',$1)", &[&self.0.name]).await?;
+            self.0.dispatch_wake.notify_one();
         }
         Ok(())
     }
@@ -900,10 +965,15 @@ impl Controller {
         let boot = if let Some(id) = config.image_version_id.as_deref() {
             let version = routes::image_versions::source(self, id).await.map_err(|e| anyhow::anyhow!(e.1))?;
             let mut boot = config.boot.clone().context("missing image boot settings")?;
-            ensure!(version.node == source.name && version.raw_path == boot.disk, "image source changed");
+            ensure!(version.node == config.source_node && version.raw_path == boot.disk, "image source changed");
             image_version = Some(version.version);
-            boot.disk = version.artifact.path;
-            self.copy_boot(source, target, boot).await?
+            let artifact = if version.node == source.name {
+                version.artifact
+            } else {
+                self.verified_replica(source,&version.artifact).await?
+            };
+            boot.disk = self.transfer_artifact(source,target,artifact).await?.path;
+            boot
         } else if config.live_snapshot && let Some(boot) = captured_boot {
             boot
         } else {

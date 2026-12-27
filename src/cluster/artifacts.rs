@@ -204,7 +204,23 @@ impl Controller {
         Ok(serde_json::from_slice(&reply.body)?)
     }
 
-    async fn transfer_artifact(
+    pub(super) async fn verified_replica(&self, node: &Endpoint, expected: &Artifact) -> Result<Artifact> {
+        let path = format!("/v1/node/artifacts/{}", expected.sha256);
+        let reply = self.node_request(
+            node.clone(), Method::GET, format!("{path}/status"), Bytes::new(), None,
+        ).await?;
+        accepted(&reply, "replica lookup")?;
+        let found: Artifact = serde_json::from_slice(&reply.body)?;
+        ensure!(found.size == expected.size && found.sha256 == expected.sha256
+            && disk_artifact(&found.path) == Some(expected.sha256.as_str()), "replica identity mismatch");
+        let reply = self.node_request(
+            node.clone(), Method::POST, format!("{path}/verify"), Bytes::new(), None,
+        ).await?;
+        accepted(&reply, "replica verification")?;
+        Ok(found)
+    }
+
+    pub(super) async fn transfer_artifact(
         &self,
         source: &Endpoint,
         target: &Endpoint,
