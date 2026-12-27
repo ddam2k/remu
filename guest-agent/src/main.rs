@@ -58,18 +58,18 @@ enum Command {
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum ResponseBody {
+enum ResponseBody<'a> {
     Memory(processes::Memory),
-    Processes(processes::Report),
+    Processes(processes::Report<'a>),
     Json(Value),
 }
 
 #[derive(Serialize)]
-struct Response {
+struct Response<'a> {
     id: String,
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<ResponseBody>,
+    result: Option<ResponseBody<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -82,7 +82,7 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
 }
 
-fn handle(request: Request, sampler: &mut processes::Sampler) -> Response {
+fn handle(request: Request, sampler: &mut processes::Sampler) -> Response<'_> {
     let result = if valid_id(&request.id) {
         execute(request.command, sampler)
     } else {
@@ -123,7 +123,7 @@ fn check_boot_id(expected: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn execute(command: Command, sampler: &mut processes::Sampler) -> io::Result<ResponseBody> {
+fn execute(command: Command, sampler: &mut processes::Sampler) -> io::Result<ResponseBody<'_>> {
     let result = match command {
         Command::Memory => return sampler.memory().map(ResponseBody::Memory),
         Command::Processes => return sampler.collect().map(ResponseBody::Processes),
@@ -236,6 +236,19 @@ fn run() -> io::Result<()> {
             let mut sampler = processes::Sampler::default();
             eprintln!("remu-guest-agent listening on vsock port {PORT}");
             loop {
+                if let Some(deadline) = sampler.next_refresh() {
+                    match listener.wait_until(deadline) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if let Err(error) = sampler.refresh_due() {
+                                eprintln!("guest agent process refresh: {error}");
+                            }
+                            continue;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
                 match listener.accept_host() {
                     Ok(mut connection) => {
                         if let Err(error) = serve_connection(&mut connection, &mut sampler) {

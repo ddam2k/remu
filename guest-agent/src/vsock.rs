@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::time::Instant;
 
 const HOST_CID: u32 = 2;
 const ANY_CID: u32 = u32::MAX;
@@ -32,6 +33,21 @@ impl Listener {
             return Err(io::Error::last_os_error());
         }
         Ok(Self(fd))
+    }
+
+    pub fn wait_until(&self, deadline: Instant) -> io::Result<bool> {
+        let mut listener = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let millis = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(&mut listener, 1, millis) };
+        if ready < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(ready > 0)
     }
 
     pub fn accept_host(&self) -> io::Result<File> {
