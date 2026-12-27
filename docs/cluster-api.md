@@ -64,7 +64,7 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`이다. CephFS 생성
 
 `POST /v1/storage/autostart/{node}`에 `{"disk":"/path/to/disk.raw"}`를 보내면 사용 중이지 않은 Docker RAW의 기본 자동 실행 설정을 반환한다. 새로 가져오는 이미지의 `ENTRYPOINT`와 `CMD`는 별도 배열로 보관한다. 이전 이미지의 실행 파일과 인수는 합쳐진 형태로 `command`에 반환한다. 일반 디스크는 비활성화된 기본 설정을 반환한다.
 
-일반 Linux VM과 컨테이너 VM에서 `enabled`와 `restart_on_failure`를 모두 `true`로 설정하면 프로그램이 0이 아닌 종료 코드를 반환하거나 시그널로 종료될 때 같은 VM에서 5초 뒤 다시 실행한다. 프로그램이 종료 코드 0으로 끝나거나 VM을 중지하면 재실행을 멈춘다. `restart_on_failure`의 기본값은 `false`이며, 생략하면 부팅마다 한 번 실행한다.
+일반 Linux VM과 컨테이너 VM에서 `enabled`와 `restart_on_failure`를 모두 `true`로 설정하면 프로그램이 0이 아닌 종료 코드를 반환하거나 시그널로 종료될 때 같은 VM에서 5초 뒤 다시 실행한다. 정상 종료하면 재실행을 멈추고 VM은 계속 실행된다. 자동 실행을 켜고 `restart_on_failure`를 끄면 프로그램이 끝날 때 게스트가 VM 종료를 요청한다. 재실행의 기본값은 `false`다. 이미지의 기본 명령을 사용하는 컨테이너 VM에도 기본값이 적용된다.
 
 `GET /v1/vms/{vm}/autostart`는 저장된 설정 또는 중지된 VM의 디스크 기본값을 조회한다. 실행 중인 VM에서 저장된 설정이 없는 경우 `null`을 반환한다. 중지된 개별 VM의 `PUT /v1/vms/{vm}/autostart` 및 VM 생성 요청의 `boot.autostart`는 다음 형식을 사용한다.
 
@@ -95,6 +95,16 @@ sh /sys/firmware/qemu_fw_cfg/by_name/opt/remu/autostart-install.sh/raw
 ```
 
 CLI에서는 `remu vm autostart VM`으로 조회하고, 위 JSON 형식의 파일을 `remu vm autostart VM --config startup.json`으로 저장하거나 `remu vm start --autostart startup.json ...`으로 생성 시 지정한다.
+
+`GET /v1/vms/{vm}/system-logs`는 VM 관리 권한으로 최근 512개 이벤트를 최신순으로 조회한다. 노드는 VM을 중지하거나 다시 시작해도 기록을 유지하며, VM을 삭제할 때 함께 삭제한다. `timestamp_ms`는 노드에서 이벤트를 기록한 Unix 시각의 밀리초 값이다. `vm_running`은 VMM 기동 완료 시각이고 `boot_complete`는 게스트 자동 실행 서비스 또는 컨테이너 초기화가 준비 완료를 알린 시각이다. `program_exit`의 `exit_code`는 셸에서 확인한 종료 코드다. 129~192는 시그널 종료로 추정한다.
+
+```json
+[
+  {"timestamp_ms": 1798360678205, "event": "vm_stopped", "reason": "autostart_exit"},
+  {"timestamp_ms": 1798360676099, "event": "vm_stop_requested", "reason": "autostart_exit"},
+  {"timestamp_ms": 1798360676094, "event": "program_exit", "reason": "nonzero_exit", "exit_code": 7}
+]
+```
 
 시리얼 콘솔 `ttyS0`는 별도의 BusyBox 루트 셸을 열고 부팅 실패 메시지를 표시한다. 기본 커널 인수 `quiet`는 일반 커널 부팅 메시지를 줄인다. 이미지에 셸이 없어도 이미지의 루트 파일시스템에서 명령을 실행할 수 있다. 콘솔 입력과 Ctrl+C는 시리얼 셸의 포그라운드 작업에 전달되고, 이미지의 실행 프로그램은 표준 입력으로 EOF를 받는다. 셸에서 `exit`하면 새 프롬프트가 열린다. 워크로드 출력은 `amd64`에서 읽기 전용 `ttyS1`, `arm64`에서 기본 시리얼 콘솔로 전달된다. 기존 Docker 이미지 VM에도 새 노드 데몬에서 콜드 부팅할 때 적용된다.
 

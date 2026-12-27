@@ -4527,7 +4527,10 @@ async fn proxy_action(
         (
             &Method::POST,
             "pause" | "resume" | "stop" | "reboot" | "snapshots" | "console" | "input"
-        ) | (&Method::GET, "console" | "screen" | "snapshots" | "agent" | "hotplug" | "processes")
+        ) | (
+            &Method::GET,
+            "console" | "screen" | "snapshots" | "agent" | "hotplug" | "processes" | "system-logs"
+        )
     ) {
         return Err(missing("unknown VM action"));
     }

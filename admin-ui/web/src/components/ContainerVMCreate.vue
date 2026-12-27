@@ -161,6 +161,7 @@ defineExpose({open})
             <label v-if="!arm64" class="inline-check">
               <input v-model="startup.restart_on_failure" type="checkbox"> 비정상 종료 시 5초 뒤 다시 실행
             </label>
+            <p v-if="!startup.restart_on_failure" class="muted">프로그램이 종료되면 VM도 종료됩니다.</p>
           </template>
         </section>
         <section>

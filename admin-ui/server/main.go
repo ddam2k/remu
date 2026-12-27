@@ -904,7 +904,7 @@ func allowedRemu(method string, p []string) bool {
 			if p[2] == "hotplug" {
 				return method == "GET" || method == "POST"
 			}
-			if p[2] == "agent" || p[2] == "processes" {
+			if p[2] == "agent" || p[2] == "processes" || p[2] == "system-logs" {
 				return method == "GET"
 			}
 			if p[2] == "development" {
@@ -1081,7 +1081,7 @@ func (a *App) remu(w http.ResponseWriter, r *http.Request, s *Session) {
 	transferFile := (transfer && len(parts) == 4 && parts[3] == "file") || volumeOp == "file" || rawBoot
 	streamDownload := (qcow2 || transferFile) && r.Method == "GET"
 	streamUpload := ((qcow2 || rawUpload) && r.Method == "POST") || (transferFile && r.Method == "PUT")
-	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && (parts[2] == "container-env" || parts[2] == "autostart" || parts[2] == "processes" || parts[2] == "delete-plan")
+	vmEnvironment := len(parts) == 3 && parts[0] == "vms" && (parts[2] == "container-env" || parts[2] == "autostart" || parts[2] == "processes" || parts[2] == "system-logs" || parts[2] == "delete-plan")
 	restoreCheck := len(parts) == 5 && parts[0] == "vms" && parts[4] == "restore-check"
 	if (r.Method != "GET" || qcow2 || rawBoot || vmEnvironment || transfer || volumeOp != "" || restoreCheck) && s.User.Role == "viewer" && r.Header.Get("X-Remu-Group-Mode") != "true" && !s.APIToken {
 		groups := a.sessionGroups(r.Context(), s)

@@ -55,7 +55,7 @@ impl Change {
 
 #[cfg(target_arch = "x86_64")]
 pub(super) fn apply(board: &mut Machine, state: &mut EntryState, change: Change) {
-    let (reply, result) = match change {
+    let (reply, result, event) = match change {
         Change::Attach {
             disk,
             volume,
@@ -80,7 +80,7 @@ pub(super) fn apply(board: &mut Machine, state: &mut EntryState, change: Change)
                 state.hot_disks.push(attachment.clone());
                 attachment
             });
-            (reply, result)
+            (reply, result, "disk_attached")
         }
         Change::Detach {
             slot,
@@ -99,10 +99,11 @@ pub(super) fn apply(board: &mut Machine, state: &mut EntryState, change: Change)
                     .context("attachment record was lost")?;
                 Ok(state.hot_disks.remove(index))
             });
-            (reply, result)
+            (reply, result, "disk_detached")
         }
     };
     if result.is_ok() {
+        state.log.record(event, "");
         state.info.disk_bytes = Some(
             board
                 .disk

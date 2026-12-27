@@ -412,7 +412,7 @@ mod tests {
                 .contains("remu-autostart.service")
         );
         let script = startup.linux_script();
-        assert!(script.starts_with("#!/bin/sh\nset -- '/bin/sh' 'quoted '\"'\"' argument'\n"));
+        assert!(script.starts_with("#!/bin/sh\nrestart=1\nset -- '/bin/sh' 'quoted '\"'\"' argument'\n"));
         assert!(script.contains("run sleep 5"));
         assert!(
             data.windows(script.len())
@@ -427,10 +427,9 @@ mod tests {
             "enabled": true, "command": ["/bin/sh", "quoted ' argument"]
         }))?;
         assert!(!startup.restart_on_failure);
-        assert_eq!(
-            startup.linux_script(),
-            "#!/bin/sh\nexec '/bin/sh' 'quoted '\"'\"' argument'\n"
-        );
+        let script = startup.linux_script();
+        assert!(script.starts_with("#!/bin/sh\nrestart=0\nset -- '/bin/sh' 'quoted '\"'\"' argument'\n"));
+        assert!(script.contains("report autostart_poweroff"));
         Ok(())
     }
 }

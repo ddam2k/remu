@@ -224,11 +224,9 @@ impl Autostart {
             .map(|arg| format!("'{}'", arg.replace('\'', "'\"'\"'")))
             .collect::<Vec<_>>()
             .join(" ");
-        if !self.restart_on_failure {
-            return format!("#!/bin/sh\nexec {command}\n");
-        }
         format!(
-            "#!/bin/sh\nset -- {command}\n{}",
+            "#!/bin/sh\nrestart={}\nset -- {command}\n{}",
+            u8::from(self.restart_on_failure),
             include_str!("boot/autostart.sh")
         )
     }

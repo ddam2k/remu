@@ -196,7 +196,9 @@ impl Image {
                 0o100600,
                 &startup.encode()?,
             );
-            if startup.enabled && startup.restart_on_failure {
+            if !startup.enabled {
+                cpio_entry(&mut extra, "remu-container-disabled", 0o100600, &[]);
+            } else if startup.restart_on_failure {
                 cpio_entry(&mut extra, "remu-container-restart", 0o100600, &[]);
             }
         }

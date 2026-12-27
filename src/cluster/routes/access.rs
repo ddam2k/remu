@@ -3367,7 +3367,7 @@ async fn guard(
                 || volume_files::is_route(&parts)
                 || path.ends_with("/container-env")
                 || path.ends_with("/autostart")
-                || (parts.first() == Some(&"vms") && parts.get(2) == Some(&"processes"))
+                || (parts.first() == Some(&"vms") && matches!(parts.get(2), Some(&"processes" | &"system-logs")))
                 || parts.get(2) == Some(&"transfer"))
     {
         return Err(forbidden("operator required"));

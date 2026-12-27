@@ -30,6 +30,39 @@ def check_single_launch(read_log, marker):
     expect(read_log().count(marker) == 1, f"unexpected repeat of {marker}")
 
 
+def check_system_log(rig, vm, events, codes, reason):
+    rows = rig.call(f"/{vm}/system-logs")
+    latest = list(reversed(rows[:len(events)]))
+    expect([row["event"] for row in latest] == events, f"unexpected system log: {latest}")
+    expect([row["exit_code"] for row in latest if row["event"] == "program_exit"] == codes,
+           f"unexpected program exit codes: {latest}")
+    expected_reasons = {0: "normal_exit", 7: "nonzero_exit", 137: "signal"}
+    for row in latest:
+        if row["event"] == "program_exit":
+            expect(row["reason"] == expected_reasons[row["exit_code"]], f"unexpected exit reason: {row}")
+    times = [row["timestamp_ms"] for row in latest]
+    expect(times == sorted(times) and times[0] > 0, f"invalid system log timestamps: {times}")
+    expect(latest[-1]["reason"] == reason, f"unexpected VM stop reason: {latest[-1]}")
+
+
+def check_auto_shutdown(rig, vm, code, start="vm_start"):
+    rig.state_is(vm, "stopped", 90)
+    check_system_log(rig, vm, [start, "vm_running", "boot_complete", "program_start",
+                               "program_exit", "vm_stop_requested", "vm_stopped"],
+                     [code], "autostart_exit")
+
+
+def check_recovery(rig, vm):
+    rig.state_is(vm, "running")
+    rig.stop(vm)
+    check_system_log(rig, vm, ["vm_restart", "vm_running", "boot_complete", "program_start",
+                               "program_exit", "program_restart", "program_exit", "program_restart",
+                               "program_exit", "vm_stop_requested", "vm_stopped"],
+                     [7, 137, 0], "user_stop")
+    rows = rig.call(f"/{vm}/system-logs")
+    expect(any(row["event"] == "vm_start" for row in rows), "first boot log was lost")
+
+
 def startup(phase):
     script = restart_probe(phase) + (
         '. /etc/os-release; '
@@ -90,10 +123,9 @@ def test_images(args, directory):
         for name, vm in vms.items():
             try:
                 rig.text(vm, rf"REMU_AUTOSTART {name} first previous=\r*\n", args.timeout)
-                check_single_launch(lambda: rig.console(vm), f"REMU_AUTOSTART {name} first")
+                check_auto_shutdown(rig, vm, 7)
                 save_log(rig, vm, directory / f"{name}-first.log")
-                rig.stop(vm)
-                print(f"{name}: exit 7 without restart passed", flush=True)
+                print(f"{name}: exit 7 powered off VM", flush=True)
                 settings_path = directory / f"{name}-startup.json"
                 settings_path.write_text(json.dumps(startup("changed")))
                 rig.cli("vm", "autostart", vm, "--config", settings_path,
@@ -105,7 +137,7 @@ def test_images(args, directory):
                 rig.text(vm, rf"REMU_AUTOSTART {name} changed previous=first\r*\n", args.timeout)
                 check_single_launch(lambda: rig.console(vm), f"REMU_AUTOSTART {name} changed")
                 save_log(rig, vm, directory / f"{name}-changed.log")
-                rig.stop(vm)
+                check_recovery(rig, vm)
                 print(f"{name}: recovered from exit 7 and SIGKILL, then stopped", flush=True)
             except Exception as error:
                 save_log(rig, vm, directory / f"{name}-failure.log")
@@ -152,8 +184,18 @@ def test_oci_images(args, directory):
 
     def marker(vm, name, phase):
         expected = rf"REMU_OCI_AUTOSTART {name} {phase}\r*\n"
+
+        def printed():
+            try:
+                return re.search(expected, log(vm))
+            except RuntimeError as error:
+                # A cold start replaces the node entry before ttyS1 is ready.
+                if "HTTP 404" not in str(error):
+                    raise
+                return False
+
         try:
-            wait(lambda: re.search(expected, log(vm)), f"{name} did not print {phase}", args.timeout)
+            wait(printed, f"{name} did not print {phase}", args.timeout)
         except AssertionError as error:
             raise AssertionError(f"{error}; serial: {log(vm)[-2000:]}") from error
 
@@ -167,13 +209,13 @@ def test_oci_images(args, directory):
                 disk = storage["path"]
                 default = rig.call(resource="/v1/storage/autostart/alpine", data={"disk": disk})
                 expect(default == oci_startup("first"), f"image defaults differ: {default}")
-                vm = rig.make_vm(f"oci-{name}", dict(disk=disk, firmware="uefi",
-                                 disk_controller="virtio-blk", nic="virtio-net",
-                                 no_network=True, cpus=1, memory_mib=512))
+                boot = dict(disk=disk, firmware="uefi", disk_controller="virtio-blk",
+                            nic="virtio-net", no_network=True, cpus=1, memory_mib=512)
+                vm = rig.call(data={"name": f"oci-{name}", "boot": boot}, status=202)["id"]
                 vms[name] = vm
                 marker(vm, name, "first")
                 (directory / f"{name}-first.log").write_text(log(vm))
-                rig.stop(vm)
+                check_auto_shutdown(rig, vm, 0)
                 expect(rig.call(f"/{vm}/autostart") == default, "VM default differs from OCI configuration")
                 print(f"OCI {name}: imported ENTRYPOINT/CMD and default autostart passed", flush=True)
                 config_path = directory / f"{name}-startup.json"
@@ -185,15 +227,24 @@ def test_oci_images(args, directory):
                 marker(vm, name, "changed")
                 check_single_launch(lambda: log(vm), f"REMU_OCI_AUTOSTART {name} changed")
                 (directory / f"{name}-changed.log").write_text(log(vm))
-                rig.stop(vm)
+                check_recovery(rig, vm)
                 print(f"OCI {name}: recovered from exit 7 and SIGKILL, then stopped", flush=True)
                 rig.call(f"/{vm}/autostart", oci_startup("once"), method="PUT")
                 rig.call(f"/{vm}/start", {}, status=202)
-                rig.state_is(vm, "running")
                 marker(vm, name, "once")
-                check_single_launch(lambda: log(vm), f"REMU_OCI_AUTOSTART {name} once")
+                check_auto_shutdown(rig, vm, 7, "vm_restart")
+                print(f"OCI {name}: exit 7 powered off VM", flush=True)
+                disabled = {**oci_startup("once"), "enabled": False}
+                rig.call(f"/{vm}/autostart", disabled, method="PUT")
+                rig.call(f"/{vm}/start", {}, status=202)
+                rig.state_is(vm, "running")
+                rig.text(vm, r"REMU_CONTAINER_READY", args.timeout)
+                time.sleep(2)
+                rig.state_is(vm, "running")
                 rig.stop(vm)
-                print(f"OCI {name}: exit 7 without restart passed", flush=True)
+                check_system_log(rig, vm, ["vm_restart", "vm_running", "boot_complete",
+                                         "vm_stop_requested", "vm_stopped"], [], "user_stop")
+                print(f"OCI {name}: disabled autostart left VM running", flush=True)
             except Exception as error:
                 failures.append(f"OCI {name}: {error}")
                 if name in vms:

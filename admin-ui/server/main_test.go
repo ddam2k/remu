@@ -147,6 +147,16 @@ func TestAccessControlAndProxy(t *testing.T) {
 	if !allowedRemu("GET", []string{"vms", "vm-test", "processes"}) || allowedRemu("POST", []string{"vms", "vm-test", "processes"}) {
 		t.Fatal("process endpoint must be read-only")
 	}
+	const logs = "/api/remu/vms/vm-test/system-logs"
+	if got := call("GET", logs, "", viewerCookie, ""); got.Code != 403 {
+		t.Fatalf("viewer system logs: %d", got.Code)
+	}
+	if got := call("GET", logs, "", adminCookie, ""); got.Code != 200 {
+		t.Fatalf("admin system logs: %d", got.Code)
+	}
+	if allowedRemu("POST", []string{"vms", "vm-test", "system-logs"}) {
+		t.Fatal("VM system logs must be read-only")
+	}
 	if got := call("POST", "/api/remu/vms", `{"name":"x"}`, viewerCookie, viewerCSRF); got.Code != 403 {
 		t.Fatalf("viewer write: %d", got.Code)
 	}
@@ -217,8 +227,8 @@ func TestAccessControlAndProxy(t *testing.T) {
 	if got := call("POST", overlayPath, overlay, adminCookie, csrf); got.Code != 200 {
 		t.Fatalf("admin overlay creation: %d %s", got.Code, got.Body.String())
 	}
-	if *calls != 10 {
-		t.Fatalf("upstream calls=%d, want 10", *calls)
+	if *calls != 11 {
+		t.Fatalf("upstream calls=%d, want 11", *calls)
 	}
 }
 

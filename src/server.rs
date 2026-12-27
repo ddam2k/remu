@@ -14,6 +14,7 @@ mod screen_ws;
 mod snapshot_admin;
 mod snapshots;
 pub(crate) mod storage;
+mod system_log;
 mod transfer;
 
 #[cfg(target_arch = "x86_64")]
@@ -113,6 +114,7 @@ struct Entry {
 }
 struct EntryState {
     info: Guest,
+    log: system_log::SystemLog,
     network_monitors: Vec<net::NetworkMonitor>,
     snapshots: HashMap<String, Snapshot>,
     pending: Option<String>,
@@ -194,6 +196,7 @@ impl Entry {
             return;
         }
         let mut state = self.state.lock().unwrap();
+        state.log.serial(port, bytes);
         let buffer = &mut state.serial[port];
         buffer.offset += bytes.len() as u64;
         buffer.data.extend(bytes);
@@ -236,6 +239,7 @@ impl Entry {
             transfer.stopped();
         }
         let mut state = self.state.lock().unwrap();
+        state.log.stopped(error.as_deref());
         state.info.state = if error.is_some() {
             State::Failed
         } else {
@@ -267,6 +271,11 @@ impl Entry {
 }
 
 impl EntryState {
+    fn resumed(&mut self) {
+        self.info.state = State::Running;
+        self.log.record("vm_resumed", "");
+    }
+
     fn guest(&self) -> Guest {
         let mut info = self.info.clone();
         info.cpu_percent = self
@@ -419,7 +428,8 @@ async fn serve_node(
             on_shutdown.0.shutdown.store(true, Ordering::Release);
             for guest in on_shutdown.0.guests.lock().unwrap().values() {
                 let mut state = guest.state.lock().unwrap();
-                if !state.info.state.finished() {
+                if !state.info.state.finished() && state.info.state != State::Stopping {
+                    state.log.stopping("daemon_shutdown");
                     state.info.state = State::Stopping;
                     state.info.can_snapshot = false;
                     guest.boot_cancel.notify_one();
@@ -469,6 +479,7 @@ fn vm_routes() -> Router<App> {
         .route("/v1/vms/{vm}/reboot", post(reboot))
         .route("/v1/vms/{vm}/agent", get(hotplug::agent))
         .route("/v1/vms/{vm}/processes", get(hotplug::processes))
+        .route("/v1/vms/{vm}/system-logs", get(system_log::read))
         .route("/v1/vms/{vm}/hotplug", get(hotplug::list).post(hotplug::attach))
         .route("/v1/vms/{vm}/hotplug/{slot}", axum::routing::delete(hotplug::detach))
         .route("/v1/vms/{vm}/development", get(hotplug::development_status).post(hotplug::development_start).delete(hotplug::development_stop))
@@ -652,6 +663,7 @@ async fn delete(
                     internal(error)
                 }
             })?;
+            system_log::remove(base, &vm).map_err(internal)?;
             guests.remove(&vm);
             Ok(StatusCode::NO_CONTENT)
         })
@@ -865,6 +877,7 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
         serial_changed: std::array::from_fn(|_| watch::channel(()).0),
         state: Mutex::new(EntryState {
             info: guest.clone(),
+            log: system_log::SystemLog::open(&app.0.store.root, &id),
             network_monitors: Vec::new(),
             snapshots: HashMap::new(),
             pending: None,
@@ -934,6 +947,7 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
     {
         return Err(conflict("VM name already active"));
     }
+    entry.state.lock().unwrap().log.start(!request.snapshot_id.is_empty());
     guests.insert(id.clone(), entry.clone());
     let inner = app.0.clone();
     let worker = entry.clone();
@@ -959,6 +973,7 @@ fn start_guest(app: &App, request: Request, id: &str) -> Http<(Guest, Arc<Entry>
             worker.stopped(error);
         })
     {
+        entry.stopped(Some(error.to_string()));
         guests.remove(&id);
         return Err(internal(error));
     }
@@ -1060,7 +1075,8 @@ async fn reboot(
 
 fn stop_guest(entry: &Entry) -> Guest {
     let mut state = entry.state.lock().unwrap();
-    if !state.info.state.finished() {
+    if !state.info.state.finished() && state.info.state != State::Stopping {
+        state.log.stopping("user_stop");
         state.info.state = State::Stopping;
         state.info.can_snapshot = false;
         entry.boot_cancel.notify_one();
@@ -1322,6 +1338,7 @@ fn queue_snapshot_with_id(
         system_managed: false,
     };
     state.snapshots.insert(job.id.clone(), job.clone());
+    state.log.record("snapshot_started", &job.id);
     state.pending = Some(job.id.clone());
     entry.notify();
     Ok(job)
@@ -1644,6 +1661,7 @@ fn work(
                 return board.flush();
             }
             state.info.state = State::Running;
+            state.log.record("vm_running", "");
             state.agent_cid = board.guest_agent_cid();
             state.hot_disks.clear();
             if let Some(change) = state.hotplug_change.take() { change.cancel(); }
@@ -1685,6 +1703,8 @@ fn work(
                 let response = match result {
                     Ok(()) => {
                         active.cdrom = change.path;
+                        let reason = if active.cdrom.is_empty() { "ejected" } else { "mounted" };
+                        state.log.record("media_changed", reason);
                         state.info.cdrom = active.cdrom.clone();
                         state.info.can_snapshot = !request.service_snapshot_clone && boot::can_snapshot(&active);
                         Ok(state.guest())
@@ -1721,9 +1741,13 @@ fn work(
                         job.error = format!("{error:#}");
                     }
                 }
+                let snapshot_id = job.id.clone();
                 let completed = (job.state == SnapshotState::Complete).then(|| job.clone());
                 if let Some(completed) = &completed {
                     state.info.snapshot_base = completed.id.clone();
+                    state.log.record("snapshot_complete", &completed.id);
+                } else {
+                    state.log.record("snapshot_failed", &snapshot_id);
                 }
                 drop(state);
                 if let Some(completed) = completed
@@ -1873,6 +1897,7 @@ fn work(
                 && state.info.state == State::Pausing
             {
                 state.info.state = State::Paused;
+                state.log.record("vm_paused", "");
             }
             if failure
                 || share_failed
@@ -1882,14 +1907,14 @@ fn work(
                 break outcome;
             }
             if state.info.state == State::Resuming {
-                state.info.state = State::Running;
+                state.resumed();
             }
             if state.info.state == State::Paused {
                 while state.info.state == State::Paused && state.pending.is_none() {
                     state = entry.changed.wait(state).unwrap();
                 }
                 if state.info.state == State::Resuming {
-                    state.info.state = State::Running;
+                    state.resumed();
                 }
             }
         };
@@ -1906,6 +1931,8 @@ fn work(
         );
         match transition {
             Ok(Some(Event::Reset)) if commanded_reset || !request.exit_on_reboot => {
+                let reason = if commanded_reset { "user_reboot" } else { "guest_reboot" };
+                entry.state.lock().unwrap().log.reboot(reason);
                 disk = board.disk.take();
                 reboot_clear_base = true;
                 if restoring {
@@ -1916,6 +1943,10 @@ fn work(
                         original.clone()
                     };
                 }
+            }
+            Ok(Some(Event::Reset)) if !failure => {
+                entry.state.lock().unwrap().log.stopping("exit_on_reboot");
+                return Ok(());
             }
             Ok(_) if !failure => return Ok(()),
             result if !restoring && active.fast_boot => {
@@ -1934,6 +1965,7 @@ fn work(
 
 #[cfg(target_arch = "x86_64")]
 fn fallback(entry: &Entry, config: &Boot, error: &anyhow::Error) -> Boot {
+    entry.state.lock().unwrap().log.record("boot_fallback", &error.to_string());
     entry.output(
         format!(
             "remu: fast boot failed ({error:#}); retrying with {}\r\n",

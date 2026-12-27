@@ -736,6 +736,7 @@ pub(super) fn work(
             state.memory = None;
             state.info.can_snapshot = tracking;
             state.info.state = State::Running;
+            state.log.record("vm_running", "");
             entry.changed.notify_all();
         }
         let clocks: Vec<_> = cpus.iter().map(|_| AtomicI32::new(0)).collect();
@@ -787,14 +788,16 @@ pub(super) fn work(
                     }
                     if state.reboot_requested {
                         state.reboot_requested = false;
+                        state.log.reboot("user_reboot");
                         return Ok(true);
                     }
                     if state.info.state == State::Pausing && quiescent {
                         state.info.state = State::Paused;
+                        state.log.record("vm_paused", "");
                         entry.changed.notify_all();
                     }
                     if state.info.state == State::Resuming {
-                        state.info.state = State::Running;
+                        state.resumed();
                         previous_cpu = None;
                         entry.changed.notify_all();
                     }
@@ -906,6 +909,12 @@ pub(super) fn work(
                             failed
                         }
                     };
+                    let event = if completed.state == crate::api::SnapshotState::Complete {
+                        "snapshot_complete"
+                    } else {
+                        "snapshot_failed"
+                    };
+                    state.log.record(event, &completed.id);
                     state.snapshots.insert(completed.id.clone(), completed);
                     entry.changed.notify_all();
                     continue;
@@ -991,7 +1000,15 @@ pub(super) fn work(
                         )?;
                     }
                     CpuEvent::Shutdown => return Ok(false),
-                    CpuEvent::Reset => return Ok(!request.exit_on_reboot),
+                    CpuEvent::Reset => {
+                        let mut state = entry.state.lock().unwrap();
+                        if request.exit_on_reboot {
+                            state.log.stopping("exit_on_reboot");
+                            return Ok(false);
+                        }
+                        state.log.reboot("guest_reboot");
+                        return Ok(true);
+                    }
                     CpuEvent::Idle => (),
                 }
                 waiting[index] = Some(reply);
