@@ -308,7 +308,16 @@ pub async fn serve_network_only(
     root: PathBuf,
     token: Option<PathBuf>,
 ) -> Result<()> {
-    serve_node(listen, root, token, None, true).await
+    serve_network_only_with_iso(listen, root, token, None).await
+}
+
+pub async fn serve_network_only_with_iso(
+    listen: SocketAddr,
+    root: PathBuf,
+    token: Option<PathBuf>,
+    iso_root: Option<PathBuf>,
+) -> Result<()> {
+    serve_node(listen, root, token, iso_root, true).await
 }
 
 async fn serve_node(
@@ -355,6 +364,11 @@ async fn serve_node(
         .route("/v1/node/networks/remove", post(overlay::remove))
         .route("/v1/node/network-forwards/apply", post(forwards::apply))
         .route("/v1/node/network-forwards/delete", post(forwards::delete));
+    let router = if !network_only || app.0.iso_root.is_some() {
+        router.merge(iso::routes())
+    } else {
+        router
+    };
     let router = if network_only {
         router
             .route("/v1/vms", get(list).post(vm_disabled))
@@ -404,7 +418,6 @@ fn vm_routes() -> Router<App> {
     Router::new()
         .merge(artifacts::routes())
         .merge(storage::routes())
-        .merge(iso::routes())
         .merge(snapshot_admin::routes())
         .route("/v1/node/inspect", post(node::inspect))
         .route("/v1/node/boot-profile", post(node::boot_profile))

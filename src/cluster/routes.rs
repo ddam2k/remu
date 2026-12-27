@@ -1103,15 +1103,15 @@ async fn iso_proxy(
         name.map(|name| format!("/{name}")).unwrap_or_default(),
         tail
     );
+    let local = controller.0.local_iso_node.as_ref();
     if method == Method::DELETE && tail.is_empty() {
         let (nodes, tracked) = controller.inventory().await.map_err(internal)?;
-        let selected = nodes
-            .iter()
-            .find(|entry| entry.fresh)
+        let selected = local
+            .or_else(|| nodes.iter().find(|entry| entry.fresh).map(|node| &node.endpoint))
             .ok_or_else(|| unavailable("ISO storage unavailable"))?;
         let item = controller
             .node_request(
-                selected.endpoint.clone(),
+                selected.clone(),
                 Method::GET,
                 path.clone(),
                 Bytes::new(),
@@ -1157,12 +1157,11 @@ async fn iso_proxy(
             return Ok((item.status, item.body).into_response());
         }
         return controller
-            .node_request(selected.endpoint.clone(), method, path, body, None)
+            .node_request(selected.clone(), method, path, body, None)
             .await
             .map(storage_response)
             .map_err(internal);
     }
-    let local = controller.0.local_iso_node.as_ref();
     let mut local_unavailable = None;
     if let Some(node) = local {
         let reply = controller

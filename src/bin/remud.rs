@@ -31,6 +31,7 @@ struct Options {
     listen: Option<SocketAddr>,
     #[arg(long,default_value=api::ROOT)]
     snapshots: PathBuf,
+    /// Shared CephFS ISO directory. Enables ISO storage on combined-networkonly.
     #[arg(long, env = "REMU_ISO_ROOT")]
     iso_root: Option<PathBuf>,
     #[arg(long)]
@@ -101,10 +102,6 @@ async fn main() -> Result<()> {
         .database_url
         .context("REMU_DATABASE_URL is required for roles that run a controller")?;
     let network_only = matches!(role, Role::CombinedNetworkonly);
-    ensure!(
-        !network_only || options.iso_root.is_none(),
-        "combined-networkonly does not provide local ISO storage"
-    );
     fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
@@ -161,7 +158,13 @@ async fn main() -> Result<()> {
     };
     let node = async {
         if network_only {
-            server::serve_network_only(node_listen, options.snapshots, Some(node_token)).await
+            server::serve_network_only_with_iso(
+                node_listen,
+                options.snapshots,
+                Some(node_token),
+                options.iso_root,
+            )
+            .await
         } else {
             server::serve(
                 node_listen,
