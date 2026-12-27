@@ -464,6 +464,10 @@ Content-Type: application/json
 
 `boot.create_disk_gib`로 새 RAW 디스크를 만들 수 있다. 기존 디스크를 사용할 때 `source_node`를 생략하면 대상 노드에서 해당 파일을 읽을 수 있어야 한다. `source_node`를 지정하면 원본 노드의 디스크·ISO·커널·initrd·seed·BIOS 파일을 콘텐츠 해시로 검증하며 배치 노드에 자동 복사한다. 여러 노드를 후보로 탐색할 때 복사 실패나 자원 부족이 있으면 다음 노드를 시도한다. `Idempotency-Key`는 복사 전 원본 요청과 비교한다. 큰 원본을 복사할 때 클라이언트의 요청 제한 시간을 충분히 늘려야 한다. 디스크는 노드의 스냅샷 디렉터리와 같은 파일시스템에 둔다. PostgreSQL이 LAN별 VM IP를 예약해 노드에 전달한다. NAT LAN의 VM은 게이트웨이 노드가 준비된 뒤 시작할 수 있다. 기본 LAN은 최초 등록된 언더레이 노드를 게이트웨이로 지정한다. 외부 수신 포트는 클러스터 포워딩 정책에서 관리한다.
 
+VM 실행을 끈 스토리지 노드에서 `--raw-boot-target amd64=node-b --raw-boot-target arm64=node-c`를 지정하면 해당 노드의 RAW를 원본으로 사용하는 VM의 기본 배치 노드를 아키텍처별로 정할 수 있다. `GET /v1/nodes`는 이 설정을 `raw_boot_targets`의 `x86_64`, `aarch64` 키로 표시한다. 명시적인 `X-Remu-Target-Node`가 우선하며, 선택한 노드의 준비 상태와 그룹 배치 권한을 확인한다.
+
+관리 화면에서 원본 RAW의 **VM 실행**을 선택하면 부팅 파일 원본과 배치 노드가 채워진다. API에서는 `POST /v1/vms`에 `source_node`와 `boot.disk`를 지정하고, `boot.architecture`를 이미지에 맞춰 설정한다. `boot.firmware`는 `uefi`, `boot.disk_controller`는 `virtio-blk`를 사용한다. 최초 실행 시 REmu가 원본의 내용 전체를 해시로 검증하고 배치 노드의 VM 전용 디스크에 복사한다. amd64 오버레이는 베이스와 변경 블록을 합쳐 복사한다. ARM64 컨테이너는 UKI에서 커널과 initramfs를 추출해 직접 부팅하며, 이 파일은 해당 VM의 재시작에도 사용한다.
+
 Ceph RBD VM은 `boot.disk`에 `rbd:remu-vm/boot-image`, `boot.data_disks`에 데이터 이미지 URI 배열을 지정한다. `disk_controller`는 `virtio-blk`로 지정하며 데이터 디스크는 최대 7개다. RBD 이미지는 노드 로컬 디스크 복사나 파일시스템 검사를 거치지 않고 각 후보 노드에서 Ceph 연결과 이미지 크기를 확인한다. 같은 RBD 이미지가 활성 VM에 이미 할당돼 있으면 `409`를 반환한다. RBD VM은 스냅샷을 지원하지 않는다. 자세한 준비 절차는 [remu–Ceph 연결 문서](ceph-rbd-remu.md)에 있다.
 
 CephFS 공유 폴더는 `boot.shared_folder: "remu-share"` 또는 관리 API에서 생성한 `"remu-share/NAME"`으로 지정한다. 선택한 VM에서는 `remud` 내부의 VM별 파일시스템 스레드가 `libcephfs`로 해당 디렉터리에 연결하고 VirtIO-fs 요청을 처리한다. 해당 노드에서 전용 CephX 키 접근을 확인하며, 공유 폴더를 선택하지 않은 VM에는 장치를 추가하지 않는다. 게스트 마운트 방법과 보안 경계는 [CephFS 공유 폴더 문서](cephfs-shared-folder.md)를 따른다. 공유 폴더를 연결한 VM은 스냅샷을 지원하지 않는다.

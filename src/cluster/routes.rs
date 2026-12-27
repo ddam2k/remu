@@ -4291,29 +4291,38 @@ async fn vm_start(
     }
     let (nodes, _) = controller.inventory().await.map_err(internal)?;
     if !request.source_node.is_empty() {
-        let source = nodes
+        let source_node = nodes
             .iter()
             .find(|node| node.endpoint.name == request.source_node && node.ready_for_storage())
-            .ok_or_else(|| conflict("boot source node is unavailable"))?
-            .endpoint
-            .clone();
+            .ok_or_else(|| conflict("boot source node is unavailable"))?;
+        let source = &source_node.endpoint;
         if request.snapshot_memory_clone {
-            let demand = controller.snapshot_demand(&source, &request.snapshot_template_id).await
+            let demand = controller.snapshot_demand(source, &request.snapshot_template_id).await
                 .map_err(|error| conflict(format!("CUDA snapshot information unavailable: {error:#}")))?;
             if !demand.cuda_memory_clone_available {
                 return Err(conflict("snapshot does not support CUDA memory cloning on its source node"));
             }
         }
+        let target = target.or_else(|| {
+            let boot = request.boot.as_ref()?;
+            source_node.sample.as_ref()?.raw_boot_targets.get(&boot.architecture).map(String::as_str)
+        });
         let mut targets: Vec<_> = nodes
             .iter()
             .filter(|node| {
                 node.ready_for_vms()
+                    && request.boot.as_ref().is_none_or(|boot| {
+                        node.sample.as_ref().is_some_and(|sample| sample.architecture == boot.architecture)
+                    })
                     && target.is_none_or(|name| name == node.endpoint.name)
                     && allowed_nodes
                         .as_ref()
                         .is_none_or(|allowed| allowed.contains(&node.endpoint.name))
             })
             .collect();
+        if targets.is_empty() && let Some(name) = target {
+            return Err(conflict(format!("VM target {name} is unavailable for this architecture or group")));
+        }
         targets.sort_by_key(|node| {
             let available = node.status(&[]).available;
             std::cmp::Reverse((available.cpus, available.memory_mib, available.disk_bytes))
@@ -4322,24 +4331,30 @@ async fn vm_start(
         for node in targets {
             let copied = if template {
                 controller
-                    .prepare_snapshot_boot(&source, &node.endpoint, &request.snapshot_template_id, None)
+                    .prepare_snapshot_boot(source, &node.endpoint, &request.snapshot_template_id, None)
                     .await
             } else {
                 controller
                     .copy_boot(
-                        &source,
+                        source,
                         &node.endpoint,
                         request.boot.as_ref().unwrap().clone(),
                     )
                     .await
             };
-            let copied = match copied {
+            let mut copied = match copied {
                 Ok(boot) => boot,
                 Err(error) => {
                     last_error = Some(format!("boot copy to {}: {error:#}", node.endpoint.name));
                     continue;
                 }
             };
+            if !template && source_node.vm_disabled()
+                && let Err(error) = controller.prepare_arm64_runtime(source, &node.endpoint, &mut copied).await
+            {
+                last_error = Some(format!("ARM64 runtime to {}: {error:#}", node.endpoint.name));
+                continue;
+            }
             let inspected = controller
                 .node_request(
                     node.endpoint.clone(),

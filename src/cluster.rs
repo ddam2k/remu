@@ -14,6 +14,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
@@ -72,6 +73,8 @@ pub(crate) struct NodeSample {
     pub network_only: bool,
     #[serde(default)]
     pub vm_disabled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub raw_boot_targets: BTreeMap<crate::api::Architecture, String>,
     pub total: Resources,
     pub memory_available_mib: u64,
     pub disk_free_bytes: u64,
@@ -285,6 +288,8 @@ pub struct NodeStatus {
     pub network_only: bool,
     #[serde(default)]
     pub vm_disabled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub raw_boot_targets: BTreeMap<crate::api::Architecture, String>,
     #[serde(default)]
     pub storage_free_bytes: u64,
     pub state: String,

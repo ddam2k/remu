@@ -567,6 +567,7 @@ mod tests {
             instance: "test".into(),
             token: "test".into(),
             mode: crate::server::NodeMode::Hosting,
+            raw_boot_targets: Default::default(),
             store: Store::new(state.path().to_owned()),
             iso_root: None,
             guests: Mutex::default(),

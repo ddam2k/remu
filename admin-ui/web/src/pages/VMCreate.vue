@@ -12,7 +12,7 @@ import ContainerVMCreate from '../components/ContainerVMCreate.vue'
 import { bytes } from '../vmMetrics'
 import { useSnapshotDemand } from '../snapshotDemand'
 import { environmentRows, environmentValues } from '../containerEnv'
-import { architectures, architectureLabel, nodeArchitecture, supportsArchitecture, volumeArchitectureLabel } from '../architecture'
+import { architectures, architectureLabel, nodeArchitecture, rawBootTarget, supportsArchitecture, volumeArchitectureLabel } from '../architecture'
 import { cudaDevices, proxyLabel } from '../gpu'
 import { bootFiles, isRawDisk, rawFormat } from '../rawFiles'
 const emit = defineEmits(['open-assistant'])
@@ -289,7 +289,7 @@ watch(cloudInitEnabled, enabled => { if (enabled) loadSSHKeys() })
 watch(cloudPassword, password => { if (!password) sshPasswordAuth.value = false })
 const bytesPerGiB=2**30
 const usingOverlay=computed(()=>!arm64.value&&source.value==='disk' && (overlayEnabled.value || (
-  route.query.rawOverlay === '1' && disk.value === route.query.rawPath
+  !sourceNode.value && route.query.rawOverlay === '1' && disk.value === route.query.rawPath
 )))
 const creatingDisk=computed(()=>!usingOverlay.value && Number(createDisk.value)>0)
 const diskFilename=computed(()=>{
@@ -403,8 +403,14 @@ onMounted(async()=>{try{
     architecture.value=architectures.includes(route.query.rawArchitecture) ? route.query.rawArchitecture : nodeArchitecture(node)||'x86_64'
     await nextTick()
     disk.value=String(route.query.rawPath||'')
-    if(node?.vm_disabled) sourceNode.value=node.name
-    else targetNode.value=String(route.query.rawNode||'')
+    if(node?.vm_disabled) {
+      sourceNode.value=node.name
+      targetNode.value=rawBootTarget(node,architecture.value,nodes.value)
+      if(disk.value) {
+        mode.value='existing'
+        if(route.query.rawName)name.value=String(route.query.rawName).slice(0,40)+'-'+diskSuffix
+      }
+    } else targetNode.value=String(route.query.rawNode||'')
     if(route.query.kernel||route.query.initrd){
       kernel.value=String(route.query.kernel||'')
       initrd.value=String(route.query.initrd||'')
@@ -617,6 +623,7 @@ async function submit(){
             <template v-if="!overlayEnabled&&!creatingDisk">
                <label>부팅 파일 원본 노드<select v-model="sourceNode"><option value="">배치 노드의 파일 사용</option><option v-for="n in sourceNodes" :key="n.name" :value="n.name">{{n.name}} · {{architectureLabel(nodeArchitecture(n))}}</option></select></label>
                <label>관리형 RAW 부트 디스크<select v-model="disk" :disabled="!compatibleRawChoices.length"><option value="">직접 입력 / 선택 안 함</option><option v-for="image in compatibleRawChoices" :key="image.name" :value="image.path">{{image.display_name||image.name}} · {{bytes(image.size_bytes)}} · {{volumeArchitectureLabel(image,'raw',rawSourceNode)}}</option></select><small v-if="rawSourceNode&&!compatibleRawChoices.length">이 아키텍처에서 선택할 수 있는 RAW 디스크가 없습니다.</small></label>
+               <p v-if="rawSourceNode?.vm_disabled && disk && targetNode" class="muted wide">{{sourceNode}}의 원본을 {{targetNode}}에 VM 전용 디스크로 복사해 부팅합니다.</p>
                <p v-if="rawChoicesError" class="muted wide">RAW 목록 조회 실패 · {{rawChoicesError}}</p>
              </template>
              <label v-if="!overlayEnabled&&!creatingDisk">{{arm64?'RAW 부트 디스크 경로':'부트 디스크 경로 또는 RBD URI'}}<input v-model="disk" :placeholder="arm64?'/var/lib/remu/volumes/arm64.raw':'/srv/remu/alpine.img 또는 rbd:pool/image'"></label>

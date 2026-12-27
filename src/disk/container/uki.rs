@@ -61,6 +61,38 @@ pub(super) fn validate(data: &[u8], arch: DockerArchitecture) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct Runtime {
+    pub kernel: Vec<u8>,
+    pub initrd: Vec<u8>,
+    pub args: String,
+}
+
+// Older ARM KVM hosts can boot Linux directly even when EDK II cannot run.
+// Only use the embedded runtime for a REmu container UKI.
+pub(super) fn arm64_runtime(data: &[u8]) -> Result<Option<Runtime>> {
+    let arch = DockerArchitecture::Arm64;
+    if validate(data, arch).is_err() {
+        return Ok(None);
+    }
+    let pe = parse(data, arch)?;
+    let section = |name: &str| -> Result<&[u8]> {
+        Ok(pe.section_by_name(name).context("missing UKI section")?.data()?)
+    };
+    let command = std::str::from_utf8(section(".cmdline")?)?.trim_end_matches('\0');
+    ensure!(!command.contains('\0') && command.len() <= 4096, "invalid UKI command line");
+    // The direct boot board supplies its own ttyS0 console instead of ttyAMA0.
+    let args = command
+        .split_whitespace()
+        .filter(|argument| !argument.starts_with("console="))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(Some(Runtime {
+        kernel: section(".linux")?.to_vec(),
+        initrd: section(".initrd")?.to_vec(),
+        args,
+    }))
+}
+
 pub(super) fn build(data: &[u8], arch: DockerArchitecture) -> Result<Vec<u8>> {
     let pe = parse(data, arch)?;
     let original = archive(&pe)?;

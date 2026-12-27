@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     api::Boot,
-    server::artifacts::{Artifact, CHUNK, Size, Skip, SnapshotTemplate, disk_artifact},
+    server::artifacts::{Artifact, CHUNK, ContainerRuntime, Size, Skip, SnapshotTemplate, disk_artifact},
 };
 
 fn accepted(reply: &NodeReply, operation: &str) -> Result<()> {
@@ -57,6 +57,36 @@ impl Controller {
             }
         }
         Ok(boot)
+    }
+
+    pub(super) async fn prepare_arm64_runtime(
+        &self,
+        source: &Endpoint,
+        target: &Endpoint,
+        boot: &mut Boot,
+    ) -> Result<()> {
+        if boot.architecture != crate::api::Architecture::Aarch64
+            || !boot.kernel.is_empty()
+            || boot.firmware != "uefi"
+        {
+            return Ok(());
+        }
+        let hash = disk_artifact(&boot.disk).context("missing imported RAW disk")?;
+        let reply = self.node_request(
+            source.clone(),
+            Method::POST,
+            format!("/v1/node/artifacts/{hash}/arm64-runtime"),
+            Bytes::new(),
+            None,
+        ).await?;
+        accepted(&reply, "ARM64 container runtime")?;
+        let Some(runtime) = serde_json::from_slice::<Option<ContainerRuntime>>(&reply.body)? else {
+            return Ok(());
+        };
+        boot.kernel = self.transfer_artifact(source, target, runtime.kernel).await?.path;
+        boot.initrd = self.transfer_artifact(source, target, runtime.initrd).await?.path;
+        boot.append = runtime.args;
+        Ok(())
     }
 
     pub(super) async fn copy_artifact(

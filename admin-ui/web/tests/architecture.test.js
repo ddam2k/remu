@@ -1,6 +1,21 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { nodeArchitecture, supportsArchitecture, volumeArchitectures } from '../src/architecture.js'
+import { nodeArchitecture, rawBootTarget, supportsArchitecture, volumeArchitectures } from '../src/architecture.js'
+
+test('storage node RAW boot uses the configured eligible host for each architecture', () => {
+  const storage = { name: 'node-d', vm_disabled: true, raw_boot_targets: { x86_64: 'node-b', aarch64: 'node-c' } }
+  const nodes = [
+    { name: 'node-a', state: 'ready', architecture: 'x86_64' },
+    { name: 'node-b', state: 'ready', architecture: 'x86_64' },
+    { name: 'node-c', state: 'ready', architecture: 'aarch64' },
+    { ...storage, state: 'ready', architecture: 'aarch64' },
+  ]
+  assert.equal(rawBootTarget(storage, 'x86_64', nodes), 'node-b')
+  assert.equal(rawBootTarget(storage, 'aarch64', nodes), 'node-c')
+  nodes[1].placement_allowed = false
+  assert.equal(rawBootTarget(storage, 'x86_64', nodes), '')
+  assert.equal(rawBootTarget({ vm_disabled: true }, 'x86_64', nodes), 'node-a')
+})
 
 test('RAW volumes follow their host architecture and the advertised capabilities', () => {
   const x86 = { name: 'node-b', architecture: 'x86_64' }

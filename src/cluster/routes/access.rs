@@ -4570,6 +4570,7 @@ fn redact_node(value: &mut Value) {
                     | "network_ready"
                     | "network_only"
                     | "vm_disabled"
+                    | "raw_boot_targets"
                     | "storage_free_bytes"
                     | "container_vms"
                     | "gpu_devices"
@@ -5379,7 +5380,19 @@ pub(in crate::cluster) async fn check_boot_artifacts(
     node: Option<&str>,
     consumer: Option<(&str, &str)>,
 ) -> Http<()> {
-    let paths: Vec<_> = boot_artifacts(boot).collect();
+    let mut paths: Vec<_> = boot_artifacts(boot).collect();
+    if let Some(("vm", id)) = consumer
+        && boot.architecture == crate::api::Architecture::Aarch64
+        && !boot.kernel.is_empty() && !boot.initrd.is_empty()
+        && client.query_opt(
+            "SELECT 1 FROM remu_cluster_vm WHERE cluster=$1 AND id=$2 AND node=$3
+             AND container_runtime=ARRAY[$4::text, $5::text]",
+            &[&cluster, &id, &node, &boot.kernel, &boot.initrd],
+        ).await.map_err(internal)?.is_some()
+    {
+        // The pair belongs to this VM only, including on subsequent cold starts.
+        paths.retain(|path| *path != boot.kernel && *path != boot.initrd);
+    }
     if paths.is_empty() {
         return Ok(());
     }

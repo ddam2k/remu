@@ -51,6 +51,13 @@ pub(crate) fn is_base(name: &str) -> bool {
     matches!(name, BASE | ARM64_BASE)
 }
 
+pub(crate) fn arm64_runtime(disk: &File) -> Result<Option<uki::Runtime>> {
+    let Ok(data) = image::read_uki(disk, DockerArchitecture::Arm64) else {
+        return Ok(None);
+    };
+    uki::arm64_runtime(&data)
+}
+
 pub(crate) fn default_quiet(args: &mut String) -> bool {
     if args
         .split_ascii_whitespace()

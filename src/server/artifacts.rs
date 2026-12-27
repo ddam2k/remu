@@ -33,6 +33,13 @@ pub(crate) struct Artifact {
     pub path: String,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ContainerRuntime {
+    pub kernel: Artifact,
+    pub initrd: Artifact,
+    pub args: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct SnapshotTemplate {
     pub boot: Boot,
@@ -107,6 +114,7 @@ struct Progress {
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/v1/node/artifacts/import", post(import))
+        .route("/v1/node/artifacts/{hash}/arm64-runtime", post(arm64_runtime))
         .route("/v1/node/artifacts/disk-copy", post(copy_disk))
         .route(
             "/v1/node/artifacts/snapshot-template",
@@ -317,42 +325,67 @@ fn import_file(root: &Path, source: &str, expected_size: Option<u64>) -> Result<
     import_open_file(root, source, expected_size)
 }
 
+fn import_boot_image(
+    root: &Path,
+    volumes: &Path,
+    source: &str,
+    expected_size: Option<u64>,
+) -> Result<Artifact> {
+    let path = Path::new(source);
+    if !disk::overlay::is_overlay(volumes, path) {
+        return import_file(root, source, expected_size);
+    }
+    // Hold the entire chain read-only during hashing. The target only needs the
+    // resolved disk, even when the source is a multi-layer container overlay.
+    let image = disk::overlay::open_read_only(volumes, path)?;
+    import_contents(root, image.len, expected_size, |offset, buffer| {
+        image.read(offset, buffer)?;
+        Ok(buffer.len())
+    })
+}
+
 pub(super) fn import_open_file(root: &Path, source: File, expected_size: Option<u64>) -> Result<Artifact> {
     let original = source.metadata()?;
+    ensure!(original.is_file(), "invalid artifact source");
+    lock(&source, libc::LOCK_SH)?;
+    import_contents(root, original.len(), expected_size, |offset, buffer| {
+        let len = source.read_at(buffer, offset)?;
+        if offset + len as u64 == original.len() {
+            ensure!(
+                source.metadata()?.len() == original.len(),
+                "artifact source changed during import"
+            );
+        }
+        Ok(len)
+    })
+}
+
+fn import_contents(
+    root: &Path,
+    size: u64,
+    expected_size: Option<u64>,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> Result<usize>,
+) -> Result<Artifact> {
+    ensure!(size <= MAX_DISK, "invalid artifact source");
     ensure!(
-        original.is_file() && original.len() <= MAX_DISK,
-        "invalid artifact source"
-    );
-    ensure!(
-        expected_size.is_none_or(|size| size == original.len()),
+        expected_size.is_none_or(|expected| expected == size),
         "artifact size differs from reservation"
     );
-    lock(&source, libc::LOCK_SH)?;
     let temp = tempfile::NamedTempFile::new_in(root)?;
-    let reader = source;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; CHUNK];
     let mut offset = 0u64;
-    loop {
-        let len = reader.read_at(&mut buffer, offset)?;
-        if len == 0 {
-            break;
-        }
+    while offset < size {
+        let count = (size - offset).min(CHUNK as u64) as usize;
+        let len = read_at(offset, &mut buffer[..count])?;
+        ensure!(len != 0, "artifact source changed during import");
         let bytes = &buffer[..len];
         hasher.update(bytes);
         if bytes.iter().any(|byte| *byte != 0) {
             temp.as_file().write_all_at(bytes, offset)?;
         }
         offset += len as u64;
-        ensure!(
-            offset <= MAX_DISK && expected_size.is_none_or(|size| offset <= size),
-            "artifact exceeds reserved size"
-        );
     }
-    ensure!(
-        offset == original.len() && reader.metadata()?.len() == offset,
-        "artifact source changed during import"
-    );
     temp.as_file().set_len(offset)?;
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o400))?;
@@ -646,13 +679,47 @@ async fn import(
         return Err(bad("artifact source path is empty"));
     }
     let directory = root(&app).map_err(internal)?;
+    let volumes = app.0.store.root.join("volumes");
     let result = tokio::task::spawn_blocking(move || {
-        import_file(&directory, &request.path, request.expected_size)
+        import_boot_image(&directory, &volumes, &request.path, request.expected_size)
     })
     .await
     .map_err(internal)?
     .map_err(|error| conflict(&format!("{error:#}")))?;
     Ok(Json(result))
+}
+
+async fn arm64_runtime(
+    State(app): State<App>,
+    headers: HeaderMap,
+    UrlPath(hash): UrlPath<String>,
+) -> Http<Json<Option<ContainerRuntime>>> {
+    app.auth(&headers)?;
+    let directory = root(&app).map_err(internal)?;
+    let path = artifact(&directory, &hash).map_err(bad)?;
+    tokio::task::spawn_blocking(move || -> Result<Option<ContainerRuntime>> {
+        let disk = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
+        lock(&disk, libc::LOCK_SH)?;
+        let Some(runtime) = disk::container::arm64_runtime(&disk)? else {
+            return Ok(None);
+        };
+        let store = |bytes: &[u8]| {
+            import_contents(&directory, bytes.len() as u64, None, |offset, buffer| {
+                let start = offset as usize;
+                buffer.copy_from_slice(&bytes[start..start + buffer.len()]);
+                Ok(buffer.len())
+            })
+        };
+        Ok(Some(ContainerRuntime {
+            kernel: store(&runtime.kernel)?,
+            initrd: store(&runtime.initrd)?,
+            args: runtime.args,
+        }))
+    })
+    .await
+    .map_err(internal)?
+    .map(Json)
+    .map_err(|error| conflict(&format!("read ARM64 container runtime: {error:#}")))
 }
 
 async fn status(
@@ -904,6 +971,40 @@ mod tests {
         assert_eq!(fs::read(&vm_disk)?, [0xa5; 512]);
         assert_eq!(fs::read(&source)?, [0x5a; 512]);
         assert!(fs::metadata(source)?.permissions().readonly());
+        Ok(())
+    }
+
+    #[test]
+    fn remote_boot_flattens_the_overlay_and_keeps_the_source_unchanged() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let volumes = state.path().join("volumes");
+        let artifacts = state.path().join("artifacts");
+        fs::create_dir(&volumes)?;
+        fs::create_dir(&artifacts)?;
+        let base = volumes.join("container-base.raw");
+        let image = volumes.join("image.raw");
+        let mut bytes = vec![0x41; CHUNK + 512];
+        fs::write(&base, &bytes)?;
+        disk::overlay::create_from_raw(&volumes, &image, "container-base", None)?;
+        let mut writable = disk::overlay::open(&volumes, &image, "", None, "")?;
+        writable.write(0, &[0; 512])?;
+        writable.write(CHUNK as u64, &[0x42; 512])?;
+        writable.flush()?;
+        let source = image.to_str().unwrap();
+        assert!(import_boot_image(&artifacts, &volumes, source, None).is_err());
+        drop(writable);
+        assert!(import_boot_image(&artifacts, &volumes, source, Some(512)).is_err());
+        let artifact = import_boot_image(&artifacts, &volumes, source, None)?;
+        bytes[..512].fill(0);
+        bytes[CHUNK..].fill(0x42);
+        assert_eq!(fs::read(&artifact.path)?, bytes);
+        assert_eq!(artifact.sha256, hex_digest(Sha256::digest(&bytes)));
+        let copy = state.path().join("vm.raw");
+        materialize_disk(Path::new(&artifact.path), &copy)?;
+        fs::write(&copy, [0x23; 512])?;
+        let again = import_boot_image(&artifacts, &volumes, source, None)?;
+        assert_eq!(again.path, artifact.path);
+        assert_eq!(fs::read(&again.path)?, bytes);
         Ok(())
     }
 }

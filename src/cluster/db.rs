@@ -225,6 +225,7 @@ impl StoredNode {
             network_ready: self.network_ready,
             network_only: self.network_only(),
             vm_disabled: self.vm_disabled(),
+            raw_boot_targets: self.sample.as_ref().map(|sample| sample.raw_boot_targets.clone()).unwrap_or_default(),
             storage_free_bytes: self.sample.as_ref().map_or(0, |sample| sample.disk_free_bytes),
             container_vms: self.container_vms() && !self.vm_disabled(),
             state: if self.fresh {
@@ -475,6 +476,10 @@ impl Controller {
                 PRIMARY KEY(cluster,node,id), UNIQUE(cluster,node,path));
                 CREATE UNIQUE INDEX remu_raw_boot_name ON remu_cluster_raw_boot(cluster,node,name) WHERE NOT grouped;").await?;
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(33)", &[]).await?;
+        }
+        if version < 34 {
+            tx.batch_execute("ALTER TABLE remu_cluster_vm ADD COLUMN IF NOT EXISTS container_runtime text[]").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(34)", &[]).await?;
         }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
@@ -1222,11 +1227,6 @@ impl Controller {
                 return Ok(Reservation::AccessDenied(error));
             }
         }
-        if let Err(error) = routes::access::check_boot_artifacts(
-            &tx, &self.0.name, boot, Some(&node.endpoint.name), Some(("vm", &guest.id)),
-        ).await {
-            return Ok(Reservation::AccessDenied(error));
-        }
         for uri in &rbd_disks {
             tx.execute(
                 "INSERT INTO remu_cluster_disk_lease(cluster,uri,vm_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
@@ -1360,9 +1360,21 @@ impl Controller {
             ).await?;
             tx.execute("UPDATE remu_access_resource SET pending=true WHERE cluster=$1 AND kind='vm' AND resource_key=$2", &[&self.0.name, &guest.id]).await?;
         } else {
+            // Only the controller can derive these from a copied container disk.
+            // Explicitly requested boot files still require artifact authorization.
+            let runtime = original
+                .filter(|source| !source.source_node.is_empty())
+                .and_then(|source| source.boot.as_ref())
+                .filter(|source| {
+                    source.architecture == crate::api::Architecture::Aarch64
+                        && source.kernel.is_empty() && source.initrd.is_empty()
+                        && disk_artifact(&boot.kernel).is_some()
+                        && disk_artifact(&boot.initrd).is_some()
+                })
+                .map(|_| vec![&boot.kernel, &boot.initrd]);
             tx.execute(
-            "INSERT INTO remu_cluster_vm(cluster,id,node,name,request,guest,reserve_bytes,instance,request_key,requested_node,source_request)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+            "INSERT INTO remu_cluster_vm(cluster,id,node,name,request,guest,reserve_bytes,instance,request_key,requested_node,source_request,container_runtime)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
             &[
                 &self.0.name,
                 &guest.id,
@@ -1375,9 +1387,15 @@ impl Controller {
                 &request_key,
                 &target,
                 &payload,
+                &runtime,
             ],
         )
         .await?;
+        }
+        if let Err(error) = routes::access::check_boot_artifacts(
+            &tx, &self.0.name, boot, Some(&node.endpoint.name), Some(("vm", &guest.id)),
+        ).await {
+            return Ok(Reservation::AccessDenied(error));
         }
         if let Some((name, index)) = group {
             tx.execute(
@@ -1717,6 +1735,7 @@ mod tests {
                 container_vms: true,
                 network_only: false,
                 vm_disabled: false,
+                raw_boot_targets: Default::default(),
                 total: Resources {
                     cpus: 8,
                     memory_mib: 16384,
@@ -1789,6 +1808,7 @@ mod tests {
                 container_vms: true,
                 network_only: false,
                 vm_disabled: false,
+                raw_boot_targets: Default::default(),
                 total: Resources {
                     cpus: 4,
                     memory_mib: 4096,

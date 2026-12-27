@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use remu::{api, cluster, server};
 use std::{
+    collections::BTreeMap,
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     os::unix::fs::DirBuilderExt,
@@ -41,6 +42,9 @@ struct Options {
     /// Retain controller, storage and networking services without hosting local VMs.
     #[arg(long, conflicts_with = "networkonly")]
     disable_vm: bool,
+    /// Default VM host for RAW copies from this storage node. Repeat per architecture.
+    #[arg(long, requires = "disable_vm", value_name = "amd64=NODE|arm64=NODE")]
+    raw_boot_target: Vec<String>,
     #[arg(
         long,
         conflicts_with = "role",
@@ -163,6 +167,17 @@ async fn main() -> Result<()> {
         listen: node_listen,
         shared_iso: options.iso_root.is_some(),
     };
+    let mut raw_boot_targets = BTreeMap::new();
+    for item in &options.raw_boot_target {
+        let (arch, host) = item.split_once('=').context("expected --raw-boot-target ARCH=NODE")?;
+        let arch = match arch {
+            "amd64" => api::Architecture::X86_64,
+            "arm64" => api::Architecture::Aarch64,
+            _ => anyhow::bail!("--raw-boot-target requires amd64 or arm64"),
+        };
+        ensure!(cluster::valid_name(host) && host != local.registration.name, "invalid RAW boot target");
+        ensure!(raw_boot_targets.insert(arch, host.to_owned()).is_none(), "duplicate RAW boot target");
+    }
     let node = async {
         if network_only {
             server::serve_network_only_with_iso(
@@ -178,6 +193,7 @@ async fn main() -> Result<()> {
                 options.snapshots,
                 Some(node_token),
                 options.iso_root,
+                raw_boot_targets,
             )
             .await
         } else {

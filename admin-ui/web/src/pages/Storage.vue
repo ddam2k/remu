@@ -4,7 +4,7 @@ import { inject, computed, nextTick, onMounted, onUnmounted, ref, watch } from '
 import { remu, request, cachedRemu, groupAccess, canCreate, canResource, resourceLabel, matchesOwnership } from '../api'
 import { isoUpload, isoUploadBusy, uploadIso } from '../isoUpload'
 import { qcow2Import, qcow2ImportBusy, startQCOW2Import, qcow2ImportBytes } from '../qcow2Import'
-import { architectureLabel, dockerArchitectures, nodeArchitecture, supportsArchitecture, volumeArchitectureLabel } from '../architecture'
+import { architectureLabel, dockerArchitectures, nodeArchitecture, rawBootTarget, supportsArchitecture, volumeArchitectureLabel } from '../architecture'
 import { containerJobs, submitContainerJob } from '../containerJobs'
 import StorageVMs from '../components/StorageVMs.vue'
 import VolumeFiles from '../components/VolumeFiles.vue'
@@ -130,6 +130,17 @@ const containerBaseNames = computed(() => dockerArchitecture.value === 'arm64'
   : ['container-base', 'ubuntu-24.04-uki-base', 'ubuntu-oci-24-04-uki-base'])
 const containerBase = computed(() => containerBaseNames.value
   .map(name => createRaw.value.find(item => (item.display_name||item.name) === name)).find(Boolean))
+const dockerBootHost = computed(() => {
+  const source = createNodes.value.find(item => item.name === createNode.value)
+  if (!source?.vm_disabled) return null
+  const target = rawBootTarget(source, dockerArchitectures[dockerArchitecture.value], createNodes.value)
+  return createNodes.value.find(item => item.name === target)
+})
+watch(dockerArchitecture, (arch, previous) => {
+  if (creation.value === 'docker' && dockerBootHost.value && createSize.value === (previous === 'arm64' ? 1 : 8)) {
+    createSize.value = arch === 'arm64' ? 1 : 8
+  }
+})
 watch(containerBase, base => {
   if (creation.value === 'docker' && base) {
     createSize.value = Math.max(Number(createSize.value), Math.ceil(base.size_bytes / bytesPerGiB))
@@ -144,6 +155,19 @@ const snapshotDemand = useSnapshotDemand(selectedSnapshot, createGroup)
 let snapshotOptionsVersion=0
 const uploadCreation = computed(() => creation.value === 'iso' || creation.value === 'qcow2')
 const vmLink = query => ({ path: '/vms/new', query })
+function rawBootLink(item) {
+  return vmLink({
+    storage: 'raw', rawPath: item.path, rawNode: node.value,
+    rawName: selectedStorageNode.value?.vm_disabled ? item.display_name || item.name : undefined,
+    rawArchitecture: item.supported_architectures?.[0],
+    rawOverlay: item.overlay_base && !selectedStorageNode.value?.vm_disabled ? '1' : undefined,
+  })
+}
+function rawBootLabel(item) {
+  if (!selectedStorageNode.value?.vm_disabled) return 'VM 부트로 사용'
+  const host = rawBootTarget(selectedStorageNode.value, item.supported_architectures?.[0], nodes.value)
+  return host ? 'VM 실행 · ' + host : 'VM 부트로 사용'
+}
 const path = (kind, name) => kind === 'raw'
   ? `storage/raw/${encodeURIComponent(node.value)}/${encodeURIComponent(name)}`
   : `storage/${kind}/${encodeURIComponent(name)}`
@@ -454,7 +478,7 @@ function removeIso(item) {
               <template v-if="isRawDisk(item)">
               <button v-if="canResource(item,'manage')" class="button small"
                 :disabled="busy || volumeBusy(attachedVMs('raw', item.path))" @click="browse('raw', item)">파일 관리</button>
-              <RouterLink v-if="canResource(item,'use_resource')&&(selectedStorageNode?.vm_disabled ? item.supported_architectures?.length : supportsArchitecture(item,'raw',nodeArchitecture(selectedStorageNode),selectedStorageNode))" class="button small" :to="vmLink({storage:'raw',rawPath:item.path,rawNode:node,rawArchitecture:item.supported_architectures?.[0],rawOverlay:item.overlay_base?'1':undefined})">VM 부트로 사용</RouterLink>
+              <RouterLink v-if="canResource(item,'use_resource')&&(selectedStorageNode?.vm_disabled ? item.supported_architectures?.length : supportsArchitecture(item,'raw',nodeArchitecture(selectedStorageNode),selectedStorageNode))" class="button small" :to="rawBootLink(item)">{{rawBootLabel(item)}}</RouterLink>
               <a v-if="qcow2Supported&&canResource(item,'manage')" class="button small" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
                 target="_blank" rel="noopener" title="VM에서 사용 중이지 않은 RAW 디스크를 다운로드합니다.">QCOW2 내보내기</a>
               <button v-if="canResource(item,'manage')" class="button small" :disabled="busy || Boolean(item.overlay_base && minimumResizeSize(item) > maxSizeGiB)" @click="beginResize('raw',item)">확장</button>
@@ -557,6 +581,7 @@ function removeIso(item) {
         </label>
         <label>최대 볼륨 크기 (GiB)
           <input v-model.number="createSize" type="number" :min="Math.ceil((containerBase?.size_bytes || 1) / bytesPerGiB)" :max="maxSizeGiB" :disabled="busy" required>
+          <small v-if="dockerBootHost">VM 배치 노드 {{ dockerBootHost.name }} · 디스크 여유 {{ gib(dockerBootHost.available?.disk_bytes) }}</small>
         </label>
         <label>환경변수 (선택)
           <textarea v-model="dockerEnv" rows="3" placeholder="APP_ENV=production" :disabled="busy"></textarea>

@@ -9,6 +9,15 @@ export function nodeArchitecture(node) {
   return node ? node.architecture ?? 'x86_64' : ''
 }
 
+export function rawBootTarget(source, architecture, nodes) {
+  if (!source?.vm_disabled) return source?.name || ''
+  const target = source.raw_boot_targets?.[architecture]
+  const eligible = nodes.filter(node => node.state === 'ready' && node.placement_allowed !== false &&
+    !node.network_only && !node.vm_disabled && nodeArchitecture(node) === architecture)
+  if (target) return eligible.find(node => node.name === target)?.name || ''
+  return eligible.length === 1 ? eligible[0].name : ''
+}
+
 export function volumeArchitectures(volume, kind, node) {
   if (Array.isArray(volume?.supported_architectures)) return volume.supported_architectures
   if (kind === 'raw') {

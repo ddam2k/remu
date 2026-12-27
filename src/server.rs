@@ -83,6 +83,7 @@ struct Inner {
     instance: String,
     token: String,
     mode: NodeMode,
+    raw_boot_targets: std::collections::BTreeMap<api::Architecture, String>,
     store: Store,
     iso_root: Option<PathBuf>,
     guests: Mutex<HashMap<String, Arc<Entry>>>,
@@ -308,7 +309,7 @@ pub async fn serve(
     kvm::open()?;
     #[cfg(target_arch = "aarch64")]
     arm64::available()?;
-    serve_node(listen, root, token, iso_root, NodeMode::Hosting).await
+    serve_node(listen, root, token, iso_root, NodeMode::Hosting, Default::default()).await
 }
 
 pub async fn serve_without_vms(
@@ -316,8 +317,9 @@ pub async fn serve_without_vms(
     root: PathBuf,
     token: Option<PathBuf>,
     iso_root: Option<PathBuf>,
+    raw_boot_targets: std::collections::BTreeMap<api::Architecture, String>,
 ) -> Result<()> {
-    serve_node(listen, root, token, iso_root, NodeMode::Storage).await
+    serve_node(listen, root, token, iso_root, NodeMode::Storage, raw_boot_targets).await
 }
 
 pub async fn serve_network_only(
@@ -334,7 +336,7 @@ pub async fn serve_network_only_with_iso(
     token: Option<PathBuf>,
     iso_root: Option<PathBuf>,
 ) -> Result<()> {
-    serve_node(listen, root, token, iso_root, NodeMode::NetworkOnly).await
+    serve_node(listen, root, token, iso_root, NodeMode::NetworkOnly, Default::default()).await
 }
 
 async fn serve_node(
@@ -343,6 +345,7 @@ async fn serve_node(
     token: Option<PathBuf>,
     iso_root: Option<PathBuf>,
     mode: NodeMode,
+    raw_boot_targets: std::collections::BTreeMap<api::Architecture, String>,
 ) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()
@@ -361,6 +364,7 @@ async fn serve_node(
         instance: api::random_id()?,
         token,
         mode,
+        raw_boot_targets,
         store: Store::new(root),
         iso_root,
         guests: Mutex::new(HashMap::new()),
