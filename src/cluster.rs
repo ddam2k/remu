@@ -396,6 +396,10 @@ pub struct ServiceGroupMember {
     pub state: String,
     pub ready: bool,
     pub draining: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unready_seconds: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_reason: Option<String>,
     pub address: Option<Ipv4Addr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cow_ram_private_bytes: Option<u64>,

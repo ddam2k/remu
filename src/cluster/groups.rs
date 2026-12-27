@@ -728,6 +728,7 @@ impl Controller {
                 continue;
             }
             let eligible = config.vm_ids.is_none() || row.get::<_, Option<bool>>(5) == Some(true);
+            let mut probe = None;
             let ready = if eligible && state == "running" && !row.get::<_, bool>(4) {
                 if let Some(endpoint) = nodes
                     .iter()
@@ -736,7 +737,9 @@ impl Controller {
                 {
                     let revision: Option<ServiceGroupConfig> = row.get::<_,Option<Value>>(6)
                         .map(serde_json::from_value).transpose()?;
-                    self.group_probe(revision.as_ref().unwrap_or(config), &endpoint, &id).await?
+                    let settings = revision.as_ref().unwrap_or(config);
+                    probe = self.probe_status(settings, &endpoint, &id).await?;
+                    probe == Some(true)
                 } else {
                     false
                 }
@@ -746,6 +749,46 @@ impl Controller {
             if ready != previous {
                 self.set_member_ready(config, &id, ready).await?;
             }
+            if config.vm_ids.is_none() && !config.live_snapshot && config.snapshot_id.is_empty()
+                && config.source_vm_id.is_none()
+                && config.readiness.as_ref().is_some_and(|p| p.kind == "http_get")
+                && !ready && let Some(false) = probe {
+                self.record_unresponsive(config, &id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn record_unresponsive(&self, config: &ServiceGroupConfig, id: &str) -> Result<()> {
+        let slot = self.db().await?;
+        let changed = slot.as_ref().unwrap().execute(
+            "WITH failed AS (
+                UPDATE remu_cluster_service_member m SET
+                  unready_since=COALESCE(m.unready_since,clock_timestamp()),
+                  probe_failures=m.probe_failures+1,
+                  replacement_reason=CASE
+                    WHEN m.ever_ready AND m.probe_failures>=2 AND
+                        m.unready_since<=clock_timestamp()-interval '30 seconds' THEN 'unresponsive'
+                    WHEN NOT m.ever_ready AND m.probe_failures>=2 AND
+                        m.unready_since<=clock_timestamp()-interval '120 seconds' THEN 'startup_timeout'
+                    ELSE NULL END
+                FROM remu_cluster_service_group g,remu_cluster_vm v,remu_cluster_node n
+                WHERE m.cluster=$1 AND m.group_name=$2 AND m.vm_id=$3 AND m.managed
+                  AND NOT m.ready AND NOT m.draining AND m.replacement_reason IS NULL
+                  AND g.cluster=m.cluster AND g.name=m.group_name AND NOT g.deleting
+                  AND g.rollout_id IS NULL AND g.config=$4
+                  AND v.cluster=m.cluster AND v.id=m.vm_id AND v.observed AND v.desired='running'
+                  AND v.guest->>'state'='running' AND v.instance=n.sample->>'instance'
+                  AND n.cluster=v.cluster AND n.name=v.node
+                  AND n.observed_at>clock_timestamp()-interval '15 seconds'
+                RETURNING m.cluster,m.vm_id,m.replacement_reason
+             ) UPDATE remu_cluster_vm v SET desired='stopped',next_attempt=clock_timestamp()
+               FROM failed WHERE v.cluster=failed.cluster AND v.id=failed.vm_id
+                 AND failed.replacement_reason IS NOT NULL",
+            &[&self.0.name,&config.name,&id,&serde_json::to_value(config)?],
+        ).await?;
+        if changed != 0 {
+            self.0.dispatch_wake.notify_one();
         }
         Ok(())
     }
@@ -759,7 +802,9 @@ impl Controller {
         let slot = self.db().await?;
         slot.as_ref().unwrap().query(
             "WITH changed AS (
-                UPDATE remu_cluster_service_member m SET ready=$4
+                UPDATE remu_cluster_service_member m SET ready=$4,ever_ready=m.ever_ready OR $4,
+                    unready_since=CASE WHEN $4 THEN NULL ELSE m.unready_since END,
+                    probe_failures=CASE WHEN $4 THEN 0 ELSE m.probe_failures END
                 FROM remu_cluster_service_group g, remu_cluster_vm v
                 WHERE m.cluster=$1 AND m.group_name=$2 AND m.vm_id=$3 AND m.ready<>$4
                   AND g.cluster=m.cluster AND g.name=m.group_name AND g.config=$5
@@ -1175,6 +1220,12 @@ impl Controller {
         endpoint: &Endpoint,
         vm: &str,
     ) -> Result<bool> {
+        Ok(self.probe_status(config,endpoint,vm).await? == Some(true))
+    }
+
+    async fn probe_status(
+        &self, config: &ServiceGroupConfig, endpoint: &Endpoint, vm: &str,
+    ) -> Result<Option<bool>> {
         let port = config
             .readiness
             .as_ref()
@@ -1198,7 +1249,11 @@ impl Controller {
                 None,
             )
             .await
-            .is_ok_and(|reply| reply.status.is_success()))
+            .ok().and_then(|reply| match reply.status {
+                StatusCode::OK => Some(true),
+                StatusCode::CONFLICT => Some(false),
+                _ => None,
+            }))
     }
 
     async fn reserve_live_snapshot(

@@ -2076,7 +2076,9 @@ async fn service_group_list(
     for member in client
         .query(
             "SELECT m.vm_id,vm.node,vm.guest->>'state',m.ready,m.draining,
-             vm.guest->'lan'->>'address',m.group_name,vm.guest,m.revision FROM remu_cluster_service_member m
+             vm.guest->'lan'->>'address',m.group_name,vm.guest,m.revision,
+             extract(epoch FROM clock_timestamp()-m.unready_since)::bigint,m.replacement_reason
+         FROM remu_cluster_service_member m
          JOIN remu_cluster_vm vm ON vm.cluster=m.cluster AND vm.id=m.vm_id
          WHERE m.cluster=$1 ORDER BY m.group_name,m.member_index",
             &[&controller.0.name],
@@ -2102,6 +2104,8 @@ async fn service_group_list(
                     ServiceGroupMember {
                     vm_id: member.get(0),
                     revision: member.get(8),
+                    unready_seconds: member.get(9),
+                    replacement_reason: member.get(10),
                     node: member.get(1),
                     state: member.get(2),
                     ready: member.get(3),

@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -84,8 +85,10 @@ def run(args, directory):
     try:
         rig.start_server()
         wait(lambda: call("GET", "nodes")[0]["network_ready"], "network not ready", 45)
-        first, second = prepare("one"), prepare("two")
+        first = prepare("one")
+        second = None if args.health_only else prepare("two")
         server = """#!/bin/sh
+if [ -f /tmp/hang ]; then sleep 5; exit 0; fi
 while IFS= read -r line; do
     [ "$line" = "$(printf '\r')" ] && break
 done
@@ -118,6 +121,27 @@ printf 'HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\n%s' "$VERSION"
         thread = threading.Thread(target=measure, daemon=True)
         thread.start()
         print("PASS initial image service and reference protection", flush=True)
+        if args.health_only:
+            vm = status()["members"][0]["vm_id"]
+            rig.send(vm, "touch /tmp/hang; echo TEST-$(printf paused)")
+            rig.text(vm, "TEST-paused", 10)
+            wait(lambda: any(m["vm_id"] == vm and not m["ready"] for m in status()["members"]),
+                 "failed HTTP check did not remove the VM", 25)
+            rig.send(vm, "rm /tmp/hang")
+            wait(lambda: any(m["vm_id"] == vm and m["ready"] for m in status()["members"]),
+                 "transient failure did not recover", 25)
+            start = time.monotonic()
+            rig.send(vm, "touch /tmp/hang")
+            wait(lambda: len(status()["members"]) == 2 and
+                 all(m["ready"] and m["vm_id"] != vm for m in status()["members"]),
+                 "unresponsive replica was not replaced", 100)
+            elapsed = time.monotonic() - start
+            expect(elapsed >= 30, "premature replacement")
+            stop_traffic.set()
+            thread.join(6)
+            failures = sum(item != "one" for item in traffic)
+            print(f"PASS health recovery in {elapsed:.1f}s, {failures}/{len(traffic)} failed requests", flush=True)
+            return
         rollout_id = rollout("/rollouts", {"image_version_id": second})
         call("PUT", group + "/scale", {"replicas": 1}, 409)
         complete(rollout_id)
@@ -161,5 +185,6 @@ if __name__ == "__main__":
     parser.add_argument("--bin", type=Path, required=True)
     parser.add_argument("--container-base", type=Path, required=True)
     parser.add_argument("--image", default="alpine:3.21")
+    parser.add_argument("--health-only", action="store_true")
     with tempfile.TemporaryDirectory(prefix="remu-rollouts-") as directory:
         run(parser.parse_args(), directory)

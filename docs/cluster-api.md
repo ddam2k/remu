@@ -948,6 +948,8 @@ HTTP/1.1 202 Accepted
 
 배포는 새 VM 한 대의 준비를 확인하고 수신기에 반영한 후 기존 VM 한 대의 연결을 종료한다. 신규 VM이 실패하면 작업을 일시 정지한다. 배포 중에는 수동 확장과 그룹 삭제를 제한한다. 기존 도메인과 포워딩 규칙은 계속 같은 그룹을 가리킨다.
 
+관리형 콜드 부팅 템플릿 그룹은 HTTP 준비 확인에 실패한 VM을 수신 대상에서 제외한다. 기동 후 한 번도 준비되지 않은 VM에는 120초, 이미 준비됐던 VM에는 30초의 응답 대기 시간을 적용한다. 노드의 최신 상태가 확인되고 실패가 반복되면 VM을 정지하고 그룹 목표 대수에 맞춰 새 복제본을 기동한다. 준비 확인에 성공하면 실패 기록을 초기화한다. 그룹 상세의 `unready_seconds`와 `replacement_reason`에서 대기 시간과 교체 사유를 확인할 수 있다.
+
 ```sh
 remu service-group create-image web --image-version-id IMAGE_VERSION_ID --lan app --guest-port 8080 --replicas 2
 remu service-group revisions web

@@ -494,6 +494,15 @@ impl Controller {
             tx.batch_execute(include_str!("rollouts.sql")).await?;
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(37)", &[]).await?;
         }
+        if version < 38 {
+            tx.batch_execute("ALTER TABLE remu_cluster_service_member
+                ADD COLUMN ever_ready boolean NOT NULL DEFAULT false,
+                ADD COLUMN unready_since timestamptz,
+                ADD COLUMN probe_failures integer NOT NULL DEFAULT 0,
+                ADD COLUMN replacement_reason text;
+                UPDATE remu_cluster_service_member SET ever_ready=true WHERE ready;").await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(38)", &[]).await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],

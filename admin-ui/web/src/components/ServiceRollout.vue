@@ -80,7 +80,7 @@ async function submit(action) {
         class="button" :disabled="pending" @click="submit('rollback')">리비전 {{rollback.revision}}으로 복구</button>
     </div>
     <div v-if="group.members?.length" class="muted">
-      <p v-for="m in group.members" :key="m.vm_id">{{m.vm_id}} · 리비전 {{m.revision}} · {{m.draining?'연결 종료 대기':m.ready?'준비 완료':'대기'}}</p>
+      <p v-for="m in group.members" :key="m.vm_id">{{m.vm_id}} · 리비전 {{m.revision}} · {{m.draining?'연결 종료 대기':m.ready?'준비 완료':m.replacement_reason?'교체 중':m.unready_seconds!=null?'응답 대기 '+m.unready_seconds+'초':'대기'}}</p>
     </div>
   </section>
 </template>
