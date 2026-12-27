@@ -490,6 +490,10 @@ impl Controller {
                 ALTER TABLE remu_cluster_image_version ADD COLUMN artifact jsonb;").await?;
             tx.execute("INSERT INTO remu_schema_version(version) VALUES(36)", &[]).await?;
         }
+        if version < 37 {
+            tx.batch_execute(include_str!("rollouts.sql")).await?;
+            tx.execute("INSERT INTO remu_schema_version(version) VALUES(37)", &[]).await?;
+        }
         tx.execute(
             "INSERT INTO remu_cluster(name) VALUES($1) ON CONFLICT DO NOTHING",
             &[&self.0.name],
@@ -1410,7 +1414,9 @@ impl Controller {
         if let Some((name, index)) = group {
             tx.execute(
                 "INSERT INTO remu_cluster_service_member
-                (cluster,group_name,vm_id,member_index) VALUES($1,$2,$3,$4)",
+                (cluster,group_name,vm_id,member_index,revision)
+                 SELECT $1,$2,$3,$4,COALESCE(target_revision,active_revision)
+                 FROM remu_cluster_service_group WHERE cluster=$1 AND name=$2",
                 &[&self.0.name, &name, &guest.id, &index],
             )
             .await?;

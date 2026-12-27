@@ -41,7 +41,7 @@ pub(in crate::cluster) async fn try_lock(
     Ok(acquired.then_some(guard))
 }
 
-pub(super) async fn lock(controller: &Controller, kind: &str, key: &str) -> Http<OperationLock> {
+pub(in crate::cluster) async fn lock(controller: &Controller, kind: &str, key: &str) -> Http<OperationLock> {
     for _ in 0..5 {
         if let Some(lock) = try_lock(controller, kind, key).await.map_err(internal)? {
             return Ok(lock);

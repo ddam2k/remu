@@ -422,10 +422,38 @@ impl Controller {
                 _ = self.0.ingress.routes_changed.notified() => {}
             }
             match self.resolve_ingress().await {
-                Ok(desired) => self.0.ingress.reconcile(desired).await,
+                Ok(desired) => {
+                    self.0.ingress.reconcile(desired).await;
+                    if let Err(error) = self.record_ingress_targets().await {
+                        eprintln!("cluster ingress targets: {error:#}");
+                    }
+                }
                 Err(error) => eprintln!("cluster ingress reconciliation: {error:#}"),
             }
         }
+    }
+
+    async fn record_ingress_targets(&self) -> Result<()> {
+        let targets = {
+            let listeners = self.0.ingress.listeners.lock().await;
+            let mut targets = BTreeMap::new();
+            for listener in listeners.running.values().filter(|l| !l.task.is_finished()) {
+                for entry in &listener.desired {
+                    if matches!(entry.rule.target, Target::ServiceGroup { .. }) {
+                        targets.insert(entry.rule.name.clone(),
+                            entry.targets.iter().map(|target| target.vm.clone()).collect::<Vec<_>>());
+                    }
+                }
+            }
+            targets
+        };
+        let slot = self.db().await?;
+        slot.as_ref().unwrap().execute(
+            "INSERT INTO remu_cluster_ingress_targets(cluster,controller,targets) VALUES($1,$2,$3)
+             ON CONFLICT(cluster,controller) DO UPDATE SET targets=EXCLUDED.targets,observed_at=clock_timestamp()",
+            &[&self.0.name,&self.0.ingress.instance,&serde_json::to_value(targets)?],
+        ).await?;
+        Ok(())
     }
 
     pub(super) async fn publish_ingress_load(self) {

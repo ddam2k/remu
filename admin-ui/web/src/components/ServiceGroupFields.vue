@@ -11,6 +11,15 @@ const vmIds = ref([...(props.initial?.vm_ids ?? [])])
 const vmMode = ref(props.initial?.source_vm_id ? 'clone' : 'direct')
 const sourceVM = ref(props.initial?.source_vm_id ?? '')
 const source = ref('vm'), snapshotId = ref(''), sourceNode = ref('')
+const versions = ref([]), versionId = ref(''), imageCPUs = ref(1), imageMemory = ref(512)
+const selectedImage = computed(() => versions.value.find(item => item.image_version_id === versionId.value))
+watch(() => props.ownerGroup, async group => {
+  versions.value = []; versionId.value = ''
+  if (props.initial || (groupAccess.enabled && !group)) return
+  const result = await remu('container-images', {headers: ownershipHeaders(group)}).catch(() => [])
+  if (group === props.ownerGroup) versions.value = result.filter(item => item.resolved_image.architecture === 'amd64'
+    && (!groupAccess.enabled || item.group_id === group))
+}, {immediate:true})
 const liveSnapshot = ref(props.initial?.live_snapshot ?? false), customBoot = ref('')
 const activePolicy = props.initial?.source_vm_id ? props.initial.autoscale : null
 const policy = props.initial?.saved_autoscale ?? activePolicy
@@ -54,7 +63,10 @@ watch(sourceVM, () => { liveSnapshot.value = Boolean(canCapture.value) })
 watch(vmMode, mode => {
   if (mode === 'clone' && vmIds.value.length === 1) sourceVM.value = vmIds.value[0]
 })
-watch(source, value => { liveSnapshot.value = value !== 'vm' || Boolean(canCapture.value) })
+watch(source, value => {
+  liveSnapshot.value = value === 'image' ? false : value !== 'vm' || Boolean(canCapture.value)
+  if (value === 'image') readinessType.value = 'http_get'
+})
 const selectedSnapshot = computed(() => snapshots.value.find(snapshot => snapshot.id === snapshotId.value))
 const snapshotDemand = useSnapshotDemand(selectedSnapshot, computed(() => props.ownerGroup))
 const requested = computed(() => {
@@ -64,6 +76,8 @@ const requested = computed(() => {
   let demand = snapshotDemand.value
   if (cloning.value) {
     demand = selectedVM.value
+  } else if (source.value === 'image') {
+    demand = {cpus:imageCPUs.value,memory_mib:imageMemory.value,disk_bytes:selectedImage.value?.size_bytes || 0}
   } else if (source.value !== 'snapshot') {
     try {
       const boot = bootSettings()
@@ -116,6 +130,9 @@ function payload() {
   if (cloning.value) {
     if (!sourceVM.value || (!selectedVM.value && !props.initial)) throw new Error('복제할 원본 VM을 선택하세요.')
     template = { source_vm_id: sourceVM.value }
+  } else if (source.value === 'image') {
+    if (!selectedImage.value) throw new Error('준비된 이미지 버전을 선택하세요.')
+    template = {image_version_id:versionId.value,cpus:imageCPUs.value,memory_mib:imageMemory.value}
   } else if (source.value === 'snapshot') {
     if (!selectedSnapshot.value) throw new Error('완료된 스냅샷을 선택하세요.')
     template = { source_node: selectedSnapshot.value.node, snapshot_id: selectedSnapshot.value.id }
@@ -155,6 +172,7 @@ defineExpose({ payload, requested })
     <label v-if="!initial">VM 원본
       <select v-model="source" aria-label="VM 원본">
         <option value="vm">기존 VM 선택</option>
+        <option v-if="versions.length" value="image">컨테이너 이미지 버전</option>
         <option value="snapshot">스냅샷</option>
         <option value="custom">직접 구성한 부팅 설정 (고급)</option>
       </select>
@@ -202,6 +220,14 @@ defineExpose({ payload, requested })
       <label class="inline-check"><input v-model="liveSnapshot" type="checkbox"> 실행 상태 복제 (RAM · 디스크 CoW)</label>
       <p v-if="liveSnapshot" class="muted form-note">최초 VM이 헬스체크를 통과하면 실행 상태 스냅샷을 생성하고 모든 멤버를 같은 노드에서 복원합니다. CUDA/GPU와 펌웨어 부팅은 지원하지 않습니다.</p>
     </template>
+    <template v-if="source === 'image'">
+      <label>이미지 버전<select v-model="versionId" required>
+        <option value="">선택</option>
+        <option v-for="item in versions" :key="item.image_version_id" :value="item.image_version_id">{{item.resolved_image.requested}} · {{item.resolved_image.manifest_digest.slice(7,19)}}</option>
+      </select></label>
+      <label>vCPU<input type="number" v-model.number="imageCPUs" min="1" max="16" required></label>
+      <label>메모리 (MiB)<input type="number" v-model.number="imageMemory" min="256" max="65536" required></label>
+    </template>
     <template v-if="source === 'snapshot'">
       <label>스냅샷
         <select v-model="snapshotId" aria-label="스냅샷" required>
@@ -246,7 +272,7 @@ defineExpose({ payload, requested })
     <p v-if="scaleMode === 'manual' && replicas === 0" class="muted form-note">리플리카 수를 다시 늘릴 때까지 복제본을 실행하지 않습니다.</p>
     </template>
     <div class="field-grid">
-      <label>헬스체크 방식<select v-model="readinessType"><option value="tcp_connect">TCP 연결</option><option value="http_get">HTTP GET (2xx)</option></select></label>
+      <label>헬스체크 방식<select v-model="readinessType" :disabled="source==='image'"><option value="tcp_connect">TCP 연결</option><option value="http_get">HTTP GET (2xx)</option></select></label>
       <label>헬스체크 포트<input v-model.number="readinessPort" type="number" min="1" max="65535" step="1" placeholder="게스트 TCP 포트 사용"></label>
       <label v-if="readinessType === 'http_get'">헬스체크 경로<input v-model.trim="readinessPath" required placeholder="/health"></label>
     </div>

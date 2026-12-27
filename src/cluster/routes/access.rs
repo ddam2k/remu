@@ -3265,6 +3265,10 @@ fn resource_route(parts: &[&str]) -> Option<(&'static str, Option<String>, bool)
 }
 
 fn action_for(kind: &str, parts: &[&str], method: &Method, nested: bool) -> Action {
+    if kind == "service_group" && nested && method == Method::GET
+        && matches!(parts.get(2), Some(&"rollouts" | &"revisions")) {
+        return Action::View;
+    }
     if kind == "vm" && nested {
         return match (parts[2], method) {
             ("start" | "pause" | "resume" | "reboot", &Method::POST) => Action::Control,
@@ -3291,6 +3295,9 @@ async fn guard(
 ) -> Http<Response> {
     let path = request.uri().path().trim_start_matches("/v1/").to_owned();
     let parts: Vec<_> = path.split('/').collect();
+    if path == "service-groups" && request.method() == Method::POST {
+        request = rollouts::prepare_group(controller, context, request).await?;
+    }
     if parts.first() == Some(&"archives") || (parts.first() == Some(&"vms") && parts.get(2) == Some(&"archive")) {
         if context.actor.viewer && !context.enabled { return Err(forbidden("operator required")); }
         return Ok(next.run(request).await);
@@ -3848,6 +3855,9 @@ async fn guard(
             || (method != Method::GET && !(method == Method::DELETE && !nested)))
     {
         return Err(conflict("resource operation pending"));
+    }
+    if kind=="service_group" && nested && matches!(parts.get(2),Some(&"rollouts" | &"revisions" | &"rollback")) {
+        return Ok(next.run(request).await);
     }
     let _deletion = if method == Method::DELETE && !nested {
         let operation = operations::lock(controller, kind, &key).await?;
@@ -5494,7 +5504,7 @@ async fn vm_references(
     Ok(references)
 }
 
-async fn group_can_use(
+pub(super) async fn group_can_use(
     client: &impl GenericClient,
     cluster: &str,
     item: &Resource,

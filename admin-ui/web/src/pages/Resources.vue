@@ -6,6 +6,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { auth, remu, cachedRemu, canCreate, canResource, groupAccess, matchesOwnership, resourceLabel } from '../api'
 import ResourceShare from '../components/ResourceShare.vue'
+import ServiceRollout from '../components/ServiceRollout.vue'
 import ResourceRegistration from '../components/ResourceRegistration.vue'
 import { bytes } from '../vmMetrics'
 import { vmStateLabel } from '../vmOperations'
@@ -158,11 +159,12 @@ onUnmounted(()=>clearInterval(timer))
   <template v-else-if="id">
     <div class="detail-actions"><RouterLink class="button" :to="listPath">← 목록</RouterLink><div class="actions"><ResourceShare v-if="detail&&kinds[resource]" :kind="kinds[resource]" :item="detail" @changed="load"/><button v-if="detail&&(c.edit || (resource==='service-groups' && (detail.vm_ids || detail.source_vm_id) && !detail.deleting))&&(resource==='nodes'?auth.user.role==='admin':canResource(detail,'manage'))" class="button" @click="open('edit')">설정 수정</button><button v-if="detail&&c.remove&&(resource==='nodes'?auth.user.role==='admin':canResource(detail,'delete'))" class="danger" :disabled="busy" @click="remove">삭제</button></div></div>
     <template v-if="resource==='service-groups'&&detail">
+      <ServiceRollout v-if="detail.active_revision" :group="detail" @refresh="load" />
       <section class="panel padded">
         <div class="panel-head"><div><h2>{{detail.vm_ids ? '직접 연결 ' + detail.vm_ids.length + '대' : '목표 · ' + policyLabel(detail.autoscale)}}</h2>
           <p>준비 완료 {{counts.ready}}대 · 축소 중 {{counts.draining}}대 · 대기 중 {{counts.waiting}}대</p>
           <p class="muted">{{detail.vm_ids ? detail.lan + ' · TCP ' + detail.guest_port : phaseLabel(detail)}}</p></div><span :class="['badge',detail.error?'bad':detail.snapshot_phase==='ready'?'good':'neutral']">{{detail.deleting?'삭제 중':detail.error?'오류':detail.vm_ids?'기존 VM':detail.live_snapshot?'실행 상태 CoW':'콜드 부팅'}}</span></div>
-        <div v-if="!detail.vm_ids && canResource(detail,'manage') && !detail.deleting" class="actions">
+        <div v-if="!detail.vm_ids && canResource(detail,'manage') && !detail.deleting && !detail.rollout_id" class="actions">
           <button class="button" :disabled="busy" @click="open('scale')">고정 대수 변경</button>
           <button v-if="detail.saved_autoscale" class="button" :disabled="busy" @click="open('resume')">{{policyLabel(detail.saved_autoscale)}}로 복귀</button>
         </div>

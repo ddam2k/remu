@@ -989,7 +989,15 @@ func allowedRemu(method string, p []string) bool {
 		if len(p) == 2 && validName(p[1]) {
 			return method == "GET" || method == "DELETE" || method == "PUT"
 		}
-		return len(p) == 3 && validName(p[1]) && p[2] == "scale" && method == "PUT"
+		if !validName(p[1]) {
+			return false
+		}
+		if len(p)==3 {
+			return (p[2]=="scale" && method=="PUT") || (p[2]=="revisions" && method=="GET") ||
+				((p[2]=="rollouts" || p[2]=="rollback") && method=="POST")
+		}
+		return p[2]=="rollouts" && validName(p[3]) && ((len(p)==4 && method=="GET") ||
+			(len(p)==5 && p[4]=="retry" && method=="POST"))
 	}
 	return false
 }

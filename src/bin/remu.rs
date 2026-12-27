@@ -210,6 +210,28 @@ enum NetworkForwardCommand {
 
 #[derive(Subcommand)]
 enum ServiceGroupCommand {
+    CreateImage {
+        name: String,
+        #[arg(long)]
+        image_version_id: String,
+        #[arg(long)]
+        lan: String,
+        #[arg(long)]
+        guest_port: u16,
+        #[arg(long, default_value = "/health")]
+        health_path: String,
+        #[arg(long, default_value_t = 1)]
+        cpus: u8,
+        #[arg(long, default_value_t = 512)]
+        memory_mib: u32,
+        #[arg(long, default_value_t = 1)]
+        replicas: u16,
+    },
+    Revisions { name: String },
+    Rollout { name: String, image_version_id: String, #[arg(long)] request_id: Option<String> },
+    RolloutStatus { name: String, id: String },
+    Retry { name: String, id: String, #[arg(long)] request_id: Option<String> },
+    Rollback { name: String, revision: i64, #[arg(long)] request_id: Option<String> },
     Create {
         name: String,
         #[arg(long)]
@@ -856,6 +878,45 @@ impl Client {
     fn service_groups(&self, command: ServiceGroupCommand) -> Result<()> {
         const PATH: &str = "/v1/service-groups";
         match command {
+            ServiceGroupCommand::CreateImage { name, image_version_id, lan, guest_port, health_path, cpus, memory_mib, replicas } => {
+                let group: serde_json::Value = self.post(PATH, &serde_json::json!({
+                    "name":name,"image_version_id":image_version_id,"lan":lan,"guest_port":guest_port,
+                    "cpus":cpus,"memory_mib":memory_mib,"autoscale":{"min":replicas,"max":replicas},
+                    "readiness":{"type":"http_get","port":guest_port,"path":health_path}
+                }))?;
+                println!("{}",serde_json::to_string_pretty(&group)?);
+            }
+            ServiceGroupCommand::Revisions { name } => {
+                let revisions: serde_json::Value = self.get(&format!("{}/revisions", named_resource(PATH,&name)?))?;
+                println!("{}",serde_json::to_string_pretty(&revisions)?);
+            }
+            ServiceGroupCommand::RolloutStatus { name, id } => {
+                let path = format!("{}/rollouts", named_resource(PATH,&name)?);
+                let result: serde_json::Value = self.get(&named_resource(&path,&id)?)?;
+                println!("{}",serde_json::to_string_pretty(&result)?);
+            }
+            ServiceGroupCommand::Rollout { ref name, .. }
+            | ServiceGroupCommand::Retry { ref name, .. }
+            | ServiceGroupCommand::Rollback { ref name, .. } => {
+                let path = named_resource(PATH,name)?;
+                let group: serde_json::Value = self.get(&path)?;
+                let (endpoint,mut body,key) = match command {
+                    ServiceGroupCommand::Rollout {image_version_id,request_id,..} =>
+                        (format!("{path}/rollouts"),serde_json::json!({"image_version_id":image_version_id}),request_id),
+                    ServiceGroupCommand::Retry {id,request_id,..} =>
+                        (format!("{}/retry", named_resource(&format!("{path}/rollouts"),&id)?),serde_json::json!({}),request_id),
+                    ServiceGroupCommand::Rollback {revision,request_id,..} =>
+                        (format!("{path}/rollback"),serde_json::json!({"revision":revision,"rollout_id":group["rollout_id"]}),request_id),
+                    _ => unreachable!(),
+                };
+                body["expected_generation"] = group["policy_generation"].clone();
+                let key = key.unwrap_or(api::random_id()?);
+                let response = self.agent.post(format!("{}{}",self.url,endpoint))
+                    .header("Authorization",format!("Bearer {}",self.token))
+                    .header("Idempotency-Key",&key).send_json(body)?;
+                let result: serde_json::Value = checked(response)?.body_mut().read_json()?;
+                println!("{}",serde_json::to_string_pretty(&result)?);
+            }
             ServiceGroupCommand::Create {
                 name,
                 lan,
@@ -885,6 +946,7 @@ impl Client {
                     .transpose()?;
                 let config = cluster::ServiceGroupConfig {
                     name,
+                    image_version_id: None,
                     expected_generation: None,
                     lan,
                     source_node,

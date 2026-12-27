@@ -922,6 +922,41 @@ HTTP/1.1 202 Accepted
 
 ## 서비스 그룹 API
 
+### OCI 이미지 서비스와 순차 배포
+
+먼저 `kind: "raw"` 컨테이너 작업으로 준비한 버전 ID를 사용한다. `POST /v1/service-groups`에 아래 설정을 보내면 첫 리비전을 만든다. 이미지 버전은 `boot`, `snapshot_id`, `source_node`, `vm_ids`, `source_vm_id`와 함께 지정할 수 없다. 지원 범위는 amd64, 단일 오버레이 LAN, 콜드 부팅, HTTP GET 준비 확인을 사용하는 무상태 서비스다.
+
+```json
+{
+  "name": "web", "lan": "app", "guest_port": 8080,
+  "image_version_id": "img-2d26c883f1dc4d54a4a6b450bd3c036c",
+  "cpus": 1, "memory_mib": 512,
+  "readiness": {"type": "http_get", "port": 8080, "path": "/health"},
+  "autoscale": {"min": 2, "max": 2}
+}
+```
+
+그룹 상세에는 `active_revision`, `previous_revision`, `target_revision`과 진행 중인 `rollout_id`가 표시된다. 멤버의 `revision`으로 교체 진행 상황을 확인한다. 변경 요청은 32자리 16진수 `Idempotency-Key`와 그룹 상세에서 읽은 `policy_generation`을 `expected_generation`으로 전달한다. 같은 키와 본문의 재전송은 같은 배포 ID를 반환한다.
+
+| 경로 | 동작 |
+| --- | --- |
+| `GET /v1/service-groups/{name}/revisions` | 버전별 digest, 준비 대수, 활성·직전·대상 여부를 조회한다. |
+| `POST /v1/service-groups/{name}/rollouts` | `image_version_id`와 `expected_generation`을 지정한다. `202`와 `rollout_id`를 반환한다. |
+| `GET /v1/service-groups/{name}/rollouts/{id}` | 단계, 준비 대수, 배수 대수, 오류와 단계 이력을 조회한다. |
+| `POST /v1/service-groups/{name}/rollouts/{id}/retry` | 일시 정지된 작업을 새 정책 세대로 재개한다. |
+| `POST /v1/service-groups/{name}/rollback` | 직전 `revision`으로 복구한다. 부분 실패 시 진행 중인 `rollout_id`와 출발 리비전을 지정한다. |
+
+배포는 새 VM 한 대의 준비를 확인하고 수신기에 반영한 후 기존 VM 한 대의 연결을 종료한다. 신규 VM이 실패하면 작업을 일시 정지한다. 배포 중에는 수동 확장과 그룹 삭제를 제한한다. 기존 도메인과 포워딩 규칙은 계속 같은 그룹을 가리킨다.
+
+```sh
+remu service-group create-image web --image-version-id IMAGE_VERSION_ID --lan app --guest-port 8080 --replicas 2
+remu service-group revisions web
+remu service-group rollout web NEW_IMAGE_VERSION_ID
+remu service-group rollout-status web ROLLOUT_ID
+remu service-group retry web ROLLOUT_ID
+remu service-group rollback web 1
+```
+
 ### 기존 VM 연결
 
 `POST /v1/service-groups`에서 `vm_ids`로 기존 VM을 1~128대까지 지정한다. 각 VM의 기본 LAN은 그룹의 오버레이 LAN과 같아야 한다. 이미 다른 그룹이 생성하고 관리하는 리플리카는 선택할 수 없다. 실행 중이고 헬스체크를 통과한 VM만 인그레스와 TCP 포워딩의 전달 대상이 된다.

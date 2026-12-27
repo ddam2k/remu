@@ -4,6 +4,7 @@ mod forwards;
 mod groups;
 mod ingress;
 mod routers;
+mod rollouts;
 mod routes;
 
 use crate::api::{Boot, Guest};
@@ -345,6 +346,8 @@ impl Default for GroupAutoscale {
 #[serde(deny_unknown_fields)]
 pub struct ServiceGroupConfig {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_version_id: Option<String>,
     /// Only supplied on edits. Never persisted in the effective configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_generation: Option<i64>,
@@ -387,6 +390,8 @@ pub struct GroupReadiness {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ServiceGroupMember {
     pub vm_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
     pub node: String,
     pub state: String,
     pub ready: bool,
@@ -406,6 +411,14 @@ pub struct ServiceGroupStatus {
     pub config: ServiceGroupConfig,
     #[serde(default)]
     pub policy_generation: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_autoscale: Option<GroupAutoscale>,
     pub members: Vec<ServiceGroupMember>,

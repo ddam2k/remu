@@ -35,6 +35,7 @@ pub(super) mod image_versions;
 pub(super) mod inventory_cache;
 mod raw_qcow2;
 mod raw_upload;
+pub(super) mod rollouts;
 mod storage_attachments;
 mod transfer;
 mod volume_files;
@@ -154,6 +155,11 @@ pub(super) fn router(controller: Controller) -> Router {
             get(service_group_show).put(service_group_update).delete(service_group_delete),
         )
         .route("/v1/service-groups/{group}/scale", axum::routing::put(service_group_scale))
+        .route("/v1/service-groups/{group}/revisions", get(rollouts::revisions))
+        .route("/v1/service-groups/{group}/rollouts", axum::routing::post(rollouts::start))
+        .route("/v1/service-groups/{group}/rollouts/{id}", get(rollouts::show))
+        .route("/v1/service-groups/{group}/rollouts/{id}/retry", axum::routing::post(rollouts::retry))
+        .route("/v1/service-groups/{group}/rollback", axum::routing::post(rollouts::rollback))
         .route(
             "/v1/storage/raw/{node}",
             get(raw_collection).post(raw_collection),
@@ -2060,7 +2066,7 @@ async fn service_group_list(
     let rows = client
         .query(
             "SELECT config,error,deleting,automatic_snapshot_id,snapshot_phase,automatic_snapshot_vm,
-                    policy_generation,saved_autoscale FROM remu_cluster_service_group
+                    policy_generation,saved_autoscale,active_revision,previous_revision,target_revision,rollout_id FROM remu_cluster_service_group
         WHERE cluster=$1 ORDER BY name",
             &[&controller.0.name],
         )
@@ -2070,7 +2076,7 @@ async fn service_group_list(
     for member in client
         .query(
             "SELECT m.vm_id,vm.node,vm.guest->>'state',m.ready,m.draining,
-             vm.guest->'lan'->>'address',m.group_name,vm.guest FROM remu_cluster_service_member m
+             vm.guest->'lan'->>'address',m.group_name,vm.guest,m.revision FROM remu_cluster_service_member m
          JOIN remu_cluster_vm vm ON vm.cluster=m.cluster AND vm.id=m.vm_id
          WHERE m.cluster=$1 ORDER BY m.group_name,m.member_index",
             &[&controller.0.name],
@@ -2095,6 +2101,7 @@ async fn service_group_list(
                     let guest: serde_json::Value = member.get(7);
                     ServiceGroupMember {
                     vm_id: member.get(0),
+                    revision: member.get(8),
                     node: member.get(1),
                     state: member.get(2),
                     ready: member.get(3),
@@ -2113,6 +2120,10 @@ async fn service_group_list(
             snapshot_phase: row.get(4),
             original_vm_id: row.get(5),
             policy_generation: row.get(6),
+            active_revision: row.get(8),
+            previous_revision: row.get(9),
+            target_revision: row.get(10),
+            rollout_id: row.get(11),
             saved_autoscale: row.get::<_, Option<serde_json::Value>>(7)
                 .map(serde_json::from_value).transpose().map_err(internal)?,
         });
@@ -2211,6 +2222,9 @@ async fn save_service_group(
     }
     if !config.snapshot_id.is_empty() {
         reject_automatic_snapshot(controller, &config.snapshot_id).await?;
+    }
+    if config.image_version_id.is_some() {
+        rollouts::validate_template(&config)?;
     }
     if config.live_snapshot && config.source_vm_id.is_none() && config.autoscale.min == 0 {
         return Err(bad("live snapshot groups require at least one replica"));
@@ -2377,6 +2391,18 @@ async fn save_service_group(
     )
     .await
     .map_err(internal)?;
+    if let Some(id) = &config.image_version_id {
+        let inserted = tx.execute(
+            "INSERT INTO remu_cluster_service_revision(cluster,group_name,revision,image_version_id,config)
+             SELECT $1,$2,1,image_version_id,$4 FROM remu_cluster_image_version
+             WHERE cluster=$1 AND image_version_id=$3 AND state='ready' AND node=$5 AND raw_path=$6",
+            &[&controller.0.name,&config.name,&id,&json!(config),&config.source_node,
+              &config.boot.as_ref().unwrap().disk],
+        ).await.map_err(internal)?;
+        if inserted != 1 { return Err(conflict("image version is unavailable")); }
+        tx.execute("UPDATE remu_cluster_service_group SET active_revision=1 WHERE cluster=$1 AND name=$2",
+            &[&controller.0.name,&config.name]).await.map_err(internal)?;
+    }
     if update {
         tx.execute("DELETE FROM remu_cluster_service_member WHERE cluster=$1 AND group_name=$2 AND NOT managed",
             &[&controller.0.name, &config.name]).await.map_err(internal)?;
@@ -2422,11 +2448,14 @@ async fn service_group_scale(
     let tx = slot.as_mut().unwrap().transaction().await.map_err(internal)?;
     controller.lock(&tx).await.map_err(internal)?;
     let row = tx.query_opt(
-        "SELECT config,policy_generation,saved_autoscale FROM remu_cluster_service_group
+        "SELECT config,policy_generation,saved_autoscale,rollout_id FROM remu_cluster_service_group
          WHERE cluster=$1 AND name=$2 AND NOT deleting FOR UPDATE",
         &[&controller.0.name, &group],
     ).await.map_err(internal)?.ok_or_else(|| missing("service group not found"))?;
     let config: ServiceGroupConfig = serde_json::from_value(row.get(0)).map_err(internal)?;
+    if row.get::<_, Option<String>>(3).is_some() {
+        return Err(conflict("service rollout in progress"));
+    }
     if config.vm_ids.is_some() {
         return Err(conflict("edit the selected VMs instead of scaling this group"));
     }
@@ -2480,13 +2509,16 @@ pub(super) async fn service_group_delete(
     controller.lock(&tx).await.map_err(internal)?;
     let row = tx
         .query_opt(
-            "SELECT automatic_snapshot_id FROM remu_cluster_service_group
+            "SELECT automatic_snapshot_id,rollout_id FROM remu_cluster_service_group
         WHERE cluster=$1 AND name=$2 FOR UPDATE",
             &[&controller.0.name, &name],
         )
         .await
         .map_err(internal)?;
     let row = row.ok_or_else(|| missing("service group not found"))?;
+    if row.get::<_, Option<String>>(1).is_some() {
+        return Err(conflict("service rollout in progress"));
+    }
     if tx
         .query_opt(
             "SELECT 1 FROM remu_cluster_forward WHERE cluster=$1

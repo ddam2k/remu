@@ -390,7 +390,6 @@ impl Controller {
         self.refresh_group_readiness(config).await?;
         let (
             members,
-            ready_nodes,
             forward_names,
             ingress_load,
             low_elapsed,
@@ -406,15 +405,6 @@ impl Controller {
                 JOIN remu_cluster_vm vm ON vm.cluster=m.cluster AND vm.id=m.vm_id
                 WHERE m.cluster=$1 AND m.group_name=$2 ORDER BY m.member_index DESC",
                     &[&self.0.name, &config.name],
-                )
-                .await?;
-            let ready = client
-                .query(
-                    "SELECT nn.node FROM remu_cluster_node_network nn
-                JOIN remu_cluster_network net ON net.cluster=nn.cluster AND net.name=nn.network
-                WHERE nn.cluster=$1 AND nn.network=$2 AND nn.ready
-                  AND nn.applied_generation=net.generation",
-                    &[&self.0.name, &config.lan],
                 )
                 .await?;
             let forwards = client
@@ -445,10 +435,6 @@ impl Controller {
                 .await?;
             (
                 members,
-                ready
-                    .into_iter()
-                    .map(|row| row.get::<_, String>(0))
-                    .collect::<Vec<_>>(),
                 forwards
                     .into_iter()
                     .map(|row| row.get::<_, String>(0))
@@ -459,7 +445,7 @@ impl Controller {
                 timers.get::<_, Option<String>>(2),
             )
         };
-        let (nodes, tracked) = self.inventory().await?;
+        let (nodes, _) = self.inventory().await?;
         let mut backend_sessions: HashMap<Ipv4Addr, u32> = HashMap::new();
         let mut ingress_sessions = HashMap::<String, u64>::new();
         let mut recent = 0;
@@ -509,6 +495,10 @@ impl Controller {
             if draining {
                 let old_enough: bool = row.get(3);
                 if old_enough && sessions == 0 && !guest.state.finished() {
+                    if config.image_version_id.is_some()
+                        && !self.rollout_drain_safe(&config.name, &id).await? {
+                        continue;
+                    }
                     let slot = self.db().await?;
                     let target = guest
                         .lan
@@ -561,6 +551,9 @@ impl Controller {
         let policy = &config.autoscale;
         let sessions = candidates.iter().map(|(_, count)| count).sum();
         let desired = target_replicas(policy, active, pending, recent, sessions, &cpu, &memory);
+        if let Some(result) = self.reconcile_rollout(config, index, desired).await? {
+            return Ok(result);
+        }
         if active > desired {
             if candidates.len() < active {
                 let slot = self.db().await?;
@@ -616,10 +609,24 @@ impl Controller {
         if active >= desired || (active >= usize::from(policy.min) && scale_elapsed < 10) {
             return Ok(false);
         }
+        self.place_group_member(config, index).await
+    }
+
+    pub(super) async fn place_group_member(&self, config: &ServiceGroupConfig, index: i64) -> Result<bool> {
+        let (nodes, tracked) = self.inventory().await?;
         let source = nodes
             .iter()
             .find(|node| node.endpoint.name == config.source_node && node.ready_for_storage())
             .context("service group source node is unavailable")?;
+        let ready_nodes: HashSet<String> = {
+            let slot = self.db().await?;
+            slot.as_ref().unwrap().query(
+                "SELECT nn.node FROM remu_cluster_node_network nn JOIN remu_cluster_network net
+                 ON net.cluster=nn.cluster AND net.name=nn.network WHERE nn.cluster=$1 AND nn.network=$2
+                 AND nn.ready AND nn.applied_generation=net.generation",
+                &[&self.0.name,&config.lan],
+            ).await?.into_iter().map(|row| row.get(0)).collect()
+        };
         let allowed_nodes = {
             let slot = self.db().await?;
             let client = slot.as_ref().unwrap();
@@ -687,9 +694,12 @@ impl Controller {
                 .unwrap()
                 .query(
                     "SELECT m.vm_id,vm.node,vm.guest->>'state',m.ready,m.draining,
-                            vm.observed AND vm.desired='running' AND vm.guest#>>'{lan,name}'=$3
+                            vm.observed AND vm.desired='running' AND vm.guest#>>'{lan,name}'=$3,
+                            r.config
                 FROM remu_cluster_service_member m
                 JOIN remu_cluster_vm vm ON vm.cluster=m.cluster AND vm.id=m.vm_id
+                LEFT JOIN remu_cluster_service_revision r
+                  ON r.cluster=m.cluster AND r.group_name=m.group_name AND r.revision=m.revision
                 WHERE m.cluster=$1 AND m.group_name=$2",
                     &[&self.0.name, &config.name, &config.lan],
                 )
@@ -702,6 +712,9 @@ impl Controller {
             let state: String = row.get(2);
             let previous: bool = row.get(3);
             if config.vm_ids.is_none() && matches!(state.as_str(), "stopped" | "failed") {
+                if state == "failed" || !row.get::<_,bool>(4) {
+                    self.pause_failed_rollout(&config.name, &id).await?;
+                }
                 self.cleanup_group_member(&config.name, &id).await?;
                 let slot = self.db().await?;
                 slot.as_ref()
@@ -721,7 +734,9 @@ impl Controller {
                     .find(|entry| entry.fresh && entry.endpoint.name == node)
                     .map(|entry| entry.endpoint.clone())
                 {
-                    self.group_probe(config, &endpoint, &id).await?
+                    let revision: Option<ServiceGroupConfig> = row.get::<_,Option<Value>>(6)
+                        .map(serde_json::from_value).transpose()?;
+                    self.group_probe(revision.as_ref().unwrap_or(config), &endpoint, &id).await?
                 } else {
                     false
                 }
@@ -767,6 +782,7 @@ impl Controller {
                  JOIN remu_cluster_service_group g ON g.cluster=m.cluster AND g.name=m.group_name
                  WHERE m.cluster=$1 AND m.vm_id=$2 AND m.managed AND NOT m.ready AND NOT m.draining
                    AND NOT g.deleting AND (g.snapshot_phase IS NULL OR g.snapshot_phase='ready')
+                   AND g.rollout_id IS NULL
                    AND NOT COALESCE((g.config->>'live_snapshot')::boolean,false)",
                 &[&self.0.name, &id],
             ).await?
@@ -835,7 +851,15 @@ impl Controller {
         } else {
             (None, None)
         };
-        let boot = if config.live_snapshot && let Some(boot) = captured_boot {
+        let mut image_version = None;
+        let boot = if let Some(id) = config.image_version_id.as_deref() {
+            let version = routes::image_versions::source(self, id).await.map_err(|e| anyhow::anyhow!(e.1))?;
+            let mut boot = config.boot.clone().context("missing image boot settings")?;
+            ensure!(version.node == source.name && version.raw_path == boot.disk, "image source changed");
+            image_version = Some(version.version);
+            boot.disk = version.artifact.path;
+            self.copy_boot(source, target, boot).await?
+        } else if config.live_snapshot && let Some(boot) = captured_boot {
             boot
         } else {
             self.prepare_group_boot(
@@ -878,6 +902,8 @@ impl Controller {
         let demand: DiskDemand = serde_json::from_slice(&inspected.body)?;
         let request = Request {
             name: format!("{}-{index}", config.name),
+            vm_type: if image_version.is_some() { crate::api::VmType::Container } else { crate::api::VmType::Vm },
+            image_version,
             boot: Some(boot.clone()),
             network: "lan".into(),
             lan: config.lan.clone(),
