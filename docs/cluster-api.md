@@ -58,11 +58,13 @@ RAW·RBD 생성 본문은 `{"name":"root-01","size_gib":8}`이다. CephFS 생성
 }
 ```
 
-관리 UI에서는 **디스크 및 공유 스토리지 → RAW → Docker 이미지 가져오기**를 사용한다. 반환된 `path`를 대상 노드 VM의 `boot.disk`에 지정하고 UEFI와 `virtio-blk`로 부팅한다. 이미지의 `ENTRYPOINT` 뒤에 `CMD`가 이어지고, `ENTRYPOINT`가 비어 있으면 `CMD`를 실행한다. 이미지의 `WORKDIR`, `USER`, `ENV` 설정이 적용된다. 컨테이너 프로세스는 부팅마다 한 번 실행되며 출력과 종료 상태는 VM 시리얼 콘솔에 기록된다. 루트 파일시스템과 환경변수 설정은 생성한 디스크에 저장된다.
+관리 UI에서는 **디스크 및 공유 스토리지 → RAW → Docker 이미지 가져오기**를 사용한다. 반환된 `path`를 대상 노드 VM의 `boot.disk`에 지정하고 UEFI와 `virtio-blk`로 부팅한다. 이미지의 `ENTRYPOINT` 뒤에 `CMD`가 이어지고, `ENTRYPOINT`가 비어 있으면 `CMD`를 실행한다. 이미지의 `WORKDIR`, `USER`, `ENV` 설정이 적용된다. 컨테이너 프로세스의 출력과 종료 상태는 VM 시리얼 콘솔에 기록된다. 루트 파일시스템과 환경변수 설정은 생성한 디스크에 저장된다.
 
 `POST /v1/container-jobs/image/{node}`에는 `image`와 선택적 `architecture`를 보낸다. `POST /v1/container-jobs`의 RAW 및 VM 작업에는 `image.architecture`를 지정한다. VM 작업은 이미지와 같은 아키텍처의 VM 실행 가능 노드를 선택한다. ARM64 VM은 최대 8 vCPU, UEFI, virtio-blk, 기본 이미지 실행 명령을 사용한다. 환경변수는 `image.env`로 지정한다. ARM64에서는 CephFS 연결, 파일 전송, GPU와 VM별 실행 명령 변경이 제한된다.
 
 `POST /v1/storage/autostart/{node}`에 `{"disk":"/path/to/disk.raw"}`를 보내면 사용 중이지 않은 Docker RAW의 기본 자동 실행 설정을 반환한다. 새로 가져오는 이미지의 `ENTRYPOINT`와 `CMD`는 별도 배열로 보관한다. 이전 이미지의 실행 파일과 인수는 합쳐진 형태로 `command`에 반환한다. 일반 디스크는 비활성화된 기본 설정을 반환한다.
+
+일반 Linux VM과 컨테이너 VM에서 자동 실행한 프로그램이 0이 아닌 종료 코드를 반환하거나 시그널로 종료되면 같은 VM에서 5초 뒤 같은 명령을 다시 실행한다. 이미지의 기본 실행 명령에도 이 동작을 적용한다. 프로그램이 종료 코드 0으로 끝나거나 VM을 중지하면 재실행을 멈춘다.
 
 `GET /v1/vms/{vm}/autostart`는 저장된 설정 또는 중지된 VM의 디스크 기본값을 조회한다. 실행 중인 VM에서 저장된 설정이 없는 경우 `null`을 반환한다. 중지된 개별 VM의 `PUT /v1/vms/{vm}/autostart` 및 VM 생성 요청의 `boot.autostart`는 다음 형식을 사용한다.
 

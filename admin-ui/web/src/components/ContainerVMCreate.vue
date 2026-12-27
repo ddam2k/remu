@@ -146,7 +146,7 @@ defineExpose({open})
           <h3>자동 실행</h3>
           <label v-if="!arm64" class="inline-check"><input v-model="overrideStartup" type="checkbox"> 이미지의 실행 명령 변경</label>
           <AutostartFields v-if="overrideStartup" v-model="startup" />
-          <p v-else class="muted">이미지의 ENTRYPOINT 및 CMD를 사용합니다.</p>
+          <p v-else class="muted">이미지의 ENTRYPOINT 및 CMD를 사용합니다. 프로그램이 비정상 종료되면 5초 뒤 다시 실행합니다.</p>
         </section>
         <section>
           <h3>컴퓨팅</h3>

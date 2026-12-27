@@ -87,7 +87,7 @@ struct OciInit {
     has_virtiofs: bool,
     container: bool,
     needs_console: bool,
-    needs_log: bool,
+    needs_start: bool,
 }
 
 impl Image {
@@ -137,7 +137,7 @@ impl Image {
             && !transfer
             && !dxg
             && !init.needs_console
-            && !init.needs_log
+            && !init.needs_start
             && container_env.is_none()
             && container_autostart.is_none()
         {
@@ -171,7 +171,7 @@ impl Image {
         if init.needs_console {
             cpio_entry(&mut extra, "etc/inittab", 0o100644, container::INITTAB);
         }
-        if init.needs_console || init.needs_log {
+        if init.needs_console || init.needs_start {
             cpio_entry(&mut extra, "bin/remu-start", 0o100755, container::START);
         }
         if (mount_share && init.container)
@@ -374,16 +374,16 @@ fn parse(data: Vec<u8>) -> Result<Option<Image>> {
             .transpose()?;
         let container = cpio_range(&archive, "bin/remu-workload")?.is_some();
         needs_quiet = container && container::default_quiet(&mut args);
-        let has_log = cpio_range(&archive, "bin/remu-start")?.is_some_and(|range| {
-            std::str::from_utf8(&archive[range]).is_ok_and(|start| start.contains("/dev/ttyS1"))
-        });
+        let needs_start = container
+            && !cpio_range(&archive, "bin/remu-start")?
+                .is_some_and(|range| &archive[range] == container::START);
         oci_init = Some(OciInit {
             release,
             script: init.replace(LEGACY_EFI_CHECK, ""),
             has_virtiofs: cpio_range(&archive, "remu-virtiofs.ko")?.is_some(),
             container,
             needs_console: container && cpio_range(&archive, "bin/remu-console")?.is_none(),
-            needs_log: container && !has_log,
+            needs_start,
         });
     }
     ensure!(
@@ -668,7 +668,7 @@ mod tests {
                 has_virtiofs: true,
                 container: false,
                 needs_console: false,
-                needs_log: false,
+                needs_start: false,
             }),
             args: "console=ttyS0 rdinit=/init".into(),
             needs_quiet: false,
@@ -695,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_container_gets_serial_logs_with_or_without_an_existing_console() -> Result<()> {
+    fn legacy_container_gets_current_start_script() -> Result<()> {
         for (mount_path, needs_console) in [("", true), ("/srv/share", true), ("", false)] {
             let mut image = Image {
                 data: Vec::new(),
@@ -709,7 +709,7 @@ mod tests {
                     has_virtiofs: true,
                     container: true,
                     needs_console,
-                    needs_log: true,
+                    needs_start: true,
                 }),
                 args: "console=ttyS0 rdinit=/init".into(),
                 needs_quiet: false,

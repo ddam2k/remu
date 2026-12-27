@@ -50,7 +50,12 @@ fn member<'a>(archive: &'a [u8], name: &str) -> Result<&'a [u8]> {
 }
 
 pub(super) fn validate(data: &[u8], arch: DockerArchitecture) -> Result<()> {
-    let initrd = archive(&parse(data, arch)?)?;
+    validated_archive(&parse(data, arch)?)?;
+    Ok(())
+}
+
+fn validated_archive(pe: &PeFile64<'_>) -> Result<Vec<u8>> {
+    let initrd = archive(pe)?;
     let init = member(&initrd, "init")?;
     ensure!(
         init.windows(b"REMU_CONTAINER_BOOT_FAILED".len())
@@ -58,7 +63,7 @@ pub(super) fn validate(data: &[u8], arch: DockerArchitecture) -> Result<()> {
             && !member(&initrd, "bin/remu-workload")?.is_empty(),
         "container base has no REmu container runtime"
     );
-    Ok(())
+    Ok(initrd)
 }
 
 pub(crate) struct Runtime {
@@ -71,10 +76,12 @@ pub(crate) struct Runtime {
 // Only use the embedded runtime for a REmu container UKI.
 pub(super) fn arm64_runtime(data: &[u8]) -> Result<Option<Runtime>> {
     let arch = DockerArchitecture::Arm64;
-    if validate(data, arch).is_err() {
+    let Ok(pe) = parse(data, arch) else {
         return Ok(None);
-    }
-    let pe = parse(data, arch)?;
+    };
+    let Ok(archive) = validated_archive(&pe) else {
+        return Ok(None);
+    };
     let section = |name: &str| -> Result<&[u8]> {
         Ok(pe.section_by_name(name).context("missing UKI section")?.data()?)
     };
@@ -87,9 +94,20 @@ pub(super) fn arm64_runtime(data: &[u8]) -> Result<Option<Runtime>> {
         .filter(|argument| !argument.starts_with("console=") && *argument != "quiet")
         .collect::<Vec<_>>()
         .join(" ");
+    let mut initrd = section(".initrd")?.to_vec();
+    // Older bases still contain the one-shot launcher. Overlay the script
+    // for direct boot without changing the disk or its ARM64 binaries.
+    if member(&archive, "bin/remu-start")? != START {
+        let mut extra = Vec::new();
+        cpio_entry(&mut extra, "bin/remu-start", 0o100755, START);
+        cpio_entry(&mut extra, "TRAILER!!!", 0, &[]);
+        let mut encoder = GzEncoder::new(&mut initrd, Compression::fast());
+        encoder.write_all(&extra)?;
+        encoder.finish()?;
+    }
     Ok(Some(Runtime {
         kernel: section(".linux")?.to_vec(),
-        initrd: section(".initrd")?.to_vec(),
+        initrd,
         args,
     }))
 }

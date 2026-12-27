@@ -222,7 +222,10 @@ impl Autostart {
             .map(|arg| format!("'{}'", arg.replace('\'', "'\"'\"'")))
             .collect::<Vec<_>>()
             .join(" ");
-        format!("#!/bin/sh\nexec {command}\n")
+        format!(
+            "#!/bin/sh\nset -- {command}\n{}",
+            include_str!("boot/autostart.sh")
+        )
     }
 
     pub(crate) fn validate(&self) -> anyhow::Result<()> {

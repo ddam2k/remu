@@ -10,6 +10,7 @@ function toggle() {
 
 <template>
   <label><input v-model="startup.enabled" type="checkbox" @change="toggle"> 부팅 후 프로그램 자동 실행</label>
+  <p v-if="startup.enabled" class="muted">프로그램이 비정상 종료되면 5초 뒤 다시 실행합니다. 정상 종료하면 재실행을 멈춥니다.</p>
   <p v-if="startup.container" class="muted">이미지의 ENTRYPOINT와 CMD를 순서대로 실행합니다. 각 항목은 실행 파일 또는 인수 하나입니다. 가져온 이전 이미지에서 합쳐진 실행 명령은 CMD에 표시됩니다.</p>
   <p v-else class="muted">Linux 게스트에서 부팅 후 root로 실행됩니다. 각 항목에 실행 파일 또는 인수 하나를 입력하세요. 기존 VM에서 서비스가 자동 설치되지 않으면 아래 설치 명령을 한 번 실행하세요.</p>
   <div v-if="startup.container" class="startup-list">

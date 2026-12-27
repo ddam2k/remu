@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot Linux cloud and OCI images and verify VM autostart across a cold restart."""
+"""Verify Linux and OCI autostart across cold boots and workload failures."""
 
 import argparse
 import fcntl
@@ -13,8 +13,25 @@ import time
 from alpine import Rig, copy, expect, wait
 
 
+def restart_probe(phase):
+    if phase != "changed":
+        return ""
+    # Only the third launch can reach the success marker on this boot.
+    return (
+        'file=/run/remu-autostart-test-attempt; '
+        'attempt=$(cat "$file" 2>/dev/null || echo 0); '
+        'attempt=$((attempt + 1)); echo "$attempt" > "$file"; '
+        'case "$attempt" in 1) exit 7;; 2) kill -KILL "$$";; esac; '
+    )
+
+
+def check_clean_exit(read_log, marker):
+    time.sleep(6)  # Allow a full restart interval after the successful run.
+    expect(read_log().count(marker) == 1, f"unexpected repeat of {marker}")
+
+
 def startup(phase):
-    script = (
+    script = restart_probe(phase) + (
         '. /etc/os-release; '
         'previous=$(cat /var/tmp/remu-autostart-test-phase 2>/dev/null || true); '
         'printf "%s\\n" "$1" > /var/tmp/remu-autostart-test-phase; '
@@ -83,10 +100,10 @@ def test_images(args, directory):
                 rig.call(f"/{vm}/start", {}, status=202)
                 rig.state_is(vm, "running")
                 rig.text(vm, rf"REMU_AUTOSTART {name} changed previous=first\r*\n", args.timeout)
+                check_clean_exit(lambda: rig.console(vm), f"REMU_AUTOSTART {name} changed")
                 save_log(rig, vm, directory / f"{name}-changed.log")
-                time.sleep(2)
                 rig.stop(vm)
-                print(f"{name}: changed command passed on same VM and disk", flush=True)
+                print(f"{name}: recovered from exit 7 and SIGKILL, then stopped", flush=True)
             except Exception as error:
                 save_log(rig, vm, directory / f"{name}-failure.log")
                 failures.append(f"{name}: {error}")
@@ -105,9 +122,10 @@ def test_images(args, directory):
 
 
 def oci_startup(phase):
+    script = restart_probe(phase) + f'. /etc/os-release; printf "REMU_OCI_AUTOSTART %s %s\\n" "$ID" {phase}'
     return {"enabled": True, "container": True,
             "entrypoint": ["/bin/sh", "-ec" if phase == "first" else "-c"],
-            "command": [f'. /etc/os-release; printf "REMU_OCI_AUTOSTART %s %s\\n" "$ID" {phase}']}
+            "command": [script]}
 
 
 def test_oci_images(args, directory):
@@ -156,9 +174,10 @@ def test_oci_images(args, directory):
                 rig.call(f"/{vm}/start", {}, status=202)
                 rig.state_is(vm, "running")
                 marker(vm, name, "changed")
+                check_clean_exit(lambda: log(vm), f"REMU_OCI_AUTOSTART {name} changed")
                 (directory / f"{name}-changed.log").write_text(log(vm))
                 rig.stop(vm)
-                print(f"OCI {name}: changed ENTRYPOINT and CMD passed on same VM", flush=True)
+                print(f"OCI {name}: recovered from exit 7 and SIGKILL, then stopped", flush=True)
             except Exception as error:
                 failures.append(f"OCI {name}: {error}")
                 if name in vms:

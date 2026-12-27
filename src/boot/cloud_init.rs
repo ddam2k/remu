@@ -411,10 +411,7 @@ mod tests {
                 .contains("remu-autostart.service")
         );
         let script = startup.linux_script();
-        assert_eq!(
-            script,
-            "#!/bin/sh\nexec '/bin/sh' 'quoted '\"'\"' argument'\n"
-        );
+        assert!(script.starts_with("#!/bin/sh\nset -- '/bin/sh' 'quoted '\"'\"' argument'\n"));
         assert!(
             data.windows(script.len())
                 .any(|bytes| bytes == script.as_bytes())
