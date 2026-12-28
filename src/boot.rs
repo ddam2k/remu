@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(crate) mod cloud_init;
+pub(crate) mod guest_agent;
 pub(crate) mod offline;
 
 pub const OVMF: &[u8] = include_bytes!("../firmware/edk2-x86_64-code.fd");
@@ -46,6 +47,14 @@ pub(crate) fn validate_gpu_config(
 }
 
 pub fn validate(b: &Boot) -> Result<()> {
+    if b.guest_agent_install {
+        ensure!(
+            b.guest_agent && b.architecture == crate::api::Architecture::X86_64
+                && b.order == "disk" && !b.disk.is_empty() && b.create_disk_gib == 0
+                && b.seed.is_empty(),
+            "automatic Guest Agent installation needs an x86-64 boot disk, vsock and a free seed slot"
+        );
+    }
     if b.architecture == crate::api::Architecture::Aarch64 {
         ensure!(
             (1..=8).contains(&b.cpus) && (!b.kernel.is_empty()

@@ -246,7 +246,8 @@ impl Machine {
                 if cfg.cloud_init.is_some()
                     || !cfg.shared_mount_path.is_empty()
                     || autostart.is_some()
-                    || (cfg.file_transfer && cfg.seed.is_empty()) =>
+                    || (cfg.file_transfer && cfg.seed.is_empty())
+                    || cfg.guest_agent_install =>
             {
                 Some(Cd::from_image(boot::cloud_init::image_with_transfer(
                     cfg.cloud_init.as_ref(),
@@ -255,6 +256,7 @@ impl Machine {
                     &cfg.shared_group_users,
                     autostart,
                     cfg.file_transfer,
+                    cfg.guest_agent_install,
                 )?))
             }
             Seed::Uki(vm_id) if cfg.cloud_init.is_some() || autostart.is_some() => {

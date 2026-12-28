@@ -280,6 +280,14 @@ pub(super) async fn inspect(
     app.auth(&headers)?;
     boot::validate(&boot).map_err(bad)?;
     super::validate_host_boot(&boot).map_err(|error| conflict(&error.to_string()))?;
+    if boot.guest_agent_install {
+        boot::guest_agent::preflight().map_err(|error| conflict(&format!("{error:#}")))?;
+        let volumes = app.0.store.root.join("volumes");
+        let config = boot.clone();
+        tokio::task::spawn_blocking(move || boot::offline::check_agent_disk(&config, &volumes))
+            .await.map_err(internal)?
+            .map_err(|error| conflict(&format!("{error:#}")))?;
+    }
     crate::gpu::available(&boot.gpu_devices).map_err(|error| conflict(&format!("{error:#}")))?;
     if boot.dxg_proxy {
         crate::dxg::available().map_err(|error| conflict(&format!("{error:#}")))?;

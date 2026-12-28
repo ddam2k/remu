@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    os::{fd::AsRawFd, unix::fs::FileExt},
+    os::{fd::AsRawFd, unix::fs::{FileExt, OpenOptionsExt}},
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -399,7 +399,6 @@ fn open_stopped_disk(path: &Path, volumes: &Path) -> Result<(DiskImage, u64)> {
         let len = disk.len;
         (DiskImage::Overlay(Box::new(disk)), len)
     } else {
-        use std::os::unix::fs::OpenOptionsExt;
         let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -497,6 +496,7 @@ pub(crate) fn extract(path: &Path, volumes: &Path) -> Result<()> {
 pub(crate) struct RuntimeUki {
     _files: Option<tempfile::TempDir>,
     pub config: Boot,
+    pub agent_injected: bool,
 }
 
 fn container_root(disk: &DiskImage, regions: &[Region]) -> bool {
@@ -636,6 +636,45 @@ fn container_config(
     read_container_config(Arc::new(disk), regions[1], read_startup)
 }
 
+/// Check the exact guest kernel modules before asking a running VM to stop.
+/// The OCI overlay inherits its EFI partition from the immutable base.
+pub(crate) fn check_agent_disk(config: &Boot, volumes: &Path) -> Result<()> {
+    if crate::rbd::is_uri(&config.disk) {
+        return Ok(());
+    }
+    let path = Path::new(&config.disk);
+    let base;
+    let path = if disk::overlay::is_overlay(volumes, path) {
+        let info = disk::overlay::info(path)?;
+        if !disk::container::is_base(&info.base) {
+            return Ok(());
+        }
+        base = volumes.join(format!("{}.raw", info.base));
+        base.as_path()
+    } else {
+        path
+    };
+    let file = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path)?;
+    let len = file.metadata()?.len();
+    let disk = Arc::new(DiskImage::Raw(file));
+    let regions = partition_table::read(&disk, len)?;
+    if !container_root(&disk, &regions)
+        && !config.autostart.as_ref().is_some_and(|startup| startup.container)
+        && path == Path::new(&config.disk)
+    {
+        return Ok(());
+    }
+    ensure!(config.kernel.is_empty() && config.disk_controller == "virtio-blk",
+        "container Guest Agent installation requires the original UKI and virtio-blk");
+    let esp = regions.iter().find(|part| part.esp).context("missing container EFI partition")?;
+    let image = uki::load(Partition { disk, offset: esp.offset, len: esp.len })?
+        .context("missing container UKI")?;
+    ensure!(image.is_container(), "unsupported container initramfs");
+    image.agent_modules()?;
+    Ok(())
+}
+
 /// Extend the REmu initramfs for this boot while preserving the original disk.
 pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<RuntimeUki>)> {
     let len = disk.len;
@@ -662,7 +701,8 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
     } else {
         None
     };
-    let needs_runtime = !config.shared_mount_path.is_empty() || docker_root || config.file_transfer;
+    let needs_runtime = !config.shared_mount_path.is_empty() || docker_root || config.file_transfer
+        || config.guest_agent_install;
     for region in regions
         .into_iter()
         .filter(|region| needs_runtime && region.esp)
@@ -675,6 +715,7 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
             continue;
         };
         let serial_log = config.serial_log || image.is_container();
+        let agent_injected = config.guest_agent_install && image.is_container();
         let patch = image.runtime_initrd_with_transfer(
             &config.shared_mount_path,
             &config.shared_group_users,
@@ -682,6 +723,7 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
             container_autostart,
             config.file_transfer,
             container_dxg,
+            agent_injected,
         )?;
         // Older container disks need the extracted kernel to apply a new command line.
         let direct = patch || (image.needs_quiet && config.kernel.is_empty());
@@ -697,6 +739,7 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
                 prepared = Some(RuntimeUki {
                     _files: None,
                     config,
+                    agent_injected,
                 });
                 continue;
             }
@@ -721,11 +764,13 @@ pub(crate) fn runtime_uki(disk: Disk, config: &Boot) -> Result<(Disk, Option<Run
             prepared = Some(RuntimeUki {
                 _files: Some(files),
                 config,
+                agent_injected,
             });
         }
     }
     ensure!(
-        (container_env.is_none() && container_autostart.is_none() && !container_dxg) || prepared.is_some(),
+        (container_env.is_none() && container_autostart.is_none() && !container_dxg
+            && !(docker_root && config.guest_agent_install)) || prepared.is_some(),
         "Docker image has no supported REmu container UKI"
     );
     let DiskImage::Overlay(disk) =

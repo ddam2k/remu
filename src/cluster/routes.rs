@@ -271,6 +271,8 @@ pub(super) fn router(controller: Controller) -> Router {
         .route("/v1/vms/{vm}", get(vm_status).delete(vm_delete))
         .route("/v1/vms/{vm}/delete-plan", get(vm_delete_plan))
         .route("/v1/vms/{vm}/start", axum::routing::post(vm_restart))
+        .route("/v1/vms/{vm}/agent/install", get(agent_install_check).post(agent_install))
+        .route("/v1/vms/{vm}/agent/install/serial", axum::routing::post(agent_install_serial))
         .route("/v1/vms/{vm}/hotplug", get(hotplug::list).post(hotplug::attach))
         .route("/v1/vms/{vm}/hotplug/{id}", axum::routing::delete(hotplug::detach))
         .route("/v1/vms/{vm}/development", get(hotplug::development_status).post(hotplug::development_start).delete(hotplug::development_stop))
@@ -3559,6 +3561,53 @@ async fn vm_restart(
     restart_vm(controller, headers, vm, Restart::Cold).await
 }
 
+async fn agent_install_check(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(vm): Path<String>,
+) -> Http<Response> {
+    restart_vm(controller, headers, vm, Restart::CheckAgent).await
+}
+
+async fn agent_install(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(vm): Path<String>,
+) -> Http<Response> {
+    restart_vm(controller, headers, vm, Restart::InstallAgent).await
+}
+
+async fn agent_install_serial(
+    State(controller): State<Controller>,
+    headers: HeaderMap,
+    Path(vm): Path<String>,
+) -> Http<Response> {
+    auth(&controller, &headers)?;
+    let _operation = access::lock_vm_operation(&controller, &vm).await?;
+    access::check_resource(&controller, "vm", &vm, "use").await?;
+    let slot = controller.db().await.map_err(internal)?;
+    let client = slot.as_ref().unwrap();
+    access::require_vm_manage(client, &controller.0.name, &vm).await?;
+    access::require_vm_control(client, &controller.0.name, &vm).await?;
+    let row = client.query_opt(vm_settings::SELECT, &[&controller.0.name, &vm])
+        .await.map_err(internal)?.ok_or_else(|| missing("VM not found"))?;
+    let request: Request = serde_json::from_value(row.get(0)).map_err(internal)?;
+    let guest: Guest = serde_json::from_value(row.get(1)).map_err(internal)?;
+    if !row.get::<_, bool>(2) || row.get::<_, bool>(3)
+        || guest.state != api::State::Running || request.vm_type == api::VmType::Container
+        || !request.boot.is_some_and(|boot| boot.guest_agent && boot.guest_agent_install)
+    {
+        return Err(conflict("start an individual Linux VM with the Guest Agent installer first"));
+    }
+    drop(slot);
+    // Only the built-in command is sent, and only on explicit request from
+    // an administrator who has already logged in on the serial console.
+    let script = boot::cloud_init::AGENT_BOOT.replace('\n', "; ").replace("then; ", "then ")
+        .replace("else; ", "else ").replace('\'', "'\\''");
+    let command = format!("test \"$(id -u)\" = 0 && sh -ec '{script}'\r");
+    proxy(&controller, &vm, Method::POST, "console", Bytes::from(command), false).await
+}
+
 async fn vm_restore_check(
     State(controller): State<Controller>,
     headers: HeaderMap,
@@ -3577,6 +3626,8 @@ async fn vm_restore(
 
 enum Restart {
     Cold,
+    CheckAgent,
+    InstallAgent,
     Check(String),
     Restore(String),
 }
@@ -3607,9 +3658,10 @@ async fn restart_vm(
     mode: Restart,
 ) -> Http<Response> {
     auth(&controller, &headers)?;
-    let checking = matches!(mode, Restart::Check(_));
+    let install = matches!(mode, Restart::CheckAgent | Restart::InstallAgent);
+    let checking = matches!(mode, Restart::Check(_) | Restart::CheckAgent);
     let restore = match mode {
-        Restart::Cold => None,
+        Restart::Cold | Restart::CheckAgent | Restart::InstallAgent => None,
         Restart::Check(id) | Restart::Restore(id) => {
             if !api::valid_snapshot_id(&id) {
                 return Err(bad("invalid snapshot ID"));
@@ -3674,6 +3726,14 @@ async fn restart_vm(
     }
     let stored_request: serde_json::Value = row.get(0);
     let mut request: Request = serde_json::from_value(stored_request.clone()).map_err(internal)?;
+    if install {
+        let client = slot.as_ref().unwrap();
+        access::require_vm_manage(client, &controller.0.name, &guest.id).await?;
+        access::require_vm_control(client, &controller.0.name, &guest.id).await?;
+        if !guest.state.finished() {
+            access::require_vm_stop(client, &controller.0.name, &guest.id).await?;
+        }
+    }
     if let Some(id) = &restore {
         access::require_vm_manage(slot.as_ref().unwrap(), &controller.0.name, &guest.id).await?;
         access::require_vm_control(slot.as_ref().unwrap(), &controller.0.name, &guest.id).await?;
@@ -3714,6 +3774,11 @@ async fn restart_vm(
     boot.create_disk_gib = 0; // never create the original RAW disk twice
     boot.overlay_base.clear();
     boot.overlay_size_bytes = None;
+    let prepared = boot.guest_agent_install;
+    if install {
+        boot.guest_agent = true;
+        boot.guest_agent_install = true;
+    }
     boot::validate(boot).map_err(|error| bad(error.to_string()))?;
     request.cluster_leases.clear();
     let inspected = controller
@@ -3733,6 +3798,13 @@ async fn restart_vm(
             return Err(conflict(reason));
         }
         return Err(conflict("VM boot disk or ISO is unavailable on its node"));
+    }
+    if install && checking {
+        return Ok(Json(json!({
+            "vm_id":guest.id, "node":node.endpoint.name, "needs_stop":!guest.state.finished(),
+            "serial_available":prepared && request.vm_type == api::VmType::Vm && guest.state == api::State::Running,
+            "method":if request.vm_type == api::VmType::Container { "initramfs" } else { "cloud_init" },
+        })).into_response());
     }
     let mut demand: DiskDemand = serde_json::from_slice(&inspected.body).map_err(internal)?;
     if crate::server::artifacts::disk_artifact(&boot.disk).is_some() {

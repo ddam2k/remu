@@ -334,6 +334,10 @@ pub struct Boot {
     pub file_transfer: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub guest_agent: bool,
+    /// Provision the trusted node-supplied agent at boot. Device-only mode
+    /// remains available for guests with a manually managed agent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub guest_agent_install: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub shared_mount_path: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -385,6 +389,7 @@ impl Default for Boot {
             shared_folder: String::new(),
             file_transfer: false,
             guest_agent: false,
+            guest_agent_install: false,
             shared_mount_path: String::new(),
             shared_group_users: Vec::new(),
             disk_controller: "ide".into(),

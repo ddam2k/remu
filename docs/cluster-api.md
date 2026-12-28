@@ -171,6 +171,19 @@ VM 생성 시 ISO 응답의 `path`를 `boot.cdrom`에 넣는다. 모든 노드�
 
 `GET /v1/vms/{vm}/settings`는 `editable`과 현재 `settings`를 반환한다. 설정을 변경하려면 응답의 `settings` 객체를 수정해서 `PUT /v1/vms/{vm}/settings`로 보낸다. 중지된 개별 VM에서 이름, CPU·메모리, 그래픽, NIC와 단일 LAN, 부팅 옵션, RBD 데이터 디스크, CephFS 공유와 게스트 마운트 경로를 저장할 수 있다. 고정 IP 포워딩으로 임대가 유지되는 경우 LAN을 변경하기 전에 포워딩을 제거한다.
 
+### Guest Agent 설치
+
+개별 x86-64 Linux VM의 관리 및 제어 권한이 필요하다. 컨테이너는 부팅 중 initramfs에서, 일반 Linux는 CIDATA ISO의 설치 파일로 에이전트를 준비한다. 노드 준비 방법은 [Guest Agent 문서](../guest-agent/README.md)에 있다.
+
+| 경로 | 동작 |
+| --- | --- |
+| `GET /v1/vms/{vm}/agent/install` | VM과 노드의 설치 조건을 확인한다. `method`, `needs_stop`, `serial_available`을 반환한다. |
+| `POST /v1/vms/{vm}/agent/install` | 정지된 VM에서 `guest_agent`와 `guest_agent_install`을 활성화하고 기존 VM ID로 시작한다. 응답 `202`는 시작 요청 접수다. |
+| `POST /v1/vms/{vm}/agent/install/serial` | 설치 미디어가 연결된 일반 Linux VM의 시리얼 콘솔에 고정 설치 명령을 보낸다. root 로그인과 VM 사용 권한이 필요하다. `204`는 명령 전달을 뜻한다. |
+| `GET /v1/vms/{vm}/agent` | `protocol=1`과 `boot_id`를 확인해 연결을 판정한다. |
+
+실행 중인 VM은 사전 확인 후 `POST /v1/vms/{vm}/stop`을 요청하고 중지 상태를 확인한 뒤 설치한다. 서비스 그룹이 직접 관리하는 복제본과 별도 seed ISO를 사용하는 VM은 설치 요청을 거부한다. 설정에서 Guest Agent 장치를 해제하면 이후 부팅에서 자동 설치도 해제된다.
+
 ### 디스크 볼륨의 파일 관리
 
 아래 경로 앞에 RAW는 `/v1/storage/raw/{node}/{name}`, RBD는 `/v1/storage/rbd/{name}`을 붙인다. 조회와 다운로드를 포함한 모든 작업에 디스크 관리 권한이 필요하다. 그룹 기능이 꺼져 있으면 관리자와 운영자가 사용할 수 있다. VM을 정상 종료하거나 디스크를 분리한 후 사용한다. 파일 전송이 끝날 때까지 디스크 잠금을 유지한다.

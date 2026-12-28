@@ -1607,7 +1607,7 @@ fn work(
             };
             let seed = if let Some(seed) = &saved_seed {
                 Seed::Snapshot(&seed.image)
-            } else if uki_share {
+            } else if uki_share || runtime_uki.as_ref().is_some_and(|uki| uki.agent_injected) {
                 Seed::Uki(&vm_id)
             } else {
                 Seed::Boot(&vm_id)

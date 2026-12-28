@@ -17,6 +17,9 @@ const FALLBACK: &str = "EFI/BOOT/BOOTX64.EFI";
 const OCI_RELEASE: &str = "PRETTY_NAME=\"REmu Ubuntu OCI\"";
 const LEGACY_EFI_CHECK: &str = "[ -d /sys/firmware/efi ]\n";
 const DIRECT_INIT: &str = "remu-direct-init";
+const VSOCK_MODULES: [&str; 3] = [
+    "vsock", "vmw_vsock_virtio_transport_common", "vmw_vsock_virtio_transport",
+];
 
 struct FatReader {
     partition: Partition,
@@ -95,6 +98,15 @@ impl Image {
         self.oci_init.as_ref().is_some_and(|init| init.container)
     }
 
+    pub(super) fn agent_modules(&self) -> Result<Vec<(&'static str, Vec<u8>)>> {
+        let release = self.oci_init.as_ref().and_then(|init| init.release.as_deref())
+            .context("REmu UKI has no kernel release")?;
+        VSOCK_MODULES.into_iter().map(|name| {
+            let module = guest_module(release, &format!("net/vmw_vsock/{name}"))?;
+            Ok((name, module))
+        }).collect()
+    }
+
     pub(super) fn runtime_initrd(
         &mut self,
         mount_path: &str,
@@ -109,6 +121,7 @@ impl Image {
             container_autostart,
             false,
             false,
+            false,
         )
     }
 
@@ -120,6 +133,7 @@ impl Image {
         container_autostart: Option<&Autostart>,
         transfer: bool,
         dxg: bool,
+        install_agent: bool,
     ) -> Result<bool> {
         let Some(init) = &self.oci_init else {
             ensure!(
@@ -136,6 +150,7 @@ impl Image {
         if !mount_share
             && !transfer
             && !dxg
+            && !install_agent
             && !init.needs_console
             && !init.needs_start
             && container_env.is_none()
@@ -157,6 +172,9 @@ impl Image {
         }
         if dxg {
             hooks.push_str("/bin/remu-mount-dxg\n");
+        }
+        if install_agent {
+            hooks.push_str("/bin/remu-guest-agent-start\n");
         }
         if init.needs_console {
             hooks.push_str(container::PREPARE_CONSOLE);
@@ -249,12 +267,22 @@ impl Image {
             );
         }
         if (mount_share || transfer) && !init.has_virtiofs {
-            let module = virtiofs_module(
+            let module = guest_module(
                 init.release
                     .as_deref()
                     .context("REmu UKI has no kernel release")?,
+                "fs/fuse/virtiofs",
             )?;
             cpio_entry(&mut extra, "remu-virtiofs.ko", 0o100644, &module);
+        }
+        if install_agent {
+            let binary = crate::boot::guest_agent::binary()?;
+            cpio_entry(&mut extra, "bin/remu-guest-agent", 0o100755, &binary);
+            cpio_entry(&mut extra, "bin/remu-guest-agent-start", 0o100755,
+                include_bytes!("../../disk/container/guest-agent.sh"));
+            for (name, module) in self.agent_modules()? {
+                cpio_entry(&mut extra, &format!("remu-{name}.ko"), 0o100644, &module);
+            }
         }
         cpio_entry(&mut extra, "TRAILER!!!", 0, &[]);
         self.legacy_init = compress(&extra)?;
@@ -263,11 +291,11 @@ impl Image {
                 init.release.as_deref().context("REMu UKI has no kernel release")?,
             )?;
             self.legacy_init.extend_from_slice(&runtime);
-            ensure!(
-                self.initrd.len() as u64 + self.microcode.len() as u64 + self.legacy_init.len() as u64 <= MAX_INITRD,
-                "REMu container GPU runtime exceeds the initramfs size limit"
-            );
         }
+        ensure!(
+            self.initrd.len() as u64 + self.microcode.len() as u64 + self.legacy_init.len() as u64 <= MAX_INITRD,
+            "REMu runtime exceeds the initramfs size limit"
+        );
         set_direct_init(&mut self.args)?;
         Ok(true)
     }
@@ -489,7 +517,7 @@ fn compress(extra: &[u8]) -> Result<Vec<u8>> {
     Ok(gzip.finish()?)
 }
 
-fn virtiofs_module(release: &str) -> Result<Vec<u8>> {
+fn guest_module(release: &str, module_path: &str) -> Result<Vec<u8>> {
     ensure!(
         (1..=128).contains(&release.len())
             && release.as_bytes()[0].is_ascii_digit()
@@ -500,16 +528,16 @@ fn virtiofs_module(release: &str) -> Result<Vec<u8>> {
     );
     let root = std::env::var_os("REMU_GUEST_MODULES")
         .map_or_else(|| PathBuf::from("/lib/modules"), PathBuf::from);
-    let base = root.join(release).join("kernel/fs/fuse");
+    let base = root.join(release).join("kernel").join(module_path);
     let mut module = Vec::new();
     const MAX_MODULE: u64 = 4 << 20;
-    for name in ["virtiofs.ko", "virtiofs.ko.zst"] {
-        let file = match File::open(base.join(name)) {
+    for extension in ["ko", "ko.zst"] {
+        let file = match File::open(base.with_extension(extension)) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        if name.ends_with(".zst") {
+        if extension.ends_with(".zst") {
             let decoder =
                 ruzstd::decoding::StreamingDecoder::new_with_max_window_size(file, 8 << 20)?;
             decoder.take(MAX_MODULE + 1).read_to_end(&mut module)?;
@@ -518,12 +546,12 @@ fn virtiofs_module(release: &str) -> Result<Vec<u8>> {
         }
         ensure!(
             (4..=MAX_MODULE as usize).contains(&module.len()) && module.starts_with(b"\x7fELF"),
-            "invalid virtio-fs kernel module"
+            "invalid guest kernel module {module_path}"
         );
         return Ok(module);
     }
     bail!(
-        "virtio-fs module for REmu UKI {release} is missing under {}; install linux-modules-{release} on the node",
+        "{module_path} module for REmu UKI {release} is missing under {}; install linux-modules-{release} on the node",
         root.display()
     )
 }

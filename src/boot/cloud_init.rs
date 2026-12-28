@@ -8,6 +8,16 @@ const JOLIET: u32 = 17;
 const TERMINATOR: u32 = 18;
 const FIRST_FILE: u32 = 25;
 pub(crate) const MAX_SEED_IMAGE: usize = 512 << 10;
+pub(crate) const AGENT_BOOT: &str = r#"set -eu
+device=$(blkid -L CIDATA || blkid -L cidata)
+dir=$(mktemp -d /run/remu-agent.XXXXXX)
+trap 'umount "$dir" 2>/dev/null || true; rmdir "$dir"' EXIT
+mount -t iso9660 -o ro,nosuid,nodev,noexec "$device" "$dir"
+if [ -f "$dir/remu-agent-install.sh" ]; then
+    sh "$dir/remu-agent-install.sh" "$dir/remu-guest-agent"
+else
+    sh "$dir/remu_agt.sh" "$dir/remu_agt.bin"
+fi"#;
 const AUTOSTART_INSTALL: &str = include_str!("../../scripts/remu-autostart-install.sh");
 
 pub(super) fn validate(config: &CloudInit) -> Result<()> {
@@ -85,6 +95,7 @@ pub(crate) fn image(
         group_users,
         autostart,
         false,
+        false,
     )
 }
 
@@ -95,6 +106,7 @@ pub(crate) fn image_with_transfer(
     group_users: &[String],
     autostart: Option<&Autostart>,
     transfer: bool,
+    install_agent: bool,
 ) -> Result<Vec<u8>> {
     let mut user = json!({});
     if let Some(config) = config {
@@ -138,6 +150,14 @@ pub(crate) fn image_with_transfer(
         ]));
         user["runcmd"] = json!(commands);
     }
+    let agent = if install_agent {
+        let mut commands = user["bootcmd"].as_array().cloned().unwrap_or_default();
+        commands.push(json!(["sh", "-ec", AGENT_BOOT]));
+        user["bootcmd"] = json!(commands);
+        Some(super::guest_agent::binary()?)
+    } else {
+        None
+    };
     let user = format!("#cloud-config\n{user}\n");
     let meta = format!("{}\n", json!({ "instance-id": instance_id }));
     let startup = autostart.map(Autostart::linux_script);
@@ -145,9 +165,10 @@ pub(crate) fn image_with_transfer(
         meta.as_bytes(),
         user.as_bytes(),
         startup.as_deref().map(str::as_bytes),
+        agent.as_deref(),
     );
     ensure!(
-        image.len() <= MAX_SEED_IMAGE,
+        image.len() <= MAX_SEED_IMAGE + agent.as_ref().map_or(0, |_| super::guest_agent::MAX_BINARY + 2 * SECTOR),
         "cloud-init seed exceeds size limit"
     );
     Ok(image)
@@ -197,6 +218,7 @@ fn tree(
     sectors: u32,
     files: [(u32, u32); 2],
     startup: Option<[(u32, u32); 2]>,
+    agent: Option<[(u32, u32); 2]>,
 ) {
     let path_be = path_le + 1;
     let root = path_le + 2;
@@ -260,20 +282,33 @@ fn tree(
             pos += directory_record(&mut dir[pos..], lba, bytes, false, &name);
         }
     }
+    if let Some(files) = agent {
+        let names = if joliet {
+            [ucs2("remu-guest-agent;1"), ucs2("remu-agent-install.sh;1")]
+        } else {
+            [b"REMU_AGT.BIN;1".to_vec(), b"REMU_AGT.SH;1".to_vec()]
+        };
+        for ((lba, bytes), name) in files.into_iter().zip(names) {
+            pos += directory_record(&mut dir[pos..], lba, bytes, false, &name);
+        }
+    }
 }
 
-fn iso(meta: &[u8], user: &[u8], startup: Option<&[u8]>) -> Vec<u8> {
+fn iso(meta: &[u8], user: &[u8], startup: Option<&[u8]>, agent: Option<&[u8]>) -> Vec<u8> {
     let meta_start = FIRST_FILE;
     let user_start = meta_start + meta.len().div_ceil(SECTOR) as u32;
     let startup_start = user_start + user.len().div_ceil(SECTOR) as u32;
     let installer_start =
         startup_start + startup.map_or(0, |data| data.len().div_ceil(SECTOR) as u32);
-    let sectors = installer_start
+    let agent_start = installer_start
         + if startup.is_some() {
             AUTOSTART_INSTALL.len().div_ceil(SECTOR) as u32
         } else {
             0
         };
+    let agent_setup = agent_start + agent.map_or(0, |data| data.len().div_ceil(SECTOR) as u32);
+    let installer = super::guest_agent::INSTALL.as_bytes();
+    let sectors = agent_setup + agent.map_or(0, |_| installer.len().div_ceil(SECTOR) as u32);
     let mut image = vec![0; sectors as usize * SECTOR];
     let files = [
         (meta_start, meta.len() as u32),
@@ -285,8 +320,12 @@ fn iso(meta: &[u8], user: &[u8], startup: Option<&[u8]>) -> Vec<u8> {
             (installer_start, AUTOSTART_INSTALL.len() as u32),
         ]
     });
-    tree(&mut image, PRIMARY, 19, sectors, files, entry);
-    tree(&mut image, JOLIET, 22, sectors, files, entry);
+    let agent_entry = agent.map(|data| [
+        (agent_start, data.len() as u32),
+        (agent_setup, installer.len() as u32),
+    ]);
+    tree(&mut image, PRIMARY, 19, sectors, files, entry, agent_entry);
+    tree(&mut image, JOLIET, 22, sectors, files, entry, agent_entry);
     sector(&mut image, TERMINATOR)[..7].copy_from_slice(b"\xffCD001\x01");
     image[meta_start as usize * SECTOR..][..meta.len()].copy_from_slice(meta);
     image[user_start as usize * SECTOR..][..user.len()].copy_from_slice(user);
@@ -294,6 +333,10 @@ fn iso(meta: &[u8], user: &[u8], startup: Option<&[u8]>) -> Vec<u8> {
         image[startup_start as usize * SECTOR..][..data.len()].copy_from_slice(data);
         image[installer_start as usize * SECTOR..][..AUTOSTART_INSTALL.len()]
             .copy_from_slice(AUTOSTART_INSTALL.as_bytes());
+    }
+    if let Some(data) = agent {
+        image[agent_start as usize * SECTOR..][..data.len()].copy_from_slice(data);
+        image[agent_setup as usize * SECTOR..][..installer.len()].copy_from_slice(installer);
     }
     image
 }

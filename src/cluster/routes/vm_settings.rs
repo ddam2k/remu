@@ -385,7 +385,12 @@ fn apply(
         }
     }
     boot.firmware = options.firmware;
-    if let Some(enabled) = hardware.guest_agent { boot.guest_agent = enabled; }
+    if let Some(enabled) = hardware.guest_agent {
+        boot.guest_agent = enabled;
+        if !enabled {
+            boot.guest_agent_install = false;
+        }
+    }
     boot.order = options.order;
     boot.disk_controller = options.disk_controller;
     boot.bios = options.bios;

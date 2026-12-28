@@ -1,16 +1,86 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { remu } from '../api'
+import { canResource, remu } from '../api'
 import { bytes, percent } from '../vmMetrics'
 import VMUsage from './VMUsage.vue'
 
-const props = defineProps({ vm: { type: Object, required: true } })
+const props = defineProps({ vm: { type: Object, required: true }, busy: Boolean })
+const emit = defineEmits(['busy', 'refresh'])
+const installStatus = ref('')
+const installError = ref('')
+const installing = ref(false)
+const serialAvailable = ref(false)
+const canInstall = computed(() => !props.vm.unreachable && canResource(props.vm, 'manage') &&
+  canResource(props.vm, 'control') && (props.vm.state === 'stopped' ||
+    (running.value && canResource(props.vm, 'stop'))))
 const report = ref(null)
 const error = ref('')
 const search = ref('')
 const sort = ref('cpu_percent')
 const direction = ref(-1)
 const running = computed(() => props.vm.state === 'running' && !props.vm.unreachable)
+
+async function installAgent(serial = false) {
+  if (props.busy || installing.value || !canInstall.value) return
+  const path = 'vms/' + encodeURIComponent(props.vm.id)
+  const endpoint = path + '/agent/install'
+  installing.value = true
+  emit('busy', true)
+  installError.value = ''
+  installStatus.value = '설치 가능 여부 확인 중'
+  try {
+    const check = await remu(endpoint)
+    if (serial) {
+      if (!check.serial_available) throw new Error('Guest Agent 설치 미디어가 연결된 실행 중인 VM이 필요합니다.')
+      if (!confirm('시리얼 콘솔에 root로 로그인한 상태인가요? 현재 셸에서 설치 명령을 실행합니다.')) return
+      installStatus.value = '시리얼 콘솔에서 Guest Agent 설치 중'
+      await remu(endpoint + '/serial', { method: 'POST', body: {} })
+    } else if (check.needs_stop) {
+      if (!confirm('Guest Agent를 설치하기 위해 VM을 중지하고 다시 시작합니다. 저장하지 않은 작업은 사라질 수 있습니다. 계속할까요?')) return
+      installStatus.value = 'VM 중지 대기 중'
+      await remu(path + '/stop', { method: 'POST', body: {} })
+      const deadline = Date.now() + 60000
+      for (;;) {
+        const state = await remu(path)
+        if (state.state === 'stopped') break
+        if (state.state === 'failed' || Date.now() >= deadline) throw new Error('VM 중지를 확인하지 못했습니다.')
+        await new Promise(resolve => setTimeout(resolve, 1000))
+      }
+    }
+    if (!serial) {
+      installStatus.value = 'Guest Agent 설치 및 VM 시작 중'
+      await remu(endpoint, { method: 'POST', body: {} })
+      serialAvailable.value = check.method === 'cloud_init'
+    }
+    emit('refresh')
+    const deadline = Date.now() + 180000
+    while (Date.now() < deadline) {
+      const state = await remu(path)
+      if (state.state === 'failed' || state.state === 'stopped') throw new Error(state.error || 'VM이 중지됐습니다.')
+      if (state.state === 'running') {
+        try {
+          const hello = await remu(path + '/agent')
+          if (hello.protocol === 1 && hello.boot_id) {
+            installStatus.value = 'Guest Agent 연결됨 · ' + hello.version
+            serialAvailable.value = false
+            return
+          }
+        } catch (error) {
+          if (error.status !== 409) throw error
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 2000))
+    }
+    throw new Error('Guest Agent 연결 시간이 초과됐습니다. 콘솔에서 설치 로그를 확인하세요.')
+  } catch (error) {
+    installError.value = error.message
+  } finally {
+    if (!installStatus.value.startsWith('Guest Agent 연결됨')) installStatus.value = ''
+    installing.value = false
+    emit('busy', false)
+    emit('refresh')
+  }
+}
 const columns = [
   ['pid', 'PID'], ['name', '프로세스'], ['state', '상태'],
   ['cpu_percent', 'CPU'], ['rss_bytes', '상주 메모리 (RSS)']
@@ -40,6 +110,7 @@ watch([() => props.vm.id, running], ([id, active], _, onCleanup) => {
   report.value = null
   error.value = ''
   if (!active) return
+  let checked = false
   const controller = new AbortController()
   let timer
   onCleanup(() => {
@@ -57,6 +128,12 @@ watch([() => props.vm.id, running], ([id, active], _, onCleanup) => {
         if (controller.signal.aborted) return
         if ([401, 403, 404].includes(err.status)) report.value = null
         error.value = err.message
+        if (err.status === 409 && !checked && !installing.value && canInstall.value && props.vm.vm_type !== 'container') {
+          checked = true
+          remu('vms/' + encodeURIComponent(id) + '/agent/install', { signal: controller.signal }).then(check => {
+            if (!controller.signal.aborted) serialAvailable.value = check.serial_available
+          }).catch(() => { if (!controller.signal.aborted) serialAvailable.value = false })
+        }
       }
     }
     timer = setTimeout(refresh, 3000)
@@ -68,10 +145,20 @@ watch([() => props.vm.id, running], ([id, active], _, onCleanup) => {
 <template>
   <section class="panel padded">
     <VMUsage :vm="vm" />
-    <p v-if="!running" class="muted">VM이 실행 중일 때 프로세스를 조회할 수 있습니다.</p>
+    <div v-if="canInstall && !report && (error || !running)" class="actions">
+      <button type="button" class="primary" :disabled="busy || installing" @click="installAgent()">
+        {{ running ? 'Guest Agent 설치 및 재시작' : 'Guest Agent 설치 및 시작' }}
+      </button>
+      <button v-if="serialAvailable && running && canResource(vm, 'use_resource')" type="button" class="button"
+        :disabled="busy || installing" @click="installAgent(true)">시리얼 콘솔에서 설치</button>
+    </div>
+    <p v-if="installStatus" role="status">{{ installStatus }}</p>
+    <p v-if="installError" class="error-banner" role="alert">{{ installError }}</p>
+    <p v-if="installing" class="muted">VM에서 에이전트 연결을 확인하고 있습니다.</p>
+    <p v-else-if="!running" class="muted">VM이 실행 중일 때 프로세스를 조회할 수 있습니다.</p>
     <template v-else-if="error && !report">
       <p class="error-banner" role="alert">프로세스 조회 실패 · {{ error }}</p>
-      <p class="muted">게스트에 최신 Guest Agent를 설치하고 VM 설정에서 Guest Agent를 켜세요.</p>
+      <p v-if="!canInstall" class="muted">게스트에 최신 Guest Agent를 설치하고 VM 설정에서 Guest Agent를 켜세요.</p>
     </template>
     <p v-else-if="!report" class="muted">프로세스를 조회하고 있습니다.</p>
     <template v-else>

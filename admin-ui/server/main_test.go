@@ -513,6 +513,20 @@ func TestDeploymentRoutes(t *testing.T) {
 	}
 }
 
+func TestGuestAgentInstallProxy(t *testing.T) {
+	path := []string{"vms", testVM, "agent", "install"}
+	if !allowedRemu("GET", path) || !allowedRemu("POST", path) || allowedRemu("DELETE", path) {
+		t.Fatal("unexpected guest agent installation methods")
+	}
+	if allowedRemu("POST", []string{"vms", testVM, "agent", "other"}) {
+		t.Fatal("unknown agent action accepted")
+	}
+	serial := append(path, "serial")
+	if !allowedRemu("POST", serial) || allowedRemu("GET", serial) {
+		t.Fatal("unexpected serial installation methods")
+	}
+}
+
 func TestHotplugDevelopmentProxy(t *testing.T) {
 	a, calls := testApp(t)
 	admin, csrf := loginTest(t, a, "admin", "admin-password-123")

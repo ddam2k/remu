@@ -49,6 +49,23 @@ VMM과 관리 화면의 조회 주기는 각각 3초다. VMM에서 `memory` 요�
 
 변경 요청은 hello에서 조회한 현재 guest boot ID를 사용한다. 슬롯 범위는 13~19, serial은 remud에서 연결별로 부여할 고유 `remu-` 접두어 식별자다. 기존 공통 serial `remu-virtio-disk`는 제어 대상에서 제외한다. 개발 디스크는 고정된 ext4 마운트 위치 및 code-server 실행 경로를 사용하며 일반 사용자로 실행한다. 준비 방법과 관리 UI 사용 흐름은 [개발 디스크 설계](../docs/development-disk-design.md)를 참조한다.
 
+## 관리 화면에서 설치
+
+자동 설치 대상은 x86-64 Linux 개별 VM이다. 노드에서 정적 바이너리를 한 번 빌드하고 remud가 읽을 수 있는 위치에 둔다. 기본 위치는 `/usr/local/lib/remu/remu-guest-agent`이며 `REMU_GUEST_AGENT_BIN`으로 바꿀 수 있다. remud 서비스 계정에 `/dev/vhost-vsock` 읽기·쓰기 권한이 필요하다.
+
+```sh
+bash scripts/build-guest-agent.sh x86_64
+sudo install -D -m 0755 target/guest-agent/x86_64-unknown-linux-musl/release/remu-guest-agent /usr/local/lib/remu/remu-guest-agent
+```
+
+**VM 상세 → 프로세스**에서 **Guest Agent 설치 및 시작**을 누른다. 실행 중인 VM은 **Guest Agent 설치 및 재시작**을 선택하고 중지를 확인한다. 작업 전에 게스트의 데이터를 저장한다. VM 중지는 게스트 OS의 정상 종료를 보장하지 않는다. 화면은 vsock의 `hello` 응답으로 연결 여부를 확인한다.
+
+- **REmu 컨테이너**는 VM별 initramfs에 바이너리와 vsock 모듈을 추가한다. 공용 UKI와 이미지 디스크는 수정하지 않는다. 노드의 `/lib/modules/<게스트 커널 버전>/kernel/net/vmw_vsock/`에 `vsock`, `vmw_vsock_virtio_transport_common`, `vmw_vsock_virtio_transport` 모듈이 필요하다. 모듈은 `.ko` 또는 `.ko.zst` 형식이며 `REMU_GUEST_MODULES`로 모듈 루트를 변경할 수 있다.
+- **일반 Linux**는 기존 NoCloud 설정을 유지하면서 CIDATA ISO에 설치 파일을 추가한다. cloud-init의 `bootcmd`에서 `/usr/local/sbin/remu-guest-agent`와 systemd 서비스를 설치하고 자동 시작을 설정한다. 별도의 seed ISO를 사용 중인 VM은 자동 설치 대상에서 제외한다.
+- **cloud-init이 비활성화된 Linux**는 먼저 설치 미디어를 연결해 VM을 시작한다. `ttyS0`에 root로 로그인한 다음 **프로세스 → 시리얼 콘솔에서 설치**를 누른다. 관리 화면은 로그인 정보 없이 현재 셸에 고정된 설치 명령을 보낸다. 이 경로도 systemd와 게스트의 VirtIO-vsock 드라이버가 필요하다.
+
+설치 과정과 연결 확인 API는 [클러스터 API](../docs/cluster-api.md)에 있다. 수동 관리 에이전트는 기존 방식대로 `guest_agent` 장치만 활성화할 수 있다.
+
 ## 실행 및 시험
 
 ```sh
@@ -65,3 +82,12 @@ cargo test --manifest-path guest-agent/Cargo.toml \
 ```
 
 테스트는 메시지 크기 제한, 명령/슬롯 검증, 이전 부트 ID 거절, 장치 ID 불일치, 마운트 감지 및 정상 hello 응답을 확인한다. KVM 및 Ceph가 구성된 환경의 통합 시험은 [tests/hotplug.py](../tests/hotplug.py)를 사용한다.
+
+[설치 통합 시험](../tests/guest_agent_install.py)은 원본 RAW를 임시 디렉터리에 복사해 설치 전후의 응답, 프로세스 조회, 콜드 재시작 후 새로운 boot ID를 확인한다. 테스트용 PostgreSQL과 격리된 네트워크에서 실행한다. 일반 Linux 시험에는 NAT 게이트웨이를 구성할 수 있는 테스트용 underlay 주소가 필요하다.
+
+```sh
+python3 tests/guest_agent_install.py --bin target/debug --name debian --disk debian.raw --underlay-ip 10.230.0.1
+python3 tests/guest_agent_install.py --bin target/debug --name nginx --disk container-base.raw --container --underlay-ip 10.230.0.1
+```
+
+`--serial` 시험은 cloud-init을 끄고 `ttyS0`에 root 셸이 열려 있는 폐기용 시험 이미지에서 실행한다.

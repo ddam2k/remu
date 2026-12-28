@@ -941,6 +941,12 @@ func allowedRemu(method string, p []string) bool {
 			}
 			return (p[2] == "pause" || p[2] == "resume" || p[2] == "stop") && method == "POST"
 		}
+		if len(p) == 4 && p[2] == "agent" && p[3] == "install" {
+			return method == "GET" || method == "POST"
+		}
+		if len(p) == 5 && p[2] == "agent" && p[3] == "install" && p[4] == "serial" {
+			return method == "POST"
+		}
 		if len(p) == 4 && p[2] == "hotplug" {
 			return validName(p[3]) && method == "DELETE"
 		}
