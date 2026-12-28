@@ -9,6 +9,7 @@ import VMArchiveDialog from '../components/VMArchiveDialog.vue'
 import ContainerVMCreate from '../components/ContainerVMCreate.vue'
 import UsageMeter from '../components/UsageMeter.vue'
 import ReadWarnings from '../components/ReadWarnings.vue'
+import MoreActions from '../components/MoreActions.vue'
 import { listMessage, readState } from '../readState'
 
 const route = inject(routerViewLocationKey), router = useRouter()
@@ -57,6 +58,7 @@ function toggleAll(event) {
 }
 watch([search,state,node,()=>groupAccess.ownership],()=>{selected.value=[]})
 const available = (vm,action) => source.confirmed && !pending.value.has(vm.id) && !submitted.value.has(vm.id) && canVMAction(vm,action)
+const canReuse = vm => canCreate() && canResource(vm, 'use_resource')
 const detail = (vm, tab) => ({path:'/vms/'+encodeURIComponent(vm.id),query:{tab,back:route.value.fullPath}})
 const sortable = (key) => {
   router.replace({query:{...route.value.query,sort:key,order:sort.value===key&&direction.value==='asc'?'desc':'asc'}})
@@ -149,12 +151,14 @@ onUnmounted(()=>clearInterval(timer))
           <RouterLink v-if="!groupAccess.enabled||canResource(vm,'use_resource')" class="button small" :to="detail(vm,vm.graphics?'screen':'console')">콘솔</RouterLink>
           <button v-if="available(vm,'start')||available(vm,'resume')" class="primary small" @click="runAction(vm.state==='paused'?'resume':'start',[vm])">{{vm.state==='paused'?'재개':'시작'}}</button>
           <button v-if="available(vm,'stop')" class="button small" @click="runAction('stop',[vm])">중지</button>
-          <details class="row-menu" v-if="canResource(vm,'control')||canResource(vm,'delete')||canCreate()"><summary class="button small" :aria-label="(vm.display_name||vm.name)+' 추가 작업'">⋯</summary><div class="row-menu-items">
-            <button v-if="available(vm,'pause')" class="button small" @click="runAction('pause',[vm])">일시 정지</button><button v-if="available(vm,'reboot')" class="button small" @click="runAction('reboot',[vm])">재부팅</button>
-            <RouterLink v-if="canCreate()&&canResource(vm,'use_resource')" class="button small" :to="{path:'/vms/new',query:{reuse:vm.id}}">설정 재사용</RouterLink>
-            <button v-if="vm.vm_type!=='container'&&canResource(vm,'delete')" class="button small" :disabled="vm.unreachable||vm.state!=='stopped'||pending.has(vm.id)||submitted.has(vm.id)" @click="archiveDialog.open(vm)">아카이브</button>
-            <button v-if="canResource(vm,'delete')" class="danger small" :disabled="vm.unreachable||!['stopped','failed'].includes(vm.state)||pending.has(vm.id)||submitted.has(vm.id)" @click="deleteDialog.open(vm)">삭제</button>
-          </div></details>
+          <MoreActions v-if="available(vm,'pause') || available(vm,'reboot') || canReuse(vm) || canResource(vm,'delete')"
+            small :label="(vm.display_name || vm.name) + ' 추가 작업'">
+            <button v-if="available(vm,'pause')" class="button" @click="runAction('pause',[vm])">일시 정지</button>
+            <button v-if="available(vm,'reboot')" class="button" @click="runAction('reboot',[vm])">재부팅</button>
+            <RouterLink v-if="canReuse(vm)" class="button" :to="{path:'/vms/new',query:{reuse:vm.id}}">설정 재사용</RouterLink>
+            <button v-if="vm.vm_type!=='container'&&canResource(vm,'delete')" class="button" :disabled="vm.unreachable||vm.state!=='stopped'||pending.has(vm.id)||submitted.has(vm.id)" @click="archiveDialog.open(vm)">아카이브</button>
+            <button v-if="canResource(vm,'delete')" class="danger" :disabled="vm.unreachable||!['stopped','failed'].includes(vm.state)||pending.has(vm.id)||submitted.has(vm.id)" @click="deleteDialog.open(vm)">삭제</button>
+          </MoreActions>
         </div></td>
       </tr>
     </tbody></table></div>

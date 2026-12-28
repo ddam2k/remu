@@ -8,7 +8,8 @@ const id = useId()
 <template>
   <button type="button" class="button" :class="{ small }" :aria-label="label"
     :disabled="disabled" :popovertarget="id">⋯</button>
-  <div :id="id" class="more-actions" popover="auto" @click.capture="$event.currentTarget.hidePopover()">
+  <div :id="id" class="more-actions" popover="auto" role="group" :aria-label="label"
+    @click.capture="$event.currentTarget.hidePopover()">
     <slot />
   </div>
 </template>

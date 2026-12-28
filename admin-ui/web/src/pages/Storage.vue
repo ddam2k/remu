@@ -12,7 +12,7 @@ import InitrdEditor from '../components/InitrdEditor.vue'
 import MoreActions from '../components/MoreActions.vue'
 import { fileSize, volumeBusy } from '../volumeFiles'
 import { isRawDisk, rawFormat, rawUpload, uploadRawFiles } from '../rawFiles'
-import ResourceShare from '../components/ResourceShare.vue'
+import StorageActions from '../components/StorageActions.vue'
 import QuotaSummary from '../components/QuotaSummary.vue'
 import PublicationPreview from '../components/PublicationPreview.vue'
 import { useSnapshotDemand } from '../snapshotDemand'
@@ -493,7 +493,8 @@ function removeIso(item) {
             </td><td>{{ rawFormat(item) }}</td><td>{{volumeArchitectureLabel(item,'raw',selectedStorageNode)}}</td><td>{{ fileSize(item.size_bytes) }}</td>
             <td>{{ isRawDisk(item) ? fileSize(item.allocated_bytes) : '—' }}</td><td class="mono storage-path">{{ item.path }}</td>
             <td><StorageVMs v-if="isRawDisk(item)" :items="attachedVMs('raw', item.path)" /><span v-else>—</span></td>
-            <td><div class="actions raw-actions">
+            <td><StorageActions :kind="isRawDisk(item) ? 'raw' : 'artifact'" :item="item" :node="node" :busy="busy"
+              @changed="loadRaw" @remove="remove('raw',item)">
               <template v-if="isRawDisk(item)">
                 <button v-if="canResource(item,'manage')" class="button small"
                   :disabled="busy || volumeBusy(attachedVMs('raw', item.path))" @click="browse('raw', item)">파일 관리</button>
@@ -506,22 +507,17 @@ function removeIso(item) {
                 <RouterLink v-if="canResource(item,'use_resource') && ['kernel','initrd'].includes(item.kind)"
                   class="button small" :to="vmLink({ rawNode:node, [item.kind]:item.path })">VM 부팅에 사용</RouterLink>
               </template>
-              <ResourceShare v-slot="{ label, open }" :kind="isRawDisk(item) ? 'raw' : 'artifact'" :node="node" :item="item" @changed="loadRaw">
-                <MoreActions v-if="label || canResource(item,'delete') || (canResource(item,'manage') && (isRawDisk(item) || item.kind === 'initrd'))"
-                  small :label="(item.display_name || item.name) + ' 추가 작업'">
-                  <button v-if="label" class="button" type="button" @click="open">{{ label }}</button>
-                  <template v-if="isRawDisk(item) && canResource(item,'manage')">
-                    <a v-if="qcow2Supported" class="button" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
-                      target="_blank" rel="noopener" title="VM에서 사용 중이지 않은 RAW 디스크를 다운로드합니다.">QCOW2 내보내기</a>
-                    <button class="button" type="button" :disabled="busy || Boolean(item.overlay_base && minimumResizeSize(item) > maxSizeGiB)"
-                      @click="beginResize('raw',item)">확장</button>
-                  </template>
-                  <a v-else-if="item.kind === 'initrd' && canResource(item,'manage')" class="button"
-                    :href="'/api/remu/' + path('raw', item.name) + '/boot'" :download="item.display_name || item.name">다운로드</a>
-                  <button v-if="canResource(item,'delete')" class="danger" type="button" :disabled="busy" @click="remove('raw',item)">삭제</button>
-                </MoreActions>
-              </ResourceShare>
-            </div></td>
+              <template v-if="canResource(item,'manage') && (isRawDisk(item) || item.kind === 'initrd')" #more>
+                <template v-if="isRawDisk(item)">
+                  <a v-if="qcow2Supported" class="button" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
+                    target="_blank" rel="noopener" title="VM에서 사용 중이지 않은 RAW 디스크를 다운로드합니다.">QCOW2 내보내기</a>
+                  <button class="button" type="button" :disabled="busy || Boolean(item.overlay_base && minimumResizeSize(item) > maxSizeGiB)"
+                    @click="beginResize('raw',item)">확장</button>
+                </template>
+                <a v-else class="button" :href="'/api/remu/' + path('raw', item.name) + '/boot'"
+                  :download="item.display_name || item.name">다운로드</a>
+              </template>
+            </StorageActions></td>
           </tr>
         </tbody>
       </table>
@@ -530,20 +526,83 @@ function removeIso(item) {
 
   <section v-show="tab === 'iso' && listReady.iso" class="panel"><div class="panel-head storage-panel-head"><div><div class="eyebrow">INSTALL MEDIA</div><h2>공유 ISO 이미지</h2></div><button v-if="canEdit" class="primary" type="button" :disabled="busy || isoUploadBusy" @click="openCreate('iso')">ISO 업로드</button></div>
     <p class="storage-description">CephFS에 ISO 파일을 한 번 올리면 x86-64 VM에서 사용할 수 있습니다. VM 생성 시 부팅 미디어로 지정하거나 실행 중인 VM에 연결할 수 있습니다.</p>
-    <div v-if="!visibleItems(iso,'iso').length" class="empty">등록된 ISO가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>지원 아키텍처</th><th>크기</th><th>경로</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(iso,'iso')" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td>{{volumeArchitectureLabel(item,'iso')}}</td><td>{{ gib(item.size_bytes) }}</td><td class="mono storage-path">{{ item.path }}</td><td><StorageVMs :items="attachedVMs('iso', item.path)" /></td><td><div class="actions"><ResourceShare kind="iso" :item="item" @changed="loadIso" /><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({isoPath:item.path})">VM 부팅에 사용</RouterLink><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="removeIso(item)">삭제</button></div></td></tr></tbody></table></div>
+    <div v-if="!visibleItems(iso,'iso').length" class="empty">등록된 ISO가 없습니다.</div>
+    <div v-else class="table-scroll">
+      <table>
+        <thead><tr><th>이름</th><th>지원 아키텍처</th><th>크기</th><th>경로</th><th>연결된 VM</th><th>작업</th></tr></thead>
+        <tbody>
+          <tr v-for="item in visibleItems(iso,'iso')" :key="item.name">
+            <td>
+              <strong>{{ item.display_name||item.name }}</strong>
+              <small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small>
+            </td>
+            <td>{{ volumeArchitectureLabel(item,'iso') }}</td>
+            <td>{{ gib(item.size_bytes) }}</td>
+            <td class="mono storage-path">{{ item.path }}</td>
+            <td><StorageVMs :items="attachedVMs('iso', item.path)" /></td>
+            <td><StorageActions kind="iso" :item="item" :busy="busy" @changed="loadIso" @remove="removeIso(item)">
+              <RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({isoPath:item.path})">VM 부팅에 사용</RouterLink>
+            </StorageActions></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
   </section>
 
   <section v-show="tab === 'rbd' && listReady.rbd" class="panel"><div class="panel-head storage-panel-head"><div><div class="eyebrow">CEPH BLOCK</div><h2>RBD 이미지</h2></div><div v-if="canEdit" class="actions"><RouterLink class="button" :to="vmLink({storage:'rbd'})">RBD VM 생성</RouterLink><button class="primary" type="button" :disabled="busy" @click="openCreate('rbd')">RBD 생성</button></div></div>
     <p class="storage-description"><code>remu-vm</code> 풀의 이미지를 부트 또는 데이터 디스크로 할당합니다. 볼륨 안의 파일을 관리하려면 VM을 중지하거나 디스크를 분리하세요.</p>
-    <div v-if="!visibleItems(rbd,'rbd').length" class="empty">관리형 RBD 이미지가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>지원 아키텍처</th><th>크기</th><th>URI</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(rbd,'rbd')" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small><small v-if="item.parent">Linked Clone · {{ item.parent }}</small></td><td>{{volumeArchitectureLabel(item,'rbd')}}</td><td>{{ gib(item.size_bytes) }}</td><td class="mono">{{ item.uri }}</td><td><StorageVMs :items="attachedVMs('rbd', item.uri)" /></td><td><div class="actions"><ResourceShare kind="rbd" :item="item" @changed="load" />
-      <button v-if="canResource(item,'manage')" class="button small"
-        :disabled="busy || volumeBusy(attachedVMs('rbd', item.uri))" @click="browse('rbd', item)">파일 관리</button>
-      <RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'rbd',bootRbd:item.uri})">부트로 사용</RouterLink><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'rbd',dataRbd:item.uri})">데이터로 사용</RouterLink><button v-if="canResource(item,'manage')" class="button small" :disabled="busy" @click="beginResize('rbd',item)">확장</button><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('rbd',item)">삭제</button></div></td></tr></tbody></table></div>
+    <div v-if="!visibleItems(rbd,'rbd').length" class="empty">관리형 RBD 이미지가 없습니다.</div>
+    <div v-else class="table-scroll">
+      <table>
+        <thead><tr><th>이름</th><th>지원 아키텍처</th><th>크기</th><th>URI</th><th>연결된 VM</th><th>작업</th></tr></thead>
+        <tbody>
+          <tr v-for="item in visibleItems(rbd,'rbd')" :key="item.name">
+            <td>
+              <strong>{{ item.display_name||item.name }}</strong>
+              <small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small>
+              <small v-if="item.parent">Linked Clone · {{ item.parent }}</small>
+            </td>
+            <td>{{ volumeArchitectureLabel(item,'rbd') }}</td>
+            <td>{{ gib(item.size_bytes) }}</td>
+            <td class="mono">{{ item.uri }}</td>
+            <td><StorageVMs :items="attachedVMs('rbd', item.uri)" /></td>
+            <td><StorageActions kind="rbd" :item="item" :busy="busy" @changed="load" @remove="remove('rbd',item)">
+              <button v-if="canResource(item,'manage')" class="button small" type="button"
+                :disabled="busy || volumeBusy(attachedVMs('rbd', item.uri))" @click="browse('rbd', item)">파일 관리</button>
+              <RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'rbd',bootRbd:item.uri})">부트로 사용</RouterLink>
+              <template v-if="canResource(item,'use_resource') || canResource(item,'manage')" #more>
+                <RouterLink v-if="canResource(item,'use_resource')" class="button" :to="vmLink({storage:'rbd',dataRbd:item.uri})">데이터로 사용</RouterLink>
+                <button v-if="canResource(item,'manage')" class="button" type="button" :disabled="busy" @click="beginResize('rbd',item)">확장</button>
+              </template>
+            </StorageActions></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
   </section>
 
   <section v-show="tab === 'cephfs' && listReady.cephfs" class="panel"><div class="panel-head storage-panel-head"><div><div class="eyebrow">CEPH FILESYSTEM</div><h2>CephFS 공유 폴더</h2></div><div v-if="canEdit" class="actions"><RouterLink class="button" :to="vmLink({storage:'cephfs'})">CephFS VM 생성</RouterLink><button class="primary" type="button" :disabled="busy" @click="openCreate('cephfs')">폴더 생성</button></div></div>
     <p class="storage-description"><code>remu-share</code> 파일시스템에 VM용 하위 폴더를 만듭니다. VM 내부의 VirtIO-fs 태그는 <code>remu-share</code>입니다.</p>
-    <div v-if="!visibleItems(shares,'cephfs').length" class="empty">관리형 공유 폴더가 없습니다.</div><div v-else class="table-scroll"><table><thead><tr><th>이름</th><th>지원 아키텍처</th><th>VM 할당 값</th><th>연결된 VM</th><th>작업</th></tr></thead><tbody><tr v-for="item in visibleItems(shares,'cephfs')" :key="item.name"><td><strong>{{ item.display_name||item.name }}</strong><small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small></td><td>{{volumeArchitectureLabel(item,'cephfs')}}</td><td class="mono">{{ item.export }}</td><td><StorageVMs :items="attachedVMs('cephfs', item.export)" /></td><td><div class="actions"><ResourceShare kind="cephfs" :item="item" @changed="load" /><RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'cephfs',share:item.export})">새 VM에 연결</RouterLink><button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('cephfs',item)">삭제</button></div></td></tr></tbody></table></div>
+    <div v-if="!visibleItems(shares,'cephfs').length" class="empty">관리형 공유 폴더가 없습니다.</div>
+    <div v-else class="table-scroll">
+      <table>
+        <thead><tr><th>이름</th><th>지원 아키텍처</th><th>VM 할당 값</th><th>연결된 VM</th><th>작업</th></tr></thead>
+        <tbody>
+          <tr v-for="item in visibleItems(shares,'cephfs')" :key="item.name">
+            <td>
+              <strong>{{ item.display_name||item.name }}</strong>
+              <small v-if="groupAccess.enabled">{{resourceLabel(item)}}</small>
+            </td>
+            <td>{{ volumeArchitectureLabel(item,'cephfs') }}</td>
+            <td class="mono">{{ item.export }}</td>
+            <td><StorageVMs :items="attachedVMs('cephfs', item.export)" /></td>
+            <td><StorageActions kind="cephfs" :item="item" :busy="busy" @changed="load" @remove="remove('cephfs',item)">
+              <RouterLink v-if="canResource(item,'use_resource')" class="button small" :to="vmLink({storage:'cephfs',share:item.export})">새 VM에 연결</RouterLink>
+            </StorageActions></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
   </section>
   <VolumeFiles v-if="fileTarget" v-bind="fileTarget" @close="fileTarget = null"
     @changed="fileTarget?.endpoint.startsWith('storage/raw/') && loadRaw(true)" />
@@ -659,7 +718,6 @@ function removeIso(item) {
 .storage-panel-head .actions { align-items: end; }
 .raw-toolbar { justify-content: flex-end; }
 .raw-toolbar .storage-node { flex: 1 1 190px; }
-.raw-actions { flex-wrap: nowrap; white-space: nowrap; }
 .storage-create-dialog { border: 0; padding: 0; width: min(520px, calc(100% - 32px)); }
 .storage-create-dialog::backdrop { background: #1022378f; }
 .storage-create-dialog form { padding: 24px; }
