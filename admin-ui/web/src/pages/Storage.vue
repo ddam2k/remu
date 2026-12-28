@@ -9,6 +9,7 @@ import { containerJobs, submitContainerJob } from '../containerJobs'
 import StorageVMs from '../components/StorageVMs.vue'
 import VolumeFiles from '../components/VolumeFiles.vue'
 import InitrdEditor from '../components/InitrdEditor.vue'
+import MoreActions from '../components/MoreActions.vue'
 import { fileSize, volumeBusy } from '../volumeFiles'
 import { isRawDisk, rawFormat, rawUpload, uploadRawFiles } from '../rawFiles'
 import ResourceShare from '../components/ResourceShare.vue'
@@ -167,6 +168,11 @@ function rawBootLabel(item) {
   if (!selectedStorageNode.value?.vm_disabled) return 'VM 부트로 사용'
   const host = rawBootTarget(selectedStorageNode.value, item.supported_architectures?.[0], nodes.value)
   return host ? 'VM 실행 · ' + host : 'VM 부트로 사용'
+}
+function canBootRaw(item) {
+  if (!canResource(item, 'use_resource')) return false
+  const host = selectedStorageNode.value
+  return host?.vm_disabled ? item.supported_architectures?.length : supportsArchitecture(item, 'raw', nodeArchitecture(host), host)
 }
 const path = (kind, name) => kind === 'raw'
   ? `storage/raw/${encodeURIComponent(node.value)}/${encodeURIComponent(name)}`
@@ -453,14 +459,16 @@ function removeIso(item) {
   <section v-show="tab === 'raw' && listReady.raw" class="panel">
     <div class="panel-head storage-panel-head">
       <div><div class="eyebrow">HOST STORAGE</div><h2>RAW 디스크 및 부팅 파일</h2></div>
-      <div class="actions">
+      <div class="actions raw-toolbar">
         <label class="storage-node">노드<select v-model="node" :disabled="busy" @change="router.replace({query:{...route.query,node}})"><option v-for="n in nodes" :key="n.name" :value="n.name">{{ n.name }} · {{ architectureLabel(nodeArchitecture(n)) }} · {{ n.state }}{{ n.vm_disabled ? ' · VM 실행 꺼짐' : '' }}</option></select></label>
         <template v-if="canEdit">
           <button class="button" type="button" :disabled="busy || !node" @click="openCreate('upload')">파일 업로드</button>
-          <button v-if="qcow2Supported" class="button" type="button" :disabled="busy || !node || qcow2ImportBusy" @click="openCreate('qcow2')">QCOW2 가져오기</button>
-          <button class="button" type="button" :disabled="busy || !node" @click="openCreate('docker')">Docker 이미지 가져오기</button>
-          <button class="button" type="button" :disabled="busy || !node" @click="openCreate('overlay')">오버레이 생성</button>
           <button class="primary" type="button" :disabled="busy || !node" @click="openCreate('raw')">RAW 생성</button>
+          <MoreActions label="RAW 디스크 및 부팅 파일 추가 작업" :disabled="busy || !node">
+            <button v-if="qcow2Supported" class="button" type="button" :disabled="qcow2ImportBusy" @click="openCreate('qcow2')">QCOW2 가져오기</button>
+            <button class="button" type="button" @click="openCreate('docker')">Docker 이미지 가져오기</button>
+            <button class="button" type="button" @click="openCreate('overlay')">오버레이 생성</button>
+          </MoreActions>
         </template>
       </div>
     </div>
@@ -485,24 +493,34 @@ function removeIso(item) {
             </td><td>{{ rawFormat(item) }}</td><td>{{volumeArchitectureLabel(item,'raw',selectedStorageNode)}}</td><td>{{ fileSize(item.size_bytes) }}</td>
             <td>{{ isRawDisk(item) ? fileSize(item.allocated_bytes) : '—' }}</td><td class="mono storage-path">{{ item.path }}</td>
             <td><StorageVMs v-if="isRawDisk(item)" :items="attachedVMs('raw', item.path)" /><span v-else>—</span></td>
-            <td><div class="actions">
-              <ResourceShare :kind="isRawDisk(item) ? 'raw' : 'artifact'" :node="node" :item="item" @changed="loadRaw" />
+            <td><div class="actions raw-actions">
               <template v-if="isRawDisk(item)">
-              <button v-if="canResource(item,'manage')" class="button small"
-                :disabled="busy || volumeBusy(attachedVMs('raw', item.path))" @click="browse('raw', item)">파일 관리</button>
-              <RouterLink v-if="canResource(item,'use_resource')&&(selectedStorageNode?.vm_disabled ? item.supported_architectures?.length : supportsArchitecture(item,'raw',nodeArchitecture(selectedStorageNode),selectedStorageNode))" class="button small" :to="rawBootLink(item)">{{rawBootLabel(item)}}</RouterLink>
-              <a v-if="qcow2Supported&&canResource(item,'manage')" class="button small" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
-                target="_blank" rel="noopener" title="VM에서 사용 중이지 않은 RAW 디스크를 다운로드합니다.">QCOW2 내보내기</a>
-              <button v-if="canResource(item,'manage')" class="button small" :disabled="busy || Boolean(item.overlay_base && minimumResizeSize(item) > maxSizeGiB)" @click="beginResize('raw',item)">확장</button>
+                <button v-if="canResource(item,'manage')" class="button small"
+                  :disabled="busy || volumeBusy(attachedVMs('raw', item.path))" @click="browse('raw', item)">파일 관리</button>
+                <RouterLink v-if="canBootRaw(item)" class="button small" :to="rawBootLink(item)">{{rawBootLabel(item)}}</RouterLink>
               </template>
               <template v-else>
                 <button v-if="item.kind === 'initrd' && canResource(item,'manage')" type="button" class="button small"
                   :disabled="busy" @click="editInitrd(item)">initrd 편집</button>
-                <a v-if="canResource(item,'manage')" class="button small" :href="'/api/remu/' + path('raw', item.name) + '/boot'" :download="item.display_name || item.name">다운로드</a>
+                <a v-else-if="canResource(item,'manage')" class="button small" :href="'/api/remu/' + path('raw', item.name) + '/boot'" :download="item.display_name || item.name">다운로드</a>
                 <RouterLink v-if="canResource(item,'use_resource') && ['kernel','initrd'].includes(item.kind)"
                   class="button small" :to="vmLink({ rawNode:node, [item.kind]:item.path })">VM 부팅에 사용</RouterLink>
               </template>
-              <button v-if="canResource(item,'delete')" class="danger small" :disabled="busy" @click="remove('raw',item)">삭제</button>
+              <ResourceShare v-slot="{ label, open }" :kind="isRawDisk(item) ? 'raw' : 'artifact'" :node="node" :item="item" @changed="loadRaw">
+                <MoreActions v-if="label || canResource(item,'delete') || (canResource(item,'manage') && (isRawDisk(item) || item.kind === 'initrd'))"
+                  small :label="(item.display_name || item.name) + ' 추가 작업'">
+                  <button v-if="label" class="button" type="button" @click="open">{{ label }}</button>
+                  <template v-if="isRawDisk(item) && canResource(item,'manage')">
+                    <a v-if="qcow2Supported" class="button" :href="`/api/remu/${path('raw', item.name)}/qcow2`"
+                      target="_blank" rel="noopener" title="VM에서 사용 중이지 않은 RAW 디스크를 다운로드합니다.">QCOW2 내보내기</a>
+                    <button class="button" type="button" :disabled="busy || Boolean(item.overlay_base && minimumResizeSize(item) > maxSizeGiB)"
+                      @click="beginResize('raw',item)">확장</button>
+                  </template>
+                  <a v-else-if="item.kind === 'initrd' && canResource(item,'manage')" class="button"
+                    :href="'/api/remu/' + path('raw', item.name) + '/boot'" :download="item.display_name || item.name">다운로드</a>
+                  <button v-if="canResource(item,'delete')" class="danger" type="button" :disabled="busy" @click="remove('raw',item)">삭제</button>
+                </MoreActions>
+              </ResourceShare>
             </div></td>
           </tr>
         </tbody>
@@ -639,6 +657,9 @@ function removeIso(item) {
 <style scoped>
 .storage-panel-head { flex-wrap: wrap; }
 .storage-panel-head .actions { align-items: end; }
+.raw-toolbar { justify-content: flex-end; }
+.raw-toolbar .storage-node { flex: 1 1 190px; }
+.raw-actions { flex-wrap: nowrap; white-space: nowrap; }
 .storage-create-dialog { border: 0; padding: 0; width: min(520px, calc(100% - 32px)); }
 .storage-create-dialog::backdrop { background: #1022378f; }
 .storage-create-dialog form { padding: 24px; }
